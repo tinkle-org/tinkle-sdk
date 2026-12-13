@@ -420,8 +420,8 @@ impl Client {
         let Some(g) = mgr.begin_reconcile(&w.target).await else {
             return self.cloud_advance(q, w, Progress::More, now).await;
         };
-        let read = timeout(
-            PAGE_TIME,
+        let read = reconcile_with_deadline(
+            Instant::now() + PAGE_TIME,
             self.reconcile_target_inner(
                 mgr,
                 &q.principal,

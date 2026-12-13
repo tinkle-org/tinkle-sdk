@@ -39,6 +39,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio_util::task::TaskTracker;
 use zeroize::Zeroizing;
 
 use syntra_runtime::{CancelToken, Initiator};
@@ -319,6 +320,33 @@ struct CatchupCommitCtx<'a> {
     fence_generation: u64,
     target_key: &'a str,
     epoch: u64,
+}
+
+tokio::task_local! {
+    static RECONCILE_WRITERS: TaskTracker;
+}
+
+/// A deadline cancels future pages, but SQLite may already be committing this one.
+/// Drain only this run's writers before releasing its single-flight slot.
+async fn reconcile_with_deadline<T>(
+    deadline: tokio::time::Instant,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    let writers = TaskTracker::new();
+    let work = RECONCILE_WRITERS.scope(writers.clone(), work);
+    let result = tokio::time::timeout_at(deadline, work).await;
+    writers.close();
+    writers.wait().await;
+    result
+}
+
+fn spawn_checkpoint<T: Send + 'static>(
+    write: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    match RECONCILE_WRITERS.try_with(Clone::clone) {
+        Ok(writers) => writers.spawn_blocking(write),
+        Err(_) => tokio::task::spawn_blocking(write),
+    }
 }
 
 #[cfg(test)]
@@ -2729,7 +2757,7 @@ impl Client {
             self.reconcile_target_inner(&mgr, &principal, run_generation, target_key, target, None);
         let result = match deadline {
             None => work.await,
-            Some(end) => tokio::time::timeout_at(end, work)
+            Some(end) => reconcile_with_deadline(end, work)
                 .await
                 .unwrap_or_else(|_| Err(TinkleError::Sync("push reconcile timed out".into()))),
         };
@@ -2935,8 +2963,14 @@ impl Client {
                         let commit_guard = _commit_guard.clone();
                         let cache_fence = scope.cache.clone();
                         let bound = single_page.then(|| self.background_clone());
-                        tokio::task::spawn_blocking(move || {
+                        #[cfg(test)]
+                        let pause = self.cache_write_pause.lock().unwrap().take();
+                        spawn_checkpoint(move || {
                             let _guard = commit_guard;
+                            #[cfg(test)]
+                            if let Some(pause) = pause {
+                                pause.wait();
+                            }
                             let _socket = bound
                                 .as_ref()
                                 .map(|c| c.cloud_commit_guard())
@@ -3269,7 +3303,7 @@ impl Client {
         let cache_fence = fence.cache.clone();
         #[cfg(test)]
         let pause = self.cache_write_pause.lock().unwrap().take();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = spawn_checkpoint(move || {
             let _guard = commit_guard;
             #[cfg(test)]
             if let Some(pause) = pause {
@@ -4125,7 +4159,7 @@ impl Client {
             updated_at: now,
         };
         let commit_guard = _client_guard.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = spawn_checkpoint(move || {
             let _guard = commit_guard;
             storage.enqueue_background_sync_job(&principal, &job)
         })
@@ -4177,7 +4211,7 @@ impl Client {
         let principal = ctx.fence_principal.to_string();
         let job_id = format!("catchup:{}", ctx.target_key);
         let commit_guard = _client_guard.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = spawn_checkpoint(move || {
             let _guard = commit_guard;
             storage.delete_background_sync_job(&principal, &job_id)
         })
@@ -5674,6 +5708,15 @@ impl Client {
         self.load_dialogs_scoped(req, None).await
     }
 
+    /// Fetch one server page under the original account and socket without accessing SQLite.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn load_dialogs_network_only(
+        &self,
+        req: tinkle_sdk_schema::proto::GetDialogsRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetDialogsResponse, TinkleError> {
+        self.fetch_dialogs(req, None, None, false).await
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn load_dialogs_scoped(
         &self,
@@ -5689,6 +5732,18 @@ impl Client {
         req: tinkle_sdk_schema::proto::GetDialogsRequest,
         incarnation: Option<u64>,
         expected: Option<u64>,
+    ) -> Result<tinkle_sdk_schema::proto::GetDialogsResponse, TinkleError> {
+        self.fetch_dialogs(req, incarnation, expected, true).await
+    }
+
+    /// Both policies fence the RPC and publication; only hydration needs a cache proof.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn fetch_dialogs(
+        &self,
+        req: tinkle_sdk_schema::proto::GetDialogsRequest,
+        incarnation: Option<u64>,
+        expected: Option<u64>,
+        hydrate: bool,
     ) -> Result<tinkle_sdk_schema::proto::GetDialogsResponse, TinkleError> {
         let close = self.view_close.subscribe();
         let (epoch, source_revision) = self.transfer_application_fence()?;
@@ -5709,8 +5764,8 @@ impl Client {
         let principal = self.principal().await;
         let cache = if let Some(storage) = self
             .sqlite
-            .clone()
-            .filter(|_| principal != UNKNOWN_PRINCIPAL)
+            .as_ref()
+            .filter(|_| hydrate && principal != UNKNOWN_PRINCIPAL)
         {
             let owner = principal.clone();
             let db = storage.clone();
@@ -5721,7 +5776,7 @@ impl Client {
             if incarnation.is_some_and(|i| i != proof.incarnation()) {
                 return Err(TinkleError::Sync("view cache changed".into()));
             }
-            Some((storage, proof))
+            Some((storage.clone(), proof))
         } else {
             None
         };
@@ -5732,6 +5787,7 @@ impl Client {
                 || close.has_changed().unwrap_or(true)
                 || epoch != self.reconcile_epoch()
                 || source_revision != self.retirement.revision()
+                || !self.principal.try_read().is_ok_and(|p| *p == principal)
             {
                 return Err(TinkleError::Sync("dialog request scope changed".into()));
             }
@@ -5800,6 +5856,7 @@ impl Client {
             let worker_authority = authority.clone();
             let db = storage.clone();
             let owner = principal.clone();
+            let principal = principal.clone();
             let incarnation = proof.incarnation();
             let original = generation.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -6337,6 +6394,15 @@ mod tests {
                 }
                 let payload = if method.ends_with("/Logout") {
                     tinkle_sdk_schema::proto::LogoutResponse { logged_out: true }.encode_to_vec()
+                } else if method
+                    == tinkle_sdk_schema::methods::messagesservice::LIST_MESSAGE_CHANGES
+                {
+                    tinkle_sdk_schema::proto::ListMessageChangesResponse {
+                        last_accept_seq: 1,
+                        more_available: Some(false),
+                        changes: vec![],
+                    }
+                    .encode_to_vec()
                 } else if method == crate::liveness::KEEP_ALIVE_METHOD {
                     let request =
                         tinkle_sdk_schema::proto::KeepAliveRequest::decode(payload.as_slice())
@@ -7379,6 +7445,46 @@ mod tests {
             &generation_b,
             &client.live.read().await.as_ref().unwrap().generation,
         ));
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconcile_deadline_drains_the_admitted_journal_writer_before_ending_the_run() {
+        use super::*;
+        use std::time::Duration;
+        use tokio::time::{timeout, Instant};
+
+        let budget = Duration::from_secs(5);
+        let (mut client, _, server) = budget_fixture(false, budget, budget).await;
+        let db = Arc::new(crate::Storage::open_in_memory().unwrap());
+        client.sqlite = Some(db.clone());
+        let mgr = client.live_mgr().await.unwrap();
+        mgr.set_sqlite_storage(db.clone()).await;
+        client.set_principal_user_id(42).await;
+        let key = "target:room:7";
+        let (entered, release) = client.pause_cache_write();
+        let run = client.reconcile_target_until(key, Some(Instant::now() + budget));
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("journal writer never started: {result:?}"),
+            started = timeout(budget, entered) => started.unwrap().unwrap(),
+        }
+        tokio::time::pause();
+        tokio::time::advance(budget + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert!(mgr.is_reconciling(key).await);
+        assert!(client.checkpoint_save.try_lock().is_err());
+        release.send(()).unwrap();
+        assert!(matches!(
+            timeout(budget, run).await.unwrap(),
+            Err(TinkleError::Sync(reason)) if reason == "push reconcile timed out"
+        ));
+        assert!(client.checkpoint_save.try_lock().is_ok());
+        assert_eq!(db.load_journal("user:42", key).unwrap(), Some(1));
+        assert!(!mgr.is_reconciling(key).await);
+        assert_eq!(mgr.target_status(key).await, Some(ReconcileStatus::Failed));
         client.close().await;
         server.await.unwrap();
     }

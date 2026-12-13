@@ -92,8 +92,7 @@ impl TinkleClient {
     pub async fn messages_get_dialogs(&self, request: Vec<u8>) -> Result<Vec<u8>, FfiError> {
         Ok(self
             .core_client()
-            .messages()
-            .get_dialogs(decode_page(&request)?)
+            .load_dialogs_network_only(decode_page(&request)?)
             .await?
             .encode_to_vec())
     }

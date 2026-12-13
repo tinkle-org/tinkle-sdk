@@ -598,8 +598,7 @@ impl TinkleClient {
         let resp = match policy {
             FfiLoadPolicy::NetworkOnly => self
                 .inner
-                .messages()
-                .get_dialogs(req)
+                .load_dialogs_network_only(req)
                 .await
                 .map_err(FfiError::from)?,
             FfiLoadPolicy::HydrateCache => {

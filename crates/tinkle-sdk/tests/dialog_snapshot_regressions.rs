@@ -9,7 +9,7 @@ use tinkle_sdk_schema::proto as p;
 /// and propagate storage errors instead of returning unfiltered bodies or partially hydrating.
 #[tokio::test]
 async fn held_dialog_snapshot_is_fenced_across_deletion_rebuild_wipe_and_principal_change() {
-    for mode in [
+    held_dialog_snapshots(&[
         "delete",
         "body_delete",
         "rebuild",
@@ -17,7 +17,17 @@ async fn held_dialog_snapshot_is_fenced_across_deletion_rebuild_wipe_and_princip
         "switch",
         "storage",
         "other_principal",
-    ] {
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn network_only_dialogs_reject_account_switch_without_hydrating_either_account() {
+    held_dialog_snapshots(&["network", "network_switch", "network_aba"]).await;
+}
+
+async fn held_dialog_snapshots(modes: &[&'static str]) {
+    for &mode in modes {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = support::config(listener.local_addr().unwrap());
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -92,8 +102,15 @@ async fn held_dialog_snapshot_is_fenced_across_deletion_rebuild_wipe_and_princip
         client.set_principal_user_id(42).await;
         client.connect().await.unwrap();
         let caller = client.clone();
-        let task =
-            tokio::spawn(async move { caller.load_dialogs(p::GetDialogsRequest::default()).await });
+        let network_only = mode.starts_with("network");
+        let task = tokio::spawn(async move {
+            let req = p::GetDialogsRequest::default();
+            if network_only {
+                caller.load_dialogs_network_only(req).await
+            } else {
+                caller.load_dialogs(req).await
+            }
+        });
         tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
@@ -103,13 +120,41 @@ async fn held_dialog_snapshot_is_fenced_across_deletion_rebuild_wipe_and_princip
                 &tinkle_sdk_storage::CacheOps {remove_messages:vec![("target:user:7".into(),1)],..Default::default()},1,0).unwrap(),
             "rebuild" => { storage.mark_rebuild("user:42","target:user:7").unwrap(); storage.install_snapshot("user:42","target:user:7",0,0,None).unwrap(); }
             "wipe" => { storage.clear_principal("user:42").unwrap(); storage.install_snapshot("user:42","target:user:7",0,0,None).unwrap(); }
-            "switch" => client.set_principal_user_id(99).await,
+            "network" => {}
+            "switch" | "network_switch" | "network_aba" => {
+                client.set_principal_user_id(99).await;
+                assert_eq!(client.principal().await, "user:99");
+                if mode == "network_aba" {
+                    client.set_principal_user_id(42).await;
+                    assert_eq!(client.principal().await, "user:42");
+                }
+            }
             "storage" => rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TRIGGER fail_dialog BEFORE INSERT ON dialogs BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap(),
             _=>unreachable!(),
         }
         release.add_permits(1);
         let result = task.await.unwrap();
-        if mode == "other_principal" {
+        if network_only {
+            if mode == "network" {
+                let response = result.unwrap();
+                assert_eq!(response.dialogs[0].unread_count, 9);
+                assert_eq!(response.messages[0].message_id, 1);
+                assert_eq!(response.users.len(), 1);
+            } else {
+                assert!(
+                    matches!(result, Err(TinkleError::Sync(_))),
+                    "{mode}: {result:?}"
+                );
+            }
+            for owner in ["user:42", "user:99"] {
+                assert!(storage.list_dialogs(owner, 10).unwrap().is_empty());
+                assert!(storage.get_user(owner, 7).unwrap().is_none());
+                assert!(storage
+                    .get_messages(owner, "target:user:7", 10, None)
+                    .unwrap()
+                    .is_empty());
+            }
+        } else if mode == "other_principal" {
             let response = result.unwrap();
             assert_eq!(response.dialogs[0].unread_count, 9);
             assert_eq!(response.dialogs[0].draft_revision, Some(0));
