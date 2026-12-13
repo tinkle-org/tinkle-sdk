@@ -1,0 +1,39 @@
+docs/platform-ios-android-wasm.md
+  s_6bb3da4447c4ab::t_9aaff25e5570a6 5
+docs/architecture.md
+  s_6bb3da4447c4ab::t_9aaff25e5570a6 51,57,67,98,105,116,140,157,173
+Cargo.toml
+  s_6bb3da4447c4ab::t_9aaff25e5570a6 3-7,38-39
+crates/tinkle-sdk-web/Cargo.toml
+  s_6bb3da4447c4ab::t_9aaff25e5570a6 15
+docs/security.md
+  s_6bb3da4447c4ab::t_9aaff25e5570a6 27,43
+PROTO_PINNING.md
+  s_6bb3da4447c4ab::t_9aaff25e5570a6 94-95,97,103
+docs/reconnect-sync.md
+  s_6bb3da4447c4ab::t_9aaff25e5570a6 27,41,53
+docs/device-enrollment.md
+  s_6bb3da4447c4ab::t_9aaff25e5570a6 100,137,156,173,215,239,284-285,311,355
+bindings/tinkle-sdk-ffi/Cargo.toml
+  s_6bb3da4447c4ab::t_9aaff25e5570a6 16
+README.md
+  s_6bb3da4447c4ab::t_9aaff25e5570a6 142,415
+docs/mobile-lifecycle.md
+  s_6bb3da4447c4ab::t_9aaff25e5570a6 30,92,225
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "eb8ea7c881236e40ae629df9f6e9b96b0d5d491f",
+  "prompts": {},
+  "sessions": {
+    "s_6bb3da4447c4ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9a076423ffeOMvJ2HIaiS9Q7F",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
