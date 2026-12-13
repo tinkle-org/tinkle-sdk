@@ -1,0 +1,105 @@
+Cargo.lock
+  s_780761542dc96b::t_b82d77c6b29f98 1562
+crates/tinkle-sdk-storage/src/authored_outbox.rs
+  s_05b2030e13579b::t_e907e9c8da4802 1-356
+crates/tinkle-sdk-storage/src/updates.rs
+  s_69af3238fb8b9a::t_cd194f5fabf0fd 1-1007
+crates/tinkle-sdk-storage/tests/body_invalidations.rs
+  s_4501baecf9159b::t_2aefb985d49926 31-66
+crates/tinkle-sdk-storage/Cargo.toml
+  s_6bb3da4447c4ab::t_f597d25b5b64d2 15
+crates/tinkle-sdk-storage/src/attachment_outbox.rs
+  s_6bb3da4447c4ab::t_1be1bad841b40a 1-150
+crates/tinkle-sdk-storage/src/cloud.rs
+  s_4501baecf9159b::t_9dafdfd6cb4871 1-189
+crates/tinkle-sdk-storage/src/cloud_config.rs
+  s_6bb3da4447c4ab::t_4d991369411c27 1-108
+crates/tinkle-sdk-storage/src/community.rs
+  s_6bb3da4447c4ab::t_62665cde70984f 1-88
+crates/tinkle-sdk-storage/src/direct_intent.rs
+  s_6bb3da4447c4ab::t_767eab56593488 1-79
+crates/tinkle-sdk-storage/src/group_membership.rs
+  s_6bb3da4447c4ab::t_cbf659e05d91f3 1-286
+crates/tinkle-sdk-storage/src/lib.rs
+  s_4fe0f36ebe3b81::t_6f6e05de9b4021 33-45,47-48,188-193,382-383,540-541,551,555-561,580,762,767,787,815,817-818,821-836,851,868,878,1131-1132,1147-1170,1199-1211,1213-1216,1390,1393,1410-1438,1458-1465,1468,1470-1471,1481,1492-1498,1500-1502,1516-1529,1531-1539,1545-1546,1569-1579,1584,1586,1757,1762-1776,1793-1795,1816-1839,1890-1897,1902-1945,1954-1972,2032-2043,2248-2251,2286,2343,2401,2564-2581,2587-2593,2604-2618,2758-2761,2763-2765,2769,2786-2788,2795,2805,2820,2830-2855,2857-2861,2880-2888,2950-2960,3058-3063,3095-3096,3111-3115,3134-3137,3237-3256,3397-3412,3618-3634,3639,3641,3643,3707,3760-3765,3769-3770,3785-3803,3820,3919-3932,3969-3980,3995-4017,4070,4125,4127,4138,4688-4692,4903-4936,5274,5290,6064-6069
+crates/tinkle-sdk-storage/src/local_reads.rs
+  s_4501baecf9159b::t_bb3a456c98bdc2 1-65
+crates/tinkle-sdk-storage/src/publications.rs
+  s_6bb3da4447c4ab::t_2371ca84c6d20e 1-51
+crates/tinkle-sdk-storage/src/search.rs
+  s_4501baecf9159b::t_f357f9730169c0 90-119,144,150
+crates/tinkle-sdk-storage/src/thread_messages.rs
+  s_19fc7ddad28597::t_5e4017947291d9 1-85
+crates/tinkle-sdk-storage/src/updates/reactions.rs
+  s_6bb3da4447c4ab::t_67ea484f29f4ca 1-159
+crates/tinkle-sdk-storage/src/updates/threads.rs
+  s_6bb3da4447c4ab::t_64e9f7ea537368 1-203
+crates/tinkle-sdk-storage/src/views.rs
+  s_4501baecf9159b::t_6f4612ba9f46d9 1-447
+crates/tinkle-sdk-storage/tests/media_encoding.rs
+  s_6bb3da4447c4ab::t_c84f657bee345e 49,99,101,107,113-121,137,146-153,194
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c1d2433a67e3a6c2f5f7680e7a64d7865568db4b",
+  "prompts": {},
+  "sessions": {
+    "s_05b2030e13579b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d97922138ffelImi5J1iSistyc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_19fc7ddad28597": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d940c6924ffeGN6V7F5lhqzuoE",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_4501baecf9159b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d981b3108ffe8jVY1s03y12y1w",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_4fe0f36ebe3b81": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d93f47900ffefsyqO5JYEd9XL2",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_69af3238fb8b9a": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9319d747ffe0s5LEk5eW5cohK",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_6bb3da4447c4ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9a076423ffeOMvJ2HIaiS9Q7F",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_780761542dc96b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d981b3125ffeqIrkaRM9jMc8ft",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
