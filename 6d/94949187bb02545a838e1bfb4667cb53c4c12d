@@ -1,0 +1,19 @@
+.github/workflows/pr-validate.yml
+  s_d1364fe60d880b::t_5cd8da657137f1 5-6,59-70,76
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "6d94949187bb02545a838e1bfb4667cb53c4c12d",
+  "prompts": {},
+  "sessions": {
+    "s_d1364fe60d880b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8ea07ae3ffeA7ryuR7JNZNtmT",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
