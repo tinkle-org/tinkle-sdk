@@ -1,0 +1,259 @@
+"""Apple producer provenance. No Cargo or Xcode is run by this module."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+FORMAT = 1
+RECIPE = {
+    'toolchain': '1.99.1',
+    'uniffi': '0.32.2',
+    'generator_rev': '7bc621ee9d0d15371d792612707ba5ed4111f950',
+    'deployment_target': '16.4',
+    'targets': ['aarch64-apple-ios', 'aarch64-apple-ios-sim'],
+    'profile': 'release',
+    'crate': 'tinkle-sdk-ffi',
+    'crate_type': 'staticlib',
+    'features': 'default',
+    'locked': True,
+    'no_format': True,
+    'metadata_no_deps': True,
+}
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MANIFEST = 'apple-manifest.json'
+PACKAGE_MANIFEST = 'bindings/apple/Package.swift'
+XCFRAMEWORK = 'TinkleSDKFFI.xcframework'
+SLICES = ('ios-arm64', 'ios-arm64-simulator')
+API_FILES = {
+    'swift': 'TinkleSDK.swift',
+    'header': f'{XCFRAMEWORK}/ios-arm64/Headers/TinkleSDKFFI.h',
+    'modulemap': f'{XCFRAMEWORK}/ios-arm64/Headers/module.modulemap',
+}
+PAYLOAD = {API_FILES['swift'], f'{XCFRAMEWORK}/Info.plist'} | {
+    f'{XCFRAMEWORK}/{identifier}/{name}'
+    for identifier in SLICES
+    for name in ('libtinkle_sdk_ffi.a', 'Headers/TinkleSDKFFI.h', 'Headers/module.modulemap')
+}
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     ensure_ascii=True).encode()).hexdigest()
+
+
+def file_digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_new(path, value):
+    # Exclusive creation keeps an earlier approval or deliverable intact.
+    with path.open('x') as stream:
+        json.dump(value, stream, indent=2, sort_keys=True)
+        stream.write('\n')
+
+
+def git(root, *args):
+    return subprocess.check_output(['git', '-C', str(root), *args])
+
+
+def source(root):
+    names = set(git(root, 'ls-files', '-co', '--exclude-standard', '-z').decode().split('\0'))
+    files = {}
+    for name in sorted(names - {''}):
+        path = root / name
+        if path.is_symlink() or any((root / parent).is_symlink() for parent in Path(name).parents):
+            raise ValueError(f'Source symlink is not a frozen build input: {name}')
+        if not path.exists():  # Working-tree deletion, including tracked files.
+            continue
+        if not path.is_file():
+            raise ValueError(f'Unsupported source input (submodule or special file): {name}')
+        files[name] = {'sha256': file_digest(path),
+                       'executable': bool(path.stat().st_mode & stat.S_IXUSR)}
+    for required in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'LICENSE',
+                     '.cargo/config.toml', 'bindings/tinkle-sdk-ffi/Cargo.toml', PACKAGE_MANIFEST,
+                     'bindings/tinkle-sdk-ffi/uniffi.toml',
+                     'bindings/apple/build-apple.sh', 'bindings/apple/apple-artifact.py',
+                     'bindings/apple/check-ffi.sh', 'bindings/apple/Tests/LinkCheck/main.swift'):
+        if required not in files:
+            raise ValueError(f'Missing source input: {required}')
+    return {'files': files, 'sha256': digest(files),
+            'revision': git(root, 'rev-parse', 'HEAD').decode().strip(),
+            'dirty': bool(git(root, 'status', '--porcelain', '--untracked-files=all'))}
+
+
+def snapshot(root, destination, manifest):
+    before = source(root)
+    destination.mkdir()
+    for name, entry in before['files'].items():
+        target = destination / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / name, target, follow_symlinks=False)
+        if target.is_symlink() or file_digest(target) != entry['sha256']:
+            raise ValueError(f'Source changed while snapshotting: {name}')
+        target.chmod(0o755 if entry['executable'] else 0o644)
+    if source(root) != before:
+        raise ValueError('Source changed while snapshotting; retry once editing stops')
+    write_new(manifest, before)
+
+
+def inventory(root):
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f'Expected artifact directory: {root}')
+    result = {}
+    for path in sorted(root.rglob('*')):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ValueError(f'Not a regular artifact: {path}')
+        if path.is_file() and path != root / MANIFEST:
+            if path.stat().st_size == 0:
+                raise ValueError(f'Empty artifact: {path}')
+            result[path.relative_to(root).as_posix()] = file_digest(path)
+    if set(result) != PAYLOAD:
+        raise ValueError('Missing or unexpected Apple payload files')
+    return result
+
+
+def api_digest(files):
+    # Full generated bytes include record field order/types, enum payloads and callbacks,
+    # not just UniFFI's function checksums. Formatting changes also invalidate this.
+    return digest({key: files[path] for key, path in API_FILES.items()})
+
+
+def check_source(root, recorded):
+    current = source(root)
+    if current['sha256'] != recorded['sha256'] or digest(recorded['files']) != recorded['sha256']:
+        raise ValueError('Stale Apple source/build inputs; produce a fresh artifact set')
+
+
+def seal(root, artifacts, source_manifest, build_manifest):
+    recorded = json.loads(source_manifest.read_text())
+    check_source(root, recorded)
+    files = inventory(artifacts)
+    for name in ('TinkleSDKFFI.h', 'module.modulemap'):
+        paths = [f'{XCFRAMEWORK}/{s}/Headers/{name}' for s in SLICES]
+        if files[paths[0]] != files[paths[1]]:
+            raise ValueError('Device and simulator generated headers differ')
+    schema = re.findall(r'0\.5\.0-\d{14}-([0-9a-f]{12})\.\d+',
+                        (root / 'Cargo.toml').read_text())
+    if len(set(schema)) != 1:
+        raise ValueError('Expected one published schema commit in Cargo.toml')
+    build = json.loads(build_manifest.read_text())
+    for key in ('rustc', 'cargo', 'xcode', 'iphoneos_sdk', 'iphonesimulator_sdk'):
+        if not isinstance(build.get(key), str) or not build[key].strip():
+            raise ValueError(f'Missing toolchain provenance: {key}')
+    build['recipe'] = RECIPE
+    check_source(root, recorded)
+    write_new(artifacts / MANIFEST, {
+        'format': FORMAT, 'source': recorded, 'build': build,
+        'build_sha256': digest(build), 'schema_commit': schema[0],
+        'api_sha256': api_digest(files), 'files': files,
+    })
+
+
+def candidate_lock(root, artifacts):
+    manifest_bytes = (artifacts / MANIFEST).read_bytes()
+    manifest = json.loads(manifest_bytes)
+    check_source(root, manifest['source'])
+    files = inventory(artifacts)
+    if (manifest['format'] != FORMAT or manifest['files'] != files
+            or manifest['api_sha256'] != api_digest(files)
+            or manifest['build']['recipe'] != RECIPE
+            or manifest['build_sha256'] != digest(manifest['build'])):
+        raise ValueError('Invalid Apple artifact provenance')
+    check_source(root, manifest['source'])
+    return {
+        'format': FORMAT, 'source_sha256': manifest['source']['sha256'],
+        'build_sha256': manifest['build_sha256'],
+        'api_sha256': manifest['api_sha256'], 'schema_commit': manifest['schema_commit'],
+        'manifest_sha256': hashlib.sha256(manifest_bytes).hexdigest(),
+    }
+
+
+def pin(root, artifacts, output):
+    write_new(output, candidate_lock(root, artifacts))
+
+
+def stage_package(root, artifacts, lock, destination):
+    """Materialize an isolated, relocatable package; copy no build tools into it."""
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f'Choose a new package directory: {destination}')
+    expected = json.loads(lock.read_text())
+    if candidate_lock(root, artifacts) != expected:
+        raise ValueError('Candidate lock does not match these inputs')
+    manifest_bytes = (artifacts / MANIFEST).read_bytes()
+    if hashlib.sha256(manifest_bytes).hexdigest() != expected['manifest_sha256']:
+        raise ValueError('Candidate manifest changed during staging')
+    manifest = json.loads(manifest_bytes)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        package = Path(tmp) / 'package'
+        package.mkdir()
+        def copy(src, relative_path, sha256):
+            path = package / relative_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, path)
+            if file_digest(path) != sha256:
+                raise ValueError(f'Staged file differs from candidate: {relative_path}')
+
+        copy(root / PACKAGE_MANIFEST, 'Package.swift', manifest['source']['files'][PACKAGE_MANIFEST]['sha256'])
+        copy(root / 'LICENSE', 'LICENSE', manifest['source']['files']['LICENSE']['sha256'])
+        for name in sorted(PAYLOAD):
+            folder = 'Sources/TinkleSDK' if name == API_FILES['swift'] else 'Artifacts'
+            copy(artifacts / name, Path(folder) / name, manifest['files'][name])
+        check_source(root, manifest['source'])
+        package.rename(destination)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source', type=Path, default=REPO_ROOT)
+    sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('generator-rev', help='print the pinned UniFFI generator commit')
+    snap = sub.add_parser('snapshot')
+    snap.add_argument('destination', type=Path)
+    snap.add_argument('manifest', type=Path)
+    check = sub.add_parser('check-source')
+    check.add_argument('manifest', type=Path)
+    finish = sub.add_parser('seal')
+    finish.add_argument('artifacts', type=Path)
+    finish.add_argument('source_manifest', type=Path)
+    finish.add_argument('build_manifest', type=Path)
+    approve = sub.add_parser('pin')
+    approve.add_argument('artifacts', type=Path)
+    approve.add_argument('output', type=Path)
+    package = sub.add_parser('stage-package', help='copy an exact candidate into a new Swift package')
+    package.add_argument('artifacts', type=Path)
+    package.add_argument('lock', type=Path)
+    package.add_argument('destination', type=Path)
+    args = parser.parse_args()
+    root = args.source.resolve()
+    if args.command == 'generator-rev':
+        print(RECIPE['generator_rev'])
+    elif args.command == 'snapshot':
+        snapshot(root, args.destination, args.manifest)
+    elif args.command == 'seal':
+        seal(root, args.artifacts, args.source_manifest, args.build_manifest)
+    elif args.command == 'pin':
+        pin(root, args.artifacts, args.output)
+    elif args.command == 'stage-package':
+        stage_package(root, args.artifacts, args.lock, args.destination)
+    else:
+        recorded = json.loads(args.manifest.read_text())
+        check_source(root, recorded.get('source', recorded))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        sys.exit(f'Apple producer: {error}')

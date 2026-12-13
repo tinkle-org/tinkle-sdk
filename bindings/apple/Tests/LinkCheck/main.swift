@@ -1,0 +1,3 @@
+import TinkleSDKFFI
+
+tinkleSdkFfiInit()

@@ -9,3 +9,7 @@ skills-lock.json
 __pycache__/
 *.pyc
 /.opencode/
+.build/
+.swiftpm/
+/bindings/apple/Artifacts/
+/bindings/apple/Sources/TinkleSDK/tinkle_ffi.swift

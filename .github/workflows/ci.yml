@@ -73,6 +73,19 @@ jobs:
         run: python3 scripts/with-native-fixture.py --port 0 cargo test --locked -p tinkle-sdk --test mobile_fixture -- --ignored
       - if: matrix.os == 'ubuntu-latest'
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Verify generated Swift and Kotlin checksums against the host library
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rev=$(python3 -B bindings/apple/apple-artifact.py generator-rev)
+          cargo install --locked --debug --git https://github.com/mozilla/uniffi-rs \
+            --rev "$rev" --bin uniffi-bindgen --features cli --root "$RUNNER_TEMP/uniffi" uniffi
+          cargo rustc --locked -p tinkle-sdk-ffi --lib --crate-type cdylib
+          python3 -B bindings/check-host.py "$RUNNER_TEMP/uniffi/bin/uniffi-bindgen" target/debug/libtinkle_sdk_ffi.so
+      - name: Apple producer shell syntax (no artifact build)
+        run: |
+          for script in bindings/apple/*.sh; do
+            bash -n "$script" || exit 1
+          done
   wasm:
     name: wasm32 check
     runs-on: ubuntu-latest
