@@ -25,7 +25,9 @@ use tinkle_sdk::CursorStore as _;
 /// host applies the page). Never advance the cursor before the bodies it
 /// covers are durable.
 ///
-/// Scope: `clear_principal` removes all state owned by `principal` — journal
+/// Use the complete opaque wire-epoch-prefixed `principal` supplied to each callback;
+/// never fall back to an unprefixed account or a prior namespace.
+/// `clear_principal` removes all state owned by that key — journal
 /// cursors plus, where applicable, cached messages/dialogs/users/chats — so
 /// logout leaves no offline bodies behind.
 #[uniffi::export(with_foreign)]

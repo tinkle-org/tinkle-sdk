@@ -24,14 +24,10 @@ service_methods! { messages;
     messages_cancel_scheduled_messages => cancel_scheduled_messages(CancelScheduledMessagesRequest);
     messages_close_poll => close_poll(ClosePollRequest);
     messages_get_recent_reactions => get_recent_reactions(GetRecentReactionsRequest);
-    messages_get_dialogs => get_dialogs(GetDialogsRequest);
-    messages_get_history => get_history(GetHistoryRequest);
     messages_get_messages => get_messages(GetMessagesRequest);
     messages_list_message_changes => list_message_changes(ListMessageChangesRequest);
     messages_mark_history_read => mark_history_read(MarkHistoryReadRequest);
-    messages_delete_history => delete_history(DeleteHistoryRequest);
     messages_delete_messages => delete_messages(DeleteMessagesRequest);
-    messages_create_chat => create_chat(CreateChatRequest);
     messages_edit_chat_title => edit_chat_title(EditChatTitleRequest);
     messages_edit_chat_photo => edit_chat_photo(EditChatPhotoRequest);
     messages_update_chat_description => update_chat_description(UpdateChatDescriptionRequest);
@@ -49,11 +45,9 @@ service_methods! { messages;
     messages_send_album => send_album(SendAlbumRequest);
     messages_edit_message => edit_message(EditMessageRequest);
     messages_set_typing => set_typing(SetTypingRequest);
-    messages_start_bot => start_bot(StartBotRequest);
     messages_search => search(SearchRequest);
     messages_batch_get_message_reactions => batch_get_message_reactions(BatchGetMessageReactionsRequest);
     messages_list_message_reactions => list_message_reactions(ListMessageReactionsRequest);
-    messages_send_reaction => send_reaction(SendReactionRequest);
     messages_get_unread_mentions => get_unread_mentions(GetUnreadMentionsRequest);
     messages_read_mentions => read_mentions(ReadMentionsRequest);
     messages_get_unread_reactions => get_unread_reactions(GetUnreadReactionsRequest);
@@ -63,6 +57,51 @@ service_methods! { messages;
     messages_get_poll_results => get_poll_results(GetPollResultsRequest);
     messages_read_thread => read_thread(ReadThreadRequest);
     messages_list_thread_messages => list_thread_messages(ListThreadMessagesRequest);
+}
+
+// Preserve the foreign symbols, not an alternate writer that accepts host-supplied keys.
+macro_rules! community_only {
+    ($($name:ident),*) => {
+        #[uniffi::export(async_runtime = "tokio")]
+        impl TinkleClient { $(
+            pub async fn $name(&self, request: Vec<u8>) -> Result<Vec<u8>, FfiError> {
+                drop(request);
+                Err(crate::community::scoped_only())
+            }
+        )* }
+    };
+}
+community_only!(
+    messages_delete_history,
+    messages_create_chat,
+    messages_start_bot,
+    messages_send_reaction
+);
+
+#[uniffi::export(async_runtime = "tokio")]
+impl TinkleClient {
+    /// A mobile read hydrates exactly one page; observing handles see the committed rows.
+    pub async fn messages_get_history(&self, request: Vec<u8>) -> Result<Vec<u8>, FfiError> {
+        Ok(self
+            .core_client()
+            .load_history_page(decode_page(&request)?)
+            .await?
+            .encode_to_vec())
+    }
+    /// Preserve the exact dialog continuation and return the stored body winners.
+    pub async fn messages_get_dialogs(&self, request: Vec<u8>) -> Result<Vec<u8>, FfiError> {
+        Ok(self
+            .core_client()
+            .load_dialogs(decode_page(&request)?)
+            .await?
+            .encode_to_vec())
+    }
+}
+fn decode_page<T: prost::Message + Default>(request: &[u8]) -> Result<T, FfiError> {
+    if request.len() > 262144 {
+        return Err(FfiError::Codec("request exceeds service budget".into()));
+    }
+    T::decode(request).map_err(|_| FfiError::Codec("invalid page request".into()))
 }
 
 service_methods! { users;

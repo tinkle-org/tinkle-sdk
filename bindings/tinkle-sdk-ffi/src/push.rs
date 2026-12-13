@@ -128,16 +128,9 @@ pub fn push_target_key(envelope: FfiPushEnvelope) -> Option<String> {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl TinkleClient {
-    /// Bounded push wake: parse-then-commit without the foreground
-    /// supervisor or socket.
-    ///
-    /// Drives `tinkle_sdk::PushManager` on this client's shared SQLite file
-    /// with a bounded executor (`timeout_secs`, `0` selects the 25s
-    /// default; capped at 120s): ensures a connection independent of any
-    /// foreground supervisor, fetches authoritative bodies via
-    /// `get_messages`, commits through the shared ingest, reconciles
-    /// mutations within the remaining budget, and completes the durable
-    /// job exactly once.
+    /// Bounded wake for this already enrolled foreground client. A durable
+    /// job and a verified Returning connection are required for fetching.
+    /// `timeout_secs=0` selects the 25s default; capped at 120s.
     ///
     /// Cancellation-safe: dropping the foreign future leaves the durable
     /// job `claimed`; the next wake requeues stale claims and retries.
@@ -201,38 +194,25 @@ impl TinkleClient {
     /// conversation (`None` when the envelope carries no routing — show
     /// the conversation list instead).
     ///
-    /// The reconcile is best-effort and bounded by
-    /// [`tinkle_sdk::PUSH_DEFAULT_BUDGET_SECS`]: failures and deadline expiry
-    /// are logged and still return the key for navigation.
+    /// Refresh uses the same guarded, durable wake path. The returned key
+    /// remains a routing hint, not proof of access or refresh completion.
     pub async fn open_push_notification(
         &self,
         envelope: FfiPushEnvelope,
     ) -> Result<Option<String>, FfiError> {
-        let core_envelope = tinkle_sdk::PushEnvelope::from(envelope);
-        let key = tinkle_sdk::push_envelope_target_key(&core_envelope);
-        if let Some(ref target_key) = key {
-            let deadline = tokio::time::Instant::now()
-                + std::time::Duration::from_secs(tinkle_sdk::PUSH_DEFAULT_BUDGET_SECS);
-            match tokio::time::timeout_at(deadline, self.core_client().reconcile_target(target_key))
-                .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    tracing::debug!(target_key, error = %e, "open_push reconcile failed");
-                }
-                Err(_) => {
-                    tracing::debug!(target_key, "open_push reconcile hit deadline");
-                }
-            }
+        let envelope = tinkle_sdk::PushEnvelope::from(envelope);
+        let key = tinkle_sdk::push_envelope_target_key(&envelope);
+        if key.is_some() {
+            let _ = tinkle_sdk::PushManager::new(self.core_client().clone())
+                .process_push(envelope)
+                .await;
         }
         Ok(key)
     }
 }
 
-/// Cold-start recovery: requeue stale `claimed` push jobs whose lease
-/// expired (e.g. an extension killed mid-wake) so the next wake retries
-/// them. Call once at app/extension startup after opening the shared
-/// database. Returns the number of jobs requeued.
+/// Requeue expired claims after an interrupted foreground wake. This only
+/// changes queue metadata and does not authorize fetching. Returns the count.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn push_recover_stale_jobs(
     storage: Arc<crate::sqlite::SqliteStorage>,

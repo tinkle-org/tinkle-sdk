@@ -21,6 +21,17 @@
 uniffi::setup_scaffolding!();
 
 mod account;
+pub mod billing;
+mod community;
+pub mod contact_reads;
+mod direct_calls;
+pub mod group_membership;
+pub use direct_calls::{
+    DirectFinish, DirectHostEffect, DirectIntentCommand, DirectMediaReport, DirectObservation,
+    DirectSignalLane,
+};
+mod cloud_config;
+pub use cloud_config::CloudConfigSummary;
 mod actions;
 mod thumbnails;
 pub use thumbnails::{
@@ -28,14 +39,30 @@ pub use thumbnails::{
     profile_photo_source_with_thumbnail, sticker_asset_source_with_thumbnail,
     thumbnail_from_protobuf, FfiThumbnail, FfiThumbnailSource, FfiUploadedThumbnail,
 };
+#[cfg(tinkle_async_actions)]
+mod attachments;
+mod authored_sends;
+pub mod own_dialog;
+#[cfg(tinkle_async_actions)]
+pub mod photo_replacement;
+pub mod publications;
+pub mod recent_reactions;
 mod sending;
+mod text;
+pub mod thread_messages;
+pub use authored_sends::{AuthoredSendInput, AuthoredSendSnapshot, AuthoredSendState};
+pub use text::{ComposerTextResult, ComposerTextState};
+pub mod local_reads;
+mod service_catalog;
 mod services;
 mod transfers;
 mod video;
+mod views;
 pub use account::AccountEnrollmentObservation;
 pub use account::{
-    AccountAuthorization, AccountCleanup, AccountNetwork, AccountSession, AccountSignOutReason,
-    AccountState, AccountStateSubscription, AccountStatus,
+    AccountAuthorization, AccountAuthorizationState, AccountAuthorizationSubscription,
+    AccountCleanup, AccountDeletion, AccountNetwork, AccountSession, AccountSignOutReason,
+    AccountState, AccountStateSubscription, AccountStatus, OwnerPhotoGalleryView, SelfProfile,
 };
 pub use sending::{
     FfiMediaError, FfiOutgoingJob, FfiOutgoingJobSummary, FfiOutgoingState, FfiSendError,
@@ -49,10 +76,13 @@ pub use video::{
     FfiDecodedVideo, FfiDecodedVideoFrame, FfiPlatformVideoDecoder, FfiVideoDecodeLimits,
     FfiVideoEvidence, FfiVideoInput,
 };
+pub use views::{AppViewBody, AppViewDialog, AppViewReset, AppViewSubscription};
 pub mod client;
 pub mod config;
 pub mod error;
+mod mobile_push;
 pub mod push;
+pub use mobile_push::{AppPushHint, AppPushPlatform, AppPushRoute};
 pub mod runtime;
 pub mod sqlite;
 pub mod store;

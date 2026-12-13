@@ -57,23 +57,29 @@ impl From<OutgoingJob> for FfiOutgoingJob {
                 unknown_outcome: o.unknown_outcome,
             }),
             revision: j.revision,
-            state: match j.state {
-                OutgoingState::Prepared => FfiOutgoingState::Prepared,
-                OutgoingState::Dispatching => FfiOutgoingState::Dispatching,
-                OutgoingState::Unconfirmed => FfiOutgoingState::Unconfirmed,
-                OutgoingState::Accepted => FfiOutgoingState::Accepted,
-                OutgoingState::Rejected => FfiOutgoingState::Rejected,
-                OutgoingState::Transient => FfiOutgoingState::Transient,
-                OutgoingState::AcceptedPending => FfiOutgoingState::AcceptedPending,
-                OutgoingState::ActionPending => FfiOutgoingState::ActionPending,
-                OutgoingState::ActionProcessing => FfiOutgoingState::ActionProcessing,
-                OutgoingState::ActionSucceeded => FfiOutgoingState::ActionSucceeded,
-                OutgoingState::ActionFailed => FfiOutgoingState::ActionFailed,
-                OutgoingState::ActionCanceled => FfiOutgoingState::ActionCanceled,
-                OutgoingState::ActionPrepared => FfiOutgoingState::ActionPrepared,
-                OutgoingState::ActionDispatching => FfiOutgoingState::ActionDispatching,
-                OutgoingState::ActionUnconfirmed => FfiOutgoingState::ActionUnconfirmed,
-            },
+            state: j.state.into(),
+        }
+    }
+}
+
+impl From<OutgoingState> for FfiOutgoingState {
+    fn from(state: OutgoingState) -> Self {
+        match state {
+            OutgoingState::Prepared => FfiOutgoingState::Prepared,
+            OutgoingState::Dispatching => FfiOutgoingState::Dispatching,
+            OutgoingState::Unconfirmed => FfiOutgoingState::Unconfirmed,
+            OutgoingState::Accepted => FfiOutgoingState::Accepted,
+            OutgoingState::Rejected => FfiOutgoingState::Rejected,
+            OutgoingState::Transient => FfiOutgoingState::Transient,
+            OutgoingState::AcceptedPending => FfiOutgoingState::AcceptedPending,
+            OutgoingState::ActionPending => FfiOutgoingState::ActionPending,
+            OutgoingState::ActionProcessing => FfiOutgoingState::ActionProcessing,
+            OutgoingState::ActionSucceeded => FfiOutgoingState::ActionSucceeded,
+            OutgoingState::ActionFailed => FfiOutgoingState::ActionFailed,
+            OutgoingState::ActionCanceled => FfiOutgoingState::ActionCanceled,
+            OutgoingState::ActionPrepared => FfiOutgoingState::ActionPrepared,
+            OutgoingState::ActionDispatching => FfiOutgoingState::ActionDispatching,
+            OutgoingState::ActionUnconfirmed => FfiOutgoingState::ActionUnconfirmed,
         }
     }
 }
@@ -95,23 +101,7 @@ impl From<tinkle_sdk::sending::OutgoingJobSummary> for FfiOutgoingJobSummary {
             target_key: j.target_key,
             method: j.method,
             revision: j.revision,
-            state: match j.state {
-                OutgoingState::Prepared => FfiOutgoingState::Prepared,
-                OutgoingState::Dispatching => FfiOutgoingState::Dispatching,
-                OutgoingState::Unconfirmed => FfiOutgoingState::Unconfirmed,
-                OutgoingState::Accepted => FfiOutgoingState::Accepted,
-                OutgoingState::Rejected => FfiOutgoingState::Rejected,
-                OutgoingState::Transient => FfiOutgoingState::Transient,
-                OutgoingState::AcceptedPending => FfiOutgoingState::AcceptedPending,
-                OutgoingState::ActionPending => FfiOutgoingState::ActionPending,
-                OutgoingState::ActionProcessing => FfiOutgoingState::ActionProcessing,
-                OutgoingState::ActionSucceeded => FfiOutgoingState::ActionSucceeded,
-                OutgoingState::ActionFailed => FfiOutgoingState::ActionFailed,
-                OutgoingState::ActionCanceled => FfiOutgoingState::ActionCanceled,
-                OutgoingState::ActionPrepared => FfiOutgoingState::ActionPrepared,
-                OutgoingState::ActionDispatching => FfiOutgoingState::ActionDispatching,
-                OutgoingState::ActionUnconfirmed => FfiOutgoingState::ActionUnconfirmed,
-            },
+            state: j.state.into(),
         }
     }
 }
