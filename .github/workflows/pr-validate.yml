@@ -3,7 +3,8 @@ name: PR template check
 # Validates that PR descriptions follow .github/pull_request_template.md:
 # all template sections present, key sections filled in, and at least one
 # Type-of-change box checked. Release-plz and Dependabot PRs are exempt
-# because both generate their own descriptions.
+# because both generate their own descriptions; without the exemption the
+# required check would block their release and dependency flows.
 # Runs on pull_request_target so this workflow definition (including the
 # inline validator) is base-owned: under pull_request the definition would
 # come from the merge ref and PR-controlled code would execute. Combined
