@@ -1,0 +1,344 @@
+//! Exercises the mobile fixture and its external oracle without building or staging Apple code.
+#[path = "../../tests/support/retirement_store.rs"]
+#[allow(dead_code)]
+mod retirement_store;
+use super::{serve_control, tests::control};
+use serde_json::json;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tinkle_sdk::{Client, ClientConfig, ClientInfo, ServerTrust, SignInDetails, TrustSource};
+use tinkle_sdk_schema::proto::SendCodeRequest;
+use tokio::{
+    net::TcpListener,
+    process::Command,
+    time::{sleep, timeout},
+};
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TINKLE_MOBILE_E2E pointing to messenger-mobile/e2e/ios and Node with node:sqlite"]
+async fn cloud_host_oracle() -> anyhow::Result<()> {
+    let e2e = PathBuf::from(std::env::var("TINKLE_MOBILE_E2E")?).canonicalize()?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = tcp.local_addr()?;
+    let server = tokio::spawn(serve_control(tcp));
+    let f = control(
+        addr,
+        json!({"op":"create", "mobile_acceptance":true, "cloud_bootstrap":true}),
+    )
+    .await;
+    let ctl = |op| control(addr, json!({"op":op,"id":f["id"]}));
+    let dir = tempfile::tempdir()?;
+    let cache = dir
+        .path()
+        .join("Library/Application Support/TinkleCache/host/probe");
+    std::fs::create_dir_all(&cache)?;
+    let client = sqlite_client(&f, &cache.join("cache.sqlite"))?;
+    let result = timeout(Duration::from_secs(120), async {
+        enroll(&client,dir.path()).await?;
+        client.start_foreground_sync().await?;
+        for rev in ["1","2"] {
+            let status = Command::new("node").arg(e2e.join("cloud-cache.mjs")).arg(dir.path()).arg(rev).kill_on_drop(true).status().await?;
+            if !status.success() {
+                let trace=ctl("requests").await;
+                anyhow::bail!("mobile cache oracle rejected phase {rev}: admissions={}, cloud={}",trace["admissions"],trace["cloud"]);
+            }
+            if rev == "1" {
+                anyhow::ensure!(ctl("cloud_disconnect").await["offline"] == true);
+                let dial = tokio::net::TcpStream::connect(("127.0.0.1",serde_json::from_value::<u16>(f["port"].clone())?)).await;
+                anyhow::ensure!(matches!(dial,Err(e) if e.kind()==std::io::ErrorKind::ConnectionRefused),"offline gateway still accepted TCP");
+                loop {
+                    let reply = ctl("cloud_advance").await;
+                    if reply["rev"] == 2 {break;}
+                    anyhow::ensure!(reply["draining"] == true);
+                    sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+        let status = Command::new("python3").current_dir(e2e).args(["-B","-c","from run import control,verify_cloud; import sys; verify_cloud(control('requests',id=int(sys.argv[1])))"]).arg(f["id"].to_string()).env("TINKLE_NATIVE_FIXTURE_CONTROL_PORT",addr.port().to_string()).kill_on_drop(true).status().await?;
+        anyhow::ensure!(status.success(), "mobile gateway trace oracle rejected run");
+        anyhow::Ok(())
+    }).await;
+    client.close().await;
+    anyhow::ensure!(ctl("close").await["closed"] == true);
+    server.abort();
+    let _ = server.await;
+    result?
+}
+
+pub(super) fn sqlite_client(
+    f: &serde_json::Value,
+    path: &std::path::Path,
+) -> anyhow::Result<Client> {
+    sqlite_client_with_rpc_limit(f, path, None)
+}
+
+pub(super) fn sqlite_client_with_rpc_limit(
+    f: &serde_json::Value,
+    path: &std::path::Path,
+    limit: Option<Duration>,
+) -> anyhow::Result<Client> {
+    let mut cfg = ClientConfig::new(
+        "127.0.0.1",
+        ClientInfo::new(
+            "fixture".into(),
+            "host".into(),
+            "1".into(),
+            "1".into(),
+            "1".into(),
+            Default::default(),
+        )?,
+    );
+    cfg.primary_port = serde_json::from_value(f["port"].clone())?;
+    cfg.fallback_port = None;
+    if let Some(limit) = limit {
+        cfg.connection.max_rpc_timeout = limit;
+    }
+    Ok(Client::new_sqlite(
+        cfg,
+        TrustSource::Bootstrap(ServerTrust {
+            server_public_key: serde_json::from_value(f["pin"].clone())?,
+            server_key_id: 7,
+            scope: "tinkle-mobile-fixture".into(),
+        }),
+        Arc::new(tinkle_sdk_storage::Storage::open(path.to_str().unwrap())?),
+    ))
+}
+
+async fn enroll(client: &Client, dir: &std::path::Path) -> anyhow::Result<()> {
+    enroll_as(client, dir, "+12025550147").await
+}
+
+pub(super) async fn enroll_as(
+    client: &Client,
+    dir: &std::path::Path,
+    phone: &str,
+) -> anyhow::Result<()> {
+    client.connect().await?;
+    let phone = String::from(phone);
+    let code = client
+        .auth()
+        .send_code(SendCodeRequest {
+            phone_number: phone.clone(),
+            lang_code: "en".into(),
+        })
+        .await?;
+    let operation = client
+        .prepare_enrollment(Arc::new(retirement_store::DiskStore::new(
+            dir.join("record"),
+        )))
+        .await?;
+    let details = SignInDetails::new(phone, "123456".into(), code.verification_id)?;
+    let candidate = client.auth().sign_in(details, &operation).await?;
+    client
+        .auth()
+        .activate_enrollment(&candidate.enrollment)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn messages_display_encrypted_history_window() -> anyhow::Result<()> {
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = tcp.local_addr()?;
+    let server = tokio::spawn(serve_control(tcp));
+    let f = control(
+        addr,
+        json!({"op":"create","mobile_acceptance":true,"messages_display":true}),
+    )
+    .await;
+    let dir = tempfile::tempdir()?;
+    let client = sqlite_client(&f, &dir.path().join("cache.sqlite"))?;
+    let result = timeout(Duration::from_secs(25), async {
+        enroll(&client, dir.path()).await?;
+        let dialogs = client.open_dialogs_view("user:42".into(), 20).await?;
+        dialogs.refresh().await?;
+        let view = client
+            .open_conversation_view("user:42".into(), "target:user:71".into(), 30)
+            .await?;
+        view.refresh().await?;
+        let window = view
+            .next()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("conversation closed"))?;
+        let bodies: Vec<_> = window
+            .messages
+            .iter()
+            .map(|m| (m.message_id, m.kind.as_str(), m.text.as_str()))
+            .collect();
+        anyhow::ensure!(
+            bodies
+                == [
+                    (94, "poll", "Which trail should we take?"),
+                    (95, "document", ""),
+                    (96, "audio", ""),
+                    (97, "voice", ""),
+                    (98, "contact", ""),
+                    (99, "location", ""),
+                    (100, "call", ""),
+                    (101, "unknown", ""),
+                ],
+            "unexpected bodies in the persisted conversation window"
+        );
+        let trace = control(addr, json!({"op":"requests","id":f["id"]})).await;
+        anyhow::ensure!(
+            trace["admissions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("returning"))
+                && trace["display_attempts"]
+                    [tinkle_sdk_schema::methods::messagesservice::GET_HISTORY]
+                    == true
+        );
+        anyhow::Ok(())
+    })
+    .await;
+    client.close().await;
+    let closed = control(addr, json!({"op":"close","id":f["id"]})).await;
+    server.abort();
+    let _ = server.await;
+    anyhow::ensure!(closed["closed"] == true);
+    result?
+}
+
+#[tokio::test]
+async fn visible_list_notification() -> anyhow::Result<()> {
+    list_probe(false).await
+}
+
+#[tokio::test]
+async fn visible_list_pin_response_only() -> anyhow::Result<()> {
+    list_probe(true).await
+}
+
+async fn list_probe(pin: bool) -> anyhow::Result<()> {
+    use tinkle_sdk_schema::proto::{target, SetDialogPinRequest, Target};
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = tcp.local_addr()?;
+    let server = tokio::spawn(serve_control(tcp));
+    let f = control(
+        addr,
+        json!({"op":"create","mobile_acceptance":true,"visible_list":true}),
+    )
+    .await;
+    let ctl = |op| control(addr, json!({"op":op,"id":f["id"]}));
+    let dir = tempfile::tempdir()?;
+    let client = sqlite_client(&f, &dir.path().join("cache.sqlite"))?;
+    let result = timeout(Duration::from_secs(25), async {
+        enroll(&client, dir.path()).await?;
+        client.start_foreground_sync().await?;
+        while client.cloud_sync_status().await != tinkle_sdk::CloudSyncStatus::CaughtUp {
+            sleep(Duration::from_millis(35)).await;
+        }
+        let view = client.open_dialogs_view("user:42".into(), 20).await?;
+        view.refresh().await?; // Initial visible page, as on iOS; never refreshed by the probe again.
+        for after in [false, true] {
+            let sent = after && !pin;
+            loop {
+                let w = view
+                    .next()
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("mounted dialog subscription terminated"))?;
+                let order: Vec<_> = w.dialogs.iter().map(|d| d.peer_kind.as_str()).collect();
+                let expected = if after {
+                    ["user", "room"]
+                } else {
+                    ["room", "user"]
+                };
+                if order == expected
+                    && w.dialogs.iter().all(|d| {
+                        let dm = d.peer_kind == "user";
+                        d.peer_id == 71
+                            && d.pinned == (dm && pin && after)
+                            && d.unread_count == (if dm { 4 + i32::from(sent) } else { 2 })
+                            && d.read_inbox_max_id == 0
+                            && w.messages.iter().any(|m| {
+                                m.target_key == format!("target:{}:71", d.peer_kind)
+                                    && m.message_id == d.top_message
+                                    && m.text
+                                        == if !dm {
+                                            "Group preview 102"
+                                        } else if sent {
+                                            "Reference list"
+                                        } else {
+                                            "Direct preview 101"
+                                        }
+                            })
+                    })
+                {
+                    break;
+                }
+            }
+            if !after {
+                if pin {
+                    client
+                        .messages()
+                        .set_dialog_pin(SetDialogPinRequest {
+                            target: Some(Target {
+                                kind: Some(target::Kind::UserId(71)),
+                            }),
+                            pinned: true,
+                        })
+                        .await?;
+                } else {
+                    anyhow::ensure!(
+                        control(
+                            addr,
+                            json!({"op":"reference_send","id":f["id"],"text":"Reference list"})
+                        )
+                        .await["sent"]
+                            == 102
+                    );
+                }
+            }
+        }
+        anyhow::Ok(())
+    })
+    .await;
+    client.close().await;
+    let trace = ctl("requests").await;
+    anyhow::ensure!(ctl("close").await["closed"] == true);
+    server.abort();
+    let _ = server.await;
+    anyhow::ensure!(
+        result.is_ok(),
+        "list subscription timed out; fixture events: {}",
+        trace["list"]
+    );
+    result??;
+    let events = trace["list"].as_array().unwrap();
+    let attempts: Vec<_> = events
+        .iter()
+        .filter_map(|e| e["rpc"].as_str())
+        .filter(|m| {
+            !["List", "Query", "Observe", "Get"]
+                .iter()
+                .any(|p| m.starts_with(p))
+        })
+        .collect();
+    anyhow::ensure!(
+        attempts == [if pin { "SetDialogPin" } else { "SendMessage" }]
+            && trace["list_overflow"] != true
+    );
+    let first = events
+        .iter()
+        .position(|e| e["catalog"] == "initial")
+        .unwrap();
+    let rest = &events[first + 1..];
+    let notifications: Vec<_> = rest.iter().filter(|e| e["notify"].is_string()).collect();
+    if pin {
+        anyhow::ensure!(notifications.is_empty());
+    } else {
+        anyhow::ensure!(
+            notifications.len() == 1
+                && notifications[0]["notify"] == "MessageAdded"
+                && notifications[0]["socket"] == events[first]["socket"]
+        );
+    }
+    anyhow::ensure!(!rest
+        .iter()
+        .any(|e| e["admit"].is_number() && e["sender"] == false));
+    anyhow::ensure!(rest
+        .iter()
+        .any(|e| e["catalog"] == if pin { "pinned" } else { "sent" }
+            && e["socket"] == events[first]["socket"]));
+    Ok(())
+}
