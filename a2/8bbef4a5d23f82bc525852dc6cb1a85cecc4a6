@@ -1,0 +1,113 @@
+bindings/tinkle-sdk-ffi/src/contact_reads/users.rs
+  s_f766f162270243::t_9184c85d384540 1-269
+bindings/tinkle-sdk-ffi/src/contact_reads/writes.rs
+  s_b1c9f980042ac4::t_42928a111f7ece 1-332
+bindings/tinkle-sdk-ffi/src/publications/tests.rs
+  s_f766f162270243::t_93e5410d6ca5e2 1-79
+bindings/tinkle-sdk-ffi/src/recent_reactions.rs
+  s_69af3238fb8b9a::t_52577cbc45fa86 1-78
+bindings/tinkle-sdk-ffi/src/thread_messages.rs
+  s_19fc7ddad28597::t_6a238310a260f4 1-167
+bindings/tinkle-sdk-ffi/src/views.rs
+  s_6bb3da4447c4ab::t_df304f41f4ebee 1-581
+bindings/tinkle-sdk-ffi/src/attachments.rs
+  s_6bb3da4447c4ab::t_278db776ac57a4 1-163
+bindings/tinkle-sdk-ffi/src/authored_sends.rs
+  s_6bb3da4447c4ab::t_f9fdc5462c480c 1-159
+bindings/tinkle-sdk-ffi/src/billing.rs
+  s_6bb3da4447c4ab::t_d73e5b64b78f5d 1-179
+bindings/tinkle-sdk-ffi/src/billing/decisions.rs
+  s_6bb3da4447c4ab::t_5e5aa7ce3d01f1 1-132
+bindings/tinkle-sdk-ffi/src/cloud_config.rs
+  s_6bb3da4447c4ab::t_f0e1f28dc3001d 1-29
+bindings/tinkle-sdk-ffi/src/community.rs
+  s_6bb3da4447c4ab::t_5e83b7713689ac 1-142
+bindings/tinkle-sdk-ffi/src/contact_reads.rs
+  s_f766f162270243::t_2a6d7643ac2254 1-333
+bindings/tinkle-sdk-ffi/src/direct_calls.rs
+  s_6bb3da4447c4ab::t_4edc65abf9d68b 1-256
+bindings/tinkle-sdk-ffi/src/group_membership.rs
+  s_6bb3da4447c4ab::t_49959ec00fda7a 1-181
+bindings/tinkle-sdk-ffi/src/group_membership/management.rs
+  s_6bb3da4447c4ab::t_2a03c52f3f7fca 1-131
+bindings/tinkle-sdk-ffi/src/lib.rs
+  s_69af3238fb8b9a::t_0c5ce28cd6706f 24-34,42-49,51-56,60,63-65,79,83,85
+bindings/tinkle-sdk-ffi/src/local_reads.rs
+  s_6bb3da4447c4ab::t_053da390492cf9 1-131
+bindings/tinkle-sdk-ffi/src/mobile_push.rs
+  s_6bb3da4447c4ab::t_187fd9fe1cd3f9 1-109
+bindings/tinkle-sdk-ffi/src/own_dialog.rs
+  s_6bb3da4447c4ab::t_011a3698dcfaab 1-131
+bindings/tinkle-sdk-ffi/src/photo_replacement.rs
+  s_6bb3da4447c4ab::t_6f252b810de634 1-123
+bindings/tinkle-sdk-ffi/src/publications.rs
+  s_5b8dbf42edb1a7::t_a691c7c926761c 1-230
+bindings/tinkle-sdk-ffi/src/push.rs
+  s_6bb3da4447c4ab::t_f73f19f184622d 131-133,197-198,203-208,214-215
+bindings/tinkle-sdk-ffi/src/sending.rs
+  s_6bb3da4447c4ab::t_46df765f5273bc 60-82,104
+bindings/tinkle-sdk-ffi/src/service_catalog.rs
+  s_6bb3da4447c4ab::t_a0f621915c77aa 1-135
+bindings/tinkle-sdk-ffi/src/services.rs
+  s_6bb3da4447c4ab::t_71e0a2539ca72e 62-106
+bindings/tinkle-sdk-ffi/src/store.rs
+  s_6bb3da4447c4ab::t_c05f3b04dc6395 28-30
+bindings/tinkle-sdk-ffi/src/text.rs
+  s_6bb3da4447c4ab::t_403413b77521de 1-91
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a28bbef4a5d23f82bc525852dc6cb1a85cecc4a6",
+  "prompts": {},
+  "sessions": {
+    "s_19fc7ddad28597": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d940c6924ffeGN6V7F5lhqzuoE",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_5b8dbf42edb1a7": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d92e6a2ddffeNmHQ6p7WJqiaJG",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_69af3238fb8b9a": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9319d747ffe0s5LEk5eW5cohK",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_6bb3da4447c4ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9a076423ffeOMvJ2HIaiS9Q7F",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_b1c9f980042ac4": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d92fc0f3bffe76cfaURrvzyoL5",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_f766f162270243": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d92e6a2e3ffeAeMJb3c7ww2NAg",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
