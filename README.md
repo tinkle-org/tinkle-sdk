@@ -139,7 +139,7 @@ See [reconnect/sync](docs/reconnect-sync.md) and [mobile lifecycle](docs/mobile-
 
 ## Native C ABI
 
-`crates/tinkle-ffi` exposes the shared core through UniFFI `0.31.2`.
+`bindings/tinkle-sdk-ffi` exposes the shared core through UniFFI `0.31.2`.
 This repository provides Rust source. Consumer repositories own native builds,
 language binding generation, packaging, and application integration.
 
@@ -412,7 +412,7 @@ and reads application request logs; it is test harness code only.
 
 For host tests, use `--port 0` to avoid fixed-port collisions in Linux's ephemeral
 range. The wrapper passes the OS-assigned control port to the consumer through
-`TINKLE_NATIVE_FIXTURE_CONTROL_PORT`, which `crates/libtinkle/tests/mobile_fixture.rs`
+`TINKLE_NATIVE_FIXTURE_CONTROL_PORT`, which `crates/tinkle-sdk/tests/mobile_fixture.rs`
 reads. The default control port is 48080; see
 [Rust transport fixtures](docs/platform-ios-android-wasm.md#rust-transport-fixtures).
 

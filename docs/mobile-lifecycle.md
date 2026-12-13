@@ -27,7 +27,7 @@ retires and parks a live Returning context until explicit authenticated trust
 installation. Task owners survive cancellation of teardown so a later stop can
 still join them. Dropping the last host Client owner cancels background work.
 
-`crates/libtinkle/src/liveness.rs` retains incomplete carrier/policy shutdown
+`crates/tinkle-sdk/src/liveness.rs` retains incomplete carrier/policy shutdown
 owners; no replacement dial is allowed until their join completes. A bounded
 stop/suspend return is not a join acknowledgement. Admission and retirement
 observation leave an active provisioning caller's slot intact; abandoned or
@@ -89,7 +89,7 @@ canonical contract is [retirement observation](device-enrollment.md#permanent-re
 ### Retained account state
 
 Use `Client::subscribe_session_state()` independently of message `next_event()`.
-`crates/libtinkle/src/session.rs` retains lifecycle, `SelfLogout`/`SessionRetired`,
+`crates/tinkle-sdk/src/session.rs` retains lifecycle, `SelfLogout`/`SessionRetired`,
 cleanup progress, and the optional full session list for one app consumer.
 UniFFI's `AccountStateSubscription.next()` exposes the same projection. Call its
 `stop()` on consumer teardown to unblock pending reads; stopping a subscription
@@ -222,4 +222,4 @@ Example (Additional Data value):
 - Do not hold a wake past its deadline: defer and let the durable job
   retry.
 
-[push]: ../crates/libtinkle/src/push.rs
+[push]: ../crates/tinkle-sdk/src/push.rs

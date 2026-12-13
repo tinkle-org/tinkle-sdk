@@ -91,16 +91,16 @@ pre-renumber peers or payloads with this release.
 tag 1 and positive `width` and `height` (`uint32`) at tags 2 and 3. There is no
 media variant enum or list. The descriptor tests check the full method inventory
 and exact message shapes, including those in
-`crates/tinkle-schema/tests/representations.rs` and
-`crates/tinkle-schema/tests/auth_contract.rs`.
+`crates/tinkle-sdk-schema/tests/representations.rs` and
+`crates/tinkle-sdk-schema/tests/auth_contract.rs`.
 
-`crates/tinkle-storage/src/lib.rs` records `compact-wire-reset-v1` under
+`crates/tinkle-sdk-storage/src/lib.rs` records `compact-wire-reset-v1` under
 `meta.media_encoding`. It rejects older markers, including
 `singular-thumbnail-v1` and `published-media-v1`, before retained protobuf
 decoding or network use. The marker is a compatibility epoch, not a descriptor
 digest.
 
-`crates/libtinkle/src/sending.rs` requires attachment manifest v5 with
+`crates/tinkle-sdk/src/sending.rs` requires attachment manifest v5 with
 `wire_identity: compact-wire-reset-v1`,
 `media_contract: singular-thumbnail-compact-wire-reset-v1`, and a settings
 string ending in `:singular-thumbnail-compact-wire-reset-v1`. Older manifests

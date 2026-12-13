@@ -2,7 +2,7 @@
 
 ## UniFFI C ABI
 
-`crates/tinkle-ffi` adapts the Rust client to UniFFI `0.31.2`.
+`bindings/tinkle-sdk-ffi` adapts the Rust client to UniFFI `0.31.2`.
 The repository provides source; consumers build libraries exposing UniFFI
 functions and metadata.
 Objects cross as opaque reference-counted handles; records and errors use

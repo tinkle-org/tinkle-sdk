@@ -1,10 +1,10 @@
 [workspace]
 members = [
-  "crates/tinkle-schema",
-  "crates/libtinkle",
-  "crates/tinkle-ffi",
-  "crates/libtinkle-web",
-  "crates/tinkle-storage",
+  "crates/tinkle-sdk-schema",
+  "crates/tinkle-sdk",
+  "bindings/tinkle-sdk-ffi",
+  "crates/tinkle-sdk-web",
+  "crates/tinkle-sdk-storage",
 ]
 resolver = "2"
 
@@ -35,8 +35,8 @@ uniffi = { version = "=0.31.2", features = ["tokio"] }
 syntra-core = { version = "=1.0.0-rc.5" }
 syntra-runtime = { version = "=1.0.0-rc.5" }
 syntra-net = { version = "=1.0.0-rc.5", default-features = false, features = ["tcp"] }
-tinkle-schema = { path = "crates/tinkle-schema", version = "0.1.0" }
-tinkle-storage = { path = "crates/tinkle-storage", version = "0.1.0" }
+tinkle-schema = { path = "crates/tinkle-sdk-schema", version = "0.1.0" }
+tinkle-storage = { path = "crates/tinkle-sdk-storage", version = "0.1.0" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
 sha2 = "0.10.9"

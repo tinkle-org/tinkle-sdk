@@ -12,6 +12,6 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-tinkle-schema = { path = "../tinkle-schema" }
+tinkle-schema = { path = "../tinkle-sdk-schema" }
 prost.workspace = true
 wasm-bindgen = "0.2"

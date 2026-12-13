@@ -13,7 +13,7 @@ name = "tinkle_ffi"
 crate-type = ["lib"]
 
 [dependencies]
-libtinkle = { path = "../libtinkle" }
+libtinkle = { path = "../../crates/tinkle-sdk" }
 tinkle-storage.workspace = true
 syntra-core.workspace = true
 tinkle-schema.workspace = true

@@ -24,7 +24,7 @@ local route choice; its scope restrictions are described below.
 published SDK owns all cryptographic operations and checks. Rejected Returning
 proof must be resolved by explicit host policy, never by switching to Bootstrap.
 
-`crates/libtinkle/src/retirement.rs` observes negative-only retirement at
+`crates/tinkle-sdk/src/retirement.rs` observes negative-only retirement at
 conditional restore/foreground entry and after coalesced loss or denial of the
 current foreground Returning generation. A 60-second offline fallback skips
 healthy Returning sockets. Before status Bootstrap opens, the old transport is
@@ -40,7 +40,7 @@ proof serialization. A parked parent cannot dial a fresh child or send a retaine
 capability; child rejection also parks parent/sibling uses. This is independent of
 foreground scheduling and clears only through explicit configuration recovery.
 
-`crates/libtinkle/src/client.rs` also preserves an active provisioning caller's
+`crates/tinkle-sdk/src/client.rs` also preserves an active provisioning caller's
 registered slot against ordinary admission and retirement observation. Abandoned
 or explicitly closing children are joined before replacement. An incomplete
 carrier/policy shutdown retains its owner and blocks a new dial; neither timeout
