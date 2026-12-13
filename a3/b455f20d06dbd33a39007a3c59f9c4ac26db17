@@ -1,0 +1,37 @@
+docs/rpc-inventory.md
+  s_6bb3da4447c4ab::t_b2fb8935c338ee 1-234
+docs/sdk-coverage.md
+  s_6bb3da4447c4ab::t_51c005615606e8 1-301
+scripts/native-coverage.py
+  s_6bb3da4447c4ab::t_391ab92719f83d 1-292
+scripts/sdk-coverage.py
+  s_6bb3da4447c4ab::t_b393744fcc92fa 1-1024
+tests/test_native_coverage.py
+  s_6bb3da4447c4ab::t_360e6d4c2d2091 1-95
+tests/test_sdk_coverage.py
+  s_dab5eb69ab3356::t_c89cfeb0671e19 1-413
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a3b455f20d06dbd33a39007a3c59f9c4ac26db17",
+  "prompts": {},
+  "sessions": {
+    "s_6bb3da4447c4ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9a076423ffeOMvJ2HIaiS9Q7F",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_dab5eb69ab3356": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d932d61d1ffe4muocg1ZUI7L82",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
