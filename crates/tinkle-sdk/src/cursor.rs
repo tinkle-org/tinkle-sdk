@@ -26,7 +26,7 @@ use crate::errors::TinkleError;
 /// after the host applies).
 ///
 /// `clear_principal` removes all state owned by the principal.
-/// [`crate::Client::new`] passes an opaque wire-epoch-prefixed principal key
+/// Native `Client::new` passes an opaque wire-epoch-prefixed principal key
 /// to injected stores. Use it in full for every operation; never fall back
 /// to the unprefixed account or import cursors from a different epoch.
 /// Checkpoint-only stores (e.g. [`InMemoryCursorStore`]) drop cursors;
@@ -53,11 +53,14 @@ pub trait CursorStore: Send + Sync + 'static {
     async fn clear_principal(&self, principal: &str) -> Result<(), TinkleError>;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const CURSOR_NAMESPACE: &str = concat!(env!("TINKLE_SCHEMA_WIRE_ID"), "/");
 
 /// Prevent old host checkpoints (including those for the same user) from resuming this epoch.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ScopedCursorStore(pub(crate) Arc<dyn CursorStore>);
 
+#[cfg(not(target_arch = "wasm32"))]
 #[async_trait]
 impl CursorStore for ScopedCursorStore {
     async fn load_journal(
@@ -152,7 +155,7 @@ impl CursorStore for InMemoryCursorStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

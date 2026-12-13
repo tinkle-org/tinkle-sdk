@@ -2,12 +2,14 @@ use super::*;
 use tinkle_sdk::direct_calls::signals::Effect;
 use tinkle_sdk::direct_calls::{control::Terminal, signals::MediaChange};
 use tinkle_sdk_schema::methods::callsservice as m;
+use tinkle_sdk_schema::proto::call_signal_payload::{Candidate, IceTarget, Kind};
 
 #[derive(Default)]
 struct Peer {
     start: Option<p::StartCallRequest>,
     sends: Vec<p::SendCallSignalRequest>,
     acks: Vec<u64>,
+    candidate: Option<Candidate>,
     generation: u64,
     ended: bool,
     hangs: usize,
@@ -124,26 +126,26 @@ impl Peer {
                 p::SendCallSignalResponse { sequence: n }.encode_to_vec()
             }
             m::LIST_CALL_SIGNALS => {
-                let done = self.acks.len() >= 2;
+                let answered = self.acks.len() >= 2;
+                let kind = if answered {
+                    self.candidate.clone().map(Kind::Candidate)
+                } else {
+                    Some(Kind::Answer("fixture-answer".into()))
+                };
                 p::ListCallSignalsResponse {
-                    acknowledged_through: u64::from(done),
-                    signals: if done {
-                        vec![]
-                    } else {
-                        vec![p::CallSignal {
+                    acknowledged_through: u64::from(answered),
+                    signals: kind
+                        .into_iter()
+                        .map(|kind| p::CallSignal {
                             session: Some(self.session()),
-                            position: 1,
-                            payload: Some(p::CallSignalPayload {
-                                kind: Some(p::call_signal_payload::Kind::Answer(
-                                    "fixture-answer".into(),
-                                )),
-                            }),
+                            position: if answered { 2 } else { 1 },
+                            payload: Some(p::CallSignalPayload { kind: Some(kind) }),
                             expires_at: Some(prost_types::Timestamp {
                                 seconds: 4_000_000_000,
                                 nanos: 0,
                             }),
-                        }]
-                    },
+                        })
+                        .collect(),
                 }
                 .encode_to_vec()
             }
@@ -254,7 +256,30 @@ async fn exercise(deny_report: bool) {
     // No decodable ACK: local acceptance must survive even if the server did not advance.
     let _ = lane.accepted(1).await;
     assert!(matches!(lane.next().await.unwrap(), Effect::Empty));
+    // An unrepresentable host effect must leave position 2 unissued and the lane readable.
+    let mut candidate = Candidate {
+        candidate: "candidate:1 1 UDP 100 192.0.2.1 5000 typ relay".into(),
+        target: None,
+    };
+    peer.lock().unwrap().candidate = Some(candidate.clone());
+    assert!(matches!(
+        lane.next().await,
+        Err(tinkle_sdk::TinkleError::Codec(_))
+    ));
+    assert!(lane.accepted(2).await.is_err());
+    candidate.target = Some(IceTarget {
+        mid: None,
+        line: Some(0),
+        ufrag: "fixture".into(),
+    });
+    peer.lock().unwrap().candidate = Some(candidate);
+    assert!(matches!(
+        lane.next().await.unwrap(),
+        Effect::Apply { position: 2, .. }
+    ));
     assert_eq!(peer.lock().unwrap().acks, [1, 1]);
+    lane.accepted(2).await.unwrap();
+    assert_eq!(peer.lock().unwrap().acks, [1, 1, 2]);
     let old = lane.previous(42, 83).unwrap();
     let next = c
         .direct_commands(42)

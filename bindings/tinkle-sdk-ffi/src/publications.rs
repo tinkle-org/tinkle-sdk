@@ -7,7 +7,7 @@ use std::{
     task::{Poll, Waker},
 };
 use tinkle_sdk::publications::{Command, Item, Kind};
-use tinkle_sdk_schema::proto as p;
+use tinkle_sdk_schema::{methods::UNARY_REQUEST_LIMIT, proto as p};
 
 #[derive(uniffi::Enum)]
 pub enum PublicationKind {
@@ -133,7 +133,7 @@ pub enum PublicationAction {
     },
 }
 fn decode<T: Message + Default>(bytes: &[u8]) -> Result<T, FfiSendError> {
-    if bytes.len() > tinkle_sdk_schema::methods::UNARY_REQUEST_LIMIT {
+    if bytes.len() > UNARY_REQUEST_LIMIT {
         return Err(tinkle_sdk::SendError::InvalidRequest.into());
     }
     T::decode(bytes).map_err(|_| tinkle_sdk::SendError::InvalidRequest.into())
@@ -161,15 +161,29 @@ impl TinkleClient {
         kind: PublicationKind,
         action: PublicationAction,
     ) -> Result<PublicationSnapshot, FfiSendError> {
+        use PublicationAction::{ImportLegacy, Stage};
+
         let kind = match kind {
             PublicationKind::Daily => Kind::Daily,
             PublicationKind::Post => Kind::Post,
         };
+        // Bound the whole descriptor batch before decoding even the first source.
+        if let Stage { items } | ImportLegacy { items, .. } = &action {
+            let limit = if kind == Kind::Daily { 1 } else { 10 };
+            if items.len() > limit
+                || items
+                    .iter()
+                    .try_fold(0usize, |n, item| n.checked_add(item.source.len()))
+                    .is_none_or(|n| n > UNARY_REQUEST_LIMIT)
+            {
+                return Err(FfiSendError::InvalidRequest);
+            }
+        }
         let command = match action {
             PublicationAction::Inspect => Command::Inspect,
             PublicationAction::Retry => Command::Retry,
             PublicationAction::Remove { handle } => Command::Remove(handle),
-            PublicationAction::Stage { items } => Command::Stage(
+            Stage { items } => Command::Stage(
                 items
                     .into_iter()
                     .map(|i| {
@@ -191,7 +205,7 @@ impl TinkleClient {
                 audience: decode(&audience)?,
                 also_post,
             },
-            PublicationAction::ImportLegacy { items, original } => Command::Import {
+            ImportLegacy { items, original } => Command::Import {
                 items: items
                     .into_iter()
                     .map(|i| {

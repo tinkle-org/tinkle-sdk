@@ -19,8 +19,8 @@
 //!   (`didRegisterForRemoteNotifications` / `onNewToken`), `unregisterPush`
 //!   BEFORE `logout` so a signed-out device stops receiving wakes.
 //! - Foreground open: `pushTargetKey(envelope)` returns the canonical
-//!   `target:user:<id>` / `target:room:<id>` to navigate to; then call
-//!   `reconcileNow()` to refresh from the durable cache.
+//!   `target:user:<id>` / `target:room:<id>` to navigate to. Use
+//!   `openPushNotification(envelope)` to also refresh that target.
 //!
 //! OneSignal is the first delivery integration: backend places the
 //! envelope under Additional Data; iOS reads
@@ -119,8 +119,8 @@ pub fn parse_push_payload(payload: Vec<u8>) -> Result<FfiPushEnvelope, FfiError>
 /// (`target:user:<id>` / `target:room:<id>`).
 ///
 /// Foreground/open-event hook: when the user taps the notification, pass
-/// the parsed envelope here to learn where to navigate, then call
-/// `reconcileNow()` to refresh that conversation from the durable cache.
+/// the parsed envelope here for routing only, or use `openPushNotification`
+/// to also refresh that conversation.
 #[uniffi::export]
 pub fn push_target_key(envelope: FfiPushEnvelope) -> Option<String> {
     tinkle_sdk::push_envelope_target_key(&tinkle_sdk::PushEnvelope::from(envelope))
@@ -194,20 +194,16 @@ impl TinkleClient {
     /// conversation (`None` when the envelope carries no routing — show
     /// the conversation list instead).
     ///
-    /// Refresh uses the same guarded, durable wake path. The returned key
-    /// remains a routing hint, not proof of access or refresh completion.
+    /// Refresh requires matching ACTIVE enrollment and Returning proof, but
+    /// not a wake job or SQLite. The key is not proof of access or completion.
     pub async fn open_push_notification(
         &self,
         envelope: FfiPushEnvelope,
     ) -> Result<Option<String>, FfiError> {
-        let envelope = tinkle_sdk::PushEnvelope::from(envelope);
-        let key = tinkle_sdk::push_envelope_target_key(&envelope);
-        if key.is_some() {
-            let _ = tinkle_sdk::PushManager::new(self.core_client().clone())
-                .process_push(envelope)
-                .await;
-        }
-        Ok(key)
+        Ok(self
+            .core_client()
+            .open_push_notification(&envelope.into())
+            .await)
     }
 }
 

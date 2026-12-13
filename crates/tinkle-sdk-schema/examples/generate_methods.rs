@@ -19,6 +19,7 @@ pub fn render() -> String {
     let mut routes = BTreeMap::new();
     for line in include_str!("rpc-routes.txt")
         .lines()
+        .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
     {
         let mut words = line.split_whitespace();

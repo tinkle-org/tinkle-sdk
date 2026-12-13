@@ -3632,13 +3632,21 @@ impl Storage {
         kind: Option<&str>,
         id: Option<i64>,
     ) -> Result<Vec<DialogRow>, StorageError> {
+        // Match local_dialog_heads: a canonical room shadows its alias even if tombstoned.
         let mut stmt = conn.prepare(
-            "SELECT peer_kind, peer_id, top_message, unread_count, read_inbox_max_id,
+            "WITH heads AS (
+                SELECT *, CASE peer_kind WHEN 'chat' THEN 'room' ELSE peer_kind END AS kind
+                FROM dialogs WHERE principal=?1
+             ) SELECT peer_kind, peer_id, top_message, unread_count, read_inbox_max_id,
                     read_outbox_max_id, pinned, proto, origin_stream, read_state_pending
-             FROM dialogs WHERE principal=?1
-               AND (?3 IS NULL OR (peer_kind=?3 AND peer_id=?4))
-               AND NOT EXISTS(SELECT 1 FROM message_tombstones t WHERE t.principal=dialogs.principal AND t.conversation_key='target:'||CASE dialogs.peer_kind WHEN 'chat' THEN 'room' ELSE dialogs.peer_kind END||':'||dialogs.peer_id AND t.message_id=dialogs.top_message)
-             ORDER BY pinned DESC, top_message DESC, peer_kind, peer_id LIMIT ?2",
+             FROM heads d WHERE (?3 IS NULL OR (d.kind=?3 AND d.peer_id=?4))
+               AND NOT EXISTS (SELECT 1 FROM dialog_absences a WHERE a.principal=?1 AND a.peer_id=d.peer_id
+                 AND (a.peer_kind=d.kind OR (d.kind='room' AND a.peer_kind='chat')))
+               AND NOT (d.peer_kind='chat' AND EXISTS (SELECT 1 FROM dialogs r
+                 WHERE r.principal=?1 AND r.peer_kind='room' AND r.peer_id=d.peer_id))
+               AND NOT EXISTS (SELECT 1 FROM message_tombstones t WHERE t.principal=?1
+                 AND t.conversation_key='target:'||d.kind||':'||d.peer_id AND t.message_id=d.top_message)
+             ORDER BY pinned DESC, top_message DESC, kind, peer_id LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![principal, limit, kind, id], |r| {
             Ok(DialogRow {

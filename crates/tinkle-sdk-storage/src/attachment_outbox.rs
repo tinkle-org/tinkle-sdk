@@ -3,6 +3,7 @@
 use super::*;
 
 pub const SELECTOR_ONLY: &str = "local:chat-selector";
+const MAX_KEYS: usize = 10;
 
 pub(crate) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
     if !Storage::has_column(tx, "outgoing_jobs", "attachment_lane")? {
@@ -35,6 +36,20 @@ pub struct Import<'a> {
     pub incarnation: u64,
 }
 
+// Legacy UUIDs may be uppercase; retain the exact spelling used by the original job.
+fn valid_import_id(id: &str) -> bool {
+    id.len() == 36
+        && id != "00000000-0000-0000-0000-000000000000"
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl Storage {
     /// Claim and insert the exact prepared request in one transaction.
     pub fn insert_attachment(
@@ -54,12 +69,31 @@ impl Storage {
         i: Import<'_>,
         validate: impl FnOnce(&str, &[u8]) -> bool,
     ) -> Result<(), StorageError> {
+        check_principal(p)?;
+        check_target_key(i.target)?;
+        let keys = i.keys;
+        let prefix = match i.asset {
+            None => i.lane.strip_suffix(":media"),
+            Some(id) if id > 0 && keys.len() == 1 => i.lane.strip_suffix(":sticker"),
+            _ => None,
+        };
+        if !valid_digest(s)
+            || !valid_import_id(i.id)
+            || !prefix.is_some_and(valid_digest)
+            || !(1..=MAX_KEYS).contains(&keys.len())
+            || keys.contains(&0)
+            || keys.iter().enumerate().any(|(n, k)| keys[..n].contains(k))
+        {
+            return Err(StorageError::InvalidInput(
+                "invalid attachment import".into(),
+            ));
+        }
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if Self::cache_incarnation(&tx, p)? != i.incarnation {
             return Err(StorageError::CacheScopeChanged);
         }
-        let keys: Vec<_> = i.keys.iter().flat_map(|k| k.to_be_bytes()).collect();
+        let keys: Vec<_> = keys.iter().flat_map(|k| k.to_be_bytes()).collect();
         let args = params![p, s, i.id, i.target, i.lane, keys, i.asset];
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing_attachment_imports WHERE principal=?1 AND source=?2 AND job_id=?3 AND target_key=?4 AND lane=?5 AND keys=?6 AND asset IS ?7)",args,|r|r.get::<_,bool>(0))? { return Ok(()); }
         // A known UUID in another scope is conflicting evidence, not a missing request.
@@ -105,7 +139,7 @@ impl Storage {
         let row=self.lock()?.query_row("SELECT j.job_id,i.keys FROM outgoing_jobs j LEFT JOIN outgoing_attachment_imports i USING(principal,source,job_id) WHERE j.principal=?1 AND j.source=?2 AND j.target_key=?3 AND j.attachment_lane=?4",params![p,s,target,lane],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<Vec<u8>>>(1)?))).optional()?;
         row.map(|(id, bytes)| {
             let bytes = bytes.unwrap_or_default();
-            if bytes.len() % 8 != 0 || bytes.len() > 80 {
+            if bytes.len() % 8 != 0 || bytes.len() > MAX_KEYS * 8 {
                 return Err(StorageError::IntentConflict);
             }
             let keys = bytes
@@ -147,4 +181,44 @@ impl Storage {
             Err(StorageError::IntentConflict)
         }
     }
+}
+
+#[test]
+fn invalid_imports_leave_the_lane_and_receipt_available() {
+    let db = Storage::open_in_memory().unwrap();
+    let source = "a".repeat(64);
+    let lane = format!("{}:media", "b".repeat(64));
+    let id = "AAAAAAAA-1111-4111-8111-111111111111";
+    let target = "target:room:7";
+    let adopt = |p: &str, s: &str, id: &str, target: &str, lane: &str, keys: &[i64]| {
+        let import = Import {
+            id,
+            target,
+            lane,
+            keys,
+            asset: None,
+            incarnation: 0,
+        };
+        db.adopt_attachment(p, s, import, |_, _| false)
+    };
+    let p = "user:1";
+    let keys = [i64::MIN, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    for result in [
+        adopt("", &source, id, target, &lane, &[1]),
+        adopt(p, "", id, target, &lane, &[1]),
+        adopt(p, &source, "bad", target, &lane, &[1]),
+        adopt(p, &source, id, "", &lane, &[1]),
+        adopt(p, &source, id, target, "", &[1]),
+        adopt(p, &source, id, target, &lane, &[]),
+        adopt(p, &source, id, target, &lane, &[0]),
+        adopt(p, &source, id, target, &lane, &[2, 3, 2]),
+        adopt(p, &source, id, target, &lane, &keys),
+    ] {
+        assert!(matches!(result, Err(StorageError::InvalidInput(_))));
+    }
+    adopt(p, &source, id, target, &lane, &keys[..10]).unwrap();
+    assert_eq!(
+        db.attachment_pointer(p, &source, target, &lane).unwrap(),
+        Some((id.into(), keys[..10].to_vec()))
+    );
 }

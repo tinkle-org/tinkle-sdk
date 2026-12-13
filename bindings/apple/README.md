@@ -27,7 +27,7 @@ using user Cargo configuration. It does not install Rust targets itself.
 From the `tinkle-sdk` root:
 
 ```sh
-# Use a new output path, outside this checkout (or beneath ignored target/).
+# Use a new output path outside this checkout. Even target/ is rejected.
 out=$(mktemp -d)
 producer=bindings/apple/apple-artifact.py
 bash bindings/apple/build-apple.sh "$out/artifacts"

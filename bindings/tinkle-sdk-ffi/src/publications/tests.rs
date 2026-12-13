@@ -24,6 +24,51 @@ fn arm_checks_admission_synchronously() {
 }
 
 #[tokio::test]
+async fn stage_and_import_reject_oversized_descriptor_batches() {
+    let client = crate::client::disconnected_test_client();
+    let photo = p::PhotoSource {
+        file_id: 1,
+        inline_preview: Some(p::InlinePreview {
+            jpeg: vec![0; UNARY_REQUEST_LIMIT / 2].into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let items = |source: Vec<u8>| {
+        assert!(source.len() <= UNARY_REQUEST_LIMIT);
+        ["a", "b"]
+            .into_iter()
+            .map(|handle| PublicationInput {
+                handle: handle.into(),
+                source: source.clone(),
+            })
+            .collect()
+    };
+    let prepared = p::MediaSource {
+        media: Some(p::media_source::Media::Photo(photo.clone())),
+    };
+    let legacy = p::SocialMediaSource {
+        media: Some(p::social_media_source::Media::Photo(photo)),
+    };
+    for action in [
+        PublicationAction::Stage {
+            items: items(prepared.encode_to_vec()),
+        },
+        PublicationAction::ImportLegacy {
+            items: items(legacy.encode_to_vec()),
+            original: None,
+        },
+    ] {
+        assert!(matches!(
+            client
+                .publication_command(42, PublicationKind::Post, action)
+                .await,
+            Err(FfiSendError::InvalidRequest)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn signal_before_first_wait_is_terminal() {
     let (watch, tx) = armed();
     tx.send(()).unwrap();

@@ -1,15 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-apple_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 if [[ $# != 1 ]]; then
   echo "Usage: bash $0 NEW_ARTIFACTS_DIRECTORY" >&2
   exit 2
 fi
-parent=$(cd "$(dirname "$1")" && pwd -P)
+
+physical_dir() {
+  # Bash's builtin pwd can preserve alternate casing on macOS.
+  CDPATH='' cd -P -- "$1" && /bin/pwd -P
+}
+apple_dir=$(physical_dir "$(dirname "${BASH_SOURCE[0]}")")
+root=$(physical_dir "$apple_dir/../..")
+parent=$(physical_dir "$(dirname "$1")")
 dest="$parent/$(basename "$1")"
 if [[ -e "$dest" || -L "$dest" ]]; then
   echo "Refusing to replace $dest; choose a new output path." >&2
+  exit 1
+fi
+if [[ "$parent" == "$root" || "$parent" == "$root/"* ]]; then
+  echo 'Choose a new output directory outside the SDK checkout.' >&2
   exit 1
 fi
 stage=$(mktemp -d "${TMPDIR:-/tmp}/tinkle-producer.XXXXXX")

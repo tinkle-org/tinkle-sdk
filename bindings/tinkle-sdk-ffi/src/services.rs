@@ -88,11 +88,12 @@ impl TinkleClient {
             .await?
             .encode_to_vec())
     }
-    /// Preserve the exact dialog continuation and return the stored body winners.
+    /// Read the server snapshot without hydrating the local dialog cache.
     pub async fn messages_get_dialogs(&self, request: Vec<u8>) -> Result<Vec<u8>, FfiError> {
         Ok(self
             .core_client()
-            .load_dialogs(decode_page(&request)?)
+            .messages()
+            .get_dialogs(decode_page(&request)?)
             .await?
             .encode_to_vec())
     }

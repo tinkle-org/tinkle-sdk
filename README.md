@@ -414,9 +414,15 @@ Raw calls retain their selected timeout; see the
 ## Portable schema checks
 
 Browser networking is unsupported. `tinkle-sdk-web` has no dependency on the
-native client. It exports `network_supported() == false`, an explicit unsupported
-`tinkle_connect()`, and portable connectivity schema validation. Portable schema
-checks remain available in `tinkle-sdk-schema`.
+native client. `network_supported()` returns `false` and `tinkle_connect()`
+returns an unsupported error. The schema no longer includes connectivity
+watches, so the web adapter no longer exports `validate_connectivity`.
+
+With the published schema, the web adapter validates room membership requests
+and pages (`validate_room_members_request`, `validate_room_members_page`) and
+online count requests and responses (`validate_room_online_count_request`,
+`validate_room_online_count_response`) offline. Rust callers can use
+`tinkle-sdk-schema` directly.
 
 ## Checks
 
@@ -426,6 +432,7 @@ cargo clippy --locked --workspace --all-targets --all-features --no-deps -- -D w
 cargo fmt --all -- --check
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 cargo check --locked -p tinkle-sdk-web -p tinkle-sdk-schema --target wasm32-unknown-unknown
+cargo check --locked -p tinkle-sdk --target wasm32-unknown-unknown
 ```
 
 Use the [exact published schema pin](PROTO_PINNING.md#current-published-schema-pin)

@@ -12,6 +12,7 @@ impl Storage {
         source: &str,
         kind: i32,
     ) -> Result<Option<(i64, Vec<u8>)>, StorageError> {
+        check_principal(principal)?;
         let conn = self.lock()?;
         if conn.path().unwrap_or_default().is_empty() {
             return Err(StorageError::Unavailable(
@@ -29,6 +30,7 @@ impl Storage {
         previous: i64,
         body: &[u8],
     ) -> Result<(), StorageError> {
+        check_principal(principal)?;
         let conn = self.lock()?;
         if conn.path().unwrap_or_default().is_empty() || body.len() > 1024 * 1024 {
             return Err(StorageError::InvalidInput(
@@ -48,4 +50,18 @@ impl Storage {
         }
         Ok(())
     }
+}
+
+#[test]
+fn publication_slots_reject_invalid_principals() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::open(dir.path().join("cache").to_str().unwrap()).unwrap();
+    assert!(matches!(
+        db.write_publication_slot("user:0", "source", 1, 0, b"draft"),
+        Err(StorageError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        db.publication_slot("user:0", "source", 1),
+        Err(StorageError::InvalidInput(_))
+    ));
 }

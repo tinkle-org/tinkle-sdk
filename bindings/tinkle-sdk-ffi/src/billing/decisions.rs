@@ -117,6 +117,7 @@ impl BillingRefundReview {
                 &fresh_receipt,
                 request_id,
             )
+            .inspect_err(|_| self.consumed.store(false, Ordering::Release))
             .map_err(error)
     }
     /// Both CreateRefund and GetRefund carry the same refund in field one.
@@ -129,4 +130,54 @@ impl BillingRefundReview {
             refund::Status::Failed => BillingRefundStatus::Failed,
         })
     }
+}
+
+#[test]
+fn rejected_submission_can_be_corrected_but_success_is_final() {
+    struct Store;
+    impl BillingSecureStore for Store {
+        fn read_original(&self, _: String) -> Result<Option<Vec<u8>>, FfiError> {
+            Ok(None)
+        }
+        fn insert_original(&self, _: String, _: Vec<u8>) -> Result<bool, FfiError> {
+            Ok(true)
+        }
+        fn consume_intent(&self, _: String, _: String) -> Result<bool, FfiError> {
+            unreachable!()
+        }
+    }
+    let receipt = |revision| {
+        p::GetPaymentReceiptResponse {
+            settled_at: 9,
+            payment: Some(p::Payment {
+                payment_id: "p".into(),
+                origin: p::PaymentOrigin::OtherInvoice.into(),
+                environment: p::PaymentEnvironment::Lab.into(),
+                state: p::PaymentState::Succeeded.into(),
+                invoice_id: Some("i".into()),
+                revision,
+                ..Default::default()
+            }),
+        }
+        .encode_to_vec()
+    };
+    let review = billing_review_refund(
+        Arc::new(Store),
+        "key".into(),
+        "p".into(),
+        receipt(7),
+        Some(7),
+    )
+    .unwrap();
+    let submit = |rev, failure| {
+        review.prepare_submission(
+            receipt(rev),
+            failure,
+            "d5bd87d0-f7f3-4532-9a76-5ea1e21a9714".into(),
+        )
+    };
+    assert!(submit(8, None).is_err());
+    assert!(submit(7, Some(FfiError::Codec("bad lookup".into()))).is_err());
+    assert!(submit(7, None).is_ok());
+    assert!(submit(7, None).is_err());
 }

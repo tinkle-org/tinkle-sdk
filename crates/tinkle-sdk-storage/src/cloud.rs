@@ -56,15 +56,18 @@ impl Pass {
         Ok(())
     }
 
-    pub(super) fn check(&self, conn: &Connection) -> Result<(), StorageError> {
-        let current = conn
+    pub(super) fn check(&self, tx: &Transaction<'_>) -> Result<(), StorageError> {
+        let current = tx
             .query_row(
                 "SELECT pass FROM cloud_scan WHERE principal=?",
                 [&self.principal],
                 |r| r.get(0),
             )
             .optional()?;
-        if current != Some(self.id) {
+        // A wipe can be followed by a new scan with the same pass ID.
+        if current != Some(self.id)
+            || Storage::cache_incarnation(tx, &self.principal)? != self.incarnation
+        {
             return Err(StorageError::CacheScopeChanged);
         }
         Ok(())
@@ -92,7 +95,23 @@ impl Pass {
 
     /// Oldest eligible page first, with journal before history on an initial tie.
     pub fn next(&self, db: &Storage, now: i64) -> Result<Option<Work>, StorageError> {
-        Ok(db.lock()?.query_row("SELECT target,history,offset FROM cloud_work WHERE principal=? AND pass=? AND due BETWEEN 0 AND ? ORDER BY due,rowid LIMIT 1",params![self.principal,self.id,now],|r| Ok(Work{target:r.get(0)?,history:r.get(1)?,offset:r.get(2)?})).optional()?)
+        let mut conn = db.lock()?;
+        let tx = conn.transaction()?;
+        self.check(&tx)?;
+        Ok(tx
+            .query_row(
+                "SELECT target,history,offset FROM cloud_work
+                 WHERE principal=? AND pass=? AND due BETWEEN 0 AND ? ORDER BY due,rowid LIMIT 1",
+                params![self.principal, self.id, now],
+                |r| {
+                    Ok(Work {
+                        target: r.get(0)?,
+                        history: r.get(1)?,
+                        offset: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Summarize this scan only. Caller must independently verify discovery exhaustion.
@@ -162,6 +181,53 @@ impl Pass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_pass_id_after_wipe_does_not_admit_old_workers() {
+        let db = Storage::open_in_memory().unwrap();
+        let old = Pass {
+            principal: "user:1".into(),
+            incarnation: 0,
+            id: 1,
+        };
+        let rooms = [String::from("target:room:7")];
+        old.begin(&db).unwrap();
+        old.discover(&db, &rooms, 0).unwrap();
+        let held = old.next(&db, 0).unwrap().unwrap();
+
+        db.clear_principal(&old.principal).unwrap();
+        let fresh = Pass {
+            incarnation: db.principal_cache_incarnation(&old.principal).unwrap(),
+            ..old.clone()
+        };
+        fresh.begin(&db).unwrap();
+        fresh.discover(&db, &rooms, 0).unwrap();
+
+        // Journal completion has no page fence and matches the replacement's NULL offset.
+        assert!(matches!(
+            old.advance(&db, &held, Progress::Complete, None, 1, None),
+            Err(StorageError::CacheScopeChanged)
+        ));
+        assert!(matches!(
+            old.next(&db, 0),
+            Err(StorageError::CacheScopeChanged)
+        ));
+        assert!(matches!(
+            old.progress(&db),
+            Err(StorageError::CacheScopeChanged)
+        ));
+        assert!(matches!(
+            old.discover(&db, &["target:room:8".into()], 0),
+            Err(StorageError::CacheScopeChanged)
+        ));
+        let pending = fresh.next(&db, 0).unwrap().unwrap();
+        assert_eq!(pending.target, held.target);
+        assert!(!pending.history);
+        fresh
+            .advance(&db, &pending, Progress::Complete, None, 1, None)
+            .unwrap();
+        assert!(fresh.next(&db, 0).unwrap().unwrap().history);
+    }
 
     #[test]
     fn replacement_pass_and_principal_wipe_reject_old_cursors() {

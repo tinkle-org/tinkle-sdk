@@ -2705,6 +2705,14 @@ impl Client {
     /// schema change; cursor-jump plus best-effort paged history is the
     /// accepted terminal behavior.
     pub async fn reconcile_target(&self, target_key: &str) -> Result<u64, TinkleError> {
+        self.reconcile_target_until(target_key, None).await
+    }
+
+    pub(crate) async fn reconcile_target_until(
+        &self,
+        target_key: &str,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<u64, TinkleError> {
         let target = parse_target_key(target_key)?;
         let mgr = self.live_mgr().await?;
         let principal = self.principal().await;
@@ -2716,38 +2724,29 @@ impl Client {
         let Some(run_generation) = mgr.begin_reconcile(target_key).await else {
             return Ok(0);
         };
-        let fence_principal = principal.clone();
-        let fence_generation = run_generation;
-        let result = self
-            .reconcile_target_inner(
-                &mgr,
-                &fence_principal,
-                fence_generation,
-                target_key,
-                target,
-                false,
-            )
-            .await
-            .map(|(count, _)| count);
-        match &result {
-            Ok(_) => mgr.end_reconcile(target_key, run_generation, false).await,
-            Err(_) => {
-                mgr.end_reconcile(target_key, run_generation, true).await;
-                if let Err(e) = &result {
-                    let _ = mgr
-                        .emit_event(SyncEvent::ReconcileFailed {
-                            target_key: target_key.to_string(),
-                            error: e.to_string(),
-                        })
-                        .await;
-                    mgr.emit_signal(RecoverySignal::ReconcileFailed {
-                        target_key: target_key.to_string(),
-                    })
-                    .await;
-                }
-            }
+        // Time out the work, not the cleanup that releases this target for the next tap.
+        let work =
+            self.reconcile_target_inner(&mgr, &principal, run_generation, target_key, target, None);
+        let result = match deadline {
+            None => work.await,
+            Some(end) => tokio::time::timeout_at(end, work)
+                .await
+                .unwrap_or_else(|_| Err(TinkleError::Sync("push reconcile timed out".into()))),
+        };
+        mgr.end_reconcile(target_key, run_generation, result.is_err())
+            .await;
+        if let Err(e) = &result {
+            mgr.emit_event(SyncEvent::ReconcileFailed {
+                target_key: target_key.to_string(),
+                error: e.to_string(),
+            })
+            .await;
+            mgr.emit_signal(RecoverySignal::ReconcileFailed {
+                target_key: target_key.to_string(),
+            })
+            .await;
         }
-        result
+        result.map(|(count, _)| count)
     }
 
     /// Page and commit one fenced target journal, then repair missing bodies without cursor forgery.
@@ -2758,11 +2757,18 @@ impl Client {
         fence_generation: u64,
         target_key: &str,
         target: tinkle_sdk_schema::proto::Target,
-        single_page: bool,
+        cloud_incarnation: Option<u64>,
     ) -> Result<(u64, tinkle_sdk_schema::sync::PageMore), TinkleError> {
         let run_epoch = self.reconcile_epoch();
+        let single_page = cloud_incarnation.is_some();
         #[cfg(not(target_arch = "wasm32"))]
-        let mut cache_scope = if self.sqlite.is_some() {
+        let mut cache_scope = if let Some(incarnation) = cloud_incarnation {
+            // Shards commit before the cloud queue advances, so pin their proof to the pass.
+            Some(
+                self.capture_cloud_scope(fence_principal, target_key, incarnation)
+                    .await?,
+            )
+        } else if self.sqlite.is_some() {
             Some(
                 self.capture_message_scope(fence_principal, target_key)
                     .await?,

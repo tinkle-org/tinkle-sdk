@@ -4,7 +4,10 @@ use crate::{sending::Scope, Client, SendError as E};
 use prost::Message;
 use rand::RngCore;
 use std::collections::HashSet;
-use tinkle_sdk_schema::{methods::socialservice, proto as p};
+use tinkle_sdk_schema::{
+    methods::{socialservice, UNARY_REQUEST_LIMIT},
+    proto as p,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -178,7 +181,16 @@ impl Slot {
                 self.items.push(item)
             }
         }
-        if self.items.len() > kind.limit() {
+        // Separate Stage calls can accumulate more media than any one input batch.
+        if self.items.len() > kind.limit()
+            || self
+                .items
+                .iter()
+                .try_fold(0usize, |n, item| {
+                    n.checked_add(item.source.as_ref()?.encoded_len())
+                })
+                .is_none_or(|n| n > UNARY_REQUEST_LIMIT)
+        {
             return Err(E::InvalidRequest);
         }
         self.receipt = None;
@@ -240,7 +252,7 @@ impl Slot {
             .encode_to_vec(),
             _ => return Err(E::InvalidRequest),
         };
-        if bytes.len() > tinkle_sdk_schema::methods::UNARY_REQUEST_LIMIT {
+        if bytes.len() > UNARY_REQUEST_LIMIT {
             return Err(E::InvalidRequest);
         }
         self.original = Some(bytes);
@@ -250,7 +262,7 @@ impl Slot {
     // sources) to the retained material; Post wire order can differ from picker order.
     fn binding(&self, owner: i64, kind: Kind) -> Result<(String, bool), E> {
         let bytes = self.original.as_deref().ok_or(E::NotFound)?;
-        if bytes.len() > tinkle_sdk_schema::methods::UNARY_REQUEST_LIMIT {
+        if bytes.len() > UNARY_REQUEST_LIMIT {
             return Err(E::InvalidRequest);
         }
         let (key, media, policy, dual, caption) = match kind {
@@ -434,6 +446,35 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_staging_bounds_the_combined_media_without_double_counting_replays() {
+        let item = Item::prepared(
+            "a".into(),
+            p::MediaSource {
+                media: Some(p::media_source::Media::Photo(p::PhotoSource {
+                    file_id: 1,
+                    inline_preview: Some(p::InlinePreview {
+                        jpeg: vec![0; UNARY_REQUEST_LIMIT / 2].into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            },
+        )
+        .unwrap();
+        let mut slot = Slot::default();
+        slot.stage(Kind::Post, vec![item.clone()]).unwrap();
+        slot.stage(Kind::Post, vec![item.clone()]).unwrap();
+        let other = Item {
+            handle: "b".into(),
+            ..item
+        };
+        assert!(matches!(
+            slot.stage(Kind::Post, vec![other]),
+            Err(E::InvalidRequest)
+        ));
+    }
 
     #[test]
     fn publication_validation_never_widens_or_confirms_partial_dual_receipts() {

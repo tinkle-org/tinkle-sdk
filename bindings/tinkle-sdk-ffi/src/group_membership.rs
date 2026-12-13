@@ -30,12 +30,12 @@ pub struct GroupRosterMember {
     pub revision: u64,
     pub role: i32,
     pub hand_raised: bool,
-    pub microphone_restricted: bool,
-    pub camera_restricted: bool,
-    pub presentation_restricted: bool,
-    pub publishes_microphone: bool,
-    pub publishes_camera: bool,
-    pub publishes_presentation: bool,
+    pub microphone_restricted: Option<bool>,
+    pub camera_restricted: Option<bool>,
+    pub presentation_restricted: Option<bool>,
+    pub publishes_microphone: Option<bool>,
+    pub publishes_camera: Option<bool>,
+    pub publishes_presentation: Option<bool>,
 }
 #[derive(uniffi::Record)]
 pub struct GroupMembershipFacts {
@@ -77,19 +77,19 @@ impl From<Facts> for GroupMembershipFacts {
                 .participants
                 .into_iter()
                 .map(|p| {
-                    let bans = p.restrictions.unwrap_or_default();
-                    let media = p.media.unwrap_or_default();
+                    let bans = p.restrictions.as_ref();
+                    let media = p.media.as_ref();
                     GroupRosterMember {
                         participant_id: p.participant_id,
                         revision: p.revision,
                         role: p.role,
                         hand_raised: p.hand_raised,
-                        microphone_restricted: bans.microphone_restricted,
-                        camera_restricted: bans.camera_restricted,
-                        presentation_restricted: bans.presentation_restricted,
-                        publishes_microphone: media.microphone_enabled,
-                        publishes_camera: media.camera_enabled,
-                        publishes_presentation: media.presentation_enabled,
+                        microphone_restricted: bans.map(|b| b.microphone_restricted),
+                        camera_restricted: bans.map(|b| b.camera_restricted),
+                        presentation_restricted: bans.map(|b| b.presentation_restricted),
+                        publishes_microphone: media.map(|m| m.microphone_enabled),
+                        publishes_camera: media.map(|m| m.camera_enabled),
+                        publishes_presentation: media.map(|m| m.presentation_enabled),
                     }
                 })
                 .collect(),
@@ -103,6 +103,32 @@ impl From<(Endpoint, Facts)> for GroupMembershipAdmission {
             facts: f.into(),
         }
     }
+}
+
+#[test]
+fn roster_distinguishes_missing_state_from_explicit_false() {
+    use tinkle_sdk_schema::proto::GroupCallParticipant;
+    let facts = GroupMembershipFacts::from(Facts {
+        session: Default::default(),
+        video: false,
+        presentation_allowed: false,
+        servers: vec![],
+        participants: vec![
+            GroupCallParticipant {
+                restrictions: Some(Default::default()),
+                ..Default::default()
+            },
+            GroupCallParticipant {
+                media: Some(Default::default()),
+                ..Default::default()
+            },
+        ],
+    });
+    let members = facts.participants;
+    assert_eq!(members[0].microphone_restricted, Some(false));
+    assert_eq!(members[0].publishes_microphone, None);
+    assert_eq!(members[1].camera_restricted, None);
+    assert_eq!(members[1].publishes_camera, Some(false));
 }
 
 #[uniffi::export(async_runtime = "tokio")]

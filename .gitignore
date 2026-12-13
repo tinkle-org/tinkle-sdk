@@ -12,4 +12,4 @@ __pycache__/
 .build/
 .swiftpm/
 /bindings/apple/Artifacts/
-/bindings/apple/Sources/TinkleSDK/tinkle_ffi.swift
+/bindings/apple/Sources/TinkleSDK/TinkleSDK.swift

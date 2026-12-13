@@ -107,6 +107,7 @@ impl TinkleError {
     }
 
     /// Classify network failures without retaining potentially sensitive transport diagnostics.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_network(error: syntra_net::Error) -> Self {
         match error {
             syntra_net::Error::Io(_) | syntra_net::Error::Timeout | syntra_net::Error::Closed => {
@@ -120,6 +121,7 @@ impl TinkleError {
     }
 
     /// Keep pre-readiness I/O failures distinct from retryable established-network loss.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_establishment(error: syntra_net::Error) -> Self {
         match Self::from_network(error) {
             Self::NetworkUnavailable => Self::EstablishmentFailed,

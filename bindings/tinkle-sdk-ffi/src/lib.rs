@@ -63,6 +63,7 @@ pub use account::{
     AccountAuthorization, AccountAuthorizationState, AccountAuthorizationSubscription,
     AccountCleanup, AccountDeletion, AccountNetwork, AccountSession, AccountSignOutReason,
     AccountState, AccountStateSubscription, AccountStatus, OwnerPhotoGalleryView, SelfProfile,
+    SensitiveContentOutcome, SensitiveContentPreference,
 };
 pub use sending::{
     FfiMediaError, FfiOutgoingJob, FfiOutgoingJobSummary, FfiOutgoingState, FfiSendError,
@@ -88,8 +89,8 @@ pub mod sqlite;
 pub mod store;
 
 pub use client::{
-    FfiDialogsRequest, FfiHistoryRequest, FfiLoadPolicy, FfiReconcileStatus, FfiSubscribeResponse,
-    FfiSyncEvent, TargetSub, TinkleClient,
+    FfiCloudSyncStatus, FfiDialogsRequest, FfiHistoryRequest, FfiLoadPolicy, FfiReconcileStatus,
+    FfiSubscribeResponse, FfiSyncEvent, TargetSub, TinkleClient,
 };
 pub use config::{
     ClientConfigFfi, ClientInfoFfi, ClientOptionsFfi, ServerTrustFfi, TrustSourceFfi,

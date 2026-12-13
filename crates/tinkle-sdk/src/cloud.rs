@@ -395,6 +395,20 @@ impl Client {
             .await
     }
 
+    /// A wipe between work selection and proof capture must not rebind the worker.
+    pub(super) async fn capture_cloud_scope(
+        &self,
+        principal: &str,
+        target: &str,
+        incarnation: u64,
+    ) -> Result<MessageIngestFence, TinkleError> {
+        let fence = self.capture_message_scope(principal, target).await?;
+        if fence.cache.incarnation() != incarnation {
+            return Err(TinkleError::Sync("foreground cache changed".into()));
+        }
+        Ok(fence)
+    }
+
     async fn cloud_journal(
         &self,
         mgr: &Arc<SyncManager>,
@@ -408,7 +422,14 @@ impl Client {
         };
         let read = timeout(
             PAGE_TIME,
-            self.reconcile_target_inner(mgr, &q.principal, g, &w.target, target, true),
+            self.reconcile_target_inner(
+                mgr,
+                &q.principal,
+                g,
+                &w.target,
+                target,
+                Some(q.incarnation),
+            ),
         )
         .await;
         mgr.end_reconcile(&w.target, g, !matches!(read, Ok(Ok(_))))
@@ -432,7 +453,7 @@ impl Client {
     async fn cloud_history(&self, pass: &Pass, w: &Work, now: i64) -> Result<(), TinkleError> {
         let target = parse_target_key(&w.target)?;
         let fence = self
-            .capture_message_scope(&pass.principal, &w.target)
+            .capture_cloud_scope(&pass.principal, &w.target, pass.incarnation)
             .await?;
         let page = self
             .messages()
@@ -500,4 +521,45 @@ fn next_due(progress: Progress, now: i64) -> i64 {
 }
 fn publish(mgr: &SyncManager, status: Status, hint: u64) {
     *mgr.cloud_status.lock().unwrap_or_else(|e| e.into_inner()) = (status, hint);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_review_tests::support;
+
+    #[tokio::test]
+    async fn selected_cloud_pages_reject_a_wipe_before_scope_capture() {
+        let db = Arc::new(Storage::open_in_memory().unwrap());
+        let client = Client::new_sqlite(
+            support::config("127.0.0.1:1".parse().unwrap()),
+            TrustSource::Bootstrap(support::trust()),
+            db.clone(),
+        );
+        client.set_principal_user_id(42).await;
+        let mgr = SyncManager::new("user:42");
+        mgr.set_sqlite_storage(db.clone()).await;
+        let pass = Pass {
+            principal: "user:42".into(),
+            incarnation: db.principal_cache_incarnation("user:42").unwrap(),
+            id: 1,
+        };
+        pass.begin(&db).unwrap();
+        pass.discover(&db, &["target:room:7".into()], 0).unwrap();
+        let journal = pass.next(&db, 0).unwrap().unwrap();
+        pass.advance(&db, &journal, Progress::More, None, 1, None)
+            .unwrap();
+        let history = pass.next(&db, 0).unwrap().unwrap();
+        db.clear_principal(&pass.principal).unwrap();
+
+        // Both paths must reject the new proof before attempting an RPC.
+        assert!(matches!(
+            client.cloud_journal(&mgr, &pass, &journal, 0).await,
+            Err(TinkleError::Sync(reason)) if reason == "foreground cache changed"
+        ));
+        assert!(matches!(
+            client.cloud_history(&pass, &history, 0).await,
+            Err(TinkleError::Sync(reason)) if reason == "foreground cache changed"
+        ));
+    }
 }

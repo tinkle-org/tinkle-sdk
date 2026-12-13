@@ -84,6 +84,39 @@ class ProducerTests(unittest.TestCase):
             producer.main()
         check.assert_called_once_with(REPO_ROOT, {})
 
+    def test_shell_rejects_checkout_before_allocating_build_directories(self):
+        script = 'bindings/apple/build-apple.sh'
+        build = self.write(script, (REPO_ROOT / script).read_text())
+        # Stop even valid destinations at the first allocation, before snapshot or build.
+        stub = self.write('bin/mktemp', '#!/bin/sh\nexit 42\n')
+        stub.chmod(0o755)
+        (self.root / 'target').mkdir()
+        (self.base / 'alias').symlink_to(self.root / 'bindings/apple')
+        (self.base / 'source sibling').mkdir()
+        (self.base / 'dangling').symlink_to('missing')
+        for dest, status, message in [
+            ('source/new', 1, 'outside the SDK checkout'),
+            (self.root / 'target/new', 1, 'outside the SDK checkout'),
+            ('alias/new', 1, 'outside the SDK checkout'),
+            ('alias/../new', 1, 'outside the SDK checkout'),
+            ('dangling', 1, 'Refusing to replace'),
+            ('source sibling/new', 42, ''),
+        ]:
+            with self.subTest(dest=dest):
+                result = subprocess.run(['bash', build, dest], cwd=self.base, capture_output=True, text=True,
+                                        env={'PATH': f'{stub.parent}:/usr/bin:/bin'})
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_generated_swift_is_ignored_by_source_snapshot(self):
+        self.write('.gitignore', (REPO_ROOT / '.gitignore').read_text())
+        folder = 'bindings/apple/Sources/TinkleSDK/'
+        self.write(folder + 'TinkleSDK.swift', 'generated')
+        self.write(folder + 'Other.swift', 'source')
+        files = producer.source(self.root)['files']
+        self.assertNotIn(folder + 'TinkleSDK.swift', files)
+        self.assertIn(folder + 'Other.swift', files)
+
     def test_old_script_path_is_not_a_required_input_substitute(self):
         old = self.root / 'bindings/swift/build-apple.sh'
         old.parent.mkdir()

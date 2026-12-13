@@ -49,10 +49,15 @@ async fn handle_mock_request(id: u64, req: RpcRequest) -> Frame {
                     limit: 0,
                 },
             );
+            if target_key_of(&r.target) == "target:room:12" {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
             let resp = ListMessageChangesResponse {
                 changes: vec![],
                 more_available: Some(false),
-                last_accept_seq: r.after_accept_seq,
+                // Room 11 advances its filtered horizon on each read so opens are observable.
+                last_accept_seq: r.after_accept_seq
+                    + i64::from(target_key_of(&r.target) == "target:room:11"),
             };
             let mut b = Vec::new();
             resp.encode(&mut b).unwrap();
@@ -396,6 +401,93 @@ async fn push_duplicate_event_is_idempotent() {
     c.close().await;
 }
 
+#[tokio::test]
+async fn push_open_reconciles_again_after_wake_dedup() {
+    let (addr, reads, _) = start_mock(Mode::Returning).await;
+    let (_dir, storage) = file_storage();
+    let c = active_client(addr, storage.clone()).await;
+    let mgr = tinkle_sdk::PushManager::new(c.clone());
+    let mut env = push_envelope("opened", vec![200]);
+    env.target_id = Some(11);
+    let key = "target:room:11";
+    for _ in 0..2 {
+        assert!(matches!(
+            mgr.process_push(env.clone()).await,
+            tinkle_sdk::PushOutcome::Committed { .. }
+        ));
+        assert_eq!(c.target_cursor(key).await, Some(1));
+    }
+    let before = reads.load(Ordering::SeqCst);
+    assert_eq!(c.open_push_notification(&env).await.as_deref(), Some(key));
+    assert_eq!(c.target_cursor(key).await, Some(2));
+    assert_eq!(reads.load(Ordering::SeqCst), before + 2); // journal + history only
+    let job = storage
+        .get_background_job("user:42", "push:opened")
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, "done");
+    assert_eq!(job.attempts, 1);
+    c.close().await;
+}
+
+#[tokio::test]
+async fn push_open_deadline_releases_reconcile_slot() {
+    let (addr, reads, _) = start_mock(Mode::Returning).await;
+    let (_dir, storage) = file_storage();
+    let c = active_client(addr, storage).await;
+    let mut env = push_envelope("slow-open", vec![]);
+    env.target_id = Some(12);
+    let key = "target:room:12";
+    let open = c.open_push_notification(&env);
+    tokio::pin!(open);
+    tokio::select! {
+        _ = &mut open => panic!("refresh returned before the journal read"),
+        _ = async {
+            while reads.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(
+        tinkle_sdk::PUSH_DEFAULT_BUDGET_SECS + 1,
+    ))
+    .await;
+    tokio::time::resume();
+    assert_eq!(open.await.as_deref(), Some(key));
+    assert_eq!(
+        c.target_status(key).await,
+        Some(tinkle_sdk::ReconcileStatus::Failed)
+    );
+    c.close().await;
+}
+
+#[tokio::test]
+async fn push_open_reconciles_without_sqlite_but_wake_still_requires_it() {
+    let (addr, reads, _) = start_mock(Mode::Returning).await;
+    let c = tinkle_sdk::Client::new(
+        support::config(addr),
+        support::source(),
+        tinkle_sdk::InMemoryCursorStore::new(),
+    );
+    push_enrollment::restore(&c, &support::trust(), 42).await;
+    let mut env = push_envelope("cursor-only", vec![201]);
+    env.target_id = Some(11);
+    let key = "target:room:11";
+    let mgr = tinkle_sdk::PushManager::new(c.clone());
+    assert_eq!(
+        mgr.process_push(env.clone()).await,
+        tinkle_sdk::PushOutcome::Failed {
+            reason: "no_storage".into()
+        }
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(c.open_push_notification(&env).await.as_deref(), Some(key));
+    assert_eq!(c.target_cursor(key).await, Some(1));
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    c.close().await;
+}
+
 /// Same-client wakes share the durable claim; the loser may see the completed job.
 #[tokio::test]
 async fn push_concurrent_foreground_wakes_fetch_once() {
@@ -594,8 +686,9 @@ async fn push_rejects_bootstrap_wrong_owner_and_returning_without_installation()
             c
         };
         assert!(c.is_connected().await);
+        let env = push_envelope("no-authority", vec![101]);
         let outcome = tinkle_sdk::PushManager::new(c.clone())
-            .process_push(push_envelope("no-authority", vec![101]))
+            .process_push(env.clone())
             .await;
         assert_eq!(
             outcome,
@@ -603,6 +696,7 @@ async fn push_rejects_bootstrap_wrong_owner_and_returning_without_installation()
                 reason: expected.into()
             }
         );
+        assert_eq!(c.open_push_notification(&env).await, env.target_key());
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         c.close().await;
     }
@@ -658,8 +752,9 @@ async fn push_open_socket_without_current_authorization_does_not_fetch_or_reconc
     // The legacy fixture has no retirement observer to close the socket on denial.
     assert!(c.is_connected().await);
     for ids in [vec![101], vec![]] {
+        let env = push_envelope("denied", ids);
         let outcome = tinkle_sdk::PushManager::new(c.clone())
-            .process_push(push_envelope("denied", ids))
+            .process_push(env.clone())
             .await;
         assert_eq!(
             outcome,
@@ -667,6 +762,7 @@ async fn push_open_socket_without_current_authorization_does_not_fetch_or_reconc
                 reason: "returning_unavailable".into()
             }
         );
+        assert_eq!(c.open_push_notification(&env).await, env.target_key());
         assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
     assert!(storage

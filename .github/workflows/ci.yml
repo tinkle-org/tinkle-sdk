@@ -99,6 +99,7 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo check --locked -p tinkle-sdk-web -p tinkle-sdk-schema --target wasm32-unknown-unknown
+      - run: cargo check --locked -p tinkle-sdk --target wasm32-unknown-unknown
   msrv:
     # This job name is a required check in the main branch ruleset.
     name: msrv (cargo-hack)

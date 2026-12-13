@@ -349,7 +349,9 @@ impl Lane {
             if !match &payload.kind {
                 Some(Offer(_)) => position == 1 && !self.caller,
                 Some(Answer(_)) => position == 1 && self.caller && c.sent > 0,
-                Some(Candidate(_) | EndOfCandidates(_)) => position > 1,
+                // The host cannot apply or acknowledge a candidate without its target.
+                Some(Candidate(candidate)) => position > 1 && candidate.target.is_some(),
+                Some(EndOfCandidates(_)) => position > 1,
                 None => false,
             } {
                 return Err(invalid());

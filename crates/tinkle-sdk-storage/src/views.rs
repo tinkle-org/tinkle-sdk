@@ -43,12 +43,13 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS dialog_absences(principal TEXT NOT NULL, peer_kind TEXT NOT NULL, peer_id INTEGER NOT NULL,PRIMARY KEY(principal,peer_kind,peer_id));
         CREATE TRIGGER IF NOT EXISTS no_removed_dialog_touch BEFORE INSERT ON dialogs WHEN NEW.origin_stream<>'' AND EXISTS(SELECT 1 FROM dialog_absences WHERE principal=NEW.principal AND peer_kind=NEW.peer_kind AND peer_id=NEW.peer_id) BEGIN SELECT RAISE(IGNORE); END;")?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS app_view_revisions(principal TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=0));")?;
+    // IF NOT EXISTS would retain the old predicate that ignored origin-only updates.
+    tx.execute_batch("DROP TRIGGER IF EXISTS view_dialogs_update;")?;
     // The physical read dependencies, including rows which hide otherwise retained content.
     let dependencies = [
         ("dialog_absences", "peer_kind peer_id"),
         ("messages", "conversation_key message_id peer_kind peer_id from_id body proto"),
-        // Also install on databases that already have the original message-body triggers.
-        ("dialogs", "peer_kind peer_id top_message unread_count read_inbox_max_id read_outbox_max_id pinned read_state_pending proto"),
+        ("dialogs", "peer_kind peer_id top_message unread_count read_inbox_max_id read_outbox_max_id pinned read_state_pending proto origin_stream"),
         ("users", "user_id proto"),
         ("chats", "chat_id proto"),
         ("stream_state", "stream valid generation"),
@@ -59,6 +60,7 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
         ("body_read_epochs", "target epoch"),
         ("conversation_quarantine", "target"),
     ];
+    // Also install on databases that already have the original message-body triggers.
     tx.execute_batch("CREATE TRIGGER IF NOT EXISTS view_message_order AFTER UPDATE OF accept_seq ON messages WHEN OLD.accept_seq IS NOT NEW.accept_seq BEGIN INSERT INTO app_view_revisions VALUES(NEW.principal,1) ON CONFLICT(principal) DO UPDATE SET revision=revision+1; END;")?;
     for (table, columns) in dependencies {
         let changed = columns
@@ -84,6 +86,88 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{dlg, msg};
+
+    const DIALOGS: WindowSpec = WindowSpec {
+        target: None,
+        before: None,
+        before_seq: None,
+        limit: 2,
+    };
+
+    #[test]
+    fn reopen_repairs_dialog_revision_for_origin_only_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite");
+        let owner = "user:1";
+        let mut head = dlg(7, 10);
+        {
+            let db = Storage::open(path.to_str().unwrap()).unwrap();
+            db.upsert_dialog(owner, &head).unwrap();
+            db.lock()
+                .unwrap()
+                .execute_batch(
+                    "DROP TRIGGER view_dialogs_update;
+                     CREATE TRIGGER view_dialogs_update AFTER UPDATE ON dialogs
+                     WHEN OLD.top_message IS NOT NEW.top_message BEGIN
+                       UPDATE app_view_revisions SET revision=revision+1 WHERE principal=NEW.principal;
+                     END;",
+                )
+                .unwrap();
+        }
+        let db = Storage::open(path.to_str().unwrap()).unwrap();
+        let read = |seen| db.view_window(owner, "", 0, &DIALOGS, seen).unwrap();
+        let first = read(None).unwrap();
+        assert_eq!(first.dialogs[0].origin_stream, head.origin_stream);
+        head.origin_stream.clear();
+        db.upsert_dialog(owner, &head).unwrap();
+        let next = read(Some(first.revision)).unwrap();
+        assert!(next.revision > first.revision);
+        assert!(next.dialogs[0].origin_stream.is_empty());
+        db.upsert_dialog(owner, &head).unwrap();
+        assert!(read(Some(next.revision)).is_none());
+    }
+
+    #[test]
+    fn dialog_windows_prefer_rooms_and_mask_retained_aliases_before_limit() {
+        let db = Storage::open_in_memory().unwrap();
+        let owner = "user:1";
+        let mut ops = CacheOps::default();
+        ops.messages.push(msg(99));
+        db.apply_journal_page_fenced(owner, "target:room:7", &ops, 1, 0)
+            .unwrap();
+        let mut alias = dlg(7, 99);
+        alias.peer_kind = "chat".into();
+        db.upsert_dialog(owner, &alias).unwrap();
+        let mut user = dlg(7, 1);
+        user.peer_kind = "user".into();
+        user.origin_stream.clear();
+        db.upsert_dialog(owner, &user).unwrap();
+
+        let read = |peers: Option<&[(String, i64)]>| {
+            db.view_page(owner, "", 0, &DIALOGS, None, peers)
+                .unwrap()
+                .unwrap()
+        };
+        let peers = [("chat".into(), 7), ("room".into(), 7)];
+        assert_eq!(read(Some(&peers[1..])).bodies.len(), 1);
+
+        db.upsert_dialog(owner, &dlg(7, 20)).unwrap();
+        let page = read(None);
+        assert!(page.dialogs.iter().map(|d| d.top_message).eq([20, 1]));
+        let selected = read(Some(&peers));
+        assert!(selected.dialogs.iter().map(|d| d.top_message).eq([20]));
+
+        db.confirm_dialog_absences(owner, &peers[1..], &db.capture_dialog_scope(owner).unwrap())
+            .unwrap();
+        user.peer_id = 8;
+        user.top_message = 2;
+        db.upsert_dialog(owner, &user).unwrap();
+        let page = read(None);
+        assert!(page.dialogs.iter().map(|d| d.top_message).eq([2, 1]));
+        assert!(page.bodies.is_empty());
+        assert!(read(Some(&peers)).dialogs.is_empty());
+    }
 
     #[test]
     fn last_hint_after_snapshot_is_retained_and_outbox_is_filtered_before_limit() {
@@ -378,7 +462,15 @@ impl Storage {
                     return Err(StorageError::InvalidInput("oversize dialog page".into()));
                 }
                 let mut result = Vec::new();
+                let mut selected = std::collections::HashSet::new();
                 for (kind, id) in peers {
+                    let kind = match kind.as_str() {
+                        "chat" => "room",
+                        other => other,
+                    };
+                    if !selected.insert((kind, *id)) {
+                        continue;
+                    }
                     result.extend(Self::selected_dialog_rows(
                         &tx,
                         principal,

@@ -874,11 +874,10 @@ impl PushManager {
         //    above are already durable, so reconcile failure still commits).
         let mut reconciled = false;
         if Instant::now() < deadline {
-            let reconcile_fut = client.reconcile_target(&target_key);
-            reconciled = matches!(
-                tokio::time::timeout_at(deadline, reconcile_fut).await,
-                Ok(Ok(_))
-            );
+            reconciled = client
+                .reconcile_target_until(&target_key, Some(deadline))
+                .await
+                .is_ok();
             if !reconciled {
                 tracing::debug!("push reconcile incomplete");
             }
@@ -1050,6 +1049,27 @@ impl PushTokenKind {
 }
 
 impl Client {
+    /// Return the navigation hint even if the bounded foreground refresh fails.
+    /// A tap requests a fresh journal read, not a replay of the durable wake job.
+    pub async fn open_push_notification(&self, envelope: &PushEnvelope) -> Option<String> {
+        let key = envelope.target_key()?;
+        if let (PUSH_ENVELOPE_VERSION, Some(owner)) = (envelope.version, envelope.account_user_id) {
+            let deadline =
+                Instant::now() + std::time::Duration::from_secs(PUSH_DEFAULT_BUDGET_SECS);
+            let connect = async {
+                let scoped = self.push_account_scope(owner).await?;
+                if !scoped.is_connected().await {
+                    scoped.connect_push().await?;
+                }
+                scoped.bind_push_connection()
+            };
+            if let Ok(Ok(client)) = tokio::time::timeout_at(deadline, connect).await {
+                let _ = client.reconcile_target_until(&key, Some(deadline)).await;
+            }
+        }
+        Some(key)
+    }
+
     /// Register a push token (`AccountService/RegisterPush`).
     /// `token_type` is `"apns"` / `"apns_voip"` / `"fcm"`.
     /// Call after sign-in and on every token rotation; the server keeps
