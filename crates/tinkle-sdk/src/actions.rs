@@ -265,7 +265,7 @@ fn decode<M: prost::Message + Default>(bytes: &[u8]) -> Result<M, SendError> {
 }
 
 /// The same original target and ordered keys select single sends and atomic albums.
-fn send_bound(status: &p::SendStatus, target: Option<p::Target>, keys: &[i64]) -> bool {
+pub(super) fn send_bound(status: &p::SendStatus, target: Option<p::Target>, keys: &[i64]) -> bool {
     status.target == target
         && keys.first() == Some(&status.idempotency_key)
         && (status.state != 3
@@ -490,6 +490,7 @@ impl OwnerReceipt<p::ChatPhotoUpdate> for p::EditChatPhotoResponse {
         Self {
             success: status.state == 3,
             photo_update: Some(status),
+            updates: vec![],
         }
     }
 }
@@ -498,6 +499,7 @@ impl OwnerReceipt<p::ChannelPhotoUpdate> for p::EditPhotoResponse {
         Self {
             success: status.state == 3,
             photo_update: Some(status),
+            updates: vec![],
         }
     }
 }
@@ -507,6 +509,7 @@ impl OwnerReceipt<p::ProfilePhotoUpdate> for p::SetProfilePhotoResponse {
             gallery_revision: status.gallery_revision,
             photo: None,
             photo_update: Some(status),
+            updates: vec![],
         }
     }
 }
@@ -515,6 +518,7 @@ impl OwnerReceipt<p::AssetChange> for p::CreateStickerAssetResponse {
         Self {
             asset: None,
             asset_change: Some(status),
+            updates: vec![],
         }
     }
 }
@@ -523,6 +527,7 @@ impl OwnerReceipt<p::AssetChange> for p::UpdateStickerAssetResponse {
         Self {
             asset: None,
             asset_change: Some(status),
+            updates: vec![],
         }
     }
 }
@@ -999,6 +1004,20 @@ impl Sending<'_> {
         if !action_state(job.state) || job.method != A::METHOD {
             return Err(SendError::Conflict);
         }
+        if A::SEND {
+            let snapshot = job.clone();
+            let lane = scope.attachment_lane.clone();
+            let read_prefix = if query && !cancel_action && lane.is_none() {
+                attachments::enrollment_prefix(scope).await
+            } else {
+                None
+            };
+            scope
+                .store(move |db, p, _| {
+                    db.check_attachment_lane(p, &snapshot, lane.as_deref(), read_prefix.as_deref())
+                })
+                .await?;
+        }
         tinkle_sdk_schema::wire::validate_request(A::METHOD, &job.payload)
             .map_err(|_| SendError::InvalidRequest)?;
         let request: A = decode(&job.payload)?;
@@ -1175,7 +1194,9 @@ impl Sending<'_> {
                         OutgoingState::ActionDispatching
                         | OutgoingState::ActionUnconfirmed
                         | OutgoingState::ActionPending
-                        | OutgoingState::ActionProcessing => true,
+                        | OutgoingState::ActionProcessing => {
+                            j.method != tinkle_sdk_storage::attachment_outbox::SELECTOR_ONLY
+                        }
                         OutgoingState::ActionSucceeded => match j.method.as_str() {
                             p::SendMediaRequest::METHOD | p::SendAlbumRequest::METHOD => {
                                 hydration.contains(&j.job_id)
@@ -1354,7 +1375,7 @@ impl Sending<'_> {
     }
 
     /// Run a point query or explicit cancellation under the caller's admission and captured scope.
-    async fn recover_in_scope(
+    pub(super) async fn recover_in_scope(
         &self,
         scope: &Arc<Scope>,
         id: String,

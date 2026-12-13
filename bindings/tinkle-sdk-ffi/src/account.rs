@@ -1,7 +1,39 @@
-//! Secret-free device-session management for native hosts.
+//! Current-account reads and device-session management for native hosts.
 
 use crate::{FfiError, TinkleClient};
 use std::sync::Arc;
+
+/// Personal data for the current account. Keep this snapshot out of logs and caches.
+#[derive(uniffi::Record)]
+pub struct SelfProfile {
+    /// Exact positive account ID as a decimal string.
+    pub user_id: String,
+    /// Required international phone number.
+    pub phone: String,
+    /// Empty when the account has no name.
+    pub display_name: String,
+    /// Always absent. Profile photos require a separate authorized read.
+    pub avatar_url: Option<String>,
+}
+
+impl From<tinkle_sdk::SelfProfile> for SelfProfile {
+    fn from(profile: tinkle_sdk::SelfProfile) -> Self {
+        Self {
+            user_id: profile.user_id.to_string(),
+            phone: profile.phone,
+            display_name: profile.display_name,
+            avatar_url: None,
+        }
+    }
+}
+
+/// Copied gallery view. Internal file IDs and file-access references stay in Rust.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OwnerPhotoGalleryView {
+    pub revision: u64,
+    pub selected: i64,
+    pub ids: Vec<i64>,
+}
 
 /// First cause of irreversible local sign-out; cleanup retries never replace it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -10,9 +42,133 @@ pub enum AccountSignOutReason {
     SelfLogout,
     /// Exact current authority evidence retired this enrollment.
     SessionRetired,
+    AccountDeleted,
 }
 
-/// Retained, secret-free account state; independent of contact connectivity events.
+impl From<tinkle_sdk::SessionSignOutReason> for AccountSignOutReason {
+    fn from(value: tinkle_sdk::SessionSignOutReason) -> Self {
+        match value {
+            tinkle_sdk::SessionSignOutReason::SelfLogout => Self::SelfLogout,
+            tinkle_sdk::SessionSignOutReason::SessionRetired => Self::SessionRetired,
+            tinkle_sdk::SessionSignOutReason::AccountDeleted => Self::AccountDeleted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AccountDeletion {
+    Deleted,
+    NotDeleted,
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SensitiveContentPreference {
+    Disabled,
+    Enabled,
+}
+
+impl From<tinkle_sdk::SensitiveContentPreference> for SensitiveContentPreference {
+    fn from(value: tinkle_sdk::SensitiveContentPreference) -> Self {
+        match value {
+            tinkle_sdk::SensitiveContentPreference::Disabled => Self::Disabled,
+            tinkle_sdk::SensitiveContentPreference::Enabled => Self::Enabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SensitiveContentOutcome {
+    AlreadySet,
+    Confirmed,
+    /// A fresh observation, when available, is not proof the change committed.
+    Unconfirmed {
+        observed: Option<SensitiveContentPreference>,
+    },
+}
+
+impl From<tinkle_sdk::SensitiveContentOutcome> for SensitiveContentOutcome {
+    fn from(value: tinkle_sdk::SensitiveContentOutcome) -> Self {
+        match value {
+            tinkle_sdk::SensitiveContentOutcome::AlreadySet => Self::AlreadySet,
+            tinkle_sdk::SensitiveContentOutcome::Confirmed => Self::Confirmed,
+            tinkle_sdk::SensitiveContentOutcome::Unconfirmed { observed } => Self::Unconfirmed {
+                observed: observed.map(Into::into),
+            },
+        }
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl TinkleClient {
+    /// Read only if the displayed owner matches the authenticated account.
+    pub async fn load_sensitive_content(
+        &self,
+        owner: i64,
+    ) -> Result<SensitiveContentPreference, FfiError> {
+        Ok(self
+            .core_client()
+            .account()
+            .load_sensitive_content(owner)
+            .await?
+            .into())
+    }
+
+    /// Never replay an unconfirmed or cancelled change. Reload before a new decision.
+    pub async fn set_sensitive_content(
+        &self,
+        owner: i64,
+        desired: SensitiveContentPreference,
+    ) -> Result<SensitiveContentOutcome, FfiError> {
+        let desired = match desired {
+            SensitiveContentPreference::Disabled => {
+                tinkle_sdk::SensitiveContentPreference::Disabled
+            }
+            SensitiveContentPreference::Enabled => tinkle_sdk::SensitiveContentPreference::Enabled,
+        };
+        Ok(self
+            .core_client()
+            .account()
+            .set_sensitive_content(owner, desired)
+            .await?
+            .into())
+    }
+
+    /// Fetch the already authorized account's profile once. Does not restore enrollment.
+    pub async fn get_self_profile(&self) -> Result<SelfProfile, FfiError> {
+        let profile = self.core_client().account().get_self_profile().await?;
+        Ok(profile.into())
+    }
+
+    /// Read the owner gallery for the displayed account without returning download metadata.
+    pub async fn owner_photo_gallery(&self, owner: i64) -> Result<OwnerPhotoGalleryView, FfiError> {
+        let gallery = self
+            .core_client()
+            .account()
+            .get_owner_photo_gallery_for(owner)
+            .await?;
+        Ok(OwnerPhotoGalleryView {
+            revision: gallery.gallery_revision,
+            selected: gallery.selected_photo_id,
+            ids: gallery
+                .photos
+                .into_iter()
+                .map(|photo| photo.photo_id)
+                .collect(),
+        })
+    }
+
+    /// Deletes only the authenticated account. Never retry an unconfirmed mutation.
+    pub async fn account_delete_account(&self) -> Result<AccountDeletion, FfiError> {
+        Ok(match self.core_client().account().delete_account().await? {
+            tinkle_sdk::DeleteAccountOutcome::Deleted => AccountDeletion::Deleted,
+            tinkle_sdk::DeleteAccountOutcome::NotDeleted => AccountDeletion::NotDeleted,
+            tinkle_sdk::DeleteAccountOutcome::Unconfirmed => AccountDeletion::Unconfirmed,
+        })
+    }
+}
+
+/// Retained, secret-free account state; independent of conversation synchronization.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AccountState {
     /// Monotonic local revision, not a server checkpoint.
@@ -33,16 +189,48 @@ impl From<tinkle_sdk::SessionState> for AccountState {
         Self {
             revision: state.revision,
             status: state.status.into(),
-            reason: state.reason.map(|r| match r {
-                tinkle_sdk::SessionSignOutReason::SelfLogout => AccountSignOutReason::SelfLogout,
-                tinkle_sdk::SessionSignOutReason::SessionRetired => {
-                    AccountSignOutReason::SessionRetired
-                }
-            }),
+            reason: state.reason.map(Into::into),
             sessions: state
                 .sessions
                 .map(|sessions| sessions.into_iter().map(Into::into).collect()),
         }
+    }
+}
+
+/// Authorization projection without device review, enrollment or transport details.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccountAuthorizationState {
+    /// Unknown is not a sign-out.
+    pub authorization: AccountAuthorization,
+    /// First terminal cause, if known.
+    pub reason: Option<AccountSignOutReason>,
+    /// Local cleanup may continue after authorization is fenced.
+    pub cleanup: AccountCleanup,
+}
+
+/// Native-owned observer; the binding host must scope delivery to its client and runtime.
+#[derive(uniffi::Object)]
+pub struct AccountAuthorizationSubscription {
+    inner: tinkle_sdk::SessionAuthorizationSubscription,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl AccountAuthorizationSubscription {
+    /// Await the current snapshot or a change, coalescing unread states. End is not sign-out.
+    pub async fn next(&self) -> Option<AccountAuthorizationState> {
+        self.inner
+            .next()
+            .await
+            .map(|state| AccountAuthorizationState {
+                authorization: state.authorization.into(),
+                reason: state.reason.map(Into::into),
+                cleanup: state.cleanup.into(),
+            })
+    }
+
+    /// End this observer without stopping the client or its retirement reader.
+    pub fn stop(&self) {
+        self.inner.stop();
     }
 }
 
@@ -84,6 +272,16 @@ pub enum AccountAuthorization {
     SignedOut,
 }
 
+impl From<tinkle_sdk::SessionAuthorization> for AccountAuthorization {
+    fn from(value: tinkle_sdk::SessionAuthorization) -> Self {
+        match value {
+            tinkle_sdk::SessionAuthorization::Unknown => Self::Unknown,
+            tinkle_sdk::SessionAuthorization::Active => Self::Active,
+            tinkle_sdk::SessionAuthorization::SignedOut => Self::SignedOut,
+        }
+    }
+}
+
 /// Retained local cleanup progress, distinct from remote revocation confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum AccountCleanup {
@@ -95,6 +293,17 @@ pub enum AccountCleanup {
     Complete,
     /// Cleanup needs a retry; the coordinator remains signed out.
     Failed,
+}
+
+impl From<tinkle_sdk::SessionCleanup> for AccountCleanup {
+    fn from(value: tinkle_sdk::SessionCleanup) -> Self {
+        match value {
+            tinkle_sdk::SessionCleanup::NotStarted => Self::NotStarted,
+            tinkle_sdk::SessionCleanup::Pending => Self::Pending,
+            tinkle_sdk::SessionCleanup::Complete => Self::Complete,
+            tinkle_sdk::SessionCleanup::Failed => Self::Failed,
+        }
+    }
 }
 
 /// Last independent enrollment observation; only Retired supplies negative evidence.
@@ -116,7 +325,7 @@ pub enum AccountEnrollmentObservation {
     Unsupported,
 }
 
-/// Account lifecycle query, separate from contact connectivity observations.
+/// Account lifecycle query, separate from conversation synchronization.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AccountStatus {
     /// Current encrypted transport availability.
@@ -139,17 +348,8 @@ impl From<tinkle_sdk::SessionStatus> for AccountStatus {
                 tinkle_sdk::SessionNetwork::Available => AccountNetwork::Available,
                 tinkle_sdk::SessionNetwork::Unavailable => AccountNetwork::Unavailable,
             },
-            authorization: match status.authorization {
-                tinkle_sdk::SessionAuthorization::Unknown => AccountAuthorization::Unknown,
-                tinkle_sdk::SessionAuthorization::Active => AccountAuthorization::Active,
-                tinkle_sdk::SessionAuthorization::SignedOut => AccountAuthorization::SignedOut,
-            },
-            cleanup: match status.cleanup {
-                tinkle_sdk::SessionCleanup::NotStarted => AccountCleanup::NotStarted,
-                tinkle_sdk::SessionCleanup::Pending => AccountCleanup::Pending,
-                tinkle_sdk::SessionCleanup::Complete => AccountCleanup::Complete,
-                tinkle_sdk::SessionCleanup::Failed => AccountCleanup::Failed,
-            },
+            authorization: status.authorization.into(),
+            cleanup: status.cleanup.into(),
             restart_safe_store: status.restart_safe_store,
             enrollment_observation: match status.enrollment_observation {
                 tinkle_sdk::EnrollmentObservation::NotObserved => {
@@ -226,6 +426,13 @@ impl From<tinkle_sdk_schema::proto::Session> for AccountSession {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl TinkleClient {
+    /// Observe authorization on this client without opening another connection or reading the device list.
+    pub fn subscribe_authorization(&self) -> Arc<AccountAuthorizationSubscription> {
+        Arc::new(AccountAuthorizationSubscription {
+            inner: self.core_client().subscribe_authorization(),
+        })
+    }
+
     /// Atomically register the Client's sole app consumer with the latest retained state.
     pub async fn subscribe_session_state(&self) -> Result<Arc<AccountStateSubscription>, FfiError> {
         Ok(Arc::new(AccountStateSubscription {
@@ -369,6 +576,117 @@ mod tests {
         assert!(late.next().await.is_none());
     }
 
+    #[tokio::test]
+    async fn authorization_export_keeps_the_native_retirement_reader() {
+        let client = offline_client();
+        let native = client.subscribe_session_state().await.unwrap();
+        let observer = client.subscribe_authorization();
+        assert_eq!(
+            observer.next().await.unwrap().authorization,
+            AccountAuthorization::Unknown
+        );
+        observer.stop();
+        assert!(observer.next().await.is_none());
+
+        client.logout().await.unwrap();
+        let late = client.subscribe_authorization();
+        let expected = AccountAuthorizationState {
+            authorization: AccountAuthorization::SignedOut,
+            reason: Some(AccountSignOutReason::SelfLogout),
+            cleanup: AccountCleanup::Complete,
+        };
+        assert_eq!(late.next().await, Some(expected));
+        assert_eq!(
+            native.next().await.unwrap().reason,
+            Some(AccountSignOutReason::SelfLogout)
+        );
+        client.shutdown().await;
+        assert!(late.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn sensitive_content_exports_require_authorization() {
+        let client = offline_client();
+        assert!(matches!(
+            client.load_sensitive_content(42).await,
+            Err(FfiError::NotConnected)
+        ));
+        assert!(matches!(
+            client
+                .set_sensitive_content(42, SensitiveContentPreference::Enabled)
+                .await,
+            Err(FfiError::NotConnected)
+        ));
+        client.logout().await.unwrap();
+        assert!(matches!(
+            client
+                .set_sensitive_content(42, SensitiveContentPreference::Disabled)
+                .await,
+            Err(FfiError::Auth(_))
+        ));
+        client.shutdown().await;
+    }
+
+    #[test]
+    fn sensitive_content_export_keeps_uncertainty_after_readback() {
+        for (observed, expected) in [
+            (None, None),
+            (
+                Some(tinkle_sdk::SensitiveContentPreference::Disabled),
+                Some(SensitiveContentPreference::Disabled),
+            ),
+            (
+                Some(tinkle_sdk::SensitiveContentPreference::Enabled),
+                Some(SensitiveContentPreference::Enabled),
+            ),
+        ] {
+            assert_eq!(
+                SensitiveContentOutcome::from(tinkle_sdk::SensitiveContentOutcome::Unconfirmed {
+                    observed
+                }),
+                SensitiveContentOutcome::Unconfirmed { observed: expected }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn self_profile_export_distinguishes_offline_and_signed_out() {
+        let client = offline_client();
+        assert!(matches!(
+            client.get_self_profile().await,
+            Err(FfiError::NotConnected)
+        ));
+        client.logout().await.unwrap();
+        assert!(matches!(
+            client.get_self_profile().await,
+            Err(FfiError::Auth(_))
+        ));
+        client.shutdown().await;
+    }
+
+    #[test]
+    fn self_profile_export_preserves_decimal_width_and_omits_avatar() {
+        let profile = SelfProfile::from(tinkle_sdk::SelfProfile {
+            user_id: i64::MAX,
+            phone: "+12025550148".into(),
+            display_name: "Fixture Owner".into(),
+        });
+        assert_eq!(profile.user_id, "9223372036854775807");
+        assert_eq!(profile.phone, "+12025550148");
+        assert_eq!(profile.display_name, "Fixture Owner");
+        assert_eq!(profile.avatar_url, None);
+    }
+
+    #[tokio::test]
+    async fn deletion_export_without_returning_cannot_sign_out_the_client() {
+        let client = crate::client::disconnected_test_client();
+        assert!(matches!(
+            client.account_delete_account().await,
+            Err(FfiError::NotConnected)
+        ));
+        assert!(!client.core_client().is_signed_out());
+    }
+
     #[test]
     /// Missing and explicitly empty snapshots stay distinct and review flags are not inferred.
     fn exported_state_projection_preserves_review_flags_and_absence() {
@@ -387,7 +705,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "run via scripts/with-native-fixture.py --port 0 cargo test -p tinkle-sdk-ffi exported_targeted_revocation_returning_lost_response -- --ignored"]
+    #[ignore = "run via scripts/with-native-fixture.py --port 0 cargo test --locked -p tinkle-sdk-ffi exported_targeted_revocation_returning_lost_response -- --ignored"]
     /// Lose a synthetic Returning mutation reply; reconnect must preserve peers without replay.
     /// This exercises SDK transport/exports, not account authority or retirement policy.
     async fn exported_targeted_revocation_returning_lost_response_is_unknown_and_never_replayed() {

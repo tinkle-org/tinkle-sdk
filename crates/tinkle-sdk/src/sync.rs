@@ -2,9 +2,7 @@
 //!
 //! Sync reconciles per-conversation mutation journals with unary
 //! `MessagesService/ListMessageChanges` pages and fetches bodies with unary
-//! `MessagesService/GetMessages`. Connectivity observations stay ephemeral
-//! (`UpdatesService/ObserveConnectivity` notifications carry
-//! `ConnectivityChanged` bytes and must be discarded on disconnect).
+//! `MessagesService/GetMessages`.
 //!
 //! Unknown conversation notifications remain opaque hints. The application pump decodes exact
 //! schema bindings, independently forwards eligible ephemeral reaction presentation, and marks
@@ -15,7 +13,7 @@
 //!
 //! Persistent user application state lives here, outside the generic Syntra
 //! core. Journal cursors persist through [`crate::CursorStore`] (and SQLite
-//! when present); connectivity observations never advance a cursor.
+//! when present).
 //!
 //! History-scope rule: principal changes fence via `generation` (stale pages
 //! are dropped). Dropping one conversation's journal cursor via
@@ -29,7 +27,7 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, Mutex};
 
-use tinkle_sdk_schema::proto::{ConnectivityChanged, Target};
+use tinkle_sdk_schema::proto::Target;
 
 /// Pre-authentication principal placeholder.
 pub(crate) const UNKNOWN_PRINCIPAL: &str = "unknown";
@@ -56,6 +54,8 @@ pub(crate) enum RecoverySignal {
 /// App-visible sync events.
 #[derive(Debug, Clone)]
 pub enum SyncEvent {
+    /// Coalesced call read demand on the current authenticated channel; carries no object data.
+    CallsChanged,
     /// Actor-private query demand, never an acceptance receipt or file grant.
     #[cfg(tinkle_async_actions)]
     SendStatusChanged(MediaHintEvent<tinkle_sdk_schema::proto::SendStatusChanged>),
@@ -99,8 +99,6 @@ pub enum SyncEvent {
     /// One reconcile run failed (retryable demand persists in the manager
     /// and the supervisor tick sweep reschedules).
     ReconcileFailed { target_key: String, error: String },
-    /// Ephemeral connectivity observation (never checkpointed).
-    Connectivity(ConnectivityChanged),
     /// Durable checkpoint save failed. Memory remains at the previous
     /// cursor; the page must be re-applied after recovery.
     CheckpointFailed {
@@ -121,6 +119,20 @@ pub struct MediaHintEvent<T> {
 }
 
 /// Per-target reconcile status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloudSyncStatus {
+    /// No verified current scan (including offline, manual or suspended).
+    #[default]
+    Unknown,
+    Scanning,
+    CatchingUp,
+    /// At least one required read/commit failed and is awaiting retry.
+    Failed,
+    /// This live scan exhausted discovery and both lanes for every disclosed target.
+    CaughtUp,
+}
+
+/// Single-flight state, not evidence of account-wide coverage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReconcileStatus {
     #[default]
@@ -143,6 +155,12 @@ struct PrincipalState {
 /// Manages one principal's tracked conversations + reconcile states
 /// (crate-internal; apps observe [`SyncEvent`] via [`crate::Client::next_event`]).
 pub struct SyncManager {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) cloud_status: std::sync::Mutex<(CloudSyncStatus, u64)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) cloud_hints: std::sync::atomic::AtomicU64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) calls: Option<crate::call_updates::CallInbox>,
     state: Mutex<PrincipalState>,
     #[cfg(not(target_arch = "wasm32"))]
     sqlite: Mutex<Option<Arc<tinkle_sdk_storage::Storage>>>,
@@ -169,9 +187,23 @@ pub struct SyncManager {
 }
 
 impl SyncManager {
+    #[cfg(test)]
     pub fn new(principal: impl Into<String>) -> Arc<Self> {
+        Self::with_calls(principal, None)
+    }
+
+    pub(crate) fn with_calls(
+        principal: impl Into<String>,
+        #[cfg(not(target_arch = "wasm32"))] calls: Option<crate::call_updates::CallInbox>,
+    ) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         Arc::new(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            cloud_status: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            cloud_hints: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            calls,
             state: Mutex::new(PrincipalState {
                 principal: principal.into(),
                 generation: 0,
@@ -241,6 +273,7 @@ impl SyncManager {
     }
 
     /// Current fencing generation.
+    #[cfg(test)]
     pub(crate) async fn generation(&self) -> u64 {
         self.state.lock().await.generation
     }
@@ -255,11 +288,25 @@ impl SyncManager {
 
     /// Non-blocking event poll. Returns `None` when empty.
     pub async fn try_next_event(&self) -> Option<SyncEvent> {
-        self.event_rx.lock().await.try_recv().ok()
+        use futures_util::FutureExt;
+        let mut rx = self.event_rx.lock().await;
+        self.receive(&mut rx).now_or_never().flatten()
     }
 
     pub async fn next_event(&self) -> Option<SyncEvent> {
-        self.event_rx.lock().await.recv().await
+        let mut rx = self.event_rx.lock().await;
+        self.receive(&mut rx).await
+    }
+
+    async fn receive(&self, rx: &mut mpsc::Receiver<SyncEvent>) -> Option<SyncEvent> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(calls) = &self.calls {
+            return tokio::select! {
+                event = rx.recv() => event,
+                _ = calls.changed.notified() => Some(SyncEvent::CallsChanged),
+            };
+        }
+        rx.recv().await
     }
 
     /// Track conversations (idempotent). Unknown targets start `Idle`.
@@ -402,7 +449,28 @@ impl SyncManager {
     /// concurrent `end_reconcile` cannot slip between the two and lose the
     /// hint.
     pub(crate) async fn handle_hint(&self, _payload: &[u8]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.cloud_hints
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.demand_tracked().await;
+    }
+
+    pub(crate) async fn demand_tracked(&self) {
         let keys = self.tracked_keys().await;
+        self.demand_keys(keys).await;
+    }
+
+    pub(crate) async fn demand_named(&self, keys: impl IntoIterator<Item = String>) {
+        let tracked = self.tracked.lock().await;
+        let keys = keys
+            .into_iter()
+            .filter(|k| tracked.contains_key(k))
+            .collect();
+        drop(tracked);
+        self.demand_keys(keys).await;
+    }
+
+    async fn demand_keys(&self, keys: Vec<String>) {
         // Decide while holding the guard; emit after releasing it so a
         // slow supervisor channel never blocks reconciliation.
         let mut to_dirty = Vec::new();
@@ -437,13 +505,6 @@ impl SyncManager {
                 self.dirty.lock().await.insert(key);
             }
         }
-    }
-
-    /// Best-effort connectivity observation (decoded by the caller via
-    /// `validate_connectivity_notification`; failures are dropped, never
-    /// checkpointed).
-    pub(crate) async fn emit_connectivity(&self, update: ConnectivityChanged) {
-        let _ = self.event_tx.try_send(SyncEvent::Connectivity(update));
     }
 
     pub(crate) async fn set_principal(&self, principal: String) {

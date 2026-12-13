@@ -1,8 +1,7 @@
-//! Sync conformance for the post-BSR-#51/#52 contract.
+//! Per-conversation sync conformance for the published schema.
 //!
-//! The durable update feed retired from the public surface: `updates.proto`
-//! is connectivity-only (`ObserveConnectivity`), and reconciliation runs
-//! over unary `MessagesService/GetMessages` + `ListMessageChanges` pages.
+//! Conversation reconciliation uses `GetMessages` and `ListMessageChanges`,
+//! not the cross-domain catch-up coordinator.
 //! Covers descriptor/method inventory and prost shapes for
 //! `Target`/`GetMessages*`/`ListMessageChanges*`/`TargetChangeKind`, and the
 //! `sync` validation helpers.
@@ -10,15 +9,13 @@
 use prost::Message as _;
 use tinkle_sdk_schema::methods::ALL_METHODS;
 use tinkle_sdk_schema::proto::{
-    target, ConnectivityChanged, GetHistoryResponse, GetMessagesRequest, GetMessagesResponse,
-    ListMessageChangesRequest, ListMessageChangesResponse, Message, Target, TargetChange,
-    TargetChangeKind,
+    target, GetHistoryResponse, GetMessagesRequest, GetMessagesResponse, ListMessageChangesRequest,
+    ListMessageChangesResponse, Message, Target, TargetChange, TargetChangeKind,
 };
 use tinkle_sdk_schema::sync::{
     accept_seq_decision, chunk_message_ids, fresher_body, target_from_parts, target_key_for,
-    validate_changes_page, validate_connectivity_notification, AcceptSeqDecision, PageMore,
-    GET_HISTORY_METHOD, GET_MESSAGES_METHOD, LIST_MESSAGE_CHANGES_METHOD,
-    MAX_MESSAGE_IDS_PER_REQUEST, MAX_TARGET_CHANGES_LIMIT, OBSERVE_METHOD,
+    validate_changes_page, AcceptSeqDecision, PageMore, GET_HISTORY_METHOD, GET_MESSAGES_METHOD,
+    LIST_MESSAGE_CHANGES_METHOD, MAX_MESSAGE_IDS_PER_REQUEST, MAX_TARGET_CHANGES_LIMIT,
 };
 
 fn ts(seconds: i64) -> prost_types::Timestamp {
@@ -157,10 +154,6 @@ fn metadata_markers_and_filtered_processed_horizons_validate() {
 #[test]
 fn method_constants_match_inventory() {
     assert_eq!(
-        OBSERVE_METHOD,
-        "/tinkle.v1.UpdatesService/ObserveConnectivity"
-    );
-    assert_eq!(
         GET_MESSAGES_METHOD,
         "/tinkle.v1.MessagesService/GetMessages"
     );
@@ -183,11 +176,18 @@ fn updates_inventory_stays_narrow() {
     updates.sort_unstable();
     assert_eq!(
         updates,
-        [(
-            "/tinkle.v1.UpdatesService/ObserveConnectivity",
-            "ObserveConnectivityRequest",
-            "ObserveConnectivityResponse"
-        )]
+        [
+            (
+                "/tinkle.v1.UpdatesService/GetUpdateState",
+                "GetUpdateStateRequest",
+                "GetUpdateStateResponse"
+            ),
+            (
+                "/tinkle.v1.UpdatesService/ListUpdates",
+                "ListUpdatesRequest",
+                "ListUpdatesResponse"
+            ),
+        ]
     );
     // No retired update-feed names survive anywhere in the inventory.
     for (method, req, resp) in ALL_METHODS {
@@ -214,55 +214,28 @@ fn updates_inventory_stays_narrow() {
 }
 
 #[test]
-fn updates_proto_surface_is_connectivity_only() {
+fn catch_up_descriptor_has_no_connectivity_observation() {
     let set = prost_types::FileDescriptorSet::decode(tinkle_sdk_schema::proto::FILE_DESCRIPTOR_SET)
         .expect("descriptor set decodes");
     let updates = set
         .file
         .iter()
-        .find(|f| {
-            f.name
-                .as_deref()
-                .is_some_and(|n| n.ends_with("updates.proto"))
-        })
+        .find(|f| f.name.as_deref() == Some("tinkle/v1/updates.proto"))
         .expect("updates.proto in descriptor");
-    // Message inventory: connectivity only, no retired envelope payloads.
-    let mut messages: Vec<&str> = updates
-        .message_type
+    assert!(!set
+        .file
         .iter()
-        .map(|m| m.name.as_deref().unwrap_or(""))
-        .collect();
-    messages.sort_unstable();
-    assert_eq!(
-        messages,
-        [
-            "ConnectivityChanged",
-            "ObserveConnectivityRequest",
-            "ObserveConnectivityResponse"
-        ]
-    );
-    assert!(updates.enum_type.is_empty(), "no enums survive retirement");
-    // Service inventory: exactly one server-streaming ObserveConnectivity.
+        .filter(|f| f.package.as_deref() == Some("tinkle.v1"))
+        .flat_map(|f| &f.message_type)
+        .any(|m| m.name.as_deref() == Some("ConnectivityChanged")));
     assert_eq!(updates.service.len(), 1);
     let svc = &updates.service[0];
     assert_eq!(svc.name.as_deref(), Some("UpdatesService"));
-    assert_eq!(svc.method.len(), 1);
-    let method = svc
-        .method
-        .iter()
-        .find(|m| m.name.as_deref() == Some("ObserveConnectivity"))
-        .unwrap();
-    assert_eq!(method.name.as_deref(), Some("ObserveConnectivity"));
-    assert_eq!(method.server_streaming, Some(true));
-    assert!(method.client_streaming != Some(true));
-    assert_eq!(
-        method.input_type.as_deref(),
-        Some(".tinkle.v1.ObserveConnectivityRequest")
-    );
-    assert_eq!(
-        method.output_type.as_deref(),
-        Some(".tinkle.v1.ObserveConnectivityResponse")
-    );
+    assert_eq!(svc.method.len(), 2);
+    for method in &svc.method {
+        assert!(matches!(method.name(), "GetUpdateState" | "ListUpdates"));
+        assert!(!method.server_streaming() && !method.client_streaming());
+    }
     // Retired RPCs are gone from every service in the package.
     for f in &set.file {
         for s in &f.service {
@@ -601,42 +574,6 @@ fn target_keys_and_parts() {
 }
 
 #[test]
-/// Verify connectivity Any round trips preserve fields and malformed input is rejected.
-fn connectivity_notification_round_trip() {
-    let envelope = |value: Vec<u8>| {
-        prost_types::Any {
-            type_url: "type.googleapis.com/tinkle.v1.ConnectivityChanged".into(),
-            value,
-        }
-        .encode_to_vec()
-    };
-    let seen = ConnectivityChanged {
-        user_id: 42,
-        online: true,
-        known: true,
-        revision: 9_007_199_254_740_993,
-    };
-    let back =
-        validate_connectivity_notification(&envelope(seen.encode_to_vec())).expect("decodes");
-    assert_eq!(back, seen);
-
-    // Retraction: unknown never proves offline.
-    let unknown = ConnectivityChanged {
-        user_id: 42,
-        online: false,
-        known: false,
-        revision: 7,
-    };
-    let back =
-        validate_connectivity_notification(&envelope(unknown.encode_to_vec())).expect("decodes");
-    assert!(!back.known);
-    assert!(!back.online);
-    assert_eq!(back.revision, 7);
-
-    assert!(validate_connectivity_notification(b"\xff\xff\xff\xff\xff\xff\xff").is_err());
-}
-
-#[test]
 /// Type URLs, not compatible protobuf field numbers, select notification behavior.
 fn notification_dispatch_never_guesses_session_or_connectivity_payloads() {
     use tinkle_sdk_schema::{
@@ -680,19 +617,96 @@ fn notification_dispatch_never_guesses_session_or_connectivity_payloads() {
         notification(&session.encode_to_vec()).unwrap(),
         Notification::Hint
     ));
-    assert!(validate_connectivity_notification(&session.encode_to_vec()).is_err());
-    // A response wrapper is not the agreed bare connectivity payload.
-    let wrapper = tinkle_sdk_schema::proto::ObserveConnectivityResponse {
-        update: Some(ConnectivityChanged {
-            user_id: 42,
-            online: true,
-            known: true,
-            revision: 1,
-        }),
+    assert!(matches!(
+        notification(&any(
+            "type.googleapis.com/tinkle.v1.ConnectivityChanged",
+            vec![0xff]
+        ))
+        .unwrap(),
+        Notification::UnselectedUpdate
+    ));
+}
+
+#[test]
+fn published_update_tags_and_presence_fields_match_the_new_epoch() {
+    let set = prost_types::FileDescriptorSet::decode(tinkle_sdk_schema::proto::FILE_DESCRIPTOR_SET)
+        .expect("descriptor set decodes");
+    let message = |name| {
+        set.file
+            .iter()
+            .filter(|f| f.package() == "tinkle.v1")
+            .flat_map(|f| &f.message_type)
+            .find(|m| m.name() == name)
+            .unwrap()
     };
-    assert!(notification(&any(
-        "type.googleapis.com/tinkle.v1.ConnectivityChanged",
-        wrapper.encode_to_vec()
-    ))
-    .is_err());
+    let update = message("Update");
+    let tag = |name| {
+        update
+            .field
+            .iter()
+            .find(|f| f.name() == name)
+            .unwrap()
+            .number()
+    };
+    assert_eq!(update.field.len(), 78);
+    assert_eq!(tag("bot_launch_target_changed"), 49);
+    assert_eq!(tag("room_online_count_changed"), 53);
+    assert_eq!(tag("call_changed"), 57);
+    assert_eq!(tag("call_signals_available"), 58);
+    assert_eq!(tag("group_call_access_changed"), 66);
+    let user_data = message("User")
+        .nested_type
+        .iter()
+        .find(|m| m.name() == "UserData")
+        .unwrap();
+    for projection in [user_data, message("GetUserCompleteResponse")] {
+        let field = projection
+            .field
+            .iter()
+            .find(|f| f.name() == "presence")
+            .unwrap();
+        assert_eq!(field.number(), 13);
+        assert_eq!(field.type_name(), ".tinkle.v1.UserPresence");
+    }
+}
+
+#[test]
+fn update_binding_checks_version_before_decoding() {
+    use tinkle_sdk_schema::sync::{notification, Notification, CALL_UPDATE_URL, DIALOG_UPDATE_URL};
+    let any = |url: &str, value: &[u8]| {
+        prost_types::Any {
+            type_url: url.into(),
+            value: value.to_vec(),
+        }
+        .encode_to_vec()
+    };
+    for (old, current) in [
+        (
+            "type.tinkle.org/syntra/call-updates/v1/tinkle.v1.Update",
+            CALL_UPDATE_URL,
+        ),
+        (
+            "type.tinkle.org/syntra/dialog-updates/v1/tinkle.v1.Update",
+            DIALOG_UPDATE_URL,
+        ),
+    ] {
+        // Old call_changed tag 58 is a syntactically valid call_signals_available on #69.
+        let shifted = [0xd2, 0x03, 0x00];
+        for value in [&shifted[..], &[0xff][..]] {
+            assert!(matches!(
+                notification(&any(old, value)).unwrap(),
+                Notification::UnselectedUpdate
+            ));
+        }
+        assert!(notification(&any(current, &[0xff])).is_err());
+        let decoded = match notification(&any(current, &shifted)).unwrap() {
+            Notification::CallUpdate(update) if current == CALL_UPDATE_URL => update,
+            Notification::DialogUpdate(update) if current == DIALOG_UPDATE_URL => update,
+            _ => panic!("wrong application binding for {current}"),
+        };
+        assert!(matches!(
+            decoded.change,
+            Some(tinkle_sdk_schema::proto::update::Change::CallSignalsAvailable(_))
+        ));
+    }
 }

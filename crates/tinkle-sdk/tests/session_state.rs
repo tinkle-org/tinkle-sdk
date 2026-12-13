@@ -84,3 +84,24 @@ async fn client_release_terminates_waiter() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn authorization_observers_stop_independently_and_do_not_keep_the_client_alive() {
+    let client = client();
+    let first = client.subscribe_authorization();
+    let second = client.subscribe_authorization();
+    assert_eq!(first.next().await, second.next().await);
+    let next = first.next();
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    first.stop();
+    assert!(next.await.is_none());
+
+    client.logout().await.unwrap();
+    let state = second.next().await.unwrap();
+    assert_eq!(state.authorization, SessionAuthorization::SignedOut);
+    assert_eq!(state.reason, Some(SessionSignOutReason::SelfLogout));
+    assert_eq!(client.subscribe_authorization().next().await, Some(state));
+    drop(client);
+    assert!(second.next().await.is_none());
+}

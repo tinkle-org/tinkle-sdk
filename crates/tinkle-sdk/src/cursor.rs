@@ -11,8 +11,7 @@
 //! Reconciliation model: notification frames are opaque hints that kick
 //! per-target `ListMessageChanges` paging; the journal cursor advances only
 //! inside an atomic `apply_journal_page_fenced` commit (see
-//! `tinkle-sdk-storage`). Connectivity observations are ephemeral and never
-//! advance a cursor.
+//! `tinkle-sdk-storage`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -27,6 +26,9 @@ use crate::errors::TinkleError;
 /// after the host applies).
 ///
 /// `clear_principal` removes all state owned by the principal.
+/// [`crate::Client::new`] passes an opaque wire-epoch-prefixed principal key
+/// to injected stores. Use it in full for every operation; never fall back
+/// to the unprefixed account or import cursors from a different epoch.
 /// Checkpoint-only stores (e.g. [`InMemoryCursorStore`]) drop cursors;
 /// stores that also hold cached bodies (e.g. SQLite via `SqliteCursorStore`)
 /// additionally wipe the principal's cached messages/dialogs/users/chats so
@@ -49,6 +51,47 @@ pub trait CursorStore: Send + Sync + 'static {
     /// applicable, cached bodies). See trait docs for per-implementation
     /// scope.
     async fn clear_principal(&self, principal: &str) -> Result<(), TinkleError>;
+}
+
+pub(crate) const CURSOR_NAMESPACE: &str = concat!(env!("TINKLE_SCHEMA_WIRE_ID"), "/");
+
+/// Prevent old host checkpoints (including those for the same user) from resuming this epoch.
+pub(crate) struct ScopedCursorStore(pub(crate) Arc<dyn CursorStore>);
+
+#[async_trait]
+impl CursorStore for ScopedCursorStore {
+    async fn load_journal(
+        &self,
+        principal: &str,
+        target: &str,
+    ) -> Result<Option<i64>, TinkleError> {
+        self.0
+            .load_journal(&format!("{CURSOR_NAMESPACE}{principal}"), target)
+            .await
+    }
+
+    async fn save_journal(
+        &self,
+        principal: &str,
+        target: &str,
+        seq: i64,
+    ) -> Result<(), TinkleError> {
+        self.0
+            .save_journal(&format!("{CURSOR_NAMESPACE}{principal}"), target, seq)
+            .await
+    }
+
+    async fn remove_target(&self, principal: &str, target: &str) -> Result<(), TinkleError> {
+        self.0
+            .remove_target(&format!("{CURSOR_NAMESPACE}{principal}"), target)
+            .await
+    }
+
+    async fn clear_principal(&self, principal: &str) -> Result<(), TinkleError> {
+        self.0
+            .clear_principal(&format!("{CURSOR_NAMESPACE}{principal}"))
+            .await
+    }
 }
 
 /// In-memory store (default; tests + ephemeral sessions).
@@ -106,5 +149,24 @@ impl CursorStore for InMemoryCursorStore {
             .unwrap()
             .retain(|(p, _), _| p != principal);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn host_cursor_epoch_never_loads_or_clears_retired_rows() {
+        let host = InMemoryCursorStore::new();
+        let (user, target) = ("user:42", "target:room:7");
+        host.save_journal(user, target, 19).await.unwrap();
+        let current = ScopedCursorStore(host.clone());
+        assert_eq!(current.load_journal(user, target).await.unwrap(), None);
+        current.save_journal(user, target, 3).await.unwrap();
+        assert_eq!(current.load_journal(user, target).await.unwrap(), Some(3));
+        current.clear_principal(user).await.unwrap();
+        assert_eq!(current.load_journal(user, target).await.unwrap(), None);
+        assert_eq!(host.load_journal(user, target).await.unwrap(), Some(19));
     }
 }

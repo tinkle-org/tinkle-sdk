@@ -1052,6 +1052,106 @@ mod tests {
     }
 
     #[test]
+    fn dialog_only_snapshot_survives_journal_and_newer_history_touches() {
+        use tinkle_sdk_schema::proto::{Dialog, DraftMessage, NotificationSetting};
+        use tinkle_sdk_storage::{CacheOps, DialogRow, Storage};
+        let db = Storage::open_in_memory().unwrap();
+        let (owner, key) = ("user:1", "target:room:7");
+        for rev in 1..=2 {
+            let server = Dialog {
+                target: message(102, None, None).target,
+                top_message: 101 + rev,
+                unread_count: if rev == 1 { 1 } else { 0 },
+                read_inbox_max_id: if rev == 1 { 0 } else { 103 },
+                unread_mention_count: Some(rev),
+                unread_reaction_count: Some(0),
+                draft: (rev == 1).then(|| DraftMessage {
+                    message: "server draft".into(),
+                    ..Default::default()
+                }),
+                draft_dialog_id: Some(481),
+                draft_revision: Some(rev),
+                notification_settings: Some(NotificationSetting {
+                    enabled: Some(false),
+                    ..Default::default()
+                }),
+                pinned: true,
+                space_id: 19,
+                ..Default::default()
+            };
+            let row = DialogRow {
+                peer_kind: "room".into(),
+                peer_id: 7,
+                top_message: server.top_message,
+                unread_count: server.unread_count,
+                read_inbox_max_id: server.read_inbox_max_id,
+                read_outbox_max_id: 0,
+                pinned: server.pinned,
+                proto: server.encode_to_vec(),
+                origin_stream: String::new(),
+                read_state_pending: true,
+            };
+            let prior = db.load_journal(owner, key).unwrap();
+            db.hydrate_dialog_snapshot_fenced(
+                owner,
+                &[row],
+                &[],
+                &CacheOps::default(),
+                &db.capture_dialog_scope(owner).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(db.load_journal(owner, key).unwrap(), prior);
+            let verify = || {
+                let r = db.list_dialogs(owner, 1).unwrap().pop().unwrap();
+                assert_eq!(
+                    (
+                        r.top_message,
+                        r.unread_count,
+                        r.read_inbox_max_id,
+                        r.pinned,
+                        r.read_state_pending
+                    ),
+                    (
+                        server.top_message,
+                        server.unread_count,
+                        server.read_inbox_max_id,
+                        true,
+                        true
+                    )
+                );
+                assert_eq!(Dialog::decode(r.proto.as_slice()).unwrap(), server);
+                assert_eq!(
+                    db.own_dialog_proto(owner, "room", 7).unwrap(),
+                    Some(server.encode_to_vec())
+                );
+            };
+            verify();
+            db.apply_journal_page_fenced(owner, key, &CacheOps::default(), rev * 8, 0)
+                .unwrap();
+            verify();
+            for id in [
+                server.top_message,
+                server.top_message - 1,
+                server.top_message + 1,
+            ] {
+                let ops = project_message_to_ops(key, &message(id, Some(id), None)).unwrap();
+                db.history_hydration(
+                    owner,
+                    key,
+                    &ops,
+                    &db.capture_message_scope(owner, key).unwrap(),
+                )
+                .unwrap();
+                assert!(!db
+                    .upsert_dialog_if_newer(owner, &ops.dialogs[0], Some(0))
+                    .unwrap());
+                verify();
+            }
+            assert_eq!(db.load_journal(owner, key).unwrap(), Some(rev * 8));
+        }
+    }
+
+    #[test]
     fn dialog_touches_coalesce_per_peer() {
         let mut ops = tinkle_sdk_storage::CacheOps::default();
         for id in [10, 11, 12] {

@@ -30,14 +30,14 @@ zeroize = { version = "1", features = ["derive"] }
 async-trait = "0.1"
 futures-channel = "0.3"
 serde_json = "1"
-uniffi = { version = "=0.31.2", features = ["tokio"] }
+uniffi = { version = "=0.32.2", features = ["tokio"] }
 
-syntra-core = { version = "=1.0.0-rc.5" }
-syntra-runtime = { version = "=1.0.0-rc.5" }
-syntra-net = { version = "=1.0.0-rc.5", default-features = false, features = ["tcp"] }
+syntra-core = { version = "=1.0.0-rc.12" }
+syntra-runtime = { version = "=1.0.0-rc.12" }
+syntra-net = { version = "=1.0.0-rc.12", default-features = false }
 tinkle-sdk-schema = { path = "crates/tinkle-sdk-schema", version = "0.1.0" }
 tinkle-sdk-storage = { path = "crates/tinkle-sdk-storage", version = "0.1.0" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 tempfile = "3"
 sha2 = "0.10.9"
 image = { version = "=0.25.10", default-features = false, features = ["png", "webp", "jpeg", "gif"] }
@@ -48,4 +48,4 @@ crc32fast = "=1.5.5"
 
 # BSR-generated bindings (public index, no token).
 # Versions pinned from `buf registry sdk version` (see PROTO_PINNING.md).
-tinkle-org_schema_community_neoeinstein-prost = { version = "=0.5.0-20261121050128-d22f8d315797.2", registry = "buf" }
+tinkle-org_schema_community_neoeinstein-prost = { version = "=0.5.0-20261201080057-95f17503ad84.2", registry = "buf" }

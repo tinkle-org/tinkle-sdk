@@ -56,14 +56,23 @@ pub(crate) struct RetainedEnrollment {
     restoring: bool,
     negative_only: bool,
     enabled: bool,
+    expires_at: Option<prost_types::Timestamp>,
 }
 
 /// Source changes and binding replacement share connect_lock with their callers.
 #[derive(Default)]
 struct BindingState {
     revision: u64,
+    changed: syntra_runtime::CancelToken,
     endpoint_revision: u64,
     current: Option<Arc<RetainedEnrollment>>,
+}
+
+impl BindingState {
+    fn advance(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        std::mem::take(&mut self.changed).cancel();
+    }
 }
 
 /// The independently owned entry returns cleanup ownership without awaiting it.
@@ -159,7 +168,7 @@ impl RetirementObserver {
         // Retain metadata for the next foreground interval, but fence in-flight
         // observations and protected reads from the interval being retired.
         let mut state = self.binding.lock().unwrap_or_else(|e| e.into_inner());
-        state.revision = state.revision.wrapping_add(1);
+        state.advance();
         if let Some(current) = &state.current {
             let mut retained = (**current).clone();
             retained.install_revision = state.revision;
@@ -233,7 +242,7 @@ impl RetirementObserver {
     /// Invalidate predecessor evidence before a source/persistence transition.
     pub(crate) fn invalidate(&self) {
         let mut state = self.binding.lock().unwrap_or_else(|e| e.into_inner());
-        state.revision = state.revision.wrapping_add(1);
+        state.advance();
         state.current = None;
         self.loss.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
@@ -251,7 +260,7 @@ impl RetirementObserver {
             self.record(EnrollmentObservation::Unsupported);
         }
         let mut state = self.binding.lock().unwrap_or_else(|e| e.into_inner());
-        state.revision = state.revision.wrapping_add(1);
+        state.advance();
         let binding = Arc::new(RetainedEnrollment {
             trust,
             reference: reference(status),
@@ -262,9 +271,19 @@ impl RetirementObserver {
             restoring,
             negative_only: false,
             enabled,
+            expires_at: status.expires_at,
         });
         state.current = Some(binding.clone());
         binding
+    }
+
+    /// Source withdrawal can precede socket teardown, even on a cancelled install.
+    pub(crate) fn source_changed(&self) -> syntra_runtime::CancelToken {
+        self.binding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .changed
+            .clone()
     }
 
     /// Capture the source revision before any asynchronous protected-store read.
@@ -322,7 +341,7 @@ impl RetirementObserver {
         if state.current.as_ref().is_some_and(|current| {
             current.restoring && Arc::ptr_eq(&current.identity, &expected.identity)
         }) {
-            state.revision = state.revision.wrapping_add(1);
+            state.advance();
             state.current = None;
         }
     }
@@ -334,7 +353,7 @@ impl RetirementObserver {
             current.restoring && Arc::ptr_eq(&current.identity, &expected.identity)
         }) {
             let mut retained = (**current).clone();
-            state.revision = state.revision.wrapping_add(1);
+            state.advance();
             retained.install_revision = state.revision;
             retained.restoring = false;
             retained.negative_only = true;
@@ -360,7 +379,7 @@ impl RetirementObserver {
             return false;
         }
         let mut pending = (**current).clone();
-        state.revision = state.revision.wrapping_add(1);
+        state.advance();
         pending.install_revision = state.revision;
         pending.restoring = true;
         state.current = Some(Arc::new(pending));
@@ -375,6 +394,31 @@ impl RetirementObserver {
                 .current
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, binding))
+    }
+
+    /// Capture only installed ACTIVE authority matching the current Returning source.
+    pub(crate) fn push_enrollment(
+        &self,
+        trust: &ServerTrust,
+        owner: i64,
+        (handle, epoch): ([u8; 8], u64),
+    ) -> Option<Arc<RetainedEnrollment>> {
+        self.current().filter(|binding| {
+            binding.trust == *trust
+                && binding.user_id == owner
+                && binding.reference.handle.as_ref() == handle
+                && binding.reference.enrollment_epoch == epoch
+                && self.permits_push(binding)
+        })
+    }
+
+    /// Process-local only: this does not hold a protected-store permit across a wake.
+    pub(crate) fn permits_push(&self, binding: &Arc<RetainedEnrollment>) -> bool {
+        self.foreground.load(Ordering::SeqCst)
+            && !binding.restoring
+            && !binding.negative_only
+            && crate::enrollment::unexpired(binding.expires_at)
+            && self.is_current(binding)
     }
 }
 
@@ -587,7 +631,7 @@ impl Client {
         self.join_status_handle(&mut status).await
     }
 
-    /// Keep both handle and shared barrier until rc.5 attests carrier/policy join completion.
+    /// Keep both handle and shared barrier until Syntra attests carrier/policy join completion.
     async fn join_status_handle(&self, status: &mut Option<syntra_net::tcp::ClientHandle>) -> bool {
         if !crate::liveness::join_retained_transport(status).await {
             return false;

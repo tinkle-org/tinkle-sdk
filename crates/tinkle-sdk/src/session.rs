@@ -5,7 +5,7 @@ use crate::{Client, TinkleError};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use syntra_runtime::CancelToken;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 
 /// Current transport availability; loss alone says nothing about retirement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +64,8 @@ pub enum SessionSignOutReason {
     SelfLogout,
     /// Exact, current authority evidence permanently retired this enrollment.
     SessionRetired,
+    /// Server confirmed deletion of this account on its bound Returning connection.
+    AccountDeleted,
 }
 
 /// Retained account projection. None means no current review snapshot, not an empty list.
@@ -77,6 +79,65 @@ pub struct SessionState {
     pub reason: Option<SessionSignOutReason>,
     /// Complete GetSessions snapshot, never synthesized from a hint or confirmation reply.
     pub sessions: Option<Vec<tinkle_sdk_schema::proto::Session>>,
+}
+
+/// Retained authorization and local cleanup, without device-review data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionAuthorizationState {
+    /// Current authorization knowledge. Unknown is not a sign-out.
+    pub authorization: SessionAuthorization,
+    /// First terminal cause, if one has been established.
+    pub reason: Option<SessionSignOutReason>,
+    /// Progress of local cleanup, independent of transport availability.
+    pub cleanup: SessionCleanup,
+}
+
+impl From<&SessionState> for SessionAuthorizationState {
+    fn from(state: &SessionState) -> Self {
+        Self {
+            authorization: state.status.authorization,
+            reason: state.reason,
+            cleanup: state.status.cleanup,
+        }
+    }
+}
+
+/// A latest-value observer that does not own the client or consume its device-review stream.
+pub struct SessionAuthorizationSubscription {
+    receiver: tokio::sync::Mutex<watch::Receiver<SessionAuthorizationState>>,
+    stopped: CancelToken,
+    closed: CancelToken,
+    gone: CancelToken,
+}
+
+impl SessionAuthorizationSubscription {
+    /// Read the initial/latest state or wait for a change. Slow readers may skip intermediate states.
+    /// Closing the client or stopping this observer ends the stream, not account authorization.
+    pub async fn next(&self) -> Option<SessionAuthorizationState> {
+        let mut receiver = tokio::select! { biased;
+            _ = self.ended() => return None,
+            receiver = self.receiver.lock() => receiver,
+        };
+        tokio::select! { biased;
+            _ = self.ended() => return None,
+            result = receiver.changed() => result.ok()?,
+        }
+        let state = *receiver.borrow_and_update();
+        Some(state)
+    }
+
+    /// Stop only this observer and wake pending reads.
+    pub fn stop(&self) {
+        self.stopped.cancel();
+    }
+
+    async fn ended(&self) {
+        tokio::select! {
+            _ = self.stopped.cancelled() => {},
+            _ = self.closed.cancelled() => {},
+            _ = self.gone.cancelled() => {},
+        }
+    }
 }
 
 /// Typed, bounded ingress to the sole serialized account reducer.
@@ -168,7 +229,11 @@ struct Reducer {
     rx: mpsc::Receiver<Transition>,
     state: SessionState,
     generation: Option<Arc<LiveGeneration>>,
+    // Only the last call-authorized owner survives a socket loss; never carry call state forward.
+    last_call_owner: Option<i64>,
     consumer: Weak<Mailbox>,
+    authorization: watch::Sender<SessionAuthorizationState>,
+    authorization_closed: CancelToken,
     dirty: bool,
     demand: u64,
 }
@@ -177,6 +242,11 @@ impl SessionCoordinator {
     /// Allocate bounded ingress without requiring an entered async runtime at construction.
     pub(crate) fn new(signed_out: bool) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(1);
+        let authorization = if signed_out {
+            SessionAuthorization::SignedOut
+        } else {
+            SessionAuthorization::Unknown
+        };
         Arc::new(Self {
             tx,
             owner: Mutex::new(Reducer {
@@ -187,24 +257,40 @@ impl SessionCoordinator {
                     sessions: None,
                     status: SessionStatus {
                         network: SessionNetwork::Unavailable,
-                        authorization: if signed_out {
-                            SessionAuthorization::SignedOut
-                        } else {
-                            SessionAuthorization::Unknown
-                        },
+                        authorization,
                         cleanup: SessionCleanup::NotStarted,
                         restart_safe_store: false,
                         enrollment_observation: crate::EnrollmentObservation::NotObserved,
                     },
                 },
                 generation: None,
+                last_call_owner: None,
                 consumer: Weak::new(),
+                authorization: watch::channel(SessionAuthorizationState {
+                    authorization,
+                    reason: None,
+                    cleanup: SessionCleanup::NotStarted,
+                })
+                .0,
+                authorization_closed: CancelToken::new(),
                 dirty: false,
                 demand: 0,
             }),
             review_wake: Notify::new(),
             review_task: Mutex::new(None),
         })
+    }
+
+    fn subscribe_authorization(&self, gone: CancelToken) -> SessionAuthorizationSubscription {
+        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut receiver = owner.authorization.subscribe();
+        receiver.mark_changed();
+        SessionAuthorizationSubscription {
+            receiver: tokio::sync::Mutex::new(receiver),
+            stopped: CancelToken::new(),
+            closed: owner.authorization_closed.clone(),
+            gone,
+        }
     }
 
     /// Every producer uses the same bounded MPSC ingress and serialized drain.
@@ -271,10 +357,11 @@ impl SessionCoordinator {
     }
     /// Lifecycle termination releases a foreign next waiter without destroying retained state.
     pub(crate) fn stop_consumer(&self) {
-        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(consumer) = owner.consumer.upgrade() {
             consumer.stopped.cancel();
         }
+        std::mem::take(&mut owner.authorization_closed).cancel();
     }
     /// Capture identity only, never credentials, for current-channel denial handling.
     pub(crate) fn generation(&self) -> Option<Arc<LiveGeneration>> {
@@ -283,6 +370,29 @@ impl SessionCoordinator {
             .unwrap_or_else(|e| e.into_inner())
             .generation
             .clone()
+    }
+    pub(crate) fn active_on(&self, generation: &Arc<LiveGeneration>) -> bool {
+        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        owner.matches(generation)
+            && owner.state.status.authorization == SessionAuthorization::Active
+            && generation.returning
+            && generation.open.load(Ordering::SeqCst)
+            && !generation.retiring.load(Ordering::SeqCst)
+    }
+
+    /// Called once at socket installation, after the Returning proof becomes active.
+    pub(crate) fn replaces_call_connection(
+        &self,
+        generation: &Arc<LiveGeneration>,
+        user: i64,
+    ) -> bool {
+        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if !owner.matches(generation)
+            || owner.state.status.authorization != SessionAuthorization::Active
+        {
+            return false;
+        }
+        owner.last_call_owner.replace(user) == Some(user)
     }
     /// Update only a matching socket; delayed disconnects cannot retire a successor.
     pub(crate) fn network(&self, generation: Arc<LiveGeneration>, available: bool) {
@@ -431,6 +541,7 @@ impl Reducer {
                 self.demand = self.demand.saturating_add(1);
             }
             Transition::SignedOut(reason) => {
+                self.last_call_owner = None;
                 self.state.reason.get_or_insert(reason);
                 self.state.status.authorization = SessionAuthorization::SignedOut;
                 self.state.status.network = SessionNetwork::Unavailable;
@@ -463,6 +574,10 @@ impl Reducer {
         }
         if self.state != previous {
             self.state.revision = self.state.revision.saturating_add(1);
+            let authorization = SessionAuthorizationState::from(&self.state);
+            if authorization != SessionAuthorizationState::from(&previous) {
+                self.authorization.send_replace(authorization);
+            }
             if let Some(consumer) = self
                 .consumer
                 .upgrade()
@@ -487,9 +602,16 @@ impl Client {
     pub async fn session_status(&self) -> SessionStatus {
         self.session_state.status()
     }
+
     /// Register one application consumer, atomically including the latest retained snapshot.
     pub async fn subscribe_session_state(&self) -> Result<SessionStateSubscription, TinkleError> {
         self.session_state.subscribe(self.owner_gone())
+    }
+
+    /// Observe current authorization and later changes without I/O or a second client.
+    pub fn subscribe_authorization(&self) -> SessionAuthorizationSubscription {
+        self.session_state
+            .subscribe_authorization(self.owner_gone())
     }
 }
 
@@ -503,6 +625,44 @@ mod tests {
         owner.network(generation.clone(), true);
         owner.authentication(true);
         generation
+    }
+
+    #[tokio::test]
+    async fn authorization_observes_changes_without_consuming_the_review_stream() {
+        let owner = SessionCoordinator::new(false);
+        let review = owner.subscribe(CancelToken::new()).unwrap();
+        let observation = owner.subscribe_authorization(CancelToken::new());
+        assert_eq!(
+            observation.next().await.unwrap().authorization,
+            SessionAuthorization::Unknown
+        );
+        let generation = active(&owner);
+        assert_eq!(
+            observation.next().await.unwrap().authorization,
+            SessionAuthorization::Active
+        );
+        let demand = owner.owner.lock().unwrap().demand;
+        owner.submit(Transition::Review(
+            generation.clone(),
+            demand,
+            vec![Default::default()],
+        ));
+        assert_eq!(review.next().await.unwrap().sessions.unwrap().len(), 1);
+        let next = observation.next();
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        owner.denial(generation);
+        let unavailable = next.await.unwrap();
+        assert_eq!(unavailable.authorization, SessionAuthorization::Unknown);
+        assert_eq!(unavailable.reason, None);
+
+        owner.signed_out(SessionSignOutReason::SessionRetired);
+        owner.cleanup(SessionCleanup::Failed);
+        let terminal = observation.next().await.unwrap();
+        assert_eq!(terminal.authorization, SessionAuthorization::SignedOut);
+        assert_eq!(terminal.reason, Some(SessionSignOutReason::SessionRetired));
+        assert_eq!(terminal.cleanup, SessionCleanup::Failed);
+        assert_eq!(review.next().await.unwrap().reason, terminal.reason);
     }
 
     #[tokio::test]

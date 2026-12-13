@@ -20,6 +20,16 @@ pub struct ServerTrust {
 }
 
 impl ServerTrust {
+    /// Namespace used by local outgoing intents, derived only from provisioned trust.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn outbox_namespace(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.server_public_key);
+        hash.update(self.server_key_id.to_be_bytes());
+        hash.update(self.scope.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
     /// Validate the pin and exact scope before any network I/O.
     pub fn validate(&self) -> Result<(), TinkleError> {
         if self.server_public_key == [0; 32] || self.scope.is_empty() || self.scope.len() > 255 {
@@ -35,6 +45,7 @@ impl ServerTrust {
 /// protected secret store, never in the application cache/cursor database.
 /// Not Clone; every temporary key copy used by Syntra is zeroized on drop.
 pub struct Enrollment {
+    pub(crate) active_user_id: Option<i64>,
     authorization_key: std::sync::Arc<crate::authorization::SecretCell>,
     handle: [u8; 8],
     epoch: u64,
@@ -62,7 +73,7 @@ impl Enrollment {
                 "Returning requires ACTIVE enrollment".into(),
             ));
         }
-        Self::new(
+        let mut enrollment = Self::new(
             *authorization_key,
             status
                 .handle
@@ -70,7 +81,9 @@ impl Enrollment {
                 .try_into()
                 .map_err(|_| TinkleError::Codec("invalid active handle".into()))?,
             status.enrollment_epoch,
-        )
+        )?;
+        enrollment.active_user_id = Some(status.user_id);
+        Ok(enrollment)
     }
 
     /// Retain nonzero key, handle, and epoch values in a revocable zeroizing owner.
@@ -86,6 +99,7 @@ impl Enrollment {
             ));
         }
         let enrollment = Self {
+            active_user_id: None,
             authorization_key: crate::authorization::SecretCell::new(authorization_key),
             handle,
             epoch,

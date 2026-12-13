@@ -80,7 +80,11 @@ async fn serve(
                         // Even revoke=true cannot revoke another sender's message for everyone.
                         assert_eq!(req.revoke, Some(true));
                         deleted.store(true, Ordering::SeqCst);
-                        p::DeleteMessagesResponse { deleted_count: 1 }.encode_to_vec()
+                        p::DeleteMessagesResponse {
+                            deleted_count: 1,
+                            updates: vec![],
+                        }
+                        .encode_to_vec()
                     }
                     "ListMessageChanges" => {
                         let req = p::ListMessageChangesRequest::decode(request.payload.as_slice())

@@ -1,0 +1,928 @@
+//! One recipient page at a time, inline in the foreground scan. Only this path
+//! consumes recovery positions; live hints and command replies cannot move them.
+use super::*;
+use tinkle_sdk_schema::methods::messagesservice::GET_RECENT_REACTIONS;
+use tinkle_sdk_schema::methods::updatesservice::{GET_UPDATE_STATE, LIST_UPDATES};
+use tinkle_sdk_storage::updates::{
+    Acceptances, Applied, Pending, Position, RecentReactions, Transition,
+};
+
+#[cfg(test)]
+#[path = "updates/reaction_tests.rs"]
+mod reaction_tests;
+#[path = "updates/settlement.rs"]
+mod settlement;
+#[cfg(test)]
+#[path = "updates/settlement_tests.rs"]
+mod settlement_tests;
+#[cfg(test)]
+#[path = "updates/thread_tests.rs"]
+mod thread_tests;
+#[cfg(test)]
+#[path = "updates/threads.rs"]
+mod threads;
+
+const LIMIT: i32 = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Step {
+    Scan,
+    Rescan,
+    More,
+    Done,
+    Failed,
+}
+
+fn invalid() -> TinkleError {
+    TinkleError::Codec("invalid or unsupported recipient update page".into())
+}
+
+fn token(state: Option<p::UpdateState>) -> Result<bytes::Bytes, TinkleError> {
+    state
+        .map(|s| s.checkpoint)
+        .filter(|b| (1..=16384).contains(&b.len()))
+        .ok_or_else(invalid)
+}
+
+#[derive(Default)]
+struct Page {
+    applied: Applied,
+    removed: HashSet<(String, i64)>,
+    access: Vec<String>,
+    #[cfg(test)]
+    recent_reactions: bool,
+    #[cfg(test)]
+    threads: threads::Requests,
+}
+
+fn key(target: Option<p::Target>) -> Result<String, TinkleError> {
+    target_key_of(&target.ok_or_else(invalid)?)
+}
+
+impl Page {
+    /// Exhaustive by design. Retrying from the durable prior position is the only
+    /// safe obligation for a change without a reducer or a sufficient read path.
+    fn project(&mut self, change: p::update::Change, source: &str) -> Result<(), TinkleError> {
+        use p::update::Change::*;
+        match change {
+            MessageAccepted(x) => self
+                .applied
+                .accepted
+                .get_or_insert_with(|| Acceptances::new(source.into(), settlement::receipt))
+                .insert(key(x.target)?, x.idempotency_key, x.message_id)
+                .map_err(|_| invalid())?,
+            ConversationAccessChanged(x) => {
+                let target = key(x.target)?;
+                if !self.access.contains(&target) {
+                    self.access.push(target);
+                }
+                self.applied.refresh = true;
+            }
+            MessageAdded(x) => self.body(x.message)?,
+            MessageEdited(x) => self.body(x.message)?,
+            MessageReactionsChanged(x) => self.body(x.message)?,
+            PollChanged(x) => self.body(x.message)?,
+            MessagesRemoved(x) => {
+                let target = key(x.target)?;
+                let mut ops = tinkle_sdk_storage::CacheOps::default();
+                let mut seen = HashSet::new();
+                if !(1..=100).contains(&x.removals.len()) {
+                    return Err(invalid());
+                }
+                for r in x.removals {
+                    if r.message_id <= 0
+                        || !matches!(r.scope, 1 | 2)
+                        || r.message_revision.is_some_and(|v| v <= 0)
+                        || !seen.insert(r.message_id)
+                    {
+                        return Err(invalid());
+                    }
+                    ops.remove_messages.push((target.clone(), r.message_id));
+                }
+                self.applied.messages.push((target, ops));
+                self.applied.refresh = true;
+            }
+            HistoryChanged(x) => self.applied.targets.push(key(x.target)?),
+            MessageChanged(x) => {
+                if x.message_id <= 0
+                    || x.body_revision <= 0
+                    || x.change_kind() == p::TargetChangeKind::Unspecified
+                    || x.body_invalidated
+                        && matches!(
+                            x.change_kind(),
+                            p::TargetChangeKind::Deleted | p::TargetChangeKind::Revoked
+                        )
+                {
+                    return Err(invalid());
+                }
+                // Neither a visibility floor nor an animation is authoritative here.
+                self.applied.targets.push(key(x.target)?);
+            }
+            DialogChanged(x) => self.dialog(x.target)?,
+            DialogRemoved(x) => {
+                self.removed
+                    .insert(x.target.and_then(crate::views::peer).ok_or_else(invalid)?);
+                self.applied.refresh = true;
+            }
+            DraftChanged(x) => {
+                if x.draft_dialog_id <= 0 || x.draft_revision < 0 {
+                    return Err(invalid());
+                }
+                self.dialog(x.target)?;
+            }
+            RecentReactionsChanged(_) => {
+                #[cfg(test)]
+                {
+                    self.recent_reactions = true;
+                }
+                #[cfg(not(test))]
+                return Err(invalid());
+            }
+            ThreadChanged(_hint) => {
+                #[cfg(test)]
+                self.threads.add(_hint.target, _hint.thread_root_id, None)?;
+                #[cfg(not(test))]
+                return Err(invalid());
+            }
+            ReadStateChanged(x) => {
+                if !matches!(x.scope, 1 | 2)
+                    || x.max_message_id < 0
+                    || x.unread_count.is_some_and(|v| v < 0)
+                    || x.scope == 2
+                        && !matches!(
+                            x.target.and_then(|t| t.kind),
+                            Some(p::target::Kind::UserId(_))
+                        )
+                {
+                    return Err(invalid());
+                }
+                if let Some(_root) = x.thread_root_id {
+                    #[cfg(test)]
+                    self.threads.add(x.target, _root, Some(x.scope()))?;
+                    #[cfg(not(test))]
+                    return Err(invalid());
+                } else {
+                    self.dialog(x.target)?;
+                }
+            }
+            UnreadMentionsChanged(x) => {
+                if x.thread_root_id.is_some() {
+                    return Err(invalid());
+                }
+                self.dialog(x.target)?;
+            }
+            UnreadReactionsChanged(x) => {
+                if x.thread_root_id.is_some() {
+                    return Err(invalid());
+                }
+                self.dialog(x.target)?;
+            }
+            // These workers already require fresh reads on every Returning generation.
+            SessionChanged(x) => {
+                if !tinkle_sdk_schema::sync::session_id(&x.session_id) {
+                    return Err(invalid());
+                }
+                self.applied.demand.sessions = true;
+            }
+            ConfigurationChanged(_) => self.applied.demand.config = true,
+            SendStatusChanged(x) => {
+                key(x.target)?;
+                if x.idempotency_key == 0 || x.revision == 0 {
+                    return Err(invalid());
+                }
+                self.applied.demand.actions = true;
+            }
+            ReconciliationRequired(_) => {
+                self.applied.refresh = true;
+                self.applied.demand.sessions = true;
+                self.applied.demand.config = true;
+                self.applied.demand.actions = true;
+            }
+            // Ephemeral-only entries violate this service's replay contract.
+            TypingChanged(_) | RoomOnlineCountChanged(_) => return Err(invalid()),
+            // Do not translate removals or private
+            // selectors into a generic dialog rescan and silently acknowledge them.
+            MessagePinsChanged(_)
+            | ScheduledMessagesChanged(_)
+            | ChatAdded(_)
+            | ChatChanged(_)
+            | ChatRemoved(_)
+            | ChatMembersChanged(_)
+            | ChatMemberPermissionsChanged(_)
+            | ChatSettingsChanged(_)
+            | JoinRequestsChanged(_)
+            | UserChanged(_)
+            | ContactsChanged(_)
+            | PeerBlockChanged(_)
+            | PrivacyChanged(_)
+            | NotificationSettingsChanged(_)
+            | ContentSettingsChanged(_)
+            | ProfilePhotosChanged(_)
+            | InstalledPacksChanged(_)
+            | StickerPackChanged(_)
+            | StickerAssetChanged(_)
+            | RecentStickersChanged(_)
+            | FavoriteStickersChanged(_)
+            | ChatPhotoUpdateChanged(_)
+            | ChannelPhotoUpdateChanged(_)
+            | ProfilePhotoUpdateChanged(_)
+            | AssetChangeChanged(_)
+            | ChatPhotoRepresentationChanged(_)
+            | ProfilePhotoRepresentationChanged(_)
+            | StickerAssetRepresentationChanged(_)
+            | BotCommandsChanged(_)
+            | BotLaunchTargetChanged(_)
+            | BotChanged(_)
+            | BotPermissionsChanged(_)
+            | WorkforceUserInfoChanged(_)
+            | CallChanged(_)
+            | CallSignalsAvailable(_)
+            | CallConnectionRefreshRequired(_)
+            | GroupCallChanged(_)
+            | GroupCallParticipantsChanged(_)
+            | GroupCallInvitationChanged(_)
+            | GroupCallStartReminderChanged(_)
+            | CallPresentationChanged(_)
+            | CallHistoryChanged(_)
+            | GroupCallAccessChanged(_)
+            | DailyChanged(_)
+            | DailyRemoved(_)
+            | DailyAvailabilityChanged(_)
+            | DailySeenChanged(_)
+            | PostChanged(_)
+            | PostRemoved(_)
+            | PostLikesChanged(_)
+            | PaymentChanged(_)
+            | RefundChanged(_)
+            | MyEntitlementsChanged(_)
+            | MyBoostsChanged(_)
+            | BoostStatusChanged(_) => return Err(invalid()),
+        }
+        Ok(())
+    }
+
+    fn dialog(&mut self, target: Option<p::Target>) -> Result<(), TinkleError> {
+        key(target)?;
+        self.applied.refresh = true;
+        Ok(())
+    }
+
+    fn body(&mut self, body: Option<p::Message>) -> Result<(), TinkleError> {
+        let m = body.ok_or_else(invalid)?;
+        let target = key(m.target)?;
+        if m.from_id <= 0
+            || !matches!(m.accept_seq, Some(1..))
+            || !matches!(m.scheduled_state, 0 | 1 | 3)
+        {
+            return Err(invalid());
+        }
+        let mut ops =
+            crate::cache_projector::project_message_to_ops(&target, &m).map_err(|_| invalid())?;
+        // GetDialogs owns membership, counters and drafts, including recreated peers.
+        ops.dialogs.clear();
+        self.applied.messages.push((target, ops));
+        self.applied.refresh = true;
+        Ok(())
+    }
+}
+
+impl Client {
+    /// An access hint never grants visibility. Require a newly disclosed, exact
+    /// history head; empty history is ambiguous and keeps the target quarantined.
+    async fn restore_history_heads(&self, page: &mut Page) -> Result<(), TinkleError> {
+        let mut remaining = 2 * 1024 * 1024;
+        for target in &page.access {
+            let request = p::GetHistoryRequest {
+                target: Some(parse_target_key(target)?),
+                limit: 1,
+                ..Default::default()
+            };
+            let wire = self
+                .update_rpc(tinkle_sdk_schema::sync::GET_HISTORY_METHOD, &request)
+                .await?;
+            if wire.len() > remaining {
+                return Err(invalid());
+            }
+            remaining -= wire.len();
+            let mut history = p::GetHistoryResponse::decode(&*wire).map_err(|_| invalid())?;
+            if history.messages.len() != 1 || history.count < 0 {
+                return Err(invalid());
+            }
+            let head = history.messages.pop().ok_or_else(invalid)?;
+            if head.target != request.target
+                || head.from_id <= 0
+                || head.ttl_period != 0
+                || !matches!(head.scheduled_state, 0 | 1 | 3)
+                || !matches!(head.accept_seq, Some(1..))
+                || !matches!(head.body_revision, Some(1..))
+            {
+                return Err(invalid());
+            }
+            let mut ops = crate::cache_projector::project_message_to_ops(target, &head)
+                .map_err(|_| invalid())?;
+            ops.dialogs.clear();
+            page.applied.restored.push((target.clone(), ops));
+        }
+        // A same-page body may predate withdrawal. Only the fresh history read
+        // can hydrate it. Keep terminal removals and schedule a full target scan.
+        page.applied
+            .messages
+            .retain(|(target, ops)| ops.messages.is_empty() || !page.access.contains(target));
+        Ok(())
+    }
+
+    async fn update_rpc(
+        &self,
+        path: &'static str,
+        req: &impl Message,
+    ) -> Result<Vec<u8>, TinkleError> {
+        let progress = CallProgress {
+            expected_owner: Some(self.check_owner_read(None)?),
+            ..Default::default()
+        };
+        let budget = self.call_budget(5000)?;
+        let wire = self
+            .call_initialized_with_budget(
+                path,
+                Zeroizing::new(req.encode_to_vec()),
+                &budget,
+                &CancelToken::new(),
+                Some(&progress),
+                None,
+            )
+            .await?;
+        self.check_call_admission_progress(path, Some(&progress))?;
+        if wire.len() > 2 * 1024 * 1024 {
+            return Err(invalid());
+        }
+        Ok(wire)
+    }
+
+    async fn recipient_deployment(&self) -> Result<String, TinkleError> {
+        // Progress is installation-specific even if the host later binds the same
+        // user to another ACTIVE enrollment without wiping this database.
+        use sha2::{Digest, Sha256};
+        let source = self.trust_source.read().await;
+        let TrustSource::Returning { enrollment, .. } = &*source else {
+            return Err(invalid());
+        };
+        let (handle, epoch) = enrollment.binding();
+        let mut hash = Sha256::new();
+        hash.update(self.cloud_namespace.as_bytes());
+        hash.update(handle);
+        hash.update(epoch.to_be_bytes());
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    async fn position(&self, pass: &Pass) -> Result<Position, TinkleError> {
+        let q = pass.clone();
+        let namespace = self.recipient_deployment().await?;
+        self.cloud_db(move |db| q.position(db, &namespace)).await
+    }
+
+    /// The private read never consumes a recipient position. Only the page caller
+    /// can stage its result, using the proof taken before ListUpdates.
+    pub(crate) async fn fetch_recent_reactions(
+        &self,
+        owner: i64,
+    ) -> Result<RecentReactions, TinkleError> {
+        let generation = self.call_generation.as_ref().ok_or_else(invalid)?;
+        self.check_owner_read(Some(owner))?;
+        let budget = self.call_budget(5000)?;
+        let progress = CallProgress {
+            expected_owner: Some(owner),
+            ..Default::default()
+        };
+        let scope = async || {
+            if self.sqlite_storage().is_none() {
+                return Ok(None);
+            }
+            let deployment = self.recipient_deployment().await?;
+            self.cloud_db(move |db| db.reaction_scope(&format!("user:{owner}"), &deployment))
+                .await
+                .map(Some)
+        };
+        let read = async {
+            let before = scope().await?;
+            let wire = self
+                .call_initialized_with_budget(
+                    GET_RECENT_REACTIONS,
+                    Zeroizing::new(p::GetRecentReactionsRequest {}.encode_to_vec()),
+                    &budget,
+                    &CancelToken::new(),
+                    Some(&progress),
+                    None,
+                )
+                .await
+                .map_err(|mut error| {
+                    if let TinkleError::Syntra(syntra_core::SyntraError::Rpc { message, .. }) =
+                        &mut error
+                    {
+                        *message = "recent reactions request failed".into();
+                    }
+                    error
+                })?;
+            let items = crate::recent_reactions::decode(&wire)?;
+            if scope().await? != before {
+                return Err(TinkleError::Sync("recent reactions scope changed".into()));
+            }
+            self.check_call_admission_progress(GET_RECENT_REACTIONS, Some(&progress))?;
+            Ok(items)
+        };
+        let lifetime = self.owner_gone();
+        tokio::select! { biased;
+            _ = generation.closed.cancelled() => Err(TinkleError::NotConnected("recent reactions connection closed".into())),
+            _ = lifetime.cancelled() => Err(TinkleError::SignedOut),
+            _ = budget.expired() => Err(Self::call_budget_elapsed()),
+            result = read => result,
+        }
+    }
+
+    async fn initial_cut(&self, pos: Position) -> Result<(), TinkleError> {
+        let wire = self
+            .update_rpc(GET_UPDATE_STATE, &p::GetUpdateStateRequest {})
+            .await?;
+        let resp = p::GetUpdateStateResponse::decode(&*wire).map_err(|_| invalid())?;
+        let next = token(resp.state)?;
+        let owner = self.background_clone();
+        self.cloud_db(move |db| {
+            pos.commit(db, Transition::Cut(&next), || {
+                owner.check_owner_read(None).is_ok()
+            })
+        })
+        .await
+    }
+
+    /// Always recover the original work before a new list request. Dispatching
+    /// demand is not evidence that its independent owner has finished reading.
+    pub(super) async fn begin_updates(
+        &self,
+        pass: &Pass,
+        mgr: &SyncManager,
+    ) -> Result<(), TinkleError> {
+        let pos = self.position(pass).await?;
+        if pos.pending() != Pending::None {
+            let generation = self.call_generation.as_ref().ok_or_else(invalid)?;
+            self.check_owner_read(None)?;
+            let demand = pos.demand();
+            if demand.sessions {
+                self.session_state.dirty(Some(generation.clone()));
+            }
+            if demand.config {
+                generation.cloud.hint();
+            }
+            if demand.actions {
+                mgr.mark_action_hint();
+            }
+            let q = pass.clone();
+            self.cloud_db(move |db| {
+                let targets = pos.targets(db)?;
+                if targets.len() > 132 {
+                    return Err(StorageError::CacheScopeChanged);
+                }
+                for batch in targets.chunks(100) {
+                    q.discover(db, batch, 0)?;
+                }
+                Ok(())
+            })
+            .await?;
+        } else if pos.checkpoint().is_none() {
+            self.initial_cut(pos).await?;
+        }
+        Ok(())
+    }
+
+    /// A build is a barrier. A refresh is not: poll from the applied position
+    /// even while a target is failing, without acknowledging unfinished reads.
+    pub(super) async fn update_step(
+        &self,
+        pass: &Pass,
+        scanned: bool,
+    ) -> Result<Step, TinkleError> {
+        let mut pos = self.position(pass).await?;
+        if pos.pending() == Pending::Build && !scanned {
+            return Ok(Step::Scan);
+        }
+        if scanned && pos.pending() != Pending::None {
+            let terminal = pos.pending() == Pending::Refresh && !pos.partial();
+            let owner = self.background_clone();
+            self.cloud_db(move |db| {
+                pos.commit(db, Transition::Scanned, || {
+                    owner.check_owner_read(None).is_ok()
+                })
+            })
+            .await?;
+            if terminal {
+                return Ok(Step::Done);
+            }
+            pos = self.position(pass).await?;
+        }
+        let after = pos.checkpoint().ok_or_else(invalid)?;
+        let generation = self.call_generation.as_ref().ok_or_else(invalid)?;
+        let revision = generation.dialogs.revision();
+        let wire = self
+            .update_rpc(
+                LIST_UPDATES,
+                &p::ListUpdatesRequest {
+                    after_checkpoint: bytes::Bytes::copy_from_slice(after),
+                    limit: LIMIT,
+                },
+            )
+            .await?;
+        let result = decode(&wire)?;
+        use p::list_updates_response::Result::*;
+        let partial = matches!(result, Partial(_));
+        let mut page = Page::default();
+        let next = match result {
+            ResetRequired(reset) => {
+                let next = token(reset.baseline)?;
+                let owner = self.background_clone();
+                self.cloud_db(move |db| {
+                    pos.commit(db, Transition::Reset(&next), || {
+                        owner.check_owner_read(None).is_ok()
+                    })
+                })
+                .await?;
+                return Ok(Step::Rescan);
+            }
+            CaughtUp(s) => token(Some(s))?,
+            Complete(batch) | Partial(batch) => {
+                // Scan every sibling before rejecting an unsupported change. A
+                // revocation is immediately actionable even on a blocked page.
+                let denied: Vec<_> = batch
+                    .updates
+                    .iter()
+                    .filter_map(|entry| match &entry.change {
+                        Some(p::update::Change::ConversationAccessChanged(x)) => key(x.target).ok(),
+                        _ => None,
+                    })
+                    .collect();
+                if !denied.is_empty() {
+                    let owner = self.background_clone();
+                    pos = self
+                        .cloud_db(move |db| {
+                            pos.quarantine(db, &denied, || owner.check_owner_read(None).is_ok())
+                        })
+                        .await?
+                        .ok_or_else(invalid)?;
+                }
+                for entry in batch.updates {
+                    // The outbox uses ServerTrust::outbox_namespace(), not the cut's binding hash.
+                    page.project(entry.change.ok_or_else(invalid)?, &self.cloud_namespace)?;
+                }
+                token(batch.next_state)?
+            }
+        };
+        #[cfg(test)]
+        if !page.threads.is_empty() {
+            pos = timeout(PAGE_TIME, self.refresh_threads(&mut page, pass, pos))
+                .await
+                .map_err(|_| invalid())??;
+        }
+        if !page.access.is_empty() {
+            timeout(PAGE_TIME, self.restore_history_heads(&mut page))
+                .await
+                .map_err(|_| invalid())??;
+        }
+        if !page.removed.is_empty() {
+            page.applied.absent = timeout(
+                PAGE_TIME,
+                crate::views::confirmed_absences(self, generation, revision, page.removed),
+            )
+            .await
+            .map_err(|_| invalid())??;
+        }
+        #[cfg(test)]
+        if page.recent_reactions {
+            let owner = self.check_owner_read(None)?;
+            if pass.principal != format!("user:{owner}") {
+                return Err(invalid());
+            }
+            page.applied.recent_reactions = Some(self.fetch_recent_reactions(owner).await?);
+        }
+        let refresh = page.applied.refresh || !page.applied.targets.is_empty();
+        let rescan = page.applied.needs_refresh();
+        let owner = self.background_clone();
+        let principal = pass.principal.clone();
+        let g = generation.clone();
+        self.cloud_db(move |db| {
+            let change = Transition::Page {
+                next: &next,
+                partial,
+                applied: &page.applied,
+            };
+            g.dialogs
+                .with_revision(revision, || {
+                    Ok(pos.commit(db, change, || {
+                        owner
+                            .check_owner_read(None)
+                            .is_ok_and(|id| principal == format!("user:{id}"))
+                    }))
+                })
+                .map_err(|_| StorageError::CacheScopeChanged)?
+        })
+        .await?;
+        self.check_cloud_generation()?;
+        if refresh {
+            generation.dialogs.hint(&[]);
+        }
+        if rescan {
+            Ok(Step::Rescan)
+        } else if partial {
+            Ok(Step::More)
+        } else if !scanned {
+            // The recipient round finished, but the scan must still retire its
+            // own durable obligations before publishing completion.
+            Ok(Step::Scan)
+        } else {
+            Ok(Step::Done)
+        }
+    }
+}
+
+// Check envelope cardinality before prost's last-oneof-wins decoding. Bound
+// repeated allocations even when every Update is an empty submessage.
+fn field<'a>(wire: &mut &'a [u8]) -> Result<(u32, &'a [u8]), TinkleError> {
+    use prost::encoding::{decode_key, decode_varint, WireType};
+    let (tag, kind) = decode_key(wire).map_err(|_| invalid())?;
+    if kind != WireType::LengthDelimited {
+        return Err(invalid());
+    }
+    let n = usize::try_from(decode_varint(wire).map_err(|_| invalid())?).map_err(|_| invalid())?;
+    let (value, rest) = wire.split_at_checked(n).ok_or_else(invalid)?;
+    *wire = rest;
+    Ok((tag, value))
+}
+
+fn decode(wire: &[u8]) -> Result<p::list_updates_response::Result, TinkleError> {
+    let mut rest = wire;
+    let (tag, mut batch) = field(&mut rest)?;
+    if !rest.is_empty() {
+        return Err(invalid());
+    }
+    let mut invalid_recents = None;
+    if matches!(tag, 2 | 3) {
+        let mut count = 0;
+        let mut state = false;
+        while !batch.is_empty() {
+            match field(&mut batch)? {
+                (1, mut update) if count < LIMIT => {
+                    if !update.is_empty() {
+                        // The owner-only hint has no selectors. Preserve access
+                        // withdrawals for the quarantine pass on a blocked page.
+                        let (change, body) = field(&mut update)?;
+                        if change == 11 && !body.is_empty() {
+                            invalid_recents = Some(count as usize);
+                        }
+                    }
+                    if !update.is_empty() {
+                        return Err(invalid());
+                    }
+                    count += 1;
+                }
+                (2, _) if !state => state = true,
+                _ => return Err(invalid()),
+            }
+        }
+    }
+    let mut result = p::ListUpdatesResponse::decode(wire)
+        .map_err(|_| invalid())?
+        .result
+        .ok_or_else(invalid)?;
+    if let Some(index) = invalid_recents {
+        use p::list_updates_response::Result::{Complete, Partial};
+        let (Complete(batch) | Partial(batch)) = &mut result else {
+            return Err(invalid());
+        };
+        batch.updates.get_mut(index).ok_or_else(invalid)?.change = None;
+    }
+    if matches!(&result,p::list_updates_response::Result::Complete(batch) if batch.updates.is_empty())
+    {
+        return Err(invalid());
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p::list_updates_response::Result::{Complete, Partial};
+
+    #[test]
+    fn reject_unknown_ambiguous_and_oversized_pages_before_application() {
+        let state = p::UpdateState {
+            checkpoint: vec![0xff, 0].into(),
+        };
+        let batch = |updates| p::UpdateBatch {
+            updates,
+            next_state: Some(state.clone()),
+        };
+        let wire = |result| {
+            p::ListUpdatesResponse {
+                result: Some(result),
+            }
+            .encode_to_vec()
+        };
+        let valid = p::Update {
+            change: Some(p::update::Change::ConfigurationChanged(Default::default())),
+        };
+        let partial = wire(Partial(batch(vec![])));
+        assert!(decode(&partial).is_ok());
+        assert!(decode(&[partial.clone(), partial].concat()).is_err());
+        assert!(decode(&wire(Complete(batch(vec![])))).is_err());
+        assert!(decode(&wire(Partial(batch(vec![
+            valid.clone();
+            LIMIT as usize + 1
+        ]))))
+        .is_err());
+        // Unknown siblings survive until the quarantine pass, then block projection.
+        let Partial(mixed) =
+            decode(&wire(Partial(batch(vec![valid, p::Update::default()])))).unwrap()
+        else {
+            panic!()
+        };
+        assert!(mixed.updates[1].change.is_none());
+        assert!(token(None).is_err());
+        assert!(token(Some(Default::default())).is_err());
+        assert!(token(Some(p::UpdateState {
+            checkpoint: vec![1; 16385].into()
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn every_pinned_arm_requires_valid_input_or_explicit_recovery() {
+        for tag in 1..=78 {
+            let mut wire = Vec::new();
+            prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, &mut wire);
+            wire.push(0);
+            let change = p::Update::decode(&*wire).unwrap().change.unwrap();
+            let mut page = Page::default();
+            let projected = page.project(change, &"a".repeat(64));
+            assert_eq!(projected.is_ok(), matches!(tag, 11 | 54 | 56), "{tag}");
+            if tag == 11 {
+                assert!(page.recent_reactions && !page.applied.needs_refresh());
+            } else if projected.is_ok() {
+                assert!(page.applied.needs_refresh());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn access_change_requires_fresh_history_before_restoring_disclosures() {
+        use crate::session_review_tests::support;
+        use std::sync::atomic::AtomicUsize;
+        use syntra_core::{
+            proto::{frame, rpc_result, Frame, RpcResult},
+            secure_channel::{self, Mode, Secret32},
+        };
+        struct Keys;
+        impl secure_channel::KeyStore for Keys {
+            fn lookup(
+                &self,
+                _: &secure_channel::Context,
+            ) -> Result<Secret32, secure_channel::Error> {
+                Ok(Secret32::new([9; 32]))
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = support::config(listener.local_addr().unwrap());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let seen = reads.clone();
+        let key = "target:room:8";
+        let target = Some(parse_target_key(key).unwrap());
+        let owner = "user:42";
+        let db = Arc::new(Storage::open_in_memory().unwrap());
+        let cache = db.clone();
+        let server = tokio::spawn(async move {
+            let mut security = support::server_security();
+            security.mode = Mode::Returning;
+            security.store = Some(Arc::new(Keys));
+            support::accept_with_security(
+                listener.accept().await.unwrap().0,
+                security,
+                move |r, _| {
+                    let seen = seen.clone();
+                    let cache = cache.clone();
+                    async move {
+                        let body = |id| p::Message {
+                            target,
+                            from_id: 42,
+                            message_id: id,
+                            body_revision: Some(2),
+                            accept_seq: Some(13),
+                            ..Default::default()
+                        };
+                        let payload = match r.method.as_str() {
+                            LIST_UPDATES => {
+                                let req = p::ListUpdatesRequest::decode(&*r.payload).unwrap();
+                                assert_eq!(&*req.after_checkpoint, b"cut");
+                                use p::update::Change;
+                                let hint = p::Update {
+                                    change: Some(Change::ConversationAccessChanged(
+                                        p::ConversationAccessChanged { target },
+                                    )),
+                                };
+                                let overlap = p::Update {
+                                    change: Some(Change::MessageAdded(p::MessageAdded {
+                                        message: Some(body(10)),
+                                    })),
+                                };
+                                p::ListUpdatesResponse {
+                                    result: Some(Complete(p::UpdateBatch {
+                                        updates: vec![hint.clone(), overlap, hint],
+                                        next_state: Some(p::UpdateState {
+                                            checkpoint: b"next".as_slice().into(),
+                                        }),
+                                    })),
+                                }
+                                .encode_to_vec()
+                            }
+                            tinkle_sdk_schema::sync::GET_HISTORY_METHOD => {
+                                let request = p::GetHistoryRequest::decode(&*r.payload).unwrap();
+                                assert_eq!(request.target, target);
+                                assert_eq!(request.limit, 1);
+                                assert!(!cache.stream_state(owner, key).unwrap().valid);
+                                let mut head = body(11);
+                                let messages = match seen.fetch_add(1, Ordering::SeqCst) {
+                                    0 => vec![],
+                                    1 => {
+                                        head.target =
+                                            Some(parse_target_key("target:user:8").unwrap());
+                                        vec![head]
+                                    }
+                                    2 => vec![head],
+                                    _ => panic!("duplicate recovery"),
+                                };
+                                p::GetHistoryResponse {
+                                    messages,
+                                    ..Default::default()
+                                }
+                                .encode_to_vec()
+                            }
+                            tinkle_sdk_schema::methods::accountservice::GET_SESSIONS => vec![],
+                            _ => panic!("unexpected request"),
+                        };
+                        Frame {
+                            version: 1,
+                            request_id: 1,
+                            body: Some(frame::Body::Result(RpcResult {
+                                outcome: Some(rpc_result::Outcome::Payload(payload)),
+                            })),
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap()
+        });
+        let mut enrollment = crate::Enrollment::new([9; 32], [8; 8], 1).unwrap();
+        enrollment.active_user_id = Some(42);
+        let client = Client::new_sqlite(
+            cfg,
+            TrustSource::Returning {
+                trust: support::trust(),
+                enrollment,
+            },
+            db.clone(),
+        );
+        client.set_principal_user_id(42).await;
+        client.connect().await.unwrap();
+        let host = server.await.unwrap();
+        let g = client.session_generation().unwrap();
+        let reader = client
+            .for_application_scope(client.reconcile_epoch(), g.source_revision)
+            .for_session_generation(g);
+        let pass = Pass {
+            principal: owner.into(),
+            incarnation: db.principal_cache_incarnation(owner).unwrap(),
+            id: 42,
+        };
+        pass.begin(&db).unwrap();
+        for change in [Transition::Cut(b"cut"), Transition::Scanned] {
+            reader
+                .position(&pass)
+                .await
+                .unwrap()
+                .commit(&db, change, || true)
+                .unwrap();
+        }
+        for _ in 0..2 {
+            assert!(reader.update_step(&pass, true).await.is_err());
+            assert!(!db.stream_state(owner, key).unwrap().valid);
+            assert!(db.cached_message_ids(owner, key).unwrap().is_empty());
+        }
+        assert!(matches!(
+            reader.update_step(&pass, true).await,
+            Ok(Step::Rescan)
+        ));
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(db.cached_message_ids(owner, key).unwrap(), [11]);
+        assert_eq!(
+            reader.position(&pass).await.unwrap().checkpoint(),
+            Some(&b"next"[..])
+        );
+        client.close().await;
+        host.close().await;
+    }
+}

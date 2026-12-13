@@ -13,7 +13,7 @@ use syntra_runtime::CancelToken;
 pub(crate) const KEEP_ALIVE_METHOD: &str = "/tinkle.v1.ConnectionService/KeepAlive";
 pub(crate) const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// One bounded join attempt. rc.5 retains unfinished carrier/policy ownership in
+/// One bounded join attempt. Syntra retains unfinished carrier/policy ownership in
 /// the handle; neither an incomplete report nor an error permits another socket.
 pub(crate) async fn transport_joined(handle: &mut syntra_net::tcp::ClientHandle) -> bool {
     handle.suspend();
@@ -52,6 +52,15 @@ impl Drop for ClientOwner {
 
 /// Local identity of exactly one socket/Core generation, never a credential.
 pub(crate) struct LiveGeneration {
+    /// An admission on this socket that has never handed a peer to the host. Never persisted.
+    pub(crate) fresh_direct_call: std::sync::atomic::AtomicI64,
+    pub(crate) direct_peer: std::sync::atomic::AtomicU64,
+    pub(crate) direct_terminal:
+        tokio::sync::Mutex<Option<(i64, crate::direct_calls::control::Terminal)>>,
+    /// Journal version of the endpoint handed to the group media host on this socket.
+    pub(crate) group_endpoint: std::sync::atomic::AtomicI64,
+    pub(crate) dialogs: crate::views::DialogDemand,
+    pub(crate) cloud: crate::cloud_config::RefreshState,
     pub(crate) open: AtomicBool,
     /// Local lifecycle retirement must never masquerade as unexpected authenticated loss.
     pub(crate) retiring: AtomicBool,
@@ -67,6 +76,12 @@ impl LiveGeneration {
     /// Allocate fresh open/closed fences with failure classification still pending.
     pub(crate) fn new(returning: bool, source_revision: u64) -> Arc<Self> {
         Arc::new(Self {
+            fresh_direct_call: Default::default(),
+            direct_peer: Default::default(),
+            direct_terminal: Default::default(),
+            group_endpoint: Default::default(),
+            dialogs: Default::default(),
+            cloud: Default::default(),
             open: AtomicBool::new(true),
             retiring: AtomicBool::new(false),
             returning,
@@ -149,8 +164,8 @@ impl LivenessTask {
             tokio::select! {
                 biased;
                 _ = stopped.cancelled() => {},
-                _ = owner_gone.cancelled() => {},
-                _ = run(client, generation) => {},
+                _ = owner_gone.cancelled() => client.suspend_orphan(&generation).await,
+                _ = run(client.clone(), generation.clone()) => {},
             }
         });
         Self {

@@ -8,7 +8,7 @@ use tinkle_sdk_schema::proto as p;
 
 /// Channel-owned photo methods use the original channel selector, never a global lookup.
 pub struct Channels<'a> {
-    client: &'a Client,
+    pub(crate) client: &'a Client,
 }
 impl Client {
     /// Typed channel action queries for the currently admitted actor.

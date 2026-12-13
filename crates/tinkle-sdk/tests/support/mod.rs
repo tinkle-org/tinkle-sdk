@@ -103,6 +103,18 @@ where
     F: Fn(RpcRequest, Arc<Host>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Frame> + Send + 'static,
 {
+    accept_with_security(stream, server_security(), f).await
+}
+
+pub async fn accept_with_security<F, Fut>(
+    stream: tokio::net::TcpStream,
+    security: ServerConfig,
+    f: F,
+) -> Result<HostHandle, syntra_net::Error>
+where
+    F: Fn(RpcRequest, Arc<Host>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Frame> + Send + 'static,
+{
     let (host_tx, host_rx) = tokio::sync::watch::channel::<Option<Weak<Host>>>(None);
     let f = Arc::new(f);
     let connection_initialized = Arc::new(AtomicBool::new(false));
@@ -172,7 +184,7 @@ where
     }));
     let handle = syntra_net::tcp::accept_stream(
         stream,
-        &server_security(),
+        &security,
         factory(),
         handler,
         ConnectionConfig::default(),

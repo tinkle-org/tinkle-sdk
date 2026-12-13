@@ -17,7 +17,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     println!("subscribed: {:?}", client.tracked_targets().await);
 
-    // Connectivity is ephemeral; journal cursors advance atomically with
+    // Journal cursors advance atomically with
     // their page commits inside reconcile.
     for _ in 0..10 {
         match tokio::time::timeout(std::time::Duration::from_secs(30), client.next_event()).await {

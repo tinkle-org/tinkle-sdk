@@ -8,10 +8,7 @@ mod support;
 use prost::Message;
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -19,9 +16,8 @@ use syntra_core::proto::{
     frame::Body, rpc_result::Outcome, Frame, RpcError as ProtoRpcError, RpcRequest, RpcResult,
 };
 use tinkle_sdk_schema::proto::{
-    target, ConnectivityChanged, GetHistoryRequest, GetHistoryResponse, GetMessagesRequest,
-    GetMessagesResponse, ListMessageChangesRequest, ListMessageChangesResponse,
-    Message as TinkleMessage, ObserveConnectivityRequest, ObserveConnectivityResponse,
+    target, GetHistoryRequest, GetHistoryResponse, GetMessagesRequest, GetMessagesResponse,
+    ListMessageChangesRequest, ListMessageChangesResponse, Message as TinkleMessage,
     SendMessageRequest, SendMessageResponse, Target, TargetChange, TargetChangeKind,
 };
 
@@ -32,9 +28,7 @@ struct MockLogInner {
     target_changes: Mutex<Vec<(String, i64, i32)>>,
     messages: Mutex<Vec<(String, Vec<i64>)>>,
     history: Mutex<Vec<(String, i32)>>,
-    observe: Mutex<Vec<Vec<i64>>>,
     init_response_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
-    init_response_pending: AtomicBool,
     kill: Mutex<Vec<oneshot::Sender<()>>>,
     /// When a target key is present, `GetHistory` with a non-None
     /// `offset_id` (i.e. the 2nd+ window) fails with an injected error.
@@ -164,36 +158,16 @@ async fn mock_gateway(listener: TcpListener, log: MockLog) {
                     } else {
                         None
                     };
-                    let wants_hint = is_observe(&req);
                     let resp_frame = handle_mock_request(1, req, &log).await;
                     if let Some((entered, release)) = gate {
-                        log.init_response_pending.store(true, Ordering::SeqCst);
                         let _ = entered.send(());
                         let _ = release.await;
-                        log.init_response_pending.store(false, Ordering::SeqCst);
                     }
                     if resp_frame_needs_notif(&resp_frame) {
-                        // Production's exact Any binding contains bare ConnectivityChanged.
-                        let obs = ConnectivityChanged {
-                            user_id: 42,
-                            online: true,
-                            known: true,
-                            revision: 1,
-                        };
-                        let mut pbuf = Vec::new();
-                        prost_types::Any {
-                            type_url: "type.googleapis.com/tinkle.v1.ConnectivityChanged".into(),
-                            value: obs.encode_to_vec(),
-                        }
-                        .encode(&mut pbuf)
-                        .unwrap();
-                        let _ = host.notify(pbuf).await;
+                        let _ = host.notify(b"hint".to_vec()).await;
                     }
                     if is_slow(&resp_frame) {
                         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    }
-                    if wants_hint {
-                        let _ = host.notify(b"hint".to_vec()).await;
                     }
                     resp_frame
                 }
@@ -220,7 +194,7 @@ fn is_slow(frame: &Frame) -> bool {
     false
 }
 
-/// Identify the `WITH_NOTIF` payload marker that emits a connectivity notification.
+/// Identify the `WITH_NOTIF` payload marker that emits an opaque notification.
 fn resp_frame_needs_notif(frame: &Frame) -> bool {
     if let Some(Body::Result(r)) = &frame.body {
         if let Some(Outcome::Payload(b)) = &r.outcome {
@@ -228,10 +202,6 @@ fn resp_frame_needs_notif(frame: &Frame) -> bool {
         }
     }
     false
-}
-
-fn is_observe(req: &RpcRequest) -> bool {
-    req.method == "/tinkle.v1.UpdatesService/ObserveConnectivity"
 }
 
 /// Dispatch canned RPC responses, record requests, and inject configured history failures.
@@ -281,28 +251,7 @@ async fn handle_mock_request(id: u64, req: RpcRequest, log: &MockLog) -> Frame {
                 message: Some(msg),
                 users: vec![],
                 chats: vec![],
-            };
-            let mut b = Vec::new();
-            resp.encode(&mut b).unwrap();
-            RpcResult {
-                outcome: Some(Outcome::Payload(b)),
-            }
-        }
-        "/tinkle.v1.UpdatesService/ObserveConnectivity" => {
-            assert!(
-                !log.init_response_pending.load(Ordering::SeqCst),
-                "ObserveConnectivity dispatched while InitConnect response is held"
-            );
-            let r = ObserveConnectivityRequest::decode(&*req.payload)
-                .unwrap_or(ObserveConnectivityRequest { user_ids: vec![] });
-            log.observe.lock().unwrap().push(r.user_ids);
-            let resp = ObserveConnectivityResponse {
-                update: Some(ConnectivityChanged {
-                    user_id: 42,
-                    online: true,
-                    known: true,
-                    revision: 1,
-                }),
+                updates: vec![],
             };
             let mut b = Vec::new();
             resp.encode(&mut b).unwrap();
@@ -1232,8 +1181,7 @@ fn room_target(id: i64) -> Target {
 }
 
 /// Hold the first unary response inside InitConnect while unrelated I/O still completes.
-async fn initialize_with_held_response(client: &tinkle_sdk::Client, log: &MockLog) -> usize {
-    let before = log.observe.lock().unwrap().len();
+async fn initialize_with_held_response(client: &tinkle_sdk::Client, log: &MockLog) {
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
     assert!(log
@@ -1264,11 +1212,16 @@ async fn initialize_with_held_response(client: &tinkle_sdk::Client, log: &MockLo
         calls.try_join_next().is_none(),
         "initialization is still held"
     );
-    assert_eq!(
-        log.observe.lock().unwrap().len(),
-        before,
-        "no ObserveConnectivity before InitConnect completes"
-    );
+    assert!(matches!(
+        client
+            .call_raw(
+                "/tinkle.v1.UpdatesService/ObserveConnectivity",
+                vec![],
+                2_000
+            )
+            .await,
+        Err(tinkle_sdk::TinkleError::Configuration(_))
+    ));
     release_tx.send(()).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), calls.join_next())
         .await
@@ -1276,7 +1229,6 @@ async fn initialize_with_held_response(client: &tinkle_sdk::Client, log: &MockLo
         .unwrap()
         .unwrap()
         .unwrap();
-    before
 }
 
 // -- Tests -----------------------------------------------------------------
@@ -1332,37 +1284,14 @@ async fn concurrent_out_of_order() {
 }
 
 #[tokio::test]
-/// Defer watch restoration until unary initialization completes, preserving the union on reconnect.
-async fn lifecycle_watch_waits_for_unary_initialization_and_restores_on_reconnect() {
+/// A retired route never waits behind initialization, including on a replacement connection.
+async fn retired_route_fails_during_initialization_and_after_reconnect() {
     let (addr, log) = start_mock_logged().await;
     let client = test_client(addr);
     client.connect().await.unwrap();
-    for (watch, expected) in [(vec![42, 7, 42], vec![42, 7]), (vec![9], vec![42, 7, 9])] {
-        client.set_watch(watch).await.unwrap();
-        assert_eq!(client.watch_list().await, expected);
-        let before = initialize_with_held_response(&client, &log).await;
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while log.observe.lock().unwrap().len() == before {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(*log.observe.lock().unwrap().last().unwrap(), expected);
-        client.reconnect().await.unwrap();
-    }
-    // The connection-owned restore and immediate ready path keep the same union.
-    let before = initialize_with_held_response(&client, &log).await;
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !log.observe.lock().unwrap()[before..].contains(&vec![42, 7, 9]) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the new connection must restore the retained union before set_watch");
-    client.set_watch(vec![11]).await.unwrap();
-    assert_eq!(client.watch_list().await, vec![42, 7, 9, 11]);
-    assert!(log.observe.lock().unwrap().contains(&vec![42, 7, 9, 11]));
+    initialize_with_held_response(&client, &log).await;
+    client.reconnect().await.unwrap();
+    initialize_with_held_response(&client, &log).await;
     client.stop().await;
 }
 
@@ -1389,7 +1318,7 @@ async fn cancellation_reports_cancelled() {
 }
 
 #[tokio::test]
-async fn opaque_hint_does_not_complete_rpc_and_emits_connectivity() {
+async fn opaque_hint_does_not_complete_rpc() {
     let addr = start_mock().await;
     let c = test_client(addr);
     c.connect().await.unwrap();
@@ -1398,21 +1327,6 @@ async fn opaque_hint_does_not_complete_rpc_and_emits_connectivity() {
         .await
         .unwrap();
     assert_eq!(out, b"WITH_NOTIF");
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    // Hint frames are opaque: the RPC above still completed with its own
-    // payload, and the connectivity observation surfaces as an event.
-    let mut saw_connectivity = false;
-    for _ in 0..10 {
-        match tokio::time::timeout(std::time::Duration::from_millis(200), c.next_event()).await {
-            Ok(Some(tinkle_sdk::SyncEvent::Connectivity(_))) => {
-                saw_connectivity = true;
-                break;
-            }
-            Ok(Some(_)) => continue,
-            _ => break,
-        }
-    }
-    assert!(saw_connectivity, "connectivity observation must surface");
     c.close().await;
 }
 

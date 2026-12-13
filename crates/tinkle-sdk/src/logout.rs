@@ -23,11 +23,16 @@ enum CleanupCause {
     Retired {
         principal: String,
     },
+    AccountDeleted {
+        principal: String,
+    },
 }
 
 /// A joinable attempt and progress retained across local-storage retries.
 #[derive(Default)]
 pub(crate) struct LogoutCleanup {
+    // One destructive attempt per client until a definite negative or pre-dispatch failure.
+    deleting: Mutex<Option<String>>,
     status: Mutex<crate::SessionCleanup>,
     attempt: Mutex<Option<CleanupAttempt>>,
     cause: Mutex<Option<CleanupCause>>,
@@ -44,6 +49,32 @@ struct CleanupProgress {
 }
 
 impl LogoutCleanup {
+    pub(crate) fn reserve_deletion(&self, principal: &str) -> Result<(), TinkleError> {
+        let mut slot = self.deleting.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return Err(TinkleError::Configuration(
+                "account deletion pending or unconfirmed".into(),
+            ));
+        }
+        *slot = Some(principal.into());
+        Ok(())
+    }
+    pub(crate) fn release_deletion(&self) {
+        self.deleting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+    pub(crate) fn suppress_logout(&self, principal: &str) -> bool {
+        self.deleting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(principal)
+    }
+    pub(crate) fn join_deleted(&self, client: Client, principal: String) -> CleanupAttempt {
+        self.join_cause(client, CleanupCause::AccountDeleted { principal })
+    }
     /// Query retained progress even when no host currently awaits completion.
     pub(crate) fn status(&self) -> crate::SessionCleanup {
         *self.status.lock().unwrap_or_else(|e| e.into_inner())
@@ -86,6 +117,7 @@ impl LogoutCleanup {
         client.begin_signed_out(match &cause {
             CleanupCause::Logout { .. } => crate::SessionSignOutReason::SelfLogout,
             CleanupCause::Retired { .. } => crate::SessionSignOutReason::SessionRetired,
+            CleanupCause::AccountDeleted { .. } => crate::SessionSignOutReason::AccountDeleted,
         });
         client.session_state.cleanup(crate::SessionCleanup::Pending);
         let task = tokio::spawn(async move {
@@ -155,12 +187,13 @@ impl Client {
         if progress.principal.is_none() {
             let budget = match cause {
                 CleanupCause::Logout { budget } => budget.as_ref(),
-                CleanupCause::Retired { .. } => None,
+                CleanupCause::Retired { .. } | CleanupCause::AccountDeleted { .. } => None,
             };
             let (principal, confirmed) = self.retire_signed_out_transport(budget).await;
             let principal = match cause {
                 CleanupCause::Logout { .. } => principal,
-                CleanupCause::Retired { principal } => principal.clone(),
+                CleanupCause::Retired { principal }
+                | CleanupCause::AccountDeleted { principal } => principal.clone(),
             };
             progress.principal = Some(principal);
             progress.confirmed |= confirmed;
@@ -287,7 +320,6 @@ mod review_tests {
                     .unwrap();
                 assert!(storage.get_chat("user:42", 42).unwrap().is_some());
             }
-            client.set_watch(vec![7]).await.unwrap();
             let store = Arc::new(ReviewStore::default());
             client.bind_enrollment_store(store.clone()).await.unwrap();
             let writing = client
@@ -309,7 +341,6 @@ mod review_tests {
                 );
                 assert!(client.logout_cleanup.progress.lock().await.cache_cleared);
                 assert_eq!(client.principal().await, crate::sync::UNKNOWN_PRINCIPAL);
-                assert!(client.watch_list().await.is_empty());
                 assert!(storage.get_chat("user:42", 42).unwrap().is_none());
             }
 

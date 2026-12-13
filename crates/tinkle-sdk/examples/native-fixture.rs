@@ -247,6 +247,7 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                                                         ip: "192.0.2.42".into(), country: "ZZ".into(), region: "projection-region".into(),
                                                         current: false, unconfirmed: false,
                                                     }),
+                                                    updates: vec![],
                                                 }.encode_to_vec()),
                                                 "96007910-fd5b-4ef2-bf0c-2e4ae1d44b1b" => HandlerOutcome::error(syntra_core::ErrorCode::PermissionDenied, "synthetic fixture confirmation denied"),
                                                 _ => HandlerOutcome::error(syntra_core::ErrorCode::InvalidArgument, "unknown fixture session"),
@@ -277,7 +278,7 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                                             if revoked {
                                                 log["revocation_mutations"] = json!(log["revocation_mutations"].as_u64().unwrap() + 1);
                                             }
-                                            HandlerOutcome::Payload(RevokeSessionResponse { revoked }.encode_to_vec())
+                                            HandlerOutcome::Payload(RevokeSessionResponse { revoked, updates: vec![] }.encode_to_vec())
                                         }
                                         tinkle_sdk_schema::methods::connectionservice::KEEP_ALIVE if session_review => {
                                             let Ok(req) = KeepAliveRequest::decode(payload.as_slice()) else {

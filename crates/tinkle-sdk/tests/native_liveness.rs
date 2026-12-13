@@ -502,7 +502,10 @@ async fn dropping_last_host_owner_releases_manual_and_supervised_connections() {
         }
         elapse(5).await;
         until(|| fixture.session(0).outstanding.load(Ordering::SeqCst) == 1).await;
+        let chat = client.chat(tinkle_sdk::ChatId::Room(7)).unwrap();
+        drop(client.download_manager());
         drop(client);
+        assert!(chat.thread(1).is_err());
         until(|| fixture.session(0).closed.load(Ordering::SeqCst)).await;
         assert_eq!(fixture.session(0).outstanding.load(Ordering::SeqCst), 0);
         elapse(15).await;

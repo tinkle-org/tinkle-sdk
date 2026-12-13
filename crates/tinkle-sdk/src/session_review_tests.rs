@@ -70,8 +70,12 @@ fn sessions() -> Vec<Session> {
     ]
 }
 
+pub(crate) async fn accept_returning(listener: &TcpListener) -> syntra_net::tcp::HostHandle {
+    accept(listener, Arc::default()).await
+}
+
 /// Accept one encrypted Returning generation using actual published transport/runtime APIs.
-async fn accept(listener: TcpListener, state: Arc<State>) -> syntra_net::tcp::HostHandle {
+async fn accept(listener: &TcpListener, state: Arc<State>) -> syntra_net::tcp::HostHandle {
     let (stream, _) = listener.accept().await.unwrap();
     let mut security = support::server_security();
     security.mode = Mode::Returning;
@@ -116,6 +120,7 @@ async fn accept(listener: TcpListener, state: Arc<State>) -> syntra_net::tcp::Ho
                             unconfirmed: false,
                             ..Default::default()
                         }),
+                        updates: vec![],
                     }
                     .encode_to_vec()
                 }
@@ -166,7 +171,7 @@ async fn fixture(state: Arc<State>) -> (Client, syntra_net::tcp::HostHandle) {
         },
         InMemoryCursorStore::new(),
     );
-    let server = tokio::spawn(accept(listener, state));
+    let server = tokio::spawn(async move { accept(&listener, state).await });
     // Production reconnect/restore paths may connect through a temporary
     // background clone. Its release must not terminate the Client's review owner.
     let connecting = client.background_clone();
@@ -206,34 +211,14 @@ async fn hint(host: &syntra_runtime::Host) {
 }
 
 #[tokio::test]
-/// Contact and session notifications stay separate; a hint during the first read requires another read.
-async fn startup_read_dirty_race_and_mixed_notification_dispatch() {
+/// A session hint during the first read requires another read.
+async fn startup_read_dirty_race() {
     let state = Arc::new(State::default());
     state.hold_read.store(true, Ordering::SeqCst);
     let (client, server) = fixture(state.clone()).await;
     state.read_entered.notified().await;
     *state.sessions.lock().unwrap() = sessions();
     hint(&server.host).await;
-    server
-        .host
-        .notify(
-            prost_types::Any {
-                type_url: "type.googleapis.com/tinkle.v1.ConnectivityChanged".into(),
-                value: ConnectivityChanged {
-                    user_id: 42,
-                    online: true,
-                    known: true,
-                    revision: 7,
-                }
-                .encode_to_vec(),
-            }
-            .encode_to_vec(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        matches!(tokio::time::timeout(Duration::from_secs(1), client.next_event()).await.unwrap(), Some(tinkle_sdk::SyncEvent::Connectivity(value)) if value.user_id == 42)
-    );
     state.read_release.notify_one();
     let stream = client.subscribe_session_state().await.unwrap();
     let snapshot = review(&stream).await;

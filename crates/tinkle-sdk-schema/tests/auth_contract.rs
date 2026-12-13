@@ -58,7 +58,10 @@ fn enrollment_fields_and_capability_activation_are_exact() {
     let descriptors = prost_types::FileDescriptorSet::decode(FILE_DESCRIPTOR_SET).unwrap();
     for (message, fields) in [
         ("ConfirmSessionRequest", vec![("session_id", 1)]),
-        ("ConfirmSessionResponse", vec![("session", 1)]),
+        (
+            "ConfirmSessionResponse",
+            vec![("session", 1), ("updates", 2)],
+        ),
         ("SessionChanged", vec![("session_id", 1)]),
         ("KeepAliveRequest", vec![("sequence", 1)]),
         ("KeepAliveResponse", vec![("sequence", 1)]),

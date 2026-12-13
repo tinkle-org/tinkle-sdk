@@ -1,15 +1,14 @@
 //! Typed service facades.
 //!
 //! Method bindings are maintained from BSR `tinkle-org/schema` descriptors
-//! (`tinkle-sdk-schema::methods::ALL_METHODS`). The generic
+//! (`tinkle_sdk_schema::methods::ALL_METHODS`). The generic
 //! [`call_typed`] serializes the request protobuf, constructs the
 //! Syntra `RpcRequest`, allocates a nonzero `request_id`, sends through
 //! the active connection, awaits the matching `RpcResult`, decodes the
 //! typed response, and returns typed errors.
 //!
-//! Reconciliation model: `Updates` is connectivity-only
-//! (`observe_connectivity`); journal paging (`list_message_changes`) and body
-//! fetches (`get_messages`) live on `Messages` via the new method consts.
+//! Journal paging (`list_message_changes`) and body fetches (`get_messages`)
+//! live on `Messages`.
 
 use prost::Message;
 
@@ -80,6 +79,12 @@ fn file_context(context: Option<&p::FileAccessContext>) -> Result<(), TinkleErro
             v.chat_id > 0 && v.photo_id > 0,
             "invalid chat photo reference",
         ),
+        Some(p::file_access_context::Reference::DailyId(id)) => {
+            require(*id > 0, "invalid daily file reference")
+        }
+        Some(p::file_access_context::Reference::PostId(id)) => {
+            require(*id > 0, "invalid post file reference")
+        }
         None => Err(TinkleError::Codec("empty file access context".into())),
     }
 }
@@ -93,7 +98,7 @@ fn page(limit: i32, max: i32, default: bool) -> Result<(), TinkleError> {
 }
 
 /// Validate UTF-16 entity ranges without splitting a surrogate pair.
-fn entities(text: &str, spans: &[p::Entity]) -> Result<(), TinkleError> {
+pub(crate) fn entities(text: &str, spans: &[p::Entity]) -> Result<(), TinkleError> {
     require(
         text.len() <= 65536 && spans.len() <= 100,
         "text/entity budget exceeded",
@@ -214,11 +219,38 @@ mod entity_tests {
 /// Reply roots are explicit, positive and conversation-local; server checks visibility.
 fn reply(value: Option<&p::ReplyInput>) -> Result<(), TinkleError> {
     if let Some(r) = value {
+        if let Some(daily) = r.daily_id {
+            return require(
+                daily > 0
+                    && r.reply_to_message_id == 0
+                    && r.quote_text.is_empty()
+                    && r.quote_entities.is_empty()
+                    && r.thread_root_id.is_none(),
+                "Daily and message reply selectors are mutually exclusive",
+            );
+        }
         require(
             r.reply_to_message_id > 0 && r.thread_root_id.is_none_or(|id| id > 0),
             "invalid reply",
         )?;
         entities(&r.quote_text, &r.quote_entities)?;
+    }
+    Ok(())
+}
+
+/// The server resolves the Daily author and checks current visibility and DM permission.
+fn reply_destination(
+    value: Option<&p::ReplyInput>,
+    target: Option<&p::Target>,
+    schedule: Option<i32>,
+) -> Result<(), TinkleError> {
+    reply(value)?;
+    if value.is_some_and(|r| r.daily_id.is_some()) {
+        require(
+            matches!(target.and_then(|t| t.kind), Some(p::target::Kind::UserId(id)) if id > 0)
+                && schedule.is_none(),
+            "Daily replies require an immediate private send",
+        )?;
     }
     Ok(())
 }
@@ -374,7 +406,11 @@ pub(crate) fn validate_send(req: &p::SendMessageRequest) -> Result<(), TinkleErr
         "text and nonzero idempotency_key required",
     )?;
     entities(&req.message, &req.entities)?;
-    reply(req.reply_to.as_ref())
+    reply_destination(
+        req.reply_to.as_ref(),
+        req.target.as_ref(),
+        req.schedule_date,
+    )
 }
 
 /// Validate a keyed media send before persistence or dispatch.
@@ -388,7 +424,11 @@ pub(crate) fn validate_send_media(req: &p::SendMediaRequest) -> Result<(), Tinkl
     require(req.idempotency_key != 0, "nonzero idempotency_key required")?;
     validate_media(req.media.as_ref())?;
     entities(req.message.as_deref().unwrap_or_default(), &req.entities)?;
-    reply(req.reply_to.as_ref())
+    reply_destination(
+        req.reply_to.as_ref(),
+        req.target.as_ref(),
+        req.schedule_date,
+    )
 }
 
 /// Emit concrete typed service methods; each includes its own pre-dispatch validation.
@@ -400,7 +440,10 @@ macro_rules! typed_methods {
                 $validate
                 #[cfg(all(tinkle_async_actions,not(target_arch="wasm32")))]
                 crate::sending::actions::validate_direct(concat!("/tinkle.v1.",$service,"/",$wire),&$r.encode_to_vec()).map_err(|_|TinkleError::Codec("invalid domain action request".into()))?;
-                call_typed(self.client, concat!("/tinkle.v1.", $service, "/", $wire), &$r, 30_000).await
+                #[cfg(not(target_arch="wasm32"))]
+                { crate::service_catalog::invoke(self.client, concat!("/tinkle.v1.", $service, "/", $wire), &$r,false,|_r: &p::$resp| tinkle_sdk_schema::tinkle_response_updates!($resp,_r)).await }
+                #[cfg(target_arch="wasm32")]
+                { call_typed(self.client, concat!("/tinkle.v1.", $service, "/", $wire), &$r, 30_000).await }
             }
         )* }
     };
@@ -632,7 +675,7 @@ typed_methods! { Messages, "MessagesService",
     send_media(SendMediaRequest) -> SendMediaResponse, "SendMedia", |r| { validate_send_media(&r)?; };
     send_album(SendAlbumRequest) -> SendAlbumResponse, "SendAlbum", |r| {
         validate_draft_clear(r.clear_draft,r.clear_draft_dialog_id,r.clear_draft_revision)?;
-        validate_target(r.target.as_ref())?; reply(r.reply_to.as_ref())?;
+        validate_target(r.target.as_ref())?; reply_destination(r.reply_to.as_ref(), r.target.as_ref(), r.schedule_date)?;
         require((2..=10).contains(&r.items.len()), "album requires 2..10 items")?;
         let mut keys = std::collections::HashSet::new();
         for item in &r.items {
@@ -1345,33 +1388,6 @@ impl<'a> Files<'a> {
         Resp: Message + Default,
     {
         call_typed(self.client, method, req, timeout_ms).await
-    }
-}
-
-/// Updates service: connectivity observations only. The durable update feed
-/// retired; reconciliation runs over `MessagesService/ListMessageChanges` +
-/// `GetMessages`, and notifications are opaque reconcile hints.
-pub struct Updates<'a> {
-    client: &'a Client,
-}
-
-impl<'a> Updates<'a> {
-    pub(crate) fn new(client: &'a Client) -> Self {
-        Self { client }
-    }
-
-    /// Start connectivity observations over Syntra (`ObserveConnectivity`).
-    pub async fn observe_connectivity(
-        &self,
-        req: tinkle_sdk_schema::proto::ObserveConnectivityRequest,
-    ) -> Result<tinkle_sdk_schema::proto::ObserveConnectivityResponse, TinkleError> {
-        call_typed(
-            self.client,
-            tinkle_sdk_schema::sync::OBSERVE_METHOD,
-            &req,
-            30_000,
-        )
-        .await
     }
 }
 

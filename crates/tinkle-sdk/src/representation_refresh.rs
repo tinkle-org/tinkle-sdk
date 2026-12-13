@@ -20,6 +20,8 @@ impl Client {
         use p::file_access_context::Reference as R;
         let (name, value) = match reference.reference.as_ref() {
             Some(R::ChatPhoto(r)) if r.chat_id > 0 && r.photo_id > 0 => {
+                // Both owner probes belong to the projection before the first request.
+                let fence = scope.store(|s, p, _| s.capture_dialog_scope(p)).await?;
                 let chat = current_photo_room(&caller, r.chat_id).await?;
                 let photo = chat
                     .photo
@@ -38,11 +40,12 @@ impl Client {
                 let value = photo.encode_to_vec();
                 let ops = crate::cache_projector::project_entities_to_ops(&[], &[chat]);
                 scope
-                    .store(move |s, p, _| s.hydrate_entity_snapshot(p, &ops))
+                    .store(move |s, p, _| s.hydrate_entity_snapshot_fenced(p, &ops, &fence))
                     .await?;
                 ("ChatPhoto", value)
             }
             Some(R::ProfilePhoto(r)) if r.user_id > 0 && r.photo_id > 0 => {
+                let fence = scope.store(|s, p, _| s.capture_dialog_scope(p)).await?;
                 let response = caller
                     .account()
                     .get_profile_photos(p::GetProfilePhotosRequest {
@@ -81,9 +84,9 @@ impl Client {
                 .map_err(|_| crate::SendError::InvalidRequest)?;
                 let value = photo.encode_to_vec();
                 if response.selected_photo_id == Some(photo.photo_id) {
-                    let photo = photo.clone();
                     scope
                         .store(move |s, principal, _| {
+                            let mut ops = tinkle_sdk_storage::CacheOps::default();
                             if let Some(row) = s.get_user(principal, photo.user_id)? {
                                 let mut user =
                                     p::User::decode(row.proto.as_slice()).map_err(|_| {
@@ -101,15 +104,14 @@ impl Client {
                                         current.thumbnail = photo.thumbnail;
                                         current.representation_revision =
                                             photo.representation_revision;
-                                        let ops = crate::cache_projector::project_entities_to_ops(
+                                        ops = crate::cache_projector::project_entities_to_ops(
                                             &[user],
                                             &[],
                                         );
-                                        s.hydrate_entity_snapshot(principal, &ops)?;
                                     }
                                 }
                             }
-                            Ok(())
+                            s.hydrate_entity_snapshot_fenced(principal, &ops, &fence)
                         })
                         .await?;
                 }

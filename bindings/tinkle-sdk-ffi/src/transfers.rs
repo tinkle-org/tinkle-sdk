@@ -32,6 +32,7 @@ fn decode_file_context(bytes: &[u8]) -> Result<tinkle_sdk::FileAccessContext, Ff
         Some(Reference::ProfilePhoto(p)) => p.user_id > 0 && p.photo_id > 0,
         Some(Reference::StickerAsset(a)) => a.asset_id > 0 && a.asset_version > 0,
         Some(Reference::ChatPhoto(p)) => p.chat_id > 0 && p.photo_id > 0,
+        Some(Reference::DailyId(id) | Reference::PostId(id)) => *id > 0,
         None => false,
     };
     if !valid {
@@ -449,6 +450,29 @@ impl TinkleClient {
         lease.finish(result.is_ok(), size);
         result.map(|p| p.to_string_lossy().into_owned())
     }
+
+    /// Trusted native destination only. The owner gallery supplies the current file reference.
+    pub async fn download_owner_photo(
+        &self,
+        owner: i64,
+        photo_id: i64,
+        path: String,
+        control: Arc<TransferControl>,
+    ) -> Result<(), FfiError> {
+        let mut lease = control.begin(FfiTransferPhase::Downloading)?;
+        let result = self
+            .core_client()
+            .account()
+            .download_owner_photo(owner, photo_id, Path::new(&path), Some(control.token()))
+            .await;
+        let size = if result.is_ok() {
+            tokio::fs::metadata(path).await.ok().map(|meta| meta.len())
+        } else {
+            None
+        };
+        lease.finish(result.is_ok(), size);
+        Ok(result?)
+    }
     /// Stream a native path through the Rust snapshot/resume upload pipeline; returns FileInfo bytes.
     pub async fn files_upload_path(
         &self,
@@ -773,6 +797,18 @@ mod tests {
             ),
         };
         assert!(decode_file_context(&invalid.encode_to_vec()).is_err());
+        use tinkle_sdk_schema::proto::file_access_context::Reference;
+        for id in [-1, 0, 7] {
+            for reference in [Reference::DailyId(id), Reference::PostId(id)] {
+                let context = tinkle_sdk::FileAccessContext {
+                    reference: Some(reference),
+                };
+                assert_eq!(
+                    decode_file_context(&context.encode_to_vec()).is_ok(),
+                    id > 0
+                );
+            }
+        }
         for (chat_id, photo_id) in [(7, 3), (0, 3), (-1, 3), (7, 0), (7, -1)] {
             let context = tinkle_sdk::FileAccessContext {
                 reference: Some(

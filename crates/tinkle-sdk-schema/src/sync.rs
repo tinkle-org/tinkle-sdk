@@ -1,19 +1,12 @@
 //! Target-changes sync helpers for `tinkle.v1`.
 //!
-//! Durable update replay (`ReadUpdates`/`FollowUpdates`), the `Update`
-//! envelope, and `RebuildNeeded` retired from the public contract. Sync now
-//! reconciles per-conversation mutation journals with unary
+//! Sync reconciles per-conversation mutation journals with unary
 //! `MessagesService/ListMessageChanges` pages and fetches bodies with unary
-//! `MessagesService/GetMessages`. Connectivity observations stay ephemeral:
-//! `UpdatesService/ObserveConnectivity` notifications carry
-//! `ConnectivityChanged` bytes and must be discarded on disconnect.
+//! `MessagesService/GetMessages` independently of cross-domain catch-up.
 //!
 //! This module owns method names and response validation. It never owns
 //! transport framing or connection lifecycle.
 
-/// Start connectivity observations over Syntra; the server pushes
-/// `ConnectivityChanged` notifications after the correlated result.
-pub const OBSERVE_METHOD: &str = "/tinkle.v1.UpdatesService/ObserveConnectivity";
 /// Fetch specific messages in one conversation (unary).
 pub const GET_MESSAGES_METHOD: &str = "/tinkle.v1.MessagesService/GetMessages";
 /// List retained conversation mutations strictly after one accept position
@@ -33,8 +26,8 @@ use prost::Message as _;
 use thiserror::Error;
 
 use crate::proto::{
-    target, ConnectivityChanged, ListMessageChangesResponse, Message as TinkleMessage, Target,
-    TargetChange, TargetChangeKind,
+    target, ListMessageChangesResponse, Message as TinkleMessage, Target, TargetChange,
+    TargetChangeKind,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -45,22 +38,16 @@ pub enum SyncError {
     InvalidUpdate(String),
 }
 
-/// Decode one `ConnectivityChanged` observation from a Syntra notification
-/// payload. Observations carry no replay cursor and must never advance sync
-/// checkpoints.
-pub fn validate_connectivity_notification(
-    payload: &[u8],
-) -> Result<ConnectivityChanged, SyncError> {
-    match notification(payload)? {
-        Notification::Connectivity(value) => Ok(value),
-        _ => Err(SyncError::Malformed(
-            "not a ConnectivityChanged notification".into(),
-        )),
-    }
-}
-
 /// Exact application notification binding; transport framing stays opaque to this crate.
 pub enum Notification {
+    /// Explicit current dialog/message binding, including a typed leaf carried in Any.
+    DialogUpdate(Box<crate::proto::Update>),
+    /// An obsolete binding does not select a current message type or reconciliation hint.
+    UnselectedUpdate,
+    /// Refetch both Help configurations; contains no values or authority.
+    ConfigurationChanged,
+    /// One explicitly modern call-domain update; never decoded from the legacy Any URL.
+    CallUpdate(Box<crate::proto::Update>),
     /// Actor-private send status hint, not an authoritative receipt.
     #[cfg(tinkle_async_actions)]
     SendStatusChanged(crate::proto::SendStatusChanged),
@@ -78,8 +65,6 @@ pub enum Notification {
     ChatPhotoRepresentationChanged(crate::proto::ChatPhotoRepresentationChanged),
     #[cfg(tinkle_async_actions)]
     StickerAssetRepresentationChanged(crate::proto::StickerAssetRepresentationChanged),
-    /// Validated bare connectivity observation inside google.protobuf.Any.
-    Connectivity(ConnectivityChanged),
     /// Validated session refresh hint, not an authoritative session projection.
     SessionChanged(crate::proto::SessionChanged),
     /// Body-free message reconciliation hint, with independently validated optional presentation.
@@ -87,6 +72,12 @@ pub enum Notification {
     /// Existing opaque conversation reconciliation hint.
     Hint,
 }
+
+/// Syntra application binding for one current call-domain Update, not a replay feed.
+pub const CALL_UPDATE_URL: &str = "type.tinkle.org/syntra/call-updates/v2/tinkle.v1.Update";
+
+/// SDK application binding, not a replacement interpretation of the legacy Any URL.
+pub const DIALOG_UPDATE_URL: &str = "type.tinkle.org/syntra/dialog-updates/v2/tinkle.v1.Update";
 
 /// Dispatch by exact Any type URL, never by trying unrelated protobuf decoders.
 pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
@@ -104,7 +95,51 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
             Ok(Notification::$ty(value))
         }};
     }
+    macro_rules! leaf {
+        ($ty:ident) => {{
+            crate::proto::$ty::decode(any.value.as_slice())
+                .map(|leaf| {
+                    Notification::DialogUpdate(Box::new(crate::proto::Update {
+                        change: Some(crate::proto::update::Change::$ty(leaf)),
+                    }))
+                })
+                .map_err(|_| SyncError::Malformed(concat!("invalid ", stringify!($ty)).into()))
+        }};
+    }
     match any.type_url.as_str() {
+        "type.googleapis.com/tinkle.v1.Update"
+        | "type.googleapis.com/tinkle.v1.ConnectivityChanged" => Ok(Notification::UnselectedUpdate),
+        DIALOG_UPDATE_URL => crate::proto::Update::decode(any.value.as_slice())
+            .map(|u| Notification::DialogUpdate(Box::new(u)))
+            .map_err(|_| SyncError::Malformed("invalid current dialog update".into())),
+        "type.googleapis.com/tinkle.v1.DialogChanged" => leaf!(DialogChanged),
+        "type.googleapis.com/tinkle.v1.DialogRemoved" => leaf!(DialogRemoved),
+        "type.googleapis.com/tinkle.v1.DraftChanged" => leaf!(DraftChanged),
+        "type.googleapis.com/tinkle.v1.ReadStateChanged" => leaf!(ReadStateChanged),
+        "type.googleapis.com/tinkle.v1.UnreadMentionsChanged" => leaf!(UnreadMentionsChanged),
+        "type.googleapis.com/tinkle.v1.UnreadReactionsChanged" => leaf!(UnreadReactionsChanged),
+        "type.googleapis.com/tinkle.v1.MessageAdded" => leaf!(MessageAdded),
+        "type.googleapis.com/tinkle.v1.MessageAccepted" => leaf!(MessageAccepted),
+        "type.googleapis.com/tinkle.v1.ThreadChanged" => leaf!(ThreadChanged),
+        "type.googleapis.com/tinkle.v1.MessageEdited" => leaf!(MessageEdited),
+        "type.googleapis.com/tinkle.v1.MessagesRemoved" => leaf!(MessagesRemoved),
+        "type.googleapis.com/tinkle.v1.HistoryChanged" => leaf!(HistoryChanged),
+        "type.googleapis.com/tinkle.v1.PollChanged" => leaf!(PollChanged),
+        "type.googleapis.com/tinkle.v1.MessageReactionsChanged" => leaf!(MessageReactionsChanged),
+        "type.googleapis.com/tinkle.v1.MessagePinsChanged" => leaf!(MessagePinsChanged),
+        "type.googleapis.com/tinkle.v1.ConfigurationChanged" => {
+            crate::proto::ConfigurationChanged::decode(any.value.as_slice())
+                .map(|_| Notification::ConfigurationChanged)
+                .map_err(|_| SyncError::Malformed("invalid ConfigurationChanged".into()))
+        }
+        CALL_UPDATE_URL => {
+            if any.value.len() > 16 * 1024 {
+                return Err(SyncError::Malformed("oversize call update".into()));
+            }
+            crate::proto::Update::decode(any.value.as_slice())
+                .map(|update| Notification::CallUpdate(Box::new(update)))
+                .map_err(|_| SyncError::Malformed("invalid call update".into()))
+        }
         #[cfg(tinkle_async_actions)]
         "type.googleapis.com/tinkle.v1.SendStatusChanged" => {
             hint!(SendStatusChanged, |v: &crate::proto::SendStatusChanged| v
@@ -200,16 +235,6 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
             }
             Ok(Notification::MessageChanged(value))
         }
-        "type.googleapis.com/tinkle.v1.ConnectivityChanged" => {
-            let value = ConnectivityChanged::decode(any.value.as_slice())
-                .map_err(|_| SyncError::Malformed("invalid ConnectivityChanged".into()))?;
-            if value.user_id <= 0 {
-                return Err(SyncError::InvalidUpdate(
-                    "connectivity user id must be positive".into(),
-                ));
-            }
-            Ok(Notification::Connectivity(value))
-        }
         "type.googleapis.com/tinkle.v1.SessionChanged" => {
             let value = crate::proto::SessionChanged::decode(any.value.as_slice())
                 .map_err(|_| SyncError::Malformed("invalid SessionChanged".into()))?;
@@ -219,6 +244,11 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
                 ));
             }
             Ok(Notification::SessionChanged(value))
+        }
+        url if url.starts_with("type.tinkle.org/syntra/call-updates/")
+            || url.starts_with("type.tinkle.org/syntra/dialog-updates/") =>
+        {
+            Ok(Notification::UnselectedUpdate)
         }
         _ => Ok(Notification::Hint),
     }

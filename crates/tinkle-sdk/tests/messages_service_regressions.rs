@@ -8,6 +8,116 @@ use tinkle_sdk::{
 use tinkle_sdk_schema::proto as p;
 mod support;
 
+/// Old iOS job names use the unsigned bit pattern of a signed wire key. Discovery must not
+/// allocate, and a successful reply with no disclosable body must never reopen the intent.
+#[tokio::test]
+async fn composer_recovers_legacy_text_and_settles_withheld() {
+    use tinkle_sdk::sending::TextOutcome;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = support::config(listener.local_addr().unwrap());
+    let target = p::Target {
+        kind: Some(p::target::Kind::UserId(7)),
+    };
+    let id = format!("text:{}", u64::MAX);
+    let request = p::SendMessageRequest {
+        target: Some(target),
+        message: "original".into(),
+        idempotency_key: -1,
+        ..Default::default()
+    };
+    let bytes = request.encode_to_vec();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.sqlite");
+    let open = || {
+        Client::new_sqlite(
+            config.clone(),
+            support::source(),
+            Arc::new(tinkle_sdk::Storage::open(path.to_str().unwrap()).unwrap()),
+        )
+    };
+    let old = open();
+    old.set_principal_user_id(42).await;
+    old.sending()
+        .enqueue(id.clone(), OutgoingRequest::Text(request))
+        .await
+        .unwrap();
+    old.close().await;
+    drop(old);
+    let client = open();
+    client.set_principal_user_id(42).await;
+    let sending = client.sending();
+    assert_eq!(
+        sending.pending_text(target).await.unwrap(),
+        std::slice::from_ref(&id)
+    );
+    assert!(sending
+        .send_text(target, "replacement".into())
+        .await
+        .is_err());
+    let other = p::Target {
+        kind: Some(p::target::Kind::ChatId(7)),
+    };
+    assert!(sending.pending_text(other).await.unwrap().is_empty());
+    assert!(sending.resume_text(other, id.clone()).await.is_err());
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let handle = support::accept(socket, move |r, _| {
+            assert_eq!(r.method, "/tinkle.v1.MessagesService/SendMessage");
+            assert_eq!(r.payload, bytes);
+            async {
+                syntra_core::proto::Frame {
+                    version: 1,
+                    request_id: 1,
+                    body: Some(syntra_core::proto::frame::Body::Result(
+                        syntra_core::proto::RpcResult {
+                            outcome: Some(syntra_core::proto::rpc_result::Outcome::Payload(vec![])),
+                        },
+                    )),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        while !handle.is_closed() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        handle.close().await;
+    });
+    client.connect().await.unwrap();
+    let result = sending.resume_text(target, id.clone()).await.unwrap();
+    assert_eq!(result.operation_id, id);
+    assert!(matches!(
+        result.outcome,
+        TextOutcome::AcceptedWithheld(None)
+    ));
+    assert!(sending.pending_text(target).await.unwrap().is_empty());
+    assert!(sending.resume_text(target, id.clone()).await.is_err());
+    client.close().await;
+    server.await.unwrap();
+    let next = open();
+    next.set_principal_user_id(42).await;
+    let fresh = next
+        .sending()
+        .send_text(target, "original".into())
+        .await
+        .unwrap();
+    assert!(matches!(fresh.outcome, TextOutcome::Prepared));
+    assert_ne!(fresh.operation_id, id);
+    let job = next
+        .sending()
+        .get(fresh.operation_id.clone())
+        .await
+        .unwrap();
+    let request = p::SendMessageRequest::decode(job.payload.as_slice()).unwrap();
+    assert_ne!(request.idempotency_key, 0);
+    assert_eq!(
+        fresh.operation_id,
+        format!("text:{}", request.idempotency_key as u64)
+    );
+    assert_eq!(next.sending().jobs().await.unwrap().len(), 1);
+    next.close().await;
+}
+
 /// A nonzero operation key does not make a missing conversation valid.
 #[tokio::test]
 async fn send_rejects_missing_target_before_transport() {
@@ -459,7 +569,8 @@ async fn durable_send_cancel_restart_exact_retry_and_cache() {
     server.await.unwrap();
 }
 
-/// Every published Messages method has a real concrete typed dispatch path, not a generic stub.
+/// Exercise the specialized message routes. The catalog test sends the three new
+/// dialog mutations on authenticated Returning rather than this Bootstrap fixture.
 #[tokio::test]
 #[allow(clippy::needless_update)]
 async fn all_messages_methods_cross_the_encrypted_boundary() {
@@ -849,6 +960,9 @@ async fn all_messages_methods_cross_the_encrypted_boundary() {
     let expected: std::collections::BTreeSet<_> = tinkle_sdk_schema::methods::ALL_METHODS
         .iter()
         .filter(|(m, _, _)| m.starts_with("/tinkle.v1.MessagesService/"))
+        .filter(|(m, _, _)| {
+            tinkle_sdk_schema::methods::route(m) != Some(tinkle_sdk_schema::methods::Route::Unary)
+        })
         .map(|(m, _, _)| m.to_string())
         .collect();
     #[cfg(tinkle_async_actions)]

@@ -32,6 +32,28 @@ async fn control(request: Value) -> Value {
 
 #[tokio::test]
 #[ignore = "run via scripts/with-native-fixture.py cargo test -p tinkle-sdk --test mobile_fixture -- --ignored"]
+async fn restore_probe_requires_a_mobile_fixture() {
+    for enabled in [false, true] {
+        let fixture = control(json!({"op":"create", "mobile_acceptance":enabled})).await;
+        let id = fixture["id"].as_u64().unwrap();
+        let expected = if enabled {
+            json!({"armed":true})
+        } else {
+            json!({"error":"not a mobile fixture"})
+        };
+        assert_eq!(
+            control(json!({"op":"expect_restore", "id":id})).await,
+            expected
+        );
+        assert_eq!(
+            control(json!({"op":"close", "id":id})).await,
+            json!({"closed":true})
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "run via scripts/with-native-fixture.py cargo test -p tinkle-sdk --test mobile_fixture -- --ignored"]
 /// Malformed control connections must close without disrupting subsequent harness commands.
 async fn mobile_fixture_survives_faulty_control_requests() {
     for input in [&b""[..], b"\n", b"not json\n", b"\xff\n", b"{"] {

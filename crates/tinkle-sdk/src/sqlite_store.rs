@@ -20,6 +20,14 @@ fn task_failed(e: tokio::task::JoinError) -> TinkleError {
     TinkleError::CursorStore(format!("storage task failed: {e}"))
 }
 
+/// SQLite already verified the current wire epoch when it opened the database.
+fn sqlite_principal(principal: &str) -> String {
+    principal
+        .strip_prefix(crate::cursor::CURSOR_NAMESPACE)
+        .unwrap_or(principal)
+        .to_owned()
+}
+
 #[derive(Clone)]
 pub struct SqliteCursorStore {
     inner: Arc<tinkle_sdk_storage::Storage>,
@@ -49,7 +57,7 @@ impl crate::cursor::CursorStore for SqliteCursorStore {
         target_key: &str,
     ) -> Result<Option<i64>, TinkleError> {
         let inner = self.inner.clone();
-        let principal = principal.to_string();
+        let principal = sqlite_principal(principal);
         let target_key = target_key.to_string();
         tokio::task::spawn_blocking(move || {
             inner
@@ -67,7 +75,7 @@ impl crate::cursor::CursorStore for SqliteCursorStore {
         accept_seq: i64,
     ) -> Result<(), TinkleError> {
         let inner = self.inner.clone();
-        let principal = principal.to_string();
+        let principal = sqlite_principal(principal);
         let target_key = target_key.to_string();
         tokio::task::spawn_blocking(move || {
             inner
@@ -80,7 +88,7 @@ impl crate::cursor::CursorStore for SqliteCursorStore {
 
     async fn remove_target(&self, principal: &str, target_key: &str) -> Result<(), TinkleError> {
         let inner = self.inner.clone();
-        let principal = principal.to_string();
+        let principal = sqlite_principal(principal);
         let target_key = target_key.to_string();
         tokio::task::spawn_blocking(move || {
             inner
@@ -93,7 +101,7 @@ impl crate::cursor::CursorStore for SqliteCursorStore {
 
     async fn clear_principal(&self, principal: &str) -> Result<(), TinkleError> {
         let inner = self.inner.clone();
-        let principal = principal.to_string();
+        let principal = sqlite_principal(principal);
         tokio::task::spawn_blocking(move || {
             inner
                 .clear_principal(&principal)

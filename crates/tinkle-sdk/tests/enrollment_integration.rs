@@ -350,9 +350,15 @@ fn application(state: &mut State, mode: Mode, method: &str, bytes: &[u8]) -> Han
                 "RevokeSession" => {
                     let request = RevokeSessionRequest::decode(bytes).unwrap();
                     assert_eq!(request.session_id, "78e5c289-656b-4428-a091-2dddf6828465");
-                    payload(RevokeSessionResponse { revoked: true })
+                    payload(RevokeSessionResponse {
+                        revoked: true,
+                        updates: vec![],
+                    })
                 }
-                _ => payload(RevokeSessionsResponse { revoked: true }),
+                _ => payload(RevokeSessionsResponse {
+                    revoked: true,
+                    updates: vec![],
+                }),
             }
         }
         "/tinkle.v1.AccountService/Logout" => {
@@ -2749,7 +2755,6 @@ async fn active_restore_reestablishes_principal_without_inheriting_raw_replaceme
         tinkle_sdk::SessionAuthorization::Active
     );
     assert!(client.tracked_targets().await.is_empty());
-    assert!(client.watch_list().await.is_empty());
     client.subscribe(vec![target]).await.unwrap();
     assert_eq!(client.tracked_targets().await, vec!["target:room:7"]);
     client.stop().await;

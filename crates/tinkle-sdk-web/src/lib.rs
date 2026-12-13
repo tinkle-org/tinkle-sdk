@@ -22,25 +22,11 @@ pub fn tinkle_connect() -> Result<(), JsValue> {
     ))
 }
 
-/// Validate a serialized connectivity observation without a network dependency.
-#[wasm_bindgen]
-pub fn validate_connectivity(payload: &[u8]) -> Result<(), JsValue> {
-    tinkle_sdk_schema::sync::validate_connectivity_notification(payload)
-        .map(|_| ())
-        .map_err(|e| JsValue::from_str(&e.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
     /// Keep browser networking explicitly disabled in the portable schema package.
     fn browser_network_is_unsupported() {
         assert!(!super::network_supported());
-    }
-
-    #[test]
-    /// Malformed connectivity bytes must fail portable validation without opening a socket.
-    fn portable_schema_checks_reject_malformed_payload() {
-        assert!(tinkle_sdk_schema::sync::validate_connectivity_notification(&[0xff]).is_err());
     }
 }

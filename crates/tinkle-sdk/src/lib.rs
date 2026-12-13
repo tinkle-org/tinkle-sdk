@@ -12,12 +12,11 @@
 //!
 //! Reconciliation model: per-conversation mutation journals
 //! (`MessagesService/ListMessageChanges` pages validated by
-//! `tinkle-sdk-schema::sync`, bodies fetched by `GetMessages` in chunks of at
+//! `tinkle_sdk_schema::sync`, bodies fetched by `GetMessages` in chunks of at
 //! most 100) commit atomically with their journal cursor via
-//! `tinkle-sdk-storage::Storage::apply_journal_page_fenced`. Notification frames
-//! are opaque hints that kick per-target reconciles; connectivity
-//! observations (`UpdatesService/ObserveConnectivity`) are ephemeral and
-//! never advance a cursor. History windows (`GetHistory.more_available`:
+//! `tinkle_sdk_storage::Storage::apply_journal_page_fenced`. Notification frames
+//! can hint at per-target reconciliation but never advance a cursor.
+//! History windows (`GetHistory.more_available`:
 //! `Some(true)` more, `Some(false)` done, `None` legacy window-edge
 //! heuristic) heal journal skips without moving the cursor.
 
@@ -25,44 +24,93 @@
 mod action_api;
 pub(crate) mod authorization;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod billing;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod cache_projector;
 #[cfg(not(target_arch = "wasm32"))]
 mod cache_search;
 pub(crate) mod client;
 pub(crate) mod client_info;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cloud_bootstrap;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cloud_config;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod community;
 pub(crate) mod config;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod contact_reads;
 pub(crate) mod cursor;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod direct_calls;
 pub(crate) mod enrollment;
 pub(crate) mod errors;
 pub(crate) mod files;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod group_membership;
 pub(crate) mod liveness;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod local_reads;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod logout;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod media;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod own_dialog;
+#[cfg(all(tinkle_async_actions, not(target_arch = "wasm32")))]
+pub mod photo_replacement;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod publications;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod recent_reactions;
 #[cfg(all(tinkle_async_actions, not(target_arch = "wasm32")))]
 mod representation_refresh;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod views;
 #[cfg(all(tinkle_async_actions, not(target_arch = "wasm32")))]
 pub use action_api::Channels;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mobile_push;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod push;
 pub(crate) mod reconnect;
 #[cfg(not(target_arch = "wasm32"))]
+mod response_updates;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod retirement;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sending;
+#[cfg(not(target_arch = "wasm32"))]
+mod service_catalog;
 pub(crate) mod services;
+#[cfg(not(target_arch = "wasm32"))]
+pub use service_catalog::{Analytics, Boosts, Bots, Calls, Contacts, Help, Payments, Social};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod session;
 #[cfg(test)]
 extern crate self as tinkle_sdk;
+#[cfg(not(target_arch = "wasm32"))]
+mod call_updates;
 #[cfg(test)]
 mod session_review_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod sqlite_store;
 pub(crate) mod sync;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod thread_messages;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use client::content_settings::{SensitiveContentOutcome, SensitiveContentPreference};
+#[cfg(not(target_arch = "wasm32"))]
+pub use client::owner_photos::{OwnerPhoto, OwnerPhotoGallery};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub use client::restricted;
+#[cfg(not(target_arch = "wasm32"))]
+pub use client::self_profile::SelfProfile;
 pub use client::Client;
+pub use client::DeleteAccountOutcome;
+#[cfg(not(target_arch = "wasm32"))]
+pub use client::{BotRuntimeSession, RevokeBotSessionOutcome};
 pub use client_info::{ClientInfo, ClientOptions};
 pub use config::{ClientConfig, Enrollment, ReconnectPolicy, ServerTrust, TrustSource};
 pub use cursor::{CursorStore, InMemoryCursorStore};
@@ -90,17 +138,20 @@ pub use sending::{
     OutgoingJob, OutgoingJobSummary, OutgoingRequest, OutgoingState, PreparedAttachment, SendError,
     SendRetry, Sending,
 };
-pub use services::{Account, Auth, Files, Messages, Stickers, Updates, Users};
+pub use services::{Account, Auth, Files, Messages, Stickers, Users};
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::{
-    SessionAuthorization, SessionCleanup, SessionNetwork, SessionSignOutReason, SessionState,
-    SessionStateSubscription, SessionStatus,
+    SessionAuthorization, SessionAuthorizationState, SessionAuthorizationSubscription,
+    SessionCleanup, SessionNetwork, SessionSignOutReason, SessionState, SessionStateSubscription,
+    SessionStatus,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use sqlite_store::SqliteCursorStore;
 #[cfg(tinkle_async_actions)]
 pub use sync::MediaHintEvent;
-pub use sync::{ReconcileStatus, SyncEvent, SyncManager};
+pub use sync::{CloudSyncStatus, ReconcileStatus, SyncEvent, SyncManager};
+#[cfg(not(target_arch = "wasm32"))]
+pub use views::{Chat, ChatId, MessageThread};
 mod effects;
 pub use effects::ReactionEffectEvent;
 /// Re-exported error code for [`TinkleError::code`].

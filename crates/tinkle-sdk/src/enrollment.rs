@@ -487,14 +487,20 @@ pub(crate) fn wipe_bytes(bytes: bytes::Bytes) {
 /// Require valid metadata and a strictly future expiry before adopting credentials.
 pub(crate) fn validate_status(status: &DeviceEnrollmentStatus) -> Result<(), TinkleError> {
     validate_status_structure(status)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| invalid())?;
-    let expires = status.expires_at.ok_or_else(invalid)?;
-    if (expires.seconds as u64, expires.nanos as u32) <= (now.as_secs(), now.subsec_nanos()) {
+    if !unexpired(status.expires_at) {
         return Err(invalid());
     }
     Ok(())
+}
+
+/// Check freshness of an already structurally validated enrollment expiry.
+pub(crate) fn unexpired(expires: Option<prost_types::Timestamp>) -> bool {
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    expires.is_some_and(|at| {
+        (at.seconds as u64, at.nanos as u32) > (now.as_secs(), now.subsec_nanos())
+    })
 }
 
 /// Validate retained identity and timestamp structure without granting freshness.

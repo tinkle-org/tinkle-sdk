@@ -288,7 +288,10 @@ async fn revoke_other_sessions_lost_response_is_unknown_and_never_replayed() {
                 async move {
                     // The mutation ran, but its response cannot reach the caller.
                     host.suspend();
-                    response(RevokeSessionsResponse { revoked: true })
+                    response(RevokeSessionsResponse {
+                        revoked: true,
+                        updates: vec![],
+                    })
                 }
             })
             .await

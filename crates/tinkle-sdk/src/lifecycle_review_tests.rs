@@ -552,7 +552,7 @@ async fn held_handle(client: &Client, gate: Arc<DropGate>) -> syntra_net::tcp::C
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-/// Verify the exact rc.5 report using a real unfinished carrier, not a synthetic shutdown enum.
+/// Verify the shutdown report using a real unfinished carrier, not a synthetic shutdown enum.
 async fn rc5_incomplete_carrier_report_keeps_original_deadline() {
     let mut fixture = Fixture::new(vec![Mode::Bootstrap], false).await;
     let gate = Arc::new(DropGate::default());
@@ -588,13 +588,15 @@ async fn rc5_incomplete_carrier_report_keeps_original_deadline() {
 /// Wrap a genuine SDK handle in the same native Live owner used by production teardown.
 fn live_owner(client: &Client, handle: syntra_net::tcp::ClientHandle) -> Live {
     Live {
+        cloud_task: None,
+        media: media_lane::MediaLane::new(([127, 0, 0, 1], client.config.primary_port).into()),
         connection_id: handle.connection_id.clone(),
         version: handle.version,
         handle,
         sync_mgr: SyncManager::new(UNKNOWN_PRINCIPAL),
+        publications: None,
         pump: AbortTask::new(tokio::spawn(async {})),
         initialized: Arc::new(Initialization::default()),
-        watch_restore: None,
         generation: LiveGeneration::new(false, client.retirement.revision()),
         liveness: None,
     }

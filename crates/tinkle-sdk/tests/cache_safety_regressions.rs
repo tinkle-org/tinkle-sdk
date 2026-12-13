@@ -48,7 +48,7 @@ use tinkle_sdk_schema::proto as p;
 /// Exercise deletion, rebuild/valid-snapshot replacement, and a durable external scope wipe.
 #[tokio::test]
 async fn delayed_history_is_fenced_before_fetch_and_cannot_resurrect_removed_bodies() {
-    for mode in ["delete", "rebuild", "wipe"] {
+    for mode in ["delete", "rebuild", "wipe", "withhold"] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = support::config(listener.local_addr().unwrap());
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -67,7 +67,7 @@ async fn delayed_history_is_fenced_before_fetch_and_cannot_resurrect_removed_bod
                     let req = p::GetHistoryRequest::decode(request.payload.as_slice()).unwrap();
                     let first = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                     let message = p::Message {
-                        message_id: if first { 1 } else { 2 },
+                        message_id: if first || mode == "withhold" { 1 } else { 2 },
                         target: req.target,
                         from_id: 42,
                         message: if first {
@@ -127,6 +127,18 @@ async fn delayed_history_is_fenced_before_fetch_and_cannot_resurrect_removed_bod
             .await
             .unwrap();
         match mode {
+            "withhold" => storage
+                .apply_journal_page_fenced(
+                    "user:42",
+                    "target:room:7",
+                    &tinkle_sdk_storage::CacheOps {
+                        body_invalidations: vec![("target:room:7".into(), 1, 1)],
+                        ..Default::default()
+                    },
+                    1,
+                    0,
+                )
+                .unwrap(),
             "delete" => storage
                 .apply_journal_page_fenced(
                     "user:42",

@@ -10,7 +10,8 @@
 //!   before transmission; storage failures are returned, never ignored.
 //! - [`DownloadManager`]: `GetFileInfo` → shared cache lookup /
 //!   join-in-flight → `DownloadPart` ranges → size + SHA-256 verify →
-//!   native fsynced disk prefixes → streaming verification → atomic publish.
+//!   native fsynced disk prefixes → streaming verification → reauthorize
+//!   message/Daily/Post delivery per waiter → atomic publish.
 //!   Byte APIs are bounded conveniences, never the native path implementation.
 //!
 //! Native cache directories must be host-owned/private and separately namespaced
@@ -880,8 +881,16 @@ impl TransferScope {
             .session_state
             .generation()
             .ok_or_else(|| transfer_error("transfer requires a live connection"))?;
+        if client
+            .bound_transfer_generation()
+            .is_some_and(|bound| !Arc::ptr_eq(bound, &generation))
+        {
+            return Err(transfer_error("transfer connection changed"));
+        }
         let scope = Arc::new(Self {
-            client: client.for_application_scope(epoch, revision),
+            client: client
+                .for_application_scope(epoch, revision)
+                .with_transfer_pin(),
             principal,
             namespace,
             epoch,
@@ -905,6 +914,8 @@ impl TransferScope {
             || !self.generation.open.load(Ordering::SeqCst)
             || self.generation.retiring.load(Ordering::SeqCst)
             || self.client.owner_gone().is_cancelled()
+            || (self.client.bound_transfer_generation().is_some()
+                && !self.client.session_state.active_on(&self.generation))
         {
             return Err(transfer_error(
                 "transfer lifecycle changed; resume explicitly",
@@ -917,6 +928,58 @@ impl TransferScope {
         // sending-scoped clone's fence with newly observed current values.
         self.client.for_session_generation(self.generation.clone())
     }
+
+    async fn download_info(
+        &self,
+        file_id: i64,
+        context: Option<FileAccessContext>,
+        cancel: &crate::CancelToken,
+    ) -> Result<(FileInfo, i32), TinkleError> {
+        self.check()?;
+        let caller = self.caller();
+        let request = tinkle_sdk_schema::proto::GetFileInfoRequest {
+            file_id,
+            file_access_context: context,
+        };
+        let info = tokio::select! { biased;
+            _ = cancel.cancelled() => return Err(TinkleError::Syntra(
+                syntra_core::error::SyntraError::Cancelled("download cancelled".into()),
+            )),
+            result = caller.get_file_info(request) => result?,
+        };
+        self.check()?;
+        check_cancel(Some(cancel))?;
+        let limit = effective_download_limit(&info)?.min(MAX_TRANSFER_PART_BYTES as i32);
+        let file = info
+            .file
+            .ok_or_else(|| transfer_error("GetFileInfo lacks file"))?;
+        if file.file_id != file_id || file.size_bytes < 0 || file.sha256.len() != 32 {
+            return Err(transfer_error("invalid FileInfo"));
+        }
+        Ok((file, limit))
+    }
+
+    // A shared artifact proves content, not continued visibility after the last
+    // range (or a cache hit). Never borrow another waiter's authorization.
+    async fn authorize_delivery(
+        &self,
+        file_id: i64,
+        context: Option<FileAccessContext>,
+        artifact: &DiskArtifact,
+        cancel: &crate::CancelToken,
+    ) -> Result<(), TinkleError> {
+        use tinkle_sdk_schema::proto::file_access_context::Reference;
+        if matches!(
+            context.and_then(|c| c.reference),
+            Some(Reference::Message(_) | Reference::DailyId(_) | Reference::PostId(_))
+        ) {
+            let (file, _) = self.download_info(file_id, context, cancel).await?;
+            verify_file_proof(&file, artifact.size as i64, &artifact.digest)?;
+        }
+        self.check()?;
+        check_cancel(Some(cancel))
+    }
+
     /// Blocking-worker-only commit gate: account/source transitions take this
     /// same connection gate. The worker (not its cancellable async waiter) owns
     /// exclusion until synchronous publication/SQLite completes. No DB lock is
@@ -2495,17 +2558,19 @@ impl DownloadManager {
         context: Option<FileAccessContext>,
         cancel: Option<crate::CancelToken>,
     ) -> Result<Vec<u8>, TinkleError> {
-        check_cancel(cancel.as_ref())?;
+        let cancel = cancel.unwrap_or_default();
+        check_cancel(Some(&cancel))?;
         let scope = TransferScope::capture(&self.client).await?;
         let artifact = self
-            .download_artifact(file_id, context, cancel.clone(), true, scope.clone())
+            .download_artifact(file_id, context, &cancel, true, scope.clone())
             .await?;
         if artifact.size > MAX_CONVENIENCE_BYTES as u64 {
             return Err(transfer_error("byte download exceeds convenience limit"));
         }
-        let data = disk(move || {
+        let read_cancel = cancel.clone();
+        let (data, artifact) = disk(move || {
             use std::io::Read;
-            check_cancel(cancel.as_ref())?;
+            check_cancel(Some(&read_cancel))?;
             let mut file = std::fs::File::open(&artifact.path).map_err(io_error)?;
             let mut bytes = Vec::new();
             file.by_ref()
@@ -2518,10 +2583,12 @@ impl DownloadManager {
             if sha256(&bytes) != artifact.digest {
                 return Err(transfer_error("download artifact digest changed"));
             }
-            Ok(bytes)
+            Ok((bytes, artifact))
         })
         .await?;
-        scope.check()?;
+        scope
+            .authorize_delivery(file_id, context, &artifact, &cancel)
+            .await?;
         Ok(data)
     }
 
@@ -2530,30 +2597,15 @@ impl DownloadManager {
         &self,
         file_id: i64,
         context: Option<FileAccessContext>,
-        cancel: Option<crate::CancelToken>,
+        token: &crate::CancelToken,
         byte_api: bool,
         scope: Arc<TransferScope>,
     ) -> Result<Arc<DiskArtifact>, TinkleError> {
         if file_id <= 0 {
             return Err(transfer_error("file_id must be positive"));
         }
-        check_cancel(cancel.as_ref())?;
-        scope.check()?;
         // Each waiter rechecks its own current reference BEFORE any flight/cache.
-        let caller = scope.caller();
-        let token = cancel.clone().unwrap_or_default();
-        let info = tokio::select! { biased;
-            _ = token.cancelled() => return Err(TinkleError::Syntra(syntra_core::error::SyntraError::Cancelled("download cancelled".into()))),
-            result = caller.get_file_info(tinkle_sdk_schema::proto::GetFileInfoRequest { file_id, file_access_context: context }) => result?,
-        };
-        scope.check()?;
-        let file = info
-            .file
-            .as_ref()
-            .ok_or_else(|| transfer_error("GetFileInfo lacks file"))?;
-        if file.file_id != file_id || file.size_bytes < 0 || file.sha256.len() != 32 {
-            return Err(transfer_error("invalid FileInfo"));
-        }
+        let (file, limit) = scope.download_info(file_id, context, token).await?;
         if byte_api && file.size_bytes > MAX_CONVENIENCE_BYTES as i64 {
             return Err(transfer_error("byte download exceeds convenience limit"));
         }
@@ -2615,7 +2667,7 @@ impl DownloadManager {
                     // Never drop a disk future on cancellation: its blocking
                     // writer must finish before another worker may resume it.
                     let result = runner
-                        .fetch_disk(file_id, context, info, captured, stop)
+                        .fetch_disk(file, context, limit, captured, stop)
                         .await;
                     sender.send_replace(Some(result.map(Arc::new)));
                 });
@@ -2626,10 +2678,9 @@ impl DownloadManager {
         };
         let _waiter = DownloadWaiter(flight.clone());
         let mut receiver = flight.result.clone();
-        let token = cancel.unwrap_or_default();
         loop {
             scope.check()?;
-            check_cancel(Some(&token))?;
+            check_cancel(Some(token))?;
             if let Some(result) = receiver.borrow().as_ref() {
                 return result.clone();
             }
@@ -2645,22 +2696,16 @@ impl DownloadManager {
     #[cfg(not(target_arch = "wasm32"))]
     async fn fetch_disk(
         &self,
-        file_id: i64,
+        file: FileInfo,
         context: Option<FileAccessContext>,
-        info: GetFileInfoResponse,
+        limit: i32,
         scope: Arc<TransferScope>,
         stop: crate::CancelToken,
     ) -> Result<DiskArtifact, TinkleError> {
         use prost::Message as _;
         let caller = scope.caller();
         scope.check()?;
-        let limit = effective_download_limit(&info)?.min(MAX_TRANSFER_PART_BYTES as i32);
-        let file = info
-            .file
-            .ok_or_else(|| transfer_error("GetFileInfo lacks file"))?;
-        if file.file_id != file_id || file.size_bytes < 0 || file.sha256.len() != 32 {
-            return Err(transfer_error("invalid FileInfo"));
-        }
+        let file_id = file.file_id;
         let root = self.cache_dir.clone();
         if root.as_ref().is_some_and(|p| p.to_str().is_none()) {
             return Err(transfer_error("durable cache path must be UTF-8"));
@@ -3188,29 +3233,32 @@ impl DownloadManager {
         context: Option<FileAccessContext>,
         cancel: Option<crate::CancelToken>,
     ) -> Result<std::path::PathBuf, TinkleError> {
-        check_cancel(cancel.as_ref())?;
+        let cancel = cancel.unwrap_or_default();
+        check_cancel(Some(&cancel))?;
         let scope = TransferScope::capture(&self.client).await?;
         let artifact = self
-            .download_artifact(file_id, context, cancel.clone(), false, scope.clone())
+            .download_artifact(file_id, context, &cancel, false, scope.clone())
             .await?;
         scope.check()?;
-        check_cancel(cancel.as_ref())?;
-        let path = final_path.to_path_buf();
+        check_cancel(Some(&cancel))?;
+        let parent = final_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        let temp_dir = parent.clone();
+        let copy_cancel = cancel.clone();
         let scope2 = scope.clone();
-        disk(move || {
+        let (temp, artifact) = disk(move || {
             use std::io::{Read, Write};
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(std::path::Path::new("."));
-            let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
+            let mut temp = tempfile::NamedTempFile::new_in(temp_dir).map_err(io_error)?;
             let mut input = std::fs::File::open(&artifact.path).map_err(io_error)?;
             let mut buffer = [0; 65536];
             let mut hash = Sha256::new();
             let mut size = 0u64;
             loop {
                 scope2.check()?;
-                check_cancel(cancel.as_ref())?;
+                check_cancel(Some(&copy_cancel))?;
                 let n = input.read(&mut buffer).map_err(io_error)?;
                 if n == 0 {
                     break;
@@ -3228,10 +3276,19 @@ impl DownloadManager {
                 ));
             }
             temp.as_file().sync_all().map_err(io_error)?;
+            Ok((temp, artifact))
+        })
+        .await?;
+        scope
+            .authorize_delivery(file_id, context, &artifact, &cancel)
+            .await?;
+        let path = final_path.to_path_buf();
+        let scope2 = scope.clone();
+        disk(move || {
             scope2.commit(|| {
-                check_cancel(cancel.as_ref())?;
+                check_cancel(Some(&cancel))?;
                 temp.persist(&path).map_err(|e| io_error(e.error))?;
-                sync_directory(parent)
+                sync_directory(&parent)
             })
         })
         .await?;
@@ -3639,6 +3696,7 @@ mod tests {
                     scam: None,
                     bot: None,
                     deleted: None,
+                    presence: None,
                 },
             )),
         };

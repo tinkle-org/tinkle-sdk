@@ -5,6 +5,11 @@ use prost::Message;
 use std::sync::{Arc, Mutex};
 use tinkle_sdk::{Client, SendError, Storage};
 use tinkle_sdk_schema::proto as p;
+use tinkle_sdk_storage::{
+    cloud::Pass,
+    updates::{Applied, Transition},
+    CacheOps, ChatRow, MessageRow, StorageError,
+};
 
 /// One globally identified room and its exact current photo representation.
 fn room(kind: p::ChatType) -> p::Chat {
@@ -234,10 +239,172 @@ async fn kindless_photo_refresh_preserves_identity_and_never_bypasses_errors() {
     }
 }
 
-/// A response held across a principal replacement or durable wipe cannot hydrate either account.
+fn start_pass(storage: &Storage) -> Pass {
+    let pass = Pass {
+        principal: "user:42".into(),
+        incarnation: storage.principal_cache_incarnation("user:42").unwrap(),
+        id: 1,
+    };
+    pass.begin(storage).unwrap();
+    for step in [Transition::Cut(b"cut"), Transition::Scanned] {
+        pass.position(storage, "test")
+            .unwrap()
+            .commit(storage, step, || true)
+            .unwrap();
+    }
+    pass
+}
+
+fn message(room: i64) -> MessageRow {
+    MessageRow {
+        conversation_key: format!("target:room:{room}"),
+        message_id: 1,
+        peer_kind: "room".into(),
+        peer_id: room,
+        from_id: 42,
+        body: "fresh".into(),
+        proto: vec![1],
+        origin_stream: format!("target:room:{room}"),
+        accept_seq: Some(1),
+        edit_date_secs: None,
+        edit_date_nanos: None,
+    }
+}
+
+/// Lift quarantine with a fresh history head, without redisclosing the old room photo.
+fn withdraw_and_restore(storage: &Storage, pass: &Pass) {
+    let owner = &pass.principal;
+    let target = "target:room:7";
+    let withdrawn = pass
+        .position(storage, "test")
+        .unwrap()
+        .quarantine(storage, &[target.into()], || true)
+        .unwrap()
+        .unwrap();
+    let head = CacheOps {
+        messages: vec![message(7)],
+        message_body_revisions: vec![(1, 1)],
+        ..Default::default()
+    };
+    let applied = Applied {
+        restored: vec![(target.into(), head)],
+        ..Default::default()
+    };
+    let page = Transition::Page {
+        next: b"restored",
+        partial: false,
+        applied: &applied,
+    };
+    withdrawn.commit(storage, page, || true).unwrap();
+    assert!(storage.stream_state(owner, target).unwrap().valid);
+    assert_eq!(storage.cached_message_ids(owner, target).unwrap(), [1]);
+    assert_eq!(
+        storage.principal_cache_incarnation(owner).unwrap(),
+        pass.incarnation
+    );
+}
+
+#[test]
+fn delayed_page_cannot_repin_a_reauthorized_room_through_another_target() {
+    let storage = Storage::open_in_memory().unwrap();
+    let pass = start_pass(&storage);
+    let owner = &pass.principal;
+    let other = "target:room:8";
+    let held = storage.capture_message_scope(owner, other).unwrap();
+    let ops = CacheOps {
+        chats: vec![ChatRow {
+            chat_id: 7,
+            proto: room(p::ChatType::Group).encode_to_vec(),
+        }],
+        ..Default::default()
+    };
+    withdraw_and_restore(&storage, &pass);
+    assert!(matches!(
+        storage.apply_journal_page_with_scope(owner, other, &ops, 12, &held),
+        Err(StorageError::CacheScopeChanged)
+    ));
+    assert!(storage.get_chat(owner, 7).unwrap().is_none());
+    assert_eq!(storage.load_journal(owner, other).unwrap(), None);
+    let fresh = storage.capture_message_scope(owner, other).unwrap();
+    storage
+        .apply_journal_page_with_scope(owner, other, &ops, 12, &fresh)
+        .unwrap();
+    assert!(storage.get_chat(owner, 7).unwrap().is_some());
+}
+
+#[test]
+fn retained_send_replay_keeps_its_body_but_not_a_withdrawn_room_photo() {
+    use tinkle_sdk_storage::{EntityFileRef, OutgoingJob, OutgoingState};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.sqlite");
+    let open = || Storage::open(path.to_str().unwrap()).unwrap();
+    let storage = open();
+    let pass = start_pass(&storage);
+    let owner = &pass.principal;
+    let other = "target:room:8";
+    let mut job = OutgoingJob {
+        source: "a".repeat(64),
+        job_id: "send-1".into(),
+        target_key: other.into(),
+        method: "/tinkle.v1.MessagesService/SendMessage".into(),
+        payload: vec![1],
+        state: OutgoingState::Prepared,
+        response: vec![],
+        last_outcome: None,
+        revision: 0,
+        cache_generation: storage.stream_state(owner, other).unwrap().generation,
+        cache_incarnation: pass.incarnation,
+    };
+    storage.insert_outgoing(owner, &job).unwrap();
+    for (state, bytes) in [
+        (OutgoingState::Dispatching, &[][..]),
+        (OutgoingState::Accepted, &[1][..]),
+    ] {
+        storage
+            .transition_outgoing(owner, &job, state, bytes)
+            .unwrap();
+        job = storage
+            .outgoing(owner, &job.source, &job.job_id)
+            .unwrap()
+            .unwrap();
+    }
+    let ops = CacheOps {
+        messages: vec![message(8)],
+        chats: vec![ChatRow {
+            chat_id: 7,
+            proto: room(p::ChatType::Group).encode_to_vec(),
+        }],
+        entity_files: vec![EntityFileRef {
+            kind: "chat".into(),
+            entity_id: 7,
+            file_scope: String::new(),
+            file_id: 99,
+            role: "avatar".into(),
+        }],
+        ..Default::default()
+    };
+    storage.hydrate_outgoing(owner, &job, &ops).unwrap();
+    assert_eq!(storage.file_refcount(owner, "", 99).unwrap(), 1);
+    withdraw_and_restore(&storage, &pass);
+    drop(storage);
+    let storage = open();
+    storage.hydrate_outgoing(owner, &job, &ops).unwrap();
+    assert_eq!(storage.cached_message_ids(owner, other).unwrap(), [1]);
+    assert!(storage.get_chat(owner, 7).unwrap().is_none());
+    assert_eq!(storage.file_refcount(owner, "", 99).unwrap(), 0);
+}
+
+/// A delayed reply cannot adopt a replacement account, wipe or reauthorized projection.
 #[tokio::test]
 async fn delayed_group_or_channel_photo_is_fenced_before_cache_publication() {
-    for (channel, wipe) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (channel, change) in [
+        (false, "switch"),
+        (true, "switch"),
+        (false, "wipe"),
+        (true, "wipe"),
+        (false, "quarantine"),
+        (true, "quarantine"),
+    ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = support::config(listener.local_addr().unwrap());
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -284,23 +451,25 @@ async fn delayed_group_or_channel_photo_is_fenced_before_cache_publication() {
         let client = Client::new_sqlite(config, support::source(), storage.clone());
         client.set_principal_user_id(42).await;
         client.connect().await.unwrap();
+        let pass = start_pass(&storage);
         let caller = client.clone();
         let task =
             tokio::spawn(async move { caller.refresh_media_representation(reference(), 99).await });
         tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
-        if wipe {
-            storage.clear_principal("user:42").unwrap();
-        } else {
-            client.set_principal_user_id(99).await;
+        match change {
+            "quarantine" => withdraw_and_restore(&storage, &pass),
+            "wipe" => storage.clear_principal("user:42").unwrap(),
+            _ => client.set_principal_user_id(99).await,
         }
         gate.add_permits(1);
         let result = task.await.unwrap();
         assert!(
-            result.is_err(),
-            "channel={channel}, wipe={wipe}: {result:?}"
+            matches!(result, Err(SendError::ScopeChanged)),
+            "channel={channel}, change={change}: {result:?}"
         );
+        assert_eq!(storage.file_refcount("user:42", "", 99).unwrap(), 0);
         assert!(storage.get_chat("user:42", 7).unwrap().is_none());
         assert!(storage.get_chat("user:99", 7).unwrap().is_none());
         client.close().await;

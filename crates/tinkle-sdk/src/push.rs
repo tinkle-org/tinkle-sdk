@@ -3,25 +3,20 @@
 //! Push (APNs/FCM, first via OneSignal) carries only a wake hint — never
 //! message bodies or secrets. On wake the host parses the provider payload
 //! into a [`PushEnvelope`] ([`parse_push_payload`]), then drives
-//! [`PushManager::process_push`] (or `_with_deadline`) on a bounded
-//! executor independent of the foreground supervisor/socket.
+//! [`PushManager::process_push`] (or `_with_deadline`) on the existing
+//! foreground client. A wake never restores enrollment or selects an account.
 //!
 //! Pipeline per wake:
 //! 1. Validate envelope (unknown/missing routing → deferred account-level
 //!    catch-up, never guess a target).
-//! 2. Persist pending work to `background_sync_jobs` (process-safe claim
-//!    via `claimed_by` + `attempts`; survives process death).
-//! 3. Resolve the matching authenticated account (epoch/generation fence
-//!    vs logout/switch; mismatch defers, never fetches as the wrong user).
-//! 4. Fetch authoritative bodies via `get_messages`/`get_history` (NEVER
-//!    trust notification text as a message row).
+//! 2. Match the already installed ACTIVE enrollment; enqueue and claim a durable job.
+//! 3. Bind to a proven Returning connection for that same installation, reconnecting if needed.
+//! 4. Fetch authoritative bodies (never trust notification text as a message row).
 //! 5. Commit via the shared `ingest_messages` helper (same-cursor commit,
 //!    never moves the journal cursor).
 //! 6. Reconcile mutations + bounded catch-up (`reconcile_target` within
 //!    the remaining deadline).
-//! 7. Return [`PushOutcome::Committed`]/`Deferred`/`Failed` with
-//!    exactly-once completion (`complete_background_job(done)` only after
-//!    commit; deferred releases back to `pending` for retry).
+//! 7. Mark the job complete only after ingest. Cache commit and job completion are separate.
 //!
 //! Cancellation-safe: dropping the future never corrupts SQLite
 //! (transactions are atomic); a claimed-but-uncompleted job is recovered
@@ -29,9 +24,8 @@
 //! on the next wake/cold start. Deadline-aware: every network step races
 //! the caller deadline; expiry persists the job and defers.
 //!
-//! Concurrent app/extension races are fenced twice: the durable
-//! `claim_background_job` compare-and-set (one winner) plus the
-//! in-memory principal/generation fence (logout/switch drops stale work).
+//! The claim orders competing job admissions. It does not join the protected
+//! enrollment and cache transactions across processes; this is not an NSE fetch path.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -51,8 +45,7 @@ pub const PUSH_JOB_KIND: &str = "push";
 pub const PUSH_ACCOUNT_JOB_KIND: &str = "push_account_catchup";
 /// Stale-claim lease before a cold start may requeue (seconds).
 pub const PUSH_CLAIM_LEASE_SECS: i64 = 60;
-/// Default wake budget when the host does not pass a deadline
-/// (iOS NSE ≈ 30s, Android WorkManager is looser; 25s fits both).
+/// Default foreground wake budget when the host does not pass a deadline.
 pub const PUSH_DEFAULT_BUDGET_SECS: u64 = 25;
 /// Cap on message ids accepted from one envelope (protocol bound is 100
 /// per `GetMessages`; larger wakes page via reconcile catch-up).
@@ -137,7 +130,7 @@ pub enum PushOutcome {
         target_key: String,
         message_ids: Vec<i64>,
     },
-    /// Not yet committed; the durable job is (re)queued for retry.
+    /// Not yet committed. Any job persistence on fallback paths is best-effort.
     /// Reasons: `missing_routing`, `version_mismatch`, `account_mismatch`,
     /// `logged_out`, `already_claimed`, `deadline`, `transient:<detail>`,
     /// `connect:<detail>`.
@@ -427,7 +420,7 @@ pub fn push_envelope_target_key(envelope: &PushEnvelope) -> Option<String> {
 
 // -- manager -----------------------------------------------------------------
 
-/// Push wake driver: bounded, supervisor-independent sync for one envelope.
+/// Push wake driver for an already enrolled foreground client.
 pub struct PushManager {
     client: Client,
 }
@@ -496,8 +489,8 @@ impl PushManager {
         //    the currently authenticated principal (epoch/generation fence
         //    vs logout/switch). Mismatch defers under the envelope's
         //    account so the right login retries it.
-        let wanted = match envelope.account_principal() {
-            Some(p) => p,
+        let owner_id = match envelope.account_user_id.filter(|id| *id > 0) {
+            Some(id) => id,
             None => {
                 self.persist_account_job(&envelope, now).await;
                 return PushOutcome::Deferred {
@@ -505,71 +498,37 @@ impl PushManager {
                 };
             }
         };
-        let (mut current_principal, current_gen) = self.client.push_fence_snapshot().await;
-        if current_principal == crate::sync::UNKNOWN_PRINCIPAL {
-            // Cold start (NSE/worker never restored the in-memory principal):
-            // adopt the envelope's account ONLY with durable evidence of
-            // prior auth, so a true logout (storage wiped) still fences as
-            // logged_out instead of resurrecting the session.
-            let mut restored = false;
-            if let Some(id) = envelope.account_user_id.filter(|v| *v > 0) {
-                if let Some(storage) = self.client.sqlite_storage() {
-                    let wanted_c = wanted.clone();
-                    let target_c = target_key.clone();
-                    let has_evidence = tokio::task::spawn_blocking(move || {
-                        if let Ok(jobs) = storage.list_background_sync_jobs(&wanted_c, None) {
-                            // Push-path jobs self-attest: a wake persists one
-                            // even while logged out, so they must never count
-                            // as prior-auth evidence (otherwise one logged-out
-                            // wake resurrects the next).
-                            if jobs
-                                .iter()
-                                .any(|j| j.kind != PUSH_JOB_KIND && j.kind != PUSH_ACCOUNT_JOB_KIND)
-                            {
-                                return true;
-                            }
-                        }
-                        // Principal-wide dialog state also counts: a signed-in
-                        // client may hold cached conversations without rows
-                        // for this exact target.
-                        if let Ok(dialogs) = storage.list_dialogs(&wanted_c, 1) {
-                            if !dialogs.is_empty() {
-                                return true;
-                            }
-                        }
-                        storage
-                            .get_messages(&wanted_c, &target_c, 1, None)
-                            .map(|rows| !rows.is_empty())
-                            .unwrap_or(false)
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if has_evidence {
-                        self.client.set_principal_user_id(id).await;
-                        restored = true;
-                    }
-                }
-            }
-            if restored {
-                current_principal = self.client.push_fence_snapshot().await.0;
-            } else {
-                self.persist_envelope_job(&wanted, &envelope, &target_key, now)
-                    .await;
-                return PushOutcome::Deferred {
-                    reason: "logged_out".into(),
-                };
-            }
-        }
-        if current_principal != wanted {
+        let wanted = format!("user:{owner_id}");
+        let current = self.client.principal().await;
+        if current != wanted {
             self.persist_envelope_job(&wanted, &envelope, &target_key, now)
                 .await;
             return PushOutcome::Deferred {
-                reason: "account_mismatch".into(),
+                reason: if current == crate::sync::UNKNOWN_PRINCIPAL {
+                    "logged_out".into()
+                } else {
+                    "account_mismatch".into()
+                },
             };
         }
+        let scoped =
+            match tokio::time::timeout_at(deadline, self.client.push_account_scope(owner_id)).await
+            {
+                Ok(Ok(client)) => client,
+                Ok(Err(_)) => {
+                    return PushOutcome::Deferred {
+                        reason: "enrollment_unavailable".into(),
+                    }
+                }
+                Err(_) => {
+                    return PushOutcome::Deferred {
+                        reason: "deadline".into(),
+                    }
+                }
+            };
 
         // 4. Durable enqueue (first-wins) + stale-claim recovery + claim.
-        //    No SQLite (wasm / cursor-only client) cannot fence races.
+        //    An anonymous SQLite database or missing table cannot retain the job.
         let storage = match self.client.sqlite_storage() {
             Some(s) => s,
             None => {
@@ -602,28 +561,18 @@ impl PushManager {
                 claimed_by: None,
                 updated_at: now,
             };
-            tokio::task::spawn_blocking(move || st.enqueue_background_job(&wanted_c, &job)).await
+            tokio::task::spawn_blocking(move || {
+                matches!(st.is_file_backed(), Ok(true))
+                    && st.enqueue_background_job(&wanted_c, &job).is_ok()
+            })
+            .await
         };
-        match enqueued {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if e.to_string().contains("no such table") {
-                    // Pre-v4 database: proceed without durability.
-                } else {
-                    tracing::warn!(error = %e, job_id, "push enqueue failed; not persisted");
-                    return PushOutcome::Deferred {
-                        reason: format!("transient:enqueue:{e}"),
-                    };
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, job_id, "push enqueue task failed; not persisted");
-                return PushOutcome::Deferred {
-                    reason: "transient:enqueue_task".into(),
-                };
-            }
+        if !matches!(enqueued, Ok(true)) {
+            return PushOutcome::Deferred {
+                reason: "transient:enqueue".into(),
+            };
         }
-        // Recover claims leaked by a killed extension before claiming.
+        // Recover claims left behind by an interrupted wake before claiming.
         // Best-effort: log failures but continue — a stale claim only
         // forces this wake to lose the race, never to corrupt state.
         {
@@ -639,12 +588,7 @@ impl PushManager {
                         tracing::debug!(requeued = n, "push requeued stale claims");
                     }
                 }
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "push requeue stale claims failed");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "push requeue task failed");
-                }
+                _ => tracing::warn!("push requeue stale claims failed"),
             }
         }
         let owner = push_owner_id();
@@ -657,24 +601,14 @@ impl PushManager {
         let claimed = match claimed {
             Ok(Ok(true)) => true,
             Ok(Ok(false)) => false,
-            Ok(Err(e)) => {
-                if e.to_string().contains("no such table") {
-                    // No durability: single attempt, no fencing.
-                    true
-                } else {
-                    return PushOutcome::Deferred {
-                        reason: format!("transient:claim:{e}"),
-                    };
-                }
-            }
-            Err(_) => {
+            _ => {
                 return PushOutcome::Deferred {
-                    reason: "transient:claim_task".into(),
+                    reason: "transient:claim".into(),
                 };
             }
         };
         if !claimed {
-            // Lost the app/extension race, or an idempotent replay.
+            // Lost the job claim, or an idempotent replay on the active account.
             let done = {
                 let st = storage.clone();
                 let (w, j) = (wanted.clone(), job_id.clone());
@@ -686,7 +620,7 @@ impl PushManager {
                     .map(|job| job.state == "done")
                     .unwrap_or(false)
             };
-            if done {
+            if done && scoped.bind_push_connection().is_ok() {
                 return PushOutcome::Committed {
                     target_key,
                     message_ids: envelope.message_ids.clone(),
@@ -697,9 +631,8 @@ impl PushManager {
             };
         }
 
-        // From here we hold the claim; every early return must release —
-        // but only our own claim (never steal another owner, never reopen
-        // completed work).
+        // Settle the claim on early return. These job transitions are separate
+        // from ingest and do not provide a cross-process commit fence.
         let release = |storage: &std::sync::Arc<tinkle_sdk_storage::Storage>,
                        wanted: &str,
                        job_id: &str,
@@ -720,8 +653,6 @@ impl PushManager {
                     };
                     if owned {
                         let _ = st.release_background_job(&w, &j, due, at);
-                    } else {
-                        tracing::debug!(job_id = %j, "push release skipped: not owner");
                     }
                 })
                 .await;
@@ -739,9 +670,11 @@ impl PushManager {
             );
             let at = now_unix();
             async move {
-                let _ =
+                matches!(
                     tokio::task::spawn_blocking(move || st.complete_background_job(&w, &j, &s, at))
-                        .await;
+                        .await,
+                    Ok(Ok(()))
+                )
             }
         };
 
@@ -751,23 +684,22 @@ impl PushManager {
                 reason: "deadline".into(),
             };
         }
-        if !self.client.push_fence_check(&wanted, current_gen).await {
+        if scoped.check_push_account().is_err() {
             release(&storage, &wanted, &job_id, &owner).await;
             return PushOutcome::Deferred {
                 reason: "account_mismatch".into(),
             };
         }
 
-        // 5. Independent connection: never borrow the foreground
-        //    supervisor/socket state beyond `connect()` (idempotent).
+        // 5. Reuse the foreground connection owner, never restore from the wake.
         if !self.client.is_connected().await {
-            let connect_fut = self.client.connect();
+            let connect_fut = scoped.connect_push();
             match tokio::time::timeout_at(deadline, connect_fut).await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => {
+                Ok(Err(_)) => {
                     release(&storage, &wanted, &job_id, &owner).await;
                     return PushOutcome::Deferred {
-                        reason: format!("connect:{e}"),
+                        reason: "connect:unavailable".into(),
                     };
                 }
                 Err(_) => {
@@ -778,17 +710,15 @@ impl PushManager {
                 }
             }
         }
-        // Re-snapshot generation once connected (cold extension had none).
-        // Prefer the pre-connect snapshot: adopting the post-connect
-        // generation re-baselines onto a fresh scope and defeats the fence.
-        let (_, live_gen) = self.client.push_fence_snapshot().await;
-        let fence_gen = current_gen.or(live_gen);
-        if !self.client.push_fence_check(&wanted, fence_gen).await {
-            release(&storage, &wanted, &job_id, &owner).await;
-            return PushOutcome::Deferred {
-                reason: "account_mismatch".into(),
-            };
-        }
+        let client = match scoped.bind_push_connection() {
+            Ok(client) => client,
+            Err(_) => {
+                release(&storage, &wanted, &job_id, &owner).await;
+                return PushOutcome::Deferred {
+                    reason: "returning_unavailable".into(),
+                };
+            }
+        };
 
         // 6. Authoritative fetch (NEVER notification text). Empty
         //    `message_ids` still reconciles mutations via step 8.
@@ -810,10 +740,10 @@ impl PushManager {
             }
             // Capture the client reconcile epoch before the fetch: data
             // read before a logout must not commit after its epoch bump.
-            let run_epoch = self.client.reconcile_epoch();
+            let run_epoch = client.reconcile_epoch();
             let cache_fence = match tokio::time::timeout_at(
                 deadline,
-                self.client.capture_message_scope(&wanted, &target_key),
+                client.capture_message_scope(&wanted, &target_key),
             )
             .await
             {
@@ -825,7 +755,13 @@ impl PushManager {
                     };
                 }
             };
-            let fetch_fut = self.client.get_messages(target, ids);
+            if Instant::now() >= deadline {
+                release(&storage, &wanted, &job_id, &owner).await;
+                return PushOutcome::Deferred {
+                    reason: "deadline".into(),
+                };
+            }
+            let fetch_fut = client.get_messages(target, ids);
             match tokio::time::timeout_at(deadline, fetch_fut).await {
                 Ok(Ok(resp)) => {
                     fetched_messages = resp.messages;
@@ -833,10 +769,10 @@ impl PushManager {
                     fetched_chats = resp.chats;
                 }
                 Ok(Err(e)) => match e.recovery_decision() {
-                    RecoveryDecision::Auth => {
+                    RecoveryDecision::Auth if !matches!(e, TinkleError::SignedOut) => {
                         complete(&storage, &wanted, &job_id, "failed").await;
                         return PushOutcome::Failed {
-                            reason: format!("auth:{e}"),
+                            reason: "auth:message_fetch".into(),
                         };
                     }
                     RecoveryDecision::Fail => {
@@ -852,18 +788,18 @@ impl PushManager {
                         ) {
                             release(&storage, &wanted, &job_id, &owner).await;
                             return PushOutcome::Deferred {
-                                reason: format!("transient:{e}"),
+                                reason: "transient:message_fetch".into(),
                             };
                         }
                         complete(&storage, &wanted, &job_id, "failed").await;
                         return PushOutcome::Failed {
-                            reason: format!("invalid:{e}"),
+                            reason: "invalid:message_fetch".into(),
                         };
                     }
                     _ => {
                         release(&storage, &wanted, &job_id, &owner).await;
                         return PushOutcome::Deferred {
-                            reason: format!("transient:{e}"),
+                            reason: "transient:message_fetch".into(),
                         };
                     }
                 },
@@ -880,7 +816,7 @@ impl PushManager {
                     reason: "deadline".into(),
                 };
             }
-            if !self.client.push_fence_check(&wanted, fence_gen).await {
+            if client.check_push_connection().is_err() {
                 release(&storage, &wanted, &job_id, &owner).await;
                 return PushOutcome::Deferred {
                     reason: "account_mismatch".into(),
@@ -894,8 +830,7 @@ impl PushManager {
                 || !fetched_chats.is_empty()
             {
                 let empty = std::collections::HashSet::new();
-                match self
-                    .client
+                match client
                     .ingest_messages_fenced(
                         &wanted,
                         &target_key,
@@ -916,15 +851,10 @@ impl PushManager {
                         if matches!(e, TinkleError::Codec(_)) {
                             complete(&storage, &wanted, &job_id, "failed").await;
                             return PushOutcome::Failed {
-                                reason: format!("invalid:{e}"),
+                                reason: "invalid:message_cache".into(),
                             };
                         }
-                        let msg = e.to_string();
-                        if msg.contains("GenerationMismatch")
-                            || msg.contains("generation")
-                            || msg.contains("ScopeMismatch")
-                            || msg.contains("scope")
-                        {
+                        if matches!(e, TinkleError::SignedOut | TinkleError::Sync(_)) {
                             release(&storage, &wanted, &job_id, &owner).await;
                             return PushOutcome::Deferred {
                                 reason: "account_mismatch".into(),
@@ -933,7 +863,7 @@ impl PushManager {
                         // Other storage write failures remain retryable.
                         release(&storage, &wanted, &job_id, &owner).await;
                         return PushOutcome::Deferred {
-                            reason: format!("transient:{e}"),
+                            reason: "transient:message_cache".into(),
                         };
                     }
                 }
@@ -942,20 +872,36 @@ impl PushManager {
 
         // 8. Reconcile mutations + bounded catch-up (best-effort: bodies
         //    above are already durable, so reconcile failure still commits).
+        let mut reconciled = false;
         if Instant::now() < deadline {
-            let reconcile_fut = self.client.reconcile_target(&target_key);
-            match tokio::time::timeout_at(deadline, reconcile_fut).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    tracing::debug!(target_key, error = %e, "push reconcile failed");
-                }
-                Err(_) => {
-                    tracing::debug!(target_key, "push reconcile hit deadline");
-                }
+            let reconcile_fut = client.reconcile_target(&target_key);
+            reconciled = matches!(
+                tokio::time::timeout_at(deadline, reconcile_fut).await,
+                Ok(Ok(_))
+            );
+            if !reconciled {
+                tracing::debug!("push reconcile incomplete");
             }
         }
 
-        complete(&storage, &wanted, &job_id, "done").await;
+        if client.check_push_connection().is_err()
+            || (envelope.message_ids.is_empty() && !reconciled)
+        {
+            release(&storage, &wanted, &job_id, &owner).await;
+            return PushOutcome::Deferred {
+                reason: "reconcile_incomplete".into(),
+            };
+        }
+        if !complete(&storage, &wanted, &job_id, "done").await {
+            return PushOutcome::Deferred {
+                reason: "transient:complete".into(),
+            };
+        }
+        if client.check_push_connection().is_err() {
+            return PushOutcome::Deferred {
+                reason: "account_mismatch".into(),
+            };
+        }
         PushOutcome::Committed {
             target_key,
             message_ids: envelope.message_ids.clone(),
@@ -971,7 +917,7 @@ impl PushManager {
         let principal = match envelope.account_principal() {
             Some(p) => p,
             None => match self.client.sqlite_storage() {
-                Some(_) => self.client.push_fence_snapshot().await.0,
+                Some(_) => self.client.principal().await,
                 None => return,
             },
         };
@@ -1054,8 +1000,7 @@ impl PushManager {
         .await;
     }
 
-    /// Cold-start recovery: requeue stale `claimed` push jobs whose lease
-    /// expired so a killed extension's work retries. Returns requeued count.
+    /// Requeue expired claims from interrupted wakes without authorizing any fetch.
     pub async fn requeue_stale_claims(&self, principal: &str, lease_secs: i64) -> usize {
         let Some(storage) = self.client.sqlite_storage() else {
             return 0;

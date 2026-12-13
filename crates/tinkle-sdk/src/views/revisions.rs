@@ -1,0 +1,229 @@
+//! Principal-local invalidations. SQLite owns the latest value even with no waiters.
+use super::{closed, read_db, WindowSpec};
+use crate::{
+    authorization::EnrollmentEpoch, CancelToken, Client, Storage, TinkleError, TrustSource,
+};
+use std::{sync::Arc, time::Duration};
+use tinkle_sdk_schema::methods::messagesservice::GET_DIALOGS;
+use tinkle_sdk_storage::StorageError;
+use tokio::sync::{watch, Mutex};
+
+/// Shared admission for snapshots and their observer, including offline reads.
+pub(super) struct ChatScope {
+    pub(super) principal: String,
+    pub(super) owner: i64,
+    method: &'static str,
+    authority: EnrollmentEpoch,
+    fence: (u64, u64),
+    close: watch::Receiver<()>,
+}
+
+impl ChatScope {
+    pub(super) fn capture(
+        client: &Client,
+        owner: i64,
+        method: &'static str,
+    ) -> Result<Self, TinkleError> {
+        Ok(Self {
+            close: client.view_close.subscribe(),
+            authority: client.authorization.generation()?,
+            fence: client.transfer_application_fence()?,
+            principal: format!("user:{owner}"),
+            owner,
+            method,
+        })
+    }
+
+    pub(super) fn check(&self, client: &Client) -> Result<String, TinkleError> {
+        let _install = client
+            .enrollment_lock
+            .try_lock()
+            .map_err(|_| TinkleError::SecureStore)?;
+        if client.is_locally_suspended() || client.retirement.has_pending_loss() {
+            return Err(closed());
+        }
+        client.cache_read_admission(self.method, &self.principal)?;
+        let source = client.trust_source.try_read().map_err(|_| closed())?;
+        let TrustSource::Returning { trust, enrollment } = &*source else {
+            return Err(TinkleError::SignedOut);
+        };
+        if self.owner <= 0 || enrollment.active_user_id != Some(self.owner) {
+            return Err(TinkleError::SignedOut);
+        }
+        if self.fence != client.transfer_application_fence()?
+            || client.owner_gone().is_cancelled()
+            || self.close.has_changed().unwrap_or(true)
+        {
+            return Err(closed());
+        }
+        self.authority.check(client)?;
+        Ok(trust.outbox_namespace())
+    }
+}
+
+pub(super) fn read_revision(
+    db: &Storage,
+    principal: &str,
+    source: &str,
+    incarnation: u64,
+    seen: Option<i64>,
+) -> Result<Option<i64>, StorageError> {
+    // Explicitly select no peers: read the window clock without copying bodies.
+    let spec = WindowSpec {
+        target: None,
+        before: None,
+        before_seq: None,
+        limit: 1,
+    };
+    Ok(db
+        .view_page(principal, source, incarnation, &spec, seen, Some(&[]))?
+        .map(|w| w.revision))
+}
+
+/// Reread the owner's chat snapshots. This is neither a delta nor a replay cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatRevision {
+    pub revision: i64,
+}
+
+/// An independent observer of one installed account and cache incarnation.
+pub struct ChatRevisionSubscription {
+    client: Client,
+    scope: ChatScope,
+    source: String,
+    db: Arc<Storage>,
+    incarnation: u64,
+    wake: watch::Receiver<()>,
+    delivered: Mutex<Option<i64>>,
+    reading: Arc<Mutex<()>>,
+    stop: CancelToken,
+}
+
+impl Client {
+    /// Observe committed changes across the owner's chat list, histories and outbox.
+    /// No connection, conversation tracking or sync work is started.
+    pub async fn subscribe_chat_revisions(
+        &self,
+        owner: i64,
+    ) -> Result<ChatRevisionSubscription, TinkleError> {
+        let scope = ChatScope::capture(self, owner, GET_DIALOGS)?;
+        let source = scope.check(self)?;
+        let db = self
+            .sqlite_storage()
+            .ok_or_else(|| TinkleError::CursorStore("chat revisions require SQLite".into()))?;
+        let wake = db.view_wakes();
+        let store = db.clone();
+        let principal = scope.principal.clone();
+        let incarnation = read_db(move || store.cache_principal_incarnation(&principal)).await?;
+        if scope.check(self)? != source {
+            return Err(closed());
+        }
+        Ok(ChatRevisionSubscription {
+            client: self.for_view_scope(scope.fence.0, scope.fence.1),
+            scope,
+            source,
+            db,
+            incarnation,
+            wake,
+            delivered: Mutex::default(),
+            reading: Arc::default(),
+            stop: CancelToken::new(),
+        })
+    }
+}
+
+impl ChatRevisionSubscription {
+    /// First pull returns the latest revision (including zero); later pulls may skip
+    /// intermediate commits. Only one pull may wait. Cancellation consumes nothing.
+    /// None ends this handle; discard its scope's snapshots and do not resubscribe
+    /// until the current account has been admitted again.
+    pub async fn next(&self) -> Result<Option<ChatRevision>, TinkleError> {
+        let mut close = self.scope.close.clone();
+        let gone = self.client.owner_gone();
+        let revoked = self.scope.authority.revoked();
+        let result = tokio::select! { biased;
+            _ = self.stop.cancelled() => return Ok(None),
+            _ = gone.cancelled() => return Ok(None),
+            _ = revoked.cancelled() => return Ok(None),
+            _ = close.changed() => return Ok(None),
+            result = self.pull() => result,
+        };
+        match result {
+            Err(TinkleError::SignedOut | TinkleError::Sync(_)) => {
+                self.stop();
+                Ok(None)
+            }
+            other => other,
+        }
+    }
+
+    fn check(&self) -> Result<(), TinkleError> {
+        if self.stop.is_cancelled() || self.scope.check(&self.client)? != self.source {
+            return Err(closed());
+        }
+        Ok(())
+    }
+
+    // Dropping a future cannot interrupt SQLite. Keep the permit with the blocking
+    // read so repeated cancellation never queues a second one for this handle.
+    async fn read<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Storage, &str, u64) -> Result<T, StorageError> + Send + 'static,
+    ) -> Result<T, TinkleError> {
+        let permit = self.reading.clone().lock_owned().await;
+        let db = self.db.clone();
+        let principal = self.scope.principal.clone();
+        let incarnation = self.incarnation;
+        read_db(move || {
+            let _permit = permit;
+            f(&db, &principal, incarnation)
+        })
+        .await
+    }
+
+    async fn pull(&self) -> Result<Option<ChatRevision>, TinkleError> {
+        let mut last = self
+            .delivered
+            .try_lock()
+            .map_err(|_| TinkleError::Subscription("chat revision pull already pending".into()))?;
+        let mut wake = self.wake.clone();
+        #[cfg(test)]
+        let mut first_probe = true;
+        loop {
+            self.check()?;
+            // Mark hints seen *before* the read. A commit during it remains observable.
+            wake.borrow_and_update();
+            let seen = *last;
+            // An empty namespace matches no valid jobs. No payload or job decoding.
+            let revision = self
+                .read(move |db, p, i| read_revision(db, p, "", i, seen))
+                .await?;
+            #[cfg(test)]
+            if first_probe {
+                first_probe = false;
+                super::snapshots::tests::after_selection().await;
+            }
+            if let Some(revision) = revision {
+                if !self
+                    .read(move |db, p, i| db.view_still_current(p, i, Some(revision)))
+                    .await?
+                {
+                    continue;
+                }
+                self.check()?;
+                *last = Some(revision);
+                return Ok(Some(ChatRevision { revision }));
+            }
+            tokio::select! {
+                _ = wake.changed() => {},
+                // Other SQLite connections don't share this handle's wake channel.
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+            }
+        }
+    }
+
+    /// Idempotently release this observer's pending pull, without stopping sync.
+    pub fn stop(&self) {
+        self.stop.cancel();
+    }
+}

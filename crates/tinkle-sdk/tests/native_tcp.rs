@@ -405,7 +405,7 @@ async fn returning_enrollment_proves_key_and_tuple_without_bearer() {
 }
 
 #[tokio::test]
-/// Replacing raw trust retires Bootstrap transport without inheriting account or watch state.
+/// Replacing raw trust retires Bootstrap transport without inheriting account state.
 async fn raw_enrollment_replacement_retires_bootstrap_and_withdraws_application_scope() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = Client::new(
@@ -443,8 +443,6 @@ async fn raw_enrollment_replacement_retires_bootstrap_and_withdraws_application_
         }
     });
     client.set_principal_user_id(42).await;
-    client.set_watch(vec![7]).await.unwrap();
-    assert_eq!(client.watch_list().await, vec![7]);
     client.connect().await.unwrap();
     let first = client.connection_id().await.unwrap();
     client
@@ -454,15 +452,13 @@ async fn raw_enrollment_replacement_retires_bootstrap_and_withdraws_application_
         })
         .await
         .unwrap();
-    // Raw credentials do not attest an application user or inherit its watch set.
+    // Raw credentials do not attest an application user.
     assert!(!client.is_connected().await);
     assert_eq!(client.principal().await, "unknown");
-    assert!(client.watch_list().await.is_empty());
     assert!(client.tracked_targets().await.is_empty());
     client.connect().await.unwrap();
     assert_ne!(client.connection_id().await.unwrap(), first);
     assert_eq!(client.principal().await, "unknown");
-    assert!(client.watch_list().await.is_empty());
     assert!(matches!(
         client.reconcile_target("target:room:7").await,
         Err(TinkleError::Subscription(_))

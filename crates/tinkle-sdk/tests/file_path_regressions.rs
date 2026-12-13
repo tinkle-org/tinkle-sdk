@@ -4,7 +4,7 @@ mod support;
 use prost::Message;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use tinkle_sdk::{CancelToken, Client, DownloadManager, UploadManager, UploadParams};
+use tinkle_sdk::{CancelToken, Client, DownloadManager, ErrorCode, UploadManager, UploadParams};
 use tinkle_sdk_schema::proto::*;
 
 // Leave room for each test's deliberate concurrent work under global fail-fast admission.
@@ -20,6 +20,7 @@ struct State {
     snapshot_completed: bool,
     upload_gate: Option<Arc<Gate>>,
     download_gate: Option<Arc<Gate>>,
+    recheck_gate: Option<Arc<Gate>>,
     contexts: Vec<(String, Option<FileAccessContext>)>,
     denied_context: Option<FileAccessContext>,
     deny_owner: bool,
@@ -45,6 +46,13 @@ impl Gate {
         })
         .await
         .unwrap();
+    }
+
+    async fn wait_for_recheck(&self, read: impl std::future::Future) {
+        tokio::select! {
+            _ = self.entered() => (),
+            _ = read => panic!("read completed before delivery authorization"),
+        }
     }
 }
 
@@ -73,6 +81,8 @@ async fn fixture(storage: Option<Arc<tinkle_sdk::Storage>>) -> (Client, Arc<Mute
                         state.upload_gate.clone()
                     } else if req.method.ends_with("/DownloadPart") {
                         state.download_gate.clone()
+                    } else if req.method.ends_with("/GetFileInfo") && !state.contexts.is_empty() {
+                        state.recheck_gate.clone()
                     } else {
                         None
                     }
@@ -84,11 +94,9 @@ async fn fixture(storage: Option<Arc<tinkle_sdk::Storage>>) -> (Client, Arc<Mute
                 }
                 let mut s = state.lock().unwrap();
                 let context = if req.method.ends_with("/GetFileInfo") {
-                    Some(
-                        GetFileInfoRequest::decode(&*req.payload)
-                            .unwrap()
-                            .file_access_context,
-                    )
+                    let request = GetFileInfoRequest::decode(&*req.payload).unwrap();
+                    assert_eq!(request.file_id, 1);
+                    Some(request.file_access_context)
                 } else if req.method.ends_with("/DownloadPart") {
                     Some(
                         DownloadPartRequest::decode(&*req.payload)
@@ -570,6 +578,141 @@ fn message_context(message_id: i64) -> FileAccessContext {
             },
         )),
     }
+}
+
+#[tokio::test]
+async fn delivery_rejects_revoked_message_daily_and_post_after_last_part() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    for context in [
+        message_context(i64::MAX),
+        FileAccessContext {
+            reference: Some(file_access_context::Reference::DailyId(i64::MAX)),
+        },
+        FileAccessContext {
+            reference: Some(file_access_context::Reference::PostId(i64::MAX)),
+        },
+    ] {
+        let (client, state) = fixture(None).await;
+        let gate = Gate::new();
+        state.lock().unwrap().bytes = vec![7; 31];
+        state.lock().unwrap().recheck_gate = Some(gate.clone());
+        let manager = DownloadManager::new(client.clone());
+        let mut read = std::pin::pin!(manager.download_bytes_with_context(1, context, None));
+        gate.wait_for_recheck(&mut read).await;
+        assert_eq!(state.lock().unwrap().offsets, [0]);
+        state.lock().unwrap().denied_context = Some(context);
+        gate.release.add_permits(1);
+        assert_eq!(read.await.unwrap_err().code(), ErrorCode::NotFound);
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.contexts.len(), 3);
+            assert!(s.contexts.iter().all(|(_, c)| *c == Some(context)));
+        }
+        client.close().await;
+    }
+}
+
+#[tokio::test]
+async fn delivery_rechecks_cached_daily_before_replacing_destination() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let (client, state) = fixture(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("viewer");
+    std::fs::write(&path, b"previous").unwrap();
+    let manager = DownloadManager::new(client.clone()).with_cache_dir(dir.path().join("cache"));
+    let context = FileAccessContext {
+        reference: Some(file_access_context::Reference::DailyId(77)),
+    };
+    state.lock().unwrap().bytes = vec![9; 17];
+    assert_eq!(
+        manager
+            .download_bytes_with_context(1, context, None)
+            .await
+            .unwrap(),
+        vec![9; 17]
+    );
+    let gate = Gate::new();
+    {
+        let mut s = state.lock().unwrap();
+        s.contexts.clear();
+        s.recheck_gate = Some(gate.clone());
+    }
+    let mut read = std::pin::pin!(manager.download_to_path_with_context(1, &path, context, None));
+    gate.wait_for_recheck(&mut read).await;
+    assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+    state.lock().unwrap().denied_context = Some(context);
+    gate.release.add_permits(1);
+    assert_eq!(read.await.unwrap_err().code(), ErrorCode::NotFound);
+    assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    assert_eq!(state.lock().unwrap().offsets, [0]);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn delivery_rejects_changed_digest_despite_same_post_file_id_and_size() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let (client, state) = fixture(None).await;
+    let gate = Gate::new();
+    state.lock().unwrap().bytes = vec![1; 32];
+    state.lock().unwrap().recheck_gate = Some(gate.clone());
+    let manager = DownloadManager::new(client.clone());
+    let context = FileAccessContext {
+        reference: Some(file_access_context::Reference::PostId(77)),
+    };
+    let mut read = std::pin::pin!(manager.download_bytes_with_context(1, context, None));
+    gate.wait_for_recheck(&mut read).await;
+    state.lock().unwrap().bytes = vec![2; 32];
+    gate.release.add_permits(1);
+    assert!(matches!(read.await, Err(tinkle_sdk::TinkleError::Sync(_))));
+    assert_eq!(state.lock().unwrap().offsets, [0]);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn delivery_rejects_late_success_after_same_principal_readmission() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let (client, state) = fixture(None).await;
+    let gate = Gate::new();
+    state.lock().unwrap().bytes = vec![7; 31];
+    state.lock().unwrap().recheck_gate = Some(gate.clone());
+    let manager = DownloadManager::new(client.clone());
+    let mut read = std::pin::pin!(manager.download_bytes_with_context(1, message_context(3), None));
+    gate.wait_for_recheck(&mut read).await;
+    client.set_principal_user_id(43).await;
+    client.set_principal_user_id(42).await;
+    gate.release.add_permits(1);
+    assert!(matches!(read.await, Err(tinkle_sdk::TinkleError::Sync(_))));
+    assert_eq!(state.lock().unwrap().contexts.len(), 3);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn delivery_cancellation_drops_staged_path_without_waiting_for_recheck() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let (client, state) = fixture(None).await;
+    let gate = Gate::new();
+    state.lock().unwrap().bytes = vec![7; 31];
+    state.lock().unwrap().recheck_gate = Some(gate.clone());
+    let manager = DownloadManager::new(client.clone());
+    let cancel = CancelToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("viewer");
+    let mut read = std::pin::pin!(manager.download_to_path_with_context(
+        1,
+        &path,
+        message_context(3),
+        Some(cancel.clone()),
+    ));
+    gate.wait_for_recheck(&mut read).await;
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    cancel.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), read).await;
+    gate.release.add_permits(1);
+    assert_eq!(result.unwrap().unwrap_err().code(), ErrorCode::Cancelled);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    client.close().await;
 }
 
 /// Warm cached bytes still need fresh exact-context authorization on every read.

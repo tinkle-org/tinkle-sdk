@@ -58,6 +58,16 @@ pub enum FfiReconcileStatus {
     Failed,
 }
 
+/// Coverage of the current ACTIVE account scan, independent of network reachability.
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum FfiCloudSyncStatus {
+    Unknown,
+    Scanning,
+    CatchingUp,
+    Failed,
+    CaughtUp,
+}
+
 impl From<tinkle_sdk::ReconcileStatus> for FfiReconcileStatus {
     fn from(s: tinkle_sdk::ReconcileStatus) -> Self {
         match s {
@@ -154,11 +164,6 @@ pub enum FfiSyncEvent {
     /// Reconciliation for one conversation failed and is parked in `Failed`
     /// status; `error` is diagnostic. Retry via `reconcile_now`.
     ReconcileFailed { target_key: String, error: String },
-    Connectivity {
-        user_id: i64,
-        online: bool,
-        known: bool,
-    },
     CheckpointFailed {
         target_key: String,
         accept_seq: i64,
@@ -172,6 +177,11 @@ pub enum FfiSyncEvent {
 impl From<tinkle_sdk::SyncEvent> for FfiSyncEvent {
     fn from(e: tinkle_sdk::SyncEvent) -> Self {
         match e {
+            // Reserved non-target namespace. No message ids, journal position or call data.
+            tinkle_sdk::SyncEvent::CallsChanged => Self::MessagesChanged {
+                target_key: "calls:v1".into(),
+                message_ids: vec![],
+            },
             #[cfg(tinkle_async_actions)]
             tinkle_sdk::SyncEvent::SendStatusChanged(v) => Self::SendStatusChanged {
                 payload: v.notification.encode_to_vec(),
@@ -237,11 +247,6 @@ impl From<tinkle_sdk::SyncEvent> for FfiSyncEvent {
             tinkle_sdk::SyncEvent::ReconcileFailed { target_key, error } => {
                 Self::ReconcileFailed { target_key, error }
             }
-            tinkle_sdk::SyncEvent::Connectivity(c) => Self::Connectivity {
-                user_id: c.user_id,
-                online: c.online,
-                known: c.known,
-            },
             tinkle_sdk::SyncEvent::CheckpointFailed {
                 target_key,
                 accept_seq,
@@ -253,6 +258,16 @@ impl From<tinkle_sdk::SyncEvent> for FfiSyncEvent {
             },
         }
     }
+}
+
+#[test]
+fn call_invalidation_matches_mobile_event_encoding() {
+    let mut bytes = Vec::new();
+    <FfiSyncEvent as uniffi::Lower<crate::UniFfiTag>>::write(
+        tinkle_sdk::SyncEvent::CallsChanged.into(),
+        &mut bytes,
+    );
+    assert_eq!(bytes, b"\0\0\0\x0a\0\0\0\x08calls:v1\0\0\0\0");
 }
 
 /// UniFFI client object.
@@ -268,11 +283,8 @@ impl TinkleClient {
     }
 }
 
-#[cfg(all(test, tinkle_room_queries))]
-#[tokio::test]
-async fn room_query_adapters_reject_bad_bytes_and_validate_before_transport() {
-    use tinkle_sdk_schema::proto as p;
-
+#[cfg(test)]
+pub(crate) fn disconnected_test_client() -> TinkleClient {
     let info = tinkle_sdk::ClientInfo::new(
         "test".into(),
         "test".into(),
@@ -282,7 +294,7 @@ async fn room_query_adapters_reject_bad_bytes_and_validate_before_transport() {
         Default::default(),
     )
     .unwrap();
-    let client = TinkleClient {
+    TinkleClient {
         inner: tinkle_sdk::Client::new(
             tinkle_sdk::ClientConfig::new("127.0.0.1", info),
             tinkle_sdk::TrustSource::Bootstrap(tinkle_sdk::ServerTrust {
@@ -292,7 +304,15 @@ async fn room_query_adapters_reject_bad_bytes_and_validate_before_transport() {
             }),
             tinkle_sdk::InMemoryCursorStore::new(),
         ),
-    };
+    }
+}
+
+#[cfg(all(test, tinkle_room_queries))]
+#[tokio::test]
+async fn room_query_adapters_reject_bad_bytes_and_validate_before_transport() {
+    use tinkle_sdk_schema::proto as p;
+
+    let client = disconnected_test_client();
     for bytes in [vec![], vec![0xff], vec![0; 262145]] {
         assert!(matches!(
             client.messages_get_room_members(bytes.clone()).await,
@@ -328,25 +348,6 @@ fn build_targets(
                 .map_err(|e| FfiError::Codec(e.to_string()))
         })
         .collect()
-}
-
-fn check_watch(watch: &[i64]) -> Result<(), FfiError> {
-    for w in watch {
-        if *w <= 0 {
-            return Err(FfiError::Codec(
-                "watch user_id must be positive".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-async fn observe_watch(inner: &tinkle_sdk::Client, watch: Vec<i64>) -> Result<(), FfiError> {
-    // Persist + (re)issue via the retained core watch set. The core stores
-    // the union and reissues it on every new connection (connect/reconnect/
-    // supervisor reestablish), so presence survives reconnects.
-    inner.set_watch(watch).await.map_err(FfiError::from)?;
-    Ok(())
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -394,8 +395,6 @@ impl TinkleClient {
     }
 
     /// Foreground connect: encrypted TCP + Syntra handshake to ACTIVE.
-    /// Reissues the retained watch set on the fresh connection, so presence
-    /// observations survive reconnects.
     pub async fn connect(&self) -> Result<(), FfiError> {
         self.inner.connect().await.map_err(FfiError::from)
     }
@@ -410,7 +409,7 @@ impl TinkleClient {
     /// a different deployment.
     ///
     /// Successful raw Bootstrap replacement clears the application principal,
-    /// tracked targets, watches, and in-memory pending catch-up. Durable resume
+    /// tracked targets and in-memory pending catch-up. Durable resume
     /// jobs are not removed and may hydrate when the same principal is set again.
     /// Callers must establish the appropriate identity and register interests
     /// again before subscriptions can sync.
@@ -430,28 +429,39 @@ impl TinkleClient {
     /// hints, dead transports, and per-target failures are handled inside
     /// the SDK and reported as events + target status.
     ///
-    /// `watch` is retained and reissued on every new connection (reconnect/
-    /// supervisor reestablish), so presence observations survive reconnects.
-    ///
     /// Idempotent: concurrent callers share the single supervisor and get
     /// the initial establishment result. Call `stop()` (or `shutdown()`)
     /// to shut down; `connect`/`subscribe`/`reconnect` remain as
     /// low-level primitives for manual control.
-    pub async fn start(
-        &self,
-        targets: Vec<TargetSub>,
-        watch: Vec<i64>,
-    ) -> Result<FfiSubscribeResponse, FfiError> {
-        check_watch(&watch)?;
+    pub async fn start(&self, targets: Vec<TargetSub>) -> Result<FfiSubscribeResponse, FfiError> {
         let core_targets = build_targets(targets)?;
         self.inner
             .start(core_targets)
             .await
             .map_err(FfiError::from)?;
-        observe_watch(&self.inner, watch).await?;
         Ok(FfiSubscribeResponse {
             targets: self.inner.tracked_targets().await,
         })
+    }
+
+    /// Join the existing supervisor and opt into ACTIVE-account discovery and catch-up.
+    pub async fn start_foreground_sync(&self) -> Result<(), FfiError> {
+        self.inner
+            .start_foreground_sync()
+            .await
+            .map_err(FfiError::from)
+    }
+
+    /// Read current account coverage without starting work or advancing any checkpoint.
+    pub async fn cloud_sync_status(&self) -> FfiCloudSyncStatus {
+        use tinkle_sdk::CloudSyncStatus as S;
+        match self.inner.cloud_sync_status().await {
+            S::Unknown => FfiCloudSyncStatus::Unknown,
+            S::Scanning => FfiCloudSyncStatus::Scanning,
+            S::CatchingUp => FfiCloudSyncStatus::CatchingUp,
+            S::Failed => FfiCloudSyncStatus::Failed,
+            S::CaughtUp => FfiCloudSyncStatus::CaughtUp,
+        }
     }
 
     /// Minimal write path end-to-end: send a text message to a conversation.
@@ -514,21 +524,15 @@ impl TinkleClient {
     /// confirmation (tracked conversation keys, not reconciliation
     /// completion: journals reconcile in the background and report via
     /// `next_event` + target status).
-    ///
-    /// `watch` is retained and reissued on every new connection, so presence
-    /// observations survive reconnects.
     pub async fn subscribe(
         &self,
         targets: Vec<TargetSub>,
-        watch: Vec<i64>,
     ) -> Result<FfiSubscribeResponse, FfiError> {
-        check_watch(&watch)?;
         let core_targets = build_targets(targets)?;
         self.inner
             .subscribe(core_targets)
             .await
             .map_err(FfiError::from)?;
-        observe_watch(&self.inner, watch).await?;
         Ok(FfiSubscribeResponse {
             targets: self.inner.tracked_targets().await,
         })
@@ -922,8 +926,7 @@ impl TinkleClient {
     }
 
     /// Reconnect + re-handshake + explicit resubscribe from tracked targets
-    /// (network change / wake from push). Reissues the retained watch set on
-    /// the fresh connection, so presence observations survive reconnects.
+    /// (network change / wake from push).
     pub async fn reconnect(&self) -> Result<(), FfiError> {
         self.inner.reconnect().await.map_err(FfiError::from)
     }

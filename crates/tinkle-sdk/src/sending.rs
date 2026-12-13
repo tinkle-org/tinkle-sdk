@@ -10,6 +10,12 @@ use std::{
 use tinkle_sdk_schema::proto as p;
 pub use tinkle_sdk_storage::{OutgoingJob, OutgoingJobSummary, OutgoingState};
 #[cfg(tinkle_async_actions)]
+pub mod attachments;
+mod authored;
+mod text;
+pub use authored::{AuthoredSendInput, AuthoredSendSnapshot, AuthoredSendState};
+pub use text::{TextOutcome, TextResult};
+#[cfg(tinkle_async_actions)]
 #[path = "actions.rs"]
 pub(crate) mod actions;
 
@@ -19,7 +25,7 @@ static SEND_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 static SEND_ATTEMPTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
 /// Release only this in-process flight; cancellation leaves durable dispatch state uncertain.
-struct Flight {
+pub(crate) struct Flight {
     active: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     key: String,
 }
@@ -180,7 +186,7 @@ impl AttachmentManifest {
         #[cfg(tinkle_async_actions)]
         if self
             .settings
-            .ends_with(":singular-thumbnail-compact-wire-reset-v1")
+            .ends_with(concat!(":", env!("TINKLE_SCHEMA_MEDIA_CONTRACT")))
         {
             let mut source = p::MediaSource::decode(self.media_source.as_slice())
                 .map_err(|_| SendError::Storage)?;
@@ -199,7 +205,7 @@ impl AttachmentManifest {
                 return Err(SendError::Storage);
             }
             // Keep one copy of JPEG bytes inside the unchanged 16-KiB immutable-intent budget.
-            value["media_contract"] = serde_json::json!("singular-thumbnail-compact-wire-reset-v1");
+            value["media_contract"] = serde_json::json!(env!("TINKLE_SCHEMA_MEDIA_CONTRACT"));
             value["media"] = serde_json::json!(source.encode_to_vec());
             value["preview_in_media"] = serde_json::json!(preview.is_some());
             value["media_hash"] =
@@ -229,8 +235,8 @@ impl AttachmentManifest {
             return Err(SendError::Storage);
         }
         #[cfg(tinkle_async_actions)]
-        if value["media_contract"] != "singular-thumbnail-compact-wire-reset-v1"
-            || !text("settings")?.ends_with(":singular-thumbnail-compact-wire-reset-v1")
+        if value["media_contract"] != env!("TINKLE_SCHEMA_MEDIA_CONTRACT")
+            || !text("settings")?.ends_with(concat!(":", env!("TINKLE_SCHEMA_MEDIA_CONTRACT")))
         {
             return Err(SendError::Storage);
         }
@@ -418,10 +424,27 @@ pub(crate) struct Scope {
     storage: Arc<tinkle_sdk_storage::Storage>,
     incarnation: u64,
     #[cfg(tinkle_async_actions)]
+    attachment_lane: Option<String>,
+    #[cfg(tinkle_async_actions)]
     generation: Option<Arc<crate::liveness::LiveGeneration>>,
 }
 
 impl Scope {
+    pub(crate) fn flight(&self, job: &str) -> Result<Flight, SendError> {
+        let key = format!("{}:{}:{job}", self.principal, self.source);
+        let active = self.client.outgoing_active.clone();
+        if !active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone())
+        {
+            return Err(SendError::Busy);
+        }
+        Ok(Flight { active, key })
+    }
+    pub(crate) fn cache_incarnation(&self) -> u64 {
+        self.incarnation
+    }
     /// Capture trust from provisioned state, never from an endpoint or response.
     pub(crate) async fn capture(client: &Client) -> Result<Arc<Self>, SendError> {
         let authority = client.authorization.generation()?;
@@ -438,11 +461,7 @@ impl Scope {
                 | crate::TrustSource::SignedOut(t)
                 | crate::TrustSource::Returning { trust: t, .. } => t,
             };
-            let mut hash = Sha256::new();
-            hash.update(trust.server_public_key);
-            hash.update(trust.server_key_id.to_be_bytes());
-            hash.update(trust.scope.as_bytes());
-            format!("{:x}", hash.finalize())
+            trust.outbox_namespace()
         };
         let storage = client.sqlite_storage().ok_or(SendError::NoStorage)?;
         let db = storage.clone();
@@ -464,6 +483,8 @@ impl Scope {
             revision,
             storage,
             incarnation,
+            #[cfg(tinkle_async_actions)]
+            attachment_lane: None,
             #[cfg(tinkle_async_actions)]
             generation: client.bound_send_generation(),
         });
@@ -505,6 +526,7 @@ impl Scope {
             revision: self.revision,
             storage: self.storage.clone(),
             incarnation: self.incarnation,
+            attachment_lane: self.attachment_lane.clone(),
             generation: Some(generation),
         })
     }
@@ -693,6 +715,7 @@ impl OutgoingRequest {
                         entities: item.entities.clone(),
                         idempotency_key: item.idempotency_key,
                         reply_to: r.reply_to.clone(),
+                        schedule_date: r.schedule_date,
                         ..Default::default()
                     })?;
                 }
@@ -785,9 +808,21 @@ impl<'a> Sending<'a> {
     pub async fn enqueue(
         &self,
         job_id: String,
-        mut request: OutgoingRequest,
+        request: OutgoingRequest,
     ) -> Result<OutgoingJob, SendError> {
         let scope = Scope::capture(self.client).await?;
+        self.enqueue_scoped(&scope, job_id, request, false, None)
+            .await
+    }
+
+    async fn enqueue_scoped(
+        &self,
+        scope: &Arc<Scope>,
+        job_id: String,
+        mut request: OutgoingRequest,
+        new_text: bool,
+        attachment_lane: Option<String>,
+    ) -> Result<OutgoingJob, SendError> {
         let key = job_id.clone();
         let old = scope
             .store(move |s, p, source| s.outgoing(p, source, &key))
@@ -823,7 +858,15 @@ impl<'a> Sending<'a> {
         };
         let insert = job.clone();
         scope
-            .store(move |s, p, _| s.insert_outgoing(p, &insert))
+            .store(move |s, p, _| {
+                if let Some(lane) = attachment_lane {
+                    s.insert_attachment(p, &insert, &lane)
+                } else if new_text {
+                    s.insert_composer_text(p, &insert)
+                } else {
+                    s.insert_outgoing(p, &insert)
+                }
+            })
             .await?;
         scope
             .store(move |s, p, source| s.outgoing(p, source, &job_id))
@@ -866,26 +909,32 @@ impl<'a> Sending<'a> {
         retry: SendRetry,
         cancel: Option<crate::CancelToken>,
     ) -> Result<OutgoingJob, SendError> {
-        let _admission = SEND_ATTEMPTS.try_acquire().map_err(|_| SendError::Busy)?;
         let scope = Scope::capture(self.client).await?;
-        let key = format!("{}:{}:{job_id}", scope.principal, scope.source);
-        if !self
-            .client
-            .outgoing_active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone())
-        {
-            return Err(SendError::Busy);
-        }
-        let _flight = Flight {
-            active: self.client.outgoing_active.clone(),
-            key,
-        };
+        self.resume_scoped(scope, job_id, retry, cancel, None).await
+    }
+
+    async fn resume_scoped(
+        &self,
+        scope: Arc<Scope>,
+        job_id: String,
+        retry: SendRetry,
+        cancel: Option<crate::CancelToken>,
+        composer_revision: Option<i64>,
+    ) -> Result<OutgoingJob, SendError> {
+        let _admission = SEND_ATTEMPTS.try_acquire().map_err(|_| SendError::Busy)?;
+        let _flight = scope.flight(&job_id)?;
         let mut job = scope
             .store(move |s, p, source| s.outgoing(p, source, &job_id))
             .await?
             .ok_or(SendError::NotFound)?;
+        if tinkle_sdk_storage::authored_send_lane(&job.job_id).is_some()
+            && composer_revision.is_none()
+        {
+            return Err(SendError::Conflict);
+        }
+        if composer_revision.is_some_and(|revision| revision != job.revision) {
+            return Err(SendError::Conflict);
+        }
         #[cfg(tinkle_async_actions)]
         if job.state as i64 >= 14 {
             return self.resume_action(&scope, job, cancel).await;
@@ -963,9 +1012,10 @@ impl<'a> Sending<'a> {
                         return Err(error);
                     }
                 };
-                let pending = messages
-                    .iter()
-                    .all(|m| m.scheduled_state == p::MessageScheduledState::Pending as i32);
+                let pending = !messages.is_empty()
+                    && messages
+                        .iter()
+                        .all(|m| m.scheduled_state == p::MessageScheduledState::Pending as i32);
                 scope
                     .transition(
                         &mut job,
@@ -1005,6 +1055,10 @@ impl<'a> Sending<'a> {
             return Ok(());
         }
         let (messages, users, chats) = accepted_messages(job, &job.response)?;
+        // Withheld is terminal, not a body to hydrate.
+        if messages.is_empty() {
+            return Ok(());
+        }
         // Pending scheduled acknowledgements have no acceptance position and are not history.
         let messages: Vec<_> = messages
             .into_iter()
@@ -1069,9 +1123,9 @@ impl<'a> Sending<'a> {
         let settings = format!(
             "main-only-v1:{kind:?}{}",
             if async_actions {
-                ":singular-thumbnail-compact-wire-reset-v1"
+                concat!(":", env!("TINKLE_SCHEMA_MEDIA_CONTRACT"))
             } else if cfg!(tinkle_schema_candidate) {
-                ":compact-wire-reset-v1"
+                concat!(":", env!("TINKLE_SCHEMA_WIRE_ID"))
             } else {
                 ""
             }
@@ -1370,9 +1424,9 @@ impl<'a> Sending<'a> {
             "{}:main-only:{kind:?}{}",
             crate::media::NATIVE_PREPARATION_PROFILE,
             if async_actions {
-                ":singular-thumbnail-compact-wire-reset-v1"
+                concat!(":", env!("TINKLE_SCHEMA_MEDIA_CONTRACT"))
             } else if cfg!(tinkle_schema_candidate) {
-                ":compact-wire-reset-v1"
+                concat!(":", env!("TINKLE_SCHEMA_WIRE_ID"))
             } else {
                 ""
             }
@@ -1489,7 +1543,7 @@ impl<'a> Sending<'a> {
         #[cfg(tinkle_async_actions)]
         let mut source = source;
         #[cfg(tinkle_async_actions)]
-        if settings.ends_with(":singular-thumbnail-compact-wire-reset-v1") {
+        if settings.ends_with(concat!(":", env!("TINKLE_SCHEMA_MEDIA_CONTRACT"))) {
             let preview = prepared.inline_preview()?;
             match source.media.as_mut() {
                 Some(p::media_source::Media::Photo(v)) => v.inline_preview = preview,
@@ -1564,9 +1618,9 @@ impl<'a> Sending<'a> {
             prepared.main.profile,
             prepared.kind,
             if async_actions {
-                ":singular-thumbnail-compact-wire-reset-v1"
+                concat!(":", env!("TINKLE_SCHEMA_MEDIA_CONTRACT"))
             } else if cfg!(tinkle_schema_candidate) {
-                ":compact-wire-reset-v1"
+                concat!(":", env!("TINKLE_SCHEMA_WIRE_ID"))
             } else {
                 ""
             }
@@ -1637,7 +1691,7 @@ impl<'a> Sending<'a> {
                     #[cfg(tinkle_async_actions)]
                     processing_intent: if manifest
                         .settings
-                        .ends_with(":singular-thumbnail-compact-wire-reset-v1")
+                        .ends_with(concat!(":", env!("TINKLE_SCHEMA_MEDIA_CONTRACT")))
                     {
                         match p::MediaSource::decode(manifest.media_source.as_slice())
                             .ok()
@@ -1698,7 +1752,7 @@ impl<'a> Sending<'a> {
         #[cfg(tinkle_async_actions)]
         if manifest
             .settings
-            .ends_with(":singular-thumbnail-compact-wire-reset-v1")
+            .ends_with(concat!(":", env!("TINKLE_SCHEMA_MEDIA_CONTRACT")))
         {
             let preview = manifest
                 .tiny_preview
@@ -1792,7 +1846,7 @@ impl<'a> Sending<'a> {
                     #[cfg(tinkle_async_actions)]
                     processing_intent: manifest
                         .settings
-                        .ends_with(":singular-thumbnail-compact-wire-reset-v1")
+                        .ends_with(concat!(":", env!("TINKLE_SCHEMA_MEDIA_CONTRACT")))
                         .then_some(p::MediaProcessingIntent::Image),
                     idempotency_key: format!("{}:thumbnail", preparation_job(&scope.source, key)),
                     file_name: None,
@@ -1947,10 +2001,40 @@ fn accepted_messages(job: &OutgoingJob, response: &[u8]) -> Result<AcceptedBodie
     let (messages, users, chats) = match job.method.as_str() {
         "/tinkle.v1.MessagesService/SendMessage" => {
             let r = p::SendMessageResponse::decode(response).map_err(decode)?;
+            if r.message.is_none()
+                && ((r.users.is_empty() && r.chats.is_empty())
+                    || tinkle_sdk_storage::authored_send_lane(&job.job_id).is_some())
+            {
+                let req = p::SendMessageRequest::decode(job.payload.as_slice()).map_err(decode)?;
+                if (req.schedule_date.is_none()
+                    && text::operation_key(&job.job_id) == Some(req.idempotency_key))
+                    || tinkle_sdk_storage::authored_send_lane(&job.job_id).is_some()
+                {
+                    text::disclosed_id(&req, &r)?;
+                    return Ok((vec![], vec![], vec![]));
+                }
+            }
             (r.message.into_iter().collect::<Vec<_>>(), r.users, r.chats)
         }
         "/tinkle.v1.MessagesService/SendMedia" => {
             let r = p::SendMediaResponse::decode(response).map_err(decode)?;
+            if tinkle_sdk_storage::authored_send_lane(&job.job_id) == Some("poll")
+                && r.message.is_none()
+            {
+                let req = p::SendMediaRequest::decode(job.payload.as_slice()).map_err(decode)?;
+                text::disclosed_id(
+                    &p::SendMessageRequest {
+                        target: req.target,
+                        idempotency_key: req.idempotency_key,
+                        ..Default::default()
+                    },
+                    &p::SendMessageResponse {
+                        updates: r.updates,
+                        ..Default::default()
+                    },
+                )?;
+                return Ok((vec![], vec![], vec![]));
+            }
             (r.message.into_iter().collect(), r.users, r.chats)
         }
         "/tinkle.v1.MessagesService/SendAlbum" => {
@@ -2093,7 +2177,7 @@ mod completion_tests {
         .encode_to_vec();
         let manifest = AttachmentManifest {
             input_path: "/private/import".into(),
-            settings: "native:singular-thumbnail-compact-wire-reset-v1".into(),
+            settings: concat!("native:", env!("TINKLE_SCHEMA_MEDIA_CONTRACT")).into(),
             artifact_path: "/private/main.png".into(),
             source_sha256: [1; 32],
             output_sha256: [2; 32],
@@ -2118,10 +2202,10 @@ mod completion_tests {
         assert!(encoded.len() <= 16384);
         let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(value["version"], 5);
-        assert_eq!(value["wire_identity"], "compact-wire-reset-v1");
+        assert_eq!(value["wire_identity"], "compact-wire-reset-v2");
         assert_eq!(
             value["media_contract"],
-            "singular-thumbnail-compact-wire-reset-v1"
+            "singular-thumbnail-compact-wire-reset-v2"
         );
         let retained = AttachmentManifest::decode(&encoded).unwrap();
         assert_eq!(retained.tiny_preview, Some(jpeg));
@@ -2130,9 +2214,12 @@ mod completion_tests {
         corrupt["media_hash"] = serde_json::json!("wrong");
         assert!(AttachmentManifest::decode(&corrupt.to_string()).is_err());
         for (field, stale) in [
-            ("wire_identity", "previous-wire"),
-            ("media_contract", "singular-thumbnail-v1"),
-            ("settings", "native:singular-thumbnail-v1"),
+            ("wire_identity", "compact-wire-reset-v1"),
+            ("media_contract", "singular-thumbnail-compact-wire-reset-v1"),
+            (
+                "settings",
+                "native:singular-thumbnail-compact-wire-reset-v1",
+            ),
         ] {
             let mut stale_value = value.clone();
             stale_value[field] = serde_json::json!(stale);
