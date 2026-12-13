@@ -1,7 +1,6 @@
 //! Cache encoding cutover rejects incompatible durable state without deleting or rewriting it.
 use tinkle_sdk_storage::Storage;
 
-#[cfg(tinkle_schema_candidate)]
 fn assert_unmarked_state_is_rejected(table: &str, fixture: &str) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cache.sqlite");
@@ -40,7 +39,6 @@ fn assert_unmarked_state_is_rejected(table: &str, fixture: &str) {
 }
 
 /// Orphaned membership and queued jobs are durable media state even without cached bodies.
-#[cfg(tinkle_schema_candidate)]
 #[test]
 fn unmarked_media_references_and_work_require_explicit_clean_reset() {
     for (table, insert) in [
@@ -48,13 +46,13 @@ fn unmarked_media_references_and_work_require_explicit_clean_reset() {
         ("entity_files", "INSERT INTO entity_files(principal,kind,entity_id,file_id) VALUES('user:1','user',1,9)"),
         ("file_cache_entries", "INSERT INTO file_cache_entries(principal,file_id) VALUES('user:1',9)"),
         ("background_sync_jobs", "INSERT INTO background_sync_jobs(principal,job_id,payload) VALUES('user:1','pending',X'0809')"),
+        ("outgoing_jobs", "INSERT INTO outgoing_jobs(principal,source,job_id,target_key,method,payload,state) VALUES('user:1','source','original','target:room:7','SendMedia',X'0809',2)"),
     ] {
         assert_unmarked_state_is_rejected(table, insert);
     }
 }
 
 /// Each table is the sole source of retained state, so none can mask a missing check.
-#[cfg(tinkle_schema_candidate)]
 #[test]
 fn unmarked_visibility_journal_and_scope_state_require_explicit_clean_reset() {
     for (table, fixture) in [
@@ -98,21 +96,29 @@ fn empty_unmarked_cache_is_restamped() {
     assert_eq!(marker, env!("TINKLE_SCHEMA_WIRE_ID"));
 }
 
-/// Opening a cache from another media contract cannot reinterpret its uncertain outgoing bytes.
+/// The immediate predecessor's uncertain mutations and journal stay under the original marker.
 #[test]
-fn old_candidate_media_encoding_is_rejected_without_mutation() {
+fn retired_wire_epoch_preserves_uncertain_jobs_and_journals() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cache.sqlite");
     drop(Storage::open(path.to_str().unwrap()).unwrap());
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO meta(key,value) VALUES('media_encoding','singular-thumbnail-v1')",
+        "UPDATE meta SET value='compact-wire-reset-v1' WHERE key='media_encoding'",
         [],
     )
     .unwrap();
     conn.execute("INSERT INTO outgoing_jobs(principal,source,job_id,target_key,method,payload,state) VALUES('user:1','source','original','target:room:7','SendMedia',X'0809',2)", []).unwrap();
     conn.execute("INSERT INTO messages(principal,conversation_key,message_id,peer_kind,peer_id,from_id,body,proto) VALUES('user:1','target:room:7',1,'room',7,1,'retained body',X'0809')", []).unwrap();
-    assert!(Storage::open(path.to_str().unwrap()).is_err());
+    conn.execute(
+        "INSERT INTO checkpoints VALUES('user:1','target:room:7',17)",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        Storage::open(path.to_str().unwrap()),
+        Err(tinkle_sdk_storage::StorageError::Corrupt(_))
+    ));
     let retained: (Vec<u8>, i64) = conn
         .query_row(
             "SELECT payload,state FROM outgoing_jobs WHERE job_id='original'",
@@ -128,7 +134,7 @@ fn old_candidate_media_encoding_is_rejected_without_mutation() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(encoding, "singular-thumbnail-v1");
+    assert_eq!(encoding, "compact-wire-reset-v1");
     let body: (String, Vec<u8>) = conn
         .query_row(
             "SELECT body,proto FROM messages WHERE message_id=1",
@@ -137,10 +143,17 @@ fn old_candidate_media_encoding_is_rejected_without_mutation() {
         )
         .unwrap();
     assert_eq!(body, ("retained body".into(), vec![8, 9]));
+    let journal: i64 = conn
+        .query_row(
+            "SELECT cursor FROM checkpoints WHERE stream='target:room:7'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(journal, 17);
 }
 
 /// Even an empty published-format cache cannot be relabelled by either candidate mode.
-#[cfg(tinkle_schema_candidate)]
 #[test]
 fn published_marker_is_rejected_without_relabelling() {
     let dir = tempfile::tempdir().unwrap();
@@ -178,12 +191,5 @@ fn fresh_cache_reopens_with_exact_wire_identity() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(
-        marker,
-        if cfg!(tinkle_schema_candidate) {
-            "compact-wire-reset-v1"
-        } else {
-            "published-media-v1"
-        }
-    );
+    assert_eq!(marker, "compact-wire-reset-v2");
 }

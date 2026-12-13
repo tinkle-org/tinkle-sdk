@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 rusqlite.workspace = true
 thiserror.workspace = true
+tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
 tempfile.workspace = true

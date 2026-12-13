@@ -30,8 +30,22 @@ use thiserror::Error;
 
 mod search;
 pub use search::{SearchCandidate, SearchPosition};
+mod local_reads;
+pub use local_reads::LocalDialogHead;
 
+pub mod attachment_outbox;
+mod authored_outbox;
+pub use authored_outbox::authored_send_lane;
+pub mod cloud;
+pub mod cloud_config;
+mod community;
+pub mod direct_intent;
+pub mod group_membership;
+pub mod publications;
+pub mod thread_messages;
 pub mod transfer_intent;
+pub mod updates;
+pub mod views;
 
 /// Schema v9 separates nonterminal body revision floors from permanent removals.
 const SCHEMA_VERSION: i64 = 9;
@@ -169,6 +183,12 @@ fn check_file_scope(scope: &str) -> Result<(), StorageError> {
         return Err(StorageError::InvalidInput("bad file scope".into()));
     }
     Ok(())
+}
+
+pub fn composer_operation_key(id: &str) -> Option<i64> {
+    let n = id.strip_prefix("text:")?;
+    let key = n.parse::<u64>().ok()?;
+    (key != 0 && key.to_string() == n).then_some(key as i64)
 }
 
 fn check_job_id(job_id: &str) -> Result<(), StorageError> {
@@ -359,8 +379,8 @@ fn literal_search_query(request: &MessageSearchRequest) -> Result<String, Storag
 }
 
 /// Cached dialog row. `proto` is the complete `tinkle.v1.Dialog` bytes.
-/// `origin_stream` scopes the row to its producing journal target (`""` =
-/// legacy/global pin, never deleted by scoped rebuilds).
+/// A target origin identifies a message-derived touch; `""` retains a dialog
+/// snapshot. Target invalidation still removes either row by peer identity.
 /// `read_state_pending` means an invalidation committed with the checkpoint
 /// and no authoritative refresh has cleared it yet; hosts should refresh.
 #[derive(Debug, Clone)]
@@ -517,6 +537,8 @@ pub struct OutgoingOutcome {
 #[derive(Debug, Clone)]
 pub struct MessageCacheFence {
     database_id: String,
+    read_epoch: i64,
+    entity_epoch: i64,
     principal: String,
     target_key: String,
     generation: u64,
@@ -526,10 +548,17 @@ pub struct MessageCacheFence {
 
 /// Sealed global-dialog request proof. A principal-local revision covers unknown response targets
 /// without enumerating an unbounded target set; incarnation and database identity fence wipes/ABA.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialogCacheFence {
     snapshot: MessageSearchSnapshot,
     incarnation: u64,
+    revision: i64,
+}
+impl DialogCacheFence {
+    /// Original wipe fence for account-bound view commands.
+    pub fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
 }
 impl MessageCacheFence {
     /// Target generation for a persisted outgoing intent, never a journal cursor.
@@ -548,6 +577,7 @@ enum CacheWrite<'a> {
     Journal(i64),
     JournalFenced(i64, &'a MessageCacheFence),
     Snapshot(&'a MessageCacheFence),
+    Update(&'a MessageCacheFence),
     Outgoing(&'a OutgoingJob),
     #[cfg(tinkle_async_actions)]
     SendHydration(&'a OutgoingJob, &'a MessageCacheFence),
@@ -729,11 +759,12 @@ pub struct StreamState {
 /// Shared SQLite storage.
 pub struct Storage {
     inner: Mutex<Connection>,
+    wake: tokio::sync::watch::Sender<()>,
 }
 
 impl Storage {
     /// Reject an incompatible cache before decoding retained protobufs or admitting network work.
-    /// Unmarked populated caches are supported only by the unchanged published contract.
+    /// Unmarked populated caches cannot establish the wire identity of their rows.
     fn check_media_encoding(conn: &Connection) -> Result<(), StorageError> {
         let has_meta: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
@@ -753,10 +784,9 @@ impl Storage {
         let expected = env!("TINKLE_SCHEMA_WIRE_ID");
         if encoding.as_deref().is_some_and(|v| v != expected) {
             return Err(StorageError::Corrupt(
-                "incompatible media encoding; use a fresh candidate cache".into(),
+                "incompatible wire identity; use a fresh cache".into(),
             ));
         }
-        #[cfg(tinkle_schema_candidate)]
         if encoding.is_none() {
             // Visibility and synchronization state can survive without any cached bodies.
             // Schema metadata and SQLite's own index bookkeeping do not count as retained state.
@@ -782,9 +812,28 @@ impl Storage {
                 "file_upload_negotiations_v1",
                 "background_sync_jobs",
                 "outgoing_jobs",
+                "community_intent_v1",
                 "outgoing_action_evidence_v1",
+                "outgoing_attachment_imports",
+                "outgoing_authored_dismissed",
                 "send_hydration_done",
                 "send_update_state",
+                "direct_intent_v1",
+                "group_membership_v1",
+                "group_join_v1",
+                "group_management_v1",
+                "publication_slots_v1",
+                "cloud_work",
+                "cloud_scan",
+                "cloud_config_v1",
+                "recipient_updates_v1",
+                "recipient_targets_v1",
+                "projection_generations",
+                "entity_read_epochs",
+                "body_read_epochs",
+                "conversation_quarantine",
+                "dialog_absences",
+                "app_view_revisions",
             ] {
                 let exists: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -799,7 +848,7 @@ impl Storage {
                     )?
                 {
                     return Err(StorageError::Corrupt(
-                        "unversioned media state; use a fresh candidate cache".into(),
+                        "unversioned wire state; use a fresh cache".into(),
                     ));
                 }
             }
@@ -816,6 +865,7 @@ impl Storage {
         let conn = Connection::open(Path::new(path))?;
         let s = Self {
             inner: Mutex::new(conn),
+            wake: tokio::sync::watch::channel(()).0,
         };
         s.init()?;
         Ok(s)
@@ -825,6 +875,7 @@ impl Storage {
         let conn = Connection::open_in_memory()?;
         let s = Self {
             inner: Mutex::new(conn),
+            wake: tokio::sync::watch::channel(()).0,
         };
         s.init()?;
         Ok(s)
@@ -1077,6 +1128,8 @@ impl Storage {
         if !Self::has_column(&tx, "outgoing_jobs", "cache_incarnation")? {
             tx.execute_batch("ALTER TABLE outgoing_jobs ADD COLUMN cache_incarnation INTEGER NOT NULL DEFAULT 0;")?;
         }
+        attachment_outbox::install(&tx)?;
+        tx.execute_batch(authored_outbox::SCHEMA)?;
         if !Self::has_column(&tx, "outgoing_jobs", "outcome_code")? {
             tx.execute_batch(
                 "ALTER TABLE outgoing_jobs ADD COLUMN outcome_code INTEGER;
@@ -1091,8 +1144,30 @@ impl Storage {
             tx.execute_batch("DROP TABLE IF EXISTS send_update_state;")?;
             tx.execute_batch(send_hydration::SCHEMA)?;
         }
-        // Repair previously invalidated caches, including rows whose old global origin hid
-        // their canonical conversation ownership from the former rebuild implementation.
+        updates::install(&tx)?;
+        // A page for another stream may carry the withdrawn user's or room's photo.
+        // Fence both sides of quarantine without retiring unrelated message reads.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS entity_read_epochs(
+                principal TEXT PRIMARY KEY, epoch INTEGER NOT NULL CHECK(typeof(epoch)='integer' AND epoch>0));
+             CREATE TRIGGER IF NOT EXISTS entity_withdrawal BEFORE INSERT ON conversation_quarantine BEGIN
+                INSERT INTO entity_read_epochs VALUES(NEW.principal,1)
+                ON CONFLICT(principal) DO UPDATE SET epoch=epoch+1; END;
+             CREATE TRIGGER IF NOT EXISTS entity_restoration AFTER DELETE ON conversation_quarantine BEGIN
+                INSERT INTO entity_read_epochs VALUES(OLD.principal,1)
+                ON CONFLICT(principal) DO UPDATE SET epoch=epoch+1; END;",
+        )?;
+        if !Self::has_column(&tx, "outgoing_jobs", "entity_epoch")? {
+            tx.execute_batch("ALTER TABLE outgoing_jobs ADD COLUMN entity_epoch INTEGER;")?;
+        }
+        views::install(&tx)?;
+        cloud::install(&tx)?;
+        tx.execute_batch(publications::SCHEMA)?;
+        tx.execute_batch(cloud_config::SCHEMA)?;
+        tx.execute_batch(direct_intent::SCHEMA)?;
+        tx.execute_batch(community::SCHEMA)?;
+        tx.execute_batch(group_membership::SCHEMA)?;
+        // Repair invalidated caches whose old global origin hid canonical conversation ownership.
         tx.execute_batch("DELETE FROM message_files WHERE EXISTS(
             SELECT 1 FROM stream_state s WHERE s.principal=message_files.principal AND s.valid=0 AND s.stream=message_files.conversation_key);
             DELETE FROM messages WHERE EXISTS(SELECT 1 FROM stream_state s WHERE s.principal=messages.principal AND s.valid=0 AND (s.stream=messages.conversation_key OR s.stream=messages.origin_stream));
@@ -1121,10 +1196,24 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS message_documents(
                 document_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 principal TEXT NOT NULL, conversation_key TEXT NOT NULL, message_id INTEGER NOT NULL,
-                UNIQUE(principal, conversation_key, message_id));
-            CREATE VIEW IF NOT EXISTS message_search_content AS
+                UNIQUE(principal, conversation_key, message_id));")?;
+        // With FTS5 installed, defensive mode reserves its *_content name even
+        // for CREATE VIEW IF NOT EXISTS. Never redeclare the external-content view.
+        let has_view: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='message_search_content')",
+            [], |r| r.get(0),
+        )?;
+        if !has_view {
+            if installed {
+                return Err(StorageError::Corrupt("missing search content view".into()));
+            }
+            conn.execute_batch(
+                "CREATE VIEW message_search_content AS
                 SELECT d.document_id, m.body FROM message_documents d JOIN messages m
-                USING(principal, conversation_key, message_id);
+                USING(principal, conversation_key, message_id);",
+            )?;
+        }
+        conn.execute_batch("
             CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5(
                 body, content='message_search_content', content_rowid='document_id',
                 tokenize='unicode61 remove_diacritics 2');
@@ -1298,9 +1387,10 @@ impl Storage {
         Ok(())
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StorageError> {
+    fn lock(&self) -> Result<views::ConnectionGuard<'_>, StorageError> {
         self.inner
             .lock()
+            .map(|conn| views::ConnectionGuard::new(conn, &self.wake))
             .map_err(|_| StorageError::Corrupt("storage lock poisoned".into()))
     }
 
@@ -1315,6 +1405,35 @@ impl Storage {
             |r| r.get(0),
         )?;
         u64::try_from(value).map_err(|_| StorageError::Corrupt("invalid cache incarnation".into()))
+    }
+
+    /// Reset invalidates every target, even ones with no stream row, without retiring intents.
+    fn generation_floor(conn: &Connection, principal: &str) -> Result<u64, StorageError> {
+        let floor: i64 = conn.query_row(
+            "SELECT COALESCE((SELECT generation FROM projection_generations WHERE principal=?),0)",
+            [principal],
+            |r| r.get(0),
+        )?;
+        Ok(Self::cache_incarnation(conn, principal)?.max(floor as u64))
+    }
+
+    fn body_read_epoch(
+        conn: &Connection,
+        principal: &str,
+        target: &str,
+    ) -> Result<i64, StorageError> {
+        Ok(conn.query_row(
+            "SELECT COALESCE((SELECT epoch FROM body_read_epochs WHERE principal=? AND target=?),0)",
+            params![principal,target], |r| r.get(0),
+        )?)
+    }
+
+    fn entity_read_epoch(tx: &Transaction<'_>, principal: &str) -> Result<i64, StorageError> {
+        Ok(tx.query_row(
+            "SELECT COALESCE((SELECT epoch FROM entity_read_epochs WHERE principal=?),0)",
+            [principal],
+            |r| r.get(0),
+        )?)
     }
 
     /// Read the durable principal wipe fence for other cache workers (including transfer proofs).
@@ -1336,10 +1455,20 @@ impl Storage {
         check_target_key(target_key)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        Self::message_scope_tx(&tx, principal, target_key)
+    }
+
+    fn message_scope_tx(
+        tx: &Transaction<'_>,
+        principal: &str,
+        target_key: &str,
+    ) -> Result<MessageCacheFence, StorageError> {
         let state:Option<(i64,i64)>=tx.query_row("SELECT valid,COALESCE(generation,0) FROM stream_state WHERE principal=?1 AND stream=?2",params![principal,target_key],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         let (valid, generation) = state.unwrap_or((1, 0));
-        let incarnation = Self::cache_incarnation(&tx, principal)?;
+        let incarnation = Self::cache_incarnation(tx, principal)?;
         Ok(MessageCacheFence {
+            read_epoch: Self::body_read_epoch(tx, principal, target_key)?,
+            entity_epoch: Self::entity_read_epoch(tx, principal)?,
             database_id: tx.query_row(
                 "SELECT value FROM meta WHERE key='search_database_id'",
                 [],
@@ -1349,7 +1478,7 @@ impl Storage {
             target_key: target_key.into(),
             generation: u64::try_from(generation)
                 .map_err(|_| StorageError::Corrupt("invalid target generation".into()))?
-                .max(incarnation),
+                .max(Self::generation_floor(tx, principal)?),
             incarnation,
             valid: valid == 1,
         })
@@ -1360,9 +1489,17 @@ impl Storage {
         check_principal(principal)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        Self::dialog_scope_tx(&tx, principal)
+    }
+
+    fn dialog_scope_tx(
+        tx: &Transaction<'_>,
+        principal: &str,
+    ) -> Result<DialogCacheFence, StorageError> {
         Ok(DialogCacheFence {
-            snapshot: Self::search_snapshot(&tx, principal)?,
-            incarnation: Self::cache_incarnation(&tx, principal)?,
+            revision: views::revision(tx, principal)?,
+            snapshot: Self::search_snapshot(tx, principal)?,
+            incarnation: Self::cache_incarnation(tx, principal)?,
         })
     }
 
@@ -1376,18 +1513,37 @@ impl Storage {
         entities: &CacheOps,
         fence: &DialogCacheFence,
     ) -> Result<(), StorageError> {
+        self.dialog_hydration(principal, dialogs, bodies, entities, fence, &[])
+            .map(|_| ())
+    }
+
+    /// Commit dialog rows and their body/file projections together and return stored winners.
+    pub fn dialog_hydration(
+        &self,
+        principal: &str,
+        dialogs: &[DialogRow],
+        bodies: &[(String, i64)],
+        entities: &CacheOps,
+        fence: &DialogCacheFence,
+        pages: &[(String, CacheOps)],
+    ) -> Result<views::Hydrated, StorageError> {
         check_principal(principal)?;
-        if dialogs.len() > 256 || bodies.len() > 512 {
+        if dialogs.len() > 256
+            || bodies.len() > 512
+            || pages.len() > 512
+            || pages
+                .iter()
+                .map(|(_, ops)| ops.messages.len())
+                .sum::<usize>()
+                > 512
+        {
             return Err(StorageError::InvalidInput(
                 "dialog snapshot too large".into(),
             ));
         }
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-        if fence.snapshot.principal != principal
-            || Self::search_snapshot(&tx, principal)? != fence.snapshot
-            || Self::cache_incarnation(&tx, principal)? != fence.incarnation
-        {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::dialog_scope_tx(&tx, principal)? != *fence {
             return Err(StorageError::CacheScopeChanged);
         }
         let check_identity = |target: &str, id: i64| -> Result<(), StorageError> {
@@ -1410,12 +1566,24 @@ impl Storage {
             }
             check_identity(target, *id)?;
         }
+        for (target, ops) in pages {
+            let scope = Self::message_scope_tx(&tx, principal, target)?;
+            Self::apply_page_tx(
+                &tx,
+                principal,
+                target,
+                ops,
+                scope.generation,
+                CacheWrite::Snapshot(&scope),
+            )?;
+        }
         Self::hydrate_entity_snapshot_tx(&tx, principal, entities)?;
         for d in dialogs {
             Self::write_dialog_authoritative(&tx, principal, d, true)?;
         }
+        let result = views::winners(&tx, principal, bodies, entities)?;
         tx.commit()?;
-        Ok(())
+        Ok(result)
     }
 
     /// Canonical conversation identity for a typed dialog row; origins never replace ownership.
@@ -1586,11 +1754,26 @@ impl Storage {
             // A principal wipe allocates above every target watermark being retired.
             // Both sealed read proofs and the generation-only API reject old writers.
             "INSERT INTO cache_incarnations(principal,incarnation)
-             VALUES(?1,max(COALESCE((SELECT incarnation FROM cache_incarnations WHERE principal=?1),0),COALESCE((SELECT max(generation) FROM stream_state WHERE principal=?1),0))+1)
+             VALUES(?1,max(COALESCE((SELECT incarnation FROM cache_incarnations WHERE principal=?1),0),COALESCE((SELECT max(generation) FROM stream_state WHERE principal=?1),0),COALESCE((SELECT generation FROM projection_generations WHERE principal=?1),0))+1)
              ON CONFLICT(principal) DO UPDATE SET incarnation=excluded.incarnation",
             [principal],
         )?;
         for table in [
+            "cloud_config_v1",
+            "recipient_targets_v1",
+            "recipient_updates_v1",
+            "projection_generations",
+            "body_read_epochs",
+            "conversation_quarantine",
+            "entity_read_epochs",
+            "direct_intent_v1",
+            "community_intent_v1",
+            "group_membership_v1",
+            "group_join_v1",
+            "group_management_v1",
+            "publication_slots_v1",
+            "outgoing_attachment_imports",
+            "outgoing_authored_dismissed",
             "checkpoints",
             "stream_state",
             "messages",
@@ -1607,6 +1790,9 @@ impl Storage {
             "outgoing_jobs",
             "message_tombstones",
             "message_body_floors",
+            "cloud_work",
+            "cloud_scan",
+            "dialog_absences",
         ] {
             let sql = format!("DELETE FROM {table} WHERE principal=?1");
             tx.execute(&sql, params![principal])?;
@@ -1627,6 +1813,30 @@ impl Storage {
     /// Create-only immutable outgoing intent. Reusing a job key for different bytes fails.
     /// The per-principal bound includes retained outcomes: explicitly discard settled jobs.
     pub fn insert_outgoing(&self, principal: &str, job: &OutgoingJob) -> Result<(), StorageError> {
+        self.insert_outgoing_inner(principal, job, false, None)
+    }
+
+    /// One unresolved composer operation per target. Never adopt an old key on a new compose.
+    pub fn insert_composer_text(
+        &self,
+        principal: &str,
+        job: &OutgoingJob,
+    ) -> Result<(), StorageError> {
+        if job.method != "/tinkle.v1.MessagesService/SendMessage"
+            || composer_operation_key(&job.job_id).is_none()
+        {
+            return Err(StorageError::IntentConflict);
+        }
+        self.insert_outgoing_inner(principal, job, true, None)
+    }
+
+    fn insert_outgoing_inner(
+        &self,
+        principal: &str,
+        job: &OutgoingJob,
+        new_text: bool,
+        attachment_lane: Option<&str>,
+    ) -> Result<(), StorageError> {
         check_principal(principal)?;
         check_job_id(&job.job_id)?;
         check_target_key(&job.target_key)?;
@@ -1677,16 +1887,62 @@ impl Storage {
             "SELECT target_key,method,payload FROM outgoing_jobs WHERE principal=?1 AND source=?2 AND job_id=?3",
             params![principal, job.source, job.job_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
         if let Some(old) = old {
-            if old
-                != (
-                    job.target_key.clone(),
-                    job.method.clone(),
-                    job.payload.clone(),
-                )
+            if new_text
+                || attachment_lane.is_some()
+                || old
+                    != (
+                        job.target_key.clone(),
+                        job.method.clone(),
+                        job.payload.clone(),
+                    )
             {
                 return Err(StorageError::IntentConflict);
             }
         } else {
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing_attachment_imports WHERE principal=?1 AND source=?2 AND job_id=?3)", params![principal, job.source, job.job_id], |r| r.get::<_, bool>(0))? {
+                return Err(StorageError::IntentConflict);
+            }
+            authored_outbox::claim(&tx, principal, job)?;
+            if let Some(lane) = attachment_lane {
+                attachment_outbox::claim(&tx, principal, &job.source, &job.target_key, lane)?;
+            }
+            if new_text {
+                // Only the canonical text:<nonzero uint64> namespace belongs to the composer.
+                // In particular, a generic job named text:1-other is not ours to delete or resume.
+                let mut stmt = tx.prepare("SELECT job_id,target_key,state FROM outgoing_jobs WHERE principal=?1 AND source=?2 AND method=?3 AND job_id GLOB 'text:*'")?;
+                let rows = stmt.query_map(params![principal, job.source, job.method], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?;
+                let mut settled = Vec::new();
+                for row in rows {
+                    let (id, target, state) = row?;
+                    if composer_operation_key(&id).is_none() {
+                        continue;
+                    }
+                    match OutgoingState::decode(state)? {
+                        OutgoingState::Accepted | OutgoingState::Rejected => settled.push(id),
+                        OutgoingState::Prepared
+                        | OutgoingState::Dispatching
+                        | OutgoingState::Unconfirmed
+                        | OutgoingState::Transient
+                            if target == job.target_key =>
+                        {
+                            return Err(StorageError::IntentConflict)
+                        }
+                        _ => (),
+                    }
+                }
+                for id in settled {
+                    tx.execute(
+                        "DELETE FROM outgoing_jobs WHERE principal=?1 AND source=?2 AND job_id=?3",
+                        params![principal, job.source, id],
+                    )?;
+                }
+            }
             let count: i64 = tx.query_row(
                 "SELECT count(*) FROM outgoing_jobs WHERE principal=?1",
                 [principal],
@@ -1695,8 +1951,25 @@ impl Storage {
             if count >= 256 {
                 return Err(StorageError::InvalidInput("outgoing queue full".into()));
             }
-            tx.execute("INSERT INTO outgoing_jobs(principal,source,job_id,target_key,method,payload,cache_generation,cache_incarnation,state) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![principal, job.source, job.job_id, job.target_key, job.method, job.payload,job.cache_generation as i64,job.cache_incarnation as i64,job.state as i64])?;
+            let entity_epoch = Self::entity_read_epoch(&tx, principal)?;
+            tx.execute(
+                "INSERT INTO outgoing_jobs(principal,source,job_id,target_key,method,payload,
+                    cache_generation,cache_incarnation,state,attachment_lane,entity_epoch)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    principal,
+                    job.source,
+                    job.job_id,
+                    job.target_key,
+                    job.method,
+                    job.payload,
+                    job.cache_generation as i64,
+                    job.cache_incarnation as i64,
+                    job.state as i64,
+                    attachment_lane,
+                    entity_epoch
+                ],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -1756,8 +2029,18 @@ impl Storage {
     ) -> Result<Vec<OutgoingJobSummary>, StorageError> {
         check_principal(principal)?;
         let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT job_id,target_key,method,state,revision FROM outgoing_jobs WHERE principal=?1 AND source=?2 ORDER BY job_id LIMIT 256")?;
-        let rows = stmt.query_map(params![principal, source], |r| {
+        Self::outbox_rows(&conn, principal, source, None, 256)
+    }
+
+    fn outbox_rows(
+        conn: &Connection,
+        principal: &str,
+        source: &str,
+        target: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<OutgoingJobSummary>, StorageError> {
+        let mut stmt = conn.prepare("SELECT job_id,target_key,method,state,revision FROM outgoing_jobs WHERE principal=?1 AND source=?2 AND (?3 IS NULL OR target_key=?3) ORDER BY job_id LIMIT ?4")?;
+        let rows = stmt.query_map(params![principal, source, target, limit], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -1962,7 +2245,10 @@ impl Storage {
     ) -> Result<bool, StorageError> {
         check_principal(principal)?;
         check_job_id(job_id)?;
-        Ok(self.lock()?.execute("DELETE FROM outgoing_jobs WHERE principal=?1 AND source=?2 AND job_id=?3 AND state IN (0,3,4,5,6,16,17,18,19)", params![principal,source,job_id])? == 1)
+        if authored_send_lane(job_id).is_some() {
+            return Ok(false);
+        }
+        Ok(self.lock()?.execute("DELETE FROM outgoing_jobs WHERE principal=?1 AND source=?2 AND job_id=?3 AND attachment_lane IS NULL AND state IN (0,3,4,5,6,16,17,18,19)", params![principal,source,job_id])? == 1)
     }
 
     /// Explicit disposal of incompatible experimental rows. This loses local recovery evidence,
@@ -1997,7 +2283,7 @@ impl Storage {
         check_target_key(stream)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        let floor = Self::cache_incarnation(&tx, principal)?;
+        let floor = Self::generation_floor(&tx, principal)?;
         Self::bump_search_revision(&tx, principal)?;
         tx.execute(
             "DELETE FROM checkpoints WHERE principal=?1 AND stream=?2",
@@ -2054,7 +2340,7 @@ impl Storage {
         check_principal(principal)?;
         check_target_key(stream)?;
         let conn = self.lock()?;
-        let minimum_generation = Self::cache_incarnation(&conn, principal)?;
+        let minimum_generation = Self::generation_floor(&conn, principal)?;
         let row: Option<(i64, i64, Option<i64>, Option<i64>)> = conn
             .query_row(
                 "SELECT valid, replay_floor, head, generation FROM stream_state WHERE principal=?1 AND stream=?2",
@@ -2112,7 +2398,7 @@ impl Storage {
                 |r| r.get(0),
             )
             .optional()?;
-        let generation = (gen.unwrap_or(0) as u64).max(Self::cache_incarnation(&tx, principal)?);
+        let generation = (gen.unwrap_or(0) as u64).max(Self::generation_floor(&tx, principal)?);
         tx.execute(
             "INSERT INTO checkpoints(principal, stream, cursor) VALUES(?1,?2,?3)
              ON CONFLICT(principal, stream) DO UPDATE SET cursor=excluded.cursor",
@@ -2275,19 +2561,56 @@ impl Storage {
         cursor: i64,
         fence: &MessageCacheFence,
     ) -> Result<(), StorageError> {
-        self.apply_page(
+        self.apply_journal_shard(principal, target_key, ops, cursor, fence)
+            .map(|_| ())
+    }
+
+    /// Carry only this writer's own invalidation epoch into the next journal shard.
+    /// Recapturing after commit could adopt an unrelated reset or access withdrawal.
+    pub fn apply_journal_shard(
+        &self,
+        principal: &str,
+        target_key: &str,
+        ops: &CacheOps,
+        cursor: i64,
+        fence: &MessageCacheFence,
+    ) -> Result<MessageCacheFence, StorageError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::apply_page_tx(
+            &tx,
             principal,
             target_key,
             ops,
             fence.generation,
             CacheWrite::JournalFenced(cursor, fence),
-        )
-        .map(|_| ())
+        )?;
+        let mut next = fence.clone();
+        if !ops.body_invalidations.is_empty() {
+            next.read_epoch = Self::body_read_epoch(&tx, principal, target_key)?;
+        }
+        tx.commit()?;
+        Ok(next)
     }
 
     /// Share the existing validated atomic projection; only outgoing hydration selects same-cursor mode.
     fn apply_page(
         &self,
+        principal: &str,
+        target_key: &str,
+        ops: &CacheOps,
+        expected_generation: u64,
+        write: CacheWrite<'_>,
+    ) -> Result<Vec<i64>, StorageError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ids = Self::apply_page_tx(&tx, principal, target_key, ops, expected_generation, write)?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    fn apply_page_tx(
+        tx: &Transaction<'_>,
         principal: &str,
         target_key: &str,
         ops: &CacheOps,
@@ -2432,14 +2755,18 @@ impl Storage {
                 ));
             }
         }
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let has_entities = !ops.users.is_empty()
+            || !ops.chats.is_empty()
+            || !ops.entity_files.is_empty()
+            || !ops.replace_entity_files.is_empty();
         let fence = match write {
-            CacheWrite::Snapshot(fence) | CacheWrite::JournalFenced(_, fence) => Some(fence),
+            CacheWrite::Snapshot(fence)
+            | CacheWrite::Update(fence)
+            | CacheWrite::JournalFenced(_, fence) => Some(fence),
             #[cfg(tinkle_async_actions)]
             CacheWrite::SendHydration(_, fence) => Some(fence),
             CacheWrite::Outgoing(job) => {
-                if job.cache_incarnation != Self::cache_incarnation(&tx, principal)? {
+                if job.cache_incarnation != Self::cache_incarnation(tx, principal)? {
                     return Err(StorageError::CacheScopeChanged);
                 }
                 None
@@ -2456,14 +2783,16 @@ impl Storage {
                 || fence.principal != principal
                 || fence.target_key != target_key
                 || fence.database_id != database
-                || fence.incarnation != Self::cache_incarnation(&tx, principal)?
+                || fence.incarnation != Self::cache_incarnation(tx, principal)?
+                || fence.read_epoch != Self::body_read_epoch(tx, principal, target_key)?
+                || (has_entities && fence.entity_epoch != Self::entity_read_epoch(tx, principal)?)
             {
                 return Err(StorageError::CacheScopeChanged);
             }
         }
         #[cfg(tinkle_async_actions)]
         if let CacheWrite::SendHydration(job, _) = write {
-            Self::finish_send_hydration(&tx, principal, job)?;
+            Self::finish_send_hydration(tx, principal, job)?;
         }
         let row: Option<(i64, Option<i64>)> = tx
             .query_row(
@@ -2473,7 +2802,7 @@ impl Storage {
             )
             .optional()?;
         let found_gen = (row.and_then(|(_, g)| g).unwrap_or(0) as u64)
-            .max(Self::cache_incarnation(&tx, principal)?);
+            .max(Self::generation_floor(tx, principal)?);
         if found_gen != expected_generation {
             return Err(StorageError::GenerationMismatch {
                 stream: target_key.to_string(),
@@ -2488,7 +2817,7 @@ impl Storage {
                 )));
             }
         } else {
-            Self::prepare_scope_validation(&tx, principal, target_key)?;
+            Self::prepare_scope_validation(tx, principal, target_key)?;
         }
         let current: Option<i64> = tx
             .query_row(
@@ -2498,19 +2827,38 @@ impl Storage {
             )
             .optional()?;
         let current = current.unwrap_or(0);
-        let new_accept_seq = if let CacheWrite::Outgoing(job) = write {
-            let retained:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing_jobs WHERE principal=?1 AND source=?2 AND job_id=?3 AND state=3 AND revision=?4 AND payload=?5 AND response=?6 AND cache_generation=?7 AND target_key=?8 AND method=?9 AND cache_incarnation=?10)",params![principal,job.source,job.job_id,job.revision,job.payload,job.response,job.cache_generation as i64,target_key,job.method,job.cache_incarnation as i64],|r|r.get(0))?;
-            if !retained {
-                return Err(StorageError::InvalidInput(
-                    "accepted outgoing outcome changed".into(),
-                ));
-            }
-            current
+        let retain_entities = if let CacheWrite::Outgoing(job) = write {
+            // Preserve the target-fenced body, but never adopt a new entity proof on replay.
+            // Pre-migration receipts have no proof (NULL), so only their bodies qualify.
+            let epoch = Self::entity_read_epoch(tx, principal)?;
+            tx.query_row(
+                "SELECT entity_epoch IS ?11 FROM outgoing_jobs
+                 WHERE principal=?1 AND source=?2 AND job_id=?3 AND state=3 AND revision=?4
+                 AND payload=?5 AND response=?6 AND cache_generation=?7 AND target_key=?8
+                 AND method=?9 AND cache_incarnation=?10",
+                params![
+                    principal,
+                    job.source,
+                    job.job_id,
+                    job.revision,
+                    job.payload,
+                    job.response,
+                    job.cache_generation as i64,
+                    target_key,
+                    job.method,
+                    job.cache_incarnation as i64,
+                    epoch
+                ],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::InvalidInput("accepted outgoing outcome changed".into()))?
         } else {
-            match write {
-                CacheWrite::Journal(cursor) | CacheWrite::JournalFenced(cursor, _) => cursor,
-                _ => current,
-            }
+            true
+        };
+        let new_accept_seq = match write {
+            CacheWrite::Journal(cursor) | CacheWrite::JournalFenced(cursor, _) => cursor,
+            _ => current,
         };
         if new_accept_seq < current {
             return Err(StorageError::ScopeMismatch {
@@ -2529,6 +2877,15 @@ impl Storage {
         let mut visible_ids = Vec::with_capacity(ops.messages.len());
         // Floors survive body eviction/rebuild. They are not terminal visibility
         // facts: a later authorized response at the same or newer revision may win.
+        if !ops.body_invalidations.is_empty() {
+            // Even withholding an uncached identity retires already issued reads.
+            tx.execute(
+                "INSERT INTO body_read_epochs VALUES(?,?,1)
+                ON CONFLICT(principal,target) DO UPDATE SET epoch=epoch+1",
+                params![principal, target_key],
+            )?;
+            Self::bump_search_revision(tx, principal)?;
+        }
         for (target, id, revision) in &ops.body_invalidations {
             tx.execute("INSERT INTO message_body_floors(principal,conversation_key,message_id,minimum_revision)
                 VALUES(?1,?2,?3,?4) ON CONFLICT(principal,conversation_key,message_id)
@@ -2590,8 +2947,17 @@ impl Storage {
                     .map(|(_, revision)| *revision),
                 None => body_revisions.get(&m.message_id).copied(),
             };
-            if floor.is_some_and(|floor| selected_revision.is_none_or(|revision| revision < floor))
-            {
+            if floor.is_some_and(|floor| {
+                selected_revision.is_none_or(|revision| {
+                    revision < floor
+                        || revision == floor
+                            && (matches!(write, CacheWrite::Outgoing(_))
+                                || ops
+                                    .body_invalidations
+                                    .iter()
+                                    .any(|(_, id, _)| *id == m.message_id))
+                })
+            }) {
                 continue;
             }
             visible_ids.push(m.message_id);
@@ -2689,6 +3055,12 @@ impl Storage {
             )?;
         }
         for d in &ops.dialogs {
+            // A rejected body cannot recreate a synthetic dialog after eviction.
+            if ops.messages.iter().any(|m| m.message_id == d.top_message)
+                && !visible_ids.contains(&d.top_message)
+            {
+                continue;
+            }
             let removed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM message_tombstones WHERE principal=?1 AND conversation_key=?2 AND message_id=?3)",params![principal,target_key,d.top_message],|r|r.get(0))?;
             if removed {
                 continue;
@@ -2720,7 +3092,8 @@ impl Storage {
                  ON CONFLICT(principal, peer_kind, peer_id)
                   DO UPDATE SET top_message=excluded.top_message,
                     proto=excluded.proto,
-                   origin_stream=excluded.origin_stream",
+                   origin_stream=excluded.origin_stream
+                  WHERE dialogs.origin_stream <> ''",
                 params![
                     principal,
                     d.peer_kind,
@@ -2735,21 +3108,11 @@ impl Storage {
                 ],
             )?;
         }
-        let written_entities = Self::insert_hydrated_entities(&tx, principal, ops)?;
-        for u in &ops.users {
-            tx.execute(
-                "INSERT OR IGNORE INTO entity_provenance(principal, kind, entity_id, stream)
-                 VALUES(?1,'user',?2,?3)",
-                params![principal, u.user_id, target_key],
-            )?;
-        }
-        for c in &ops.chats {
-            tx.execute(
-                "INSERT OR IGNORE INTO entity_provenance(principal, kind, entity_id, stream)
-                 VALUES(?1,'chat',?2,?3)",
-                params![principal, c.chat_id, target_key],
-            )?;
-        }
+        let written_entities = if retain_entities {
+            Self::insert_hydrated_entities(tx, principal, ops, target_key)?
+        } else {
+            Default::default()
+        };
         // File-cache subsystem: immutable metadata first, then idempotent
         // refs, all in the same fenced transaction.
         for f in ops.files.iter().chain(merged_files.iter()) {
@@ -2768,7 +3131,10 @@ impl Storage {
                         && r.file_scope == f.scope
                         && r.file_id == f.file_id
                 })
-                && (!ops.messages.is_empty() || !ops.users.is_empty() || !ops.chats.is_empty())
+                && (!retain_entities
+                    || !ops.messages.is_empty()
+                    || !ops.users.is_empty()
+                    || !ops.chats.is_empty())
             {
                 continue;
             }
@@ -2868,18 +3234,26 @@ impl Storage {
                 params![principal, scope],
             )?;
         }
-        tx.execute(
-            "INSERT INTO checkpoints(principal, stream, cursor) VALUES(?1,?2,?3)
-             ON CONFLICT(principal, stream) DO UPDATE SET cursor=excluded.cursor",
-            params![principal, target_key, new_accept_seq],
-        )?;
-        tx.execute(
-            "INSERT INTO stream_state(principal, stream, valid, replay_floor,generation)
-             VALUES(?1,?2,1,0,?3)
-             ON CONFLICT(principal, stream) DO UPDATE SET valid=1, replay_floor=0,generation=max(COALESCE(generation,0),excluded.generation)",
-            params![principal, target_key,found_gen as i64],
-        )?;
-        tx.commit()?;
+        if matches!(write, CacheWrite::Update(_)) {
+            tx.execute(
+                "INSERT INTO stream_state(principal,stream,generation) VALUES(?,?,?)
+                ON CONFLICT(principal,stream) DO NOTHING",
+                params![principal, target_key, found_gen as i64],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO checkpoints(principal, stream, cursor) VALUES(?1,?2,?3)
+                 ON CONFLICT(principal, stream) DO UPDATE SET cursor=excluded.cursor",
+                params![principal, target_key, new_accept_seq],
+            )?;
+            tx.execute(
+                "INSERT INTO stream_state(principal, stream, valid, replay_floor,generation)
+                 VALUES(?1,?2,1,0,?3)
+                 ON CONFLICT(principal, stream) DO UPDATE SET valid=1, replay_floor=0,
+                 generation=max(COALESCE(generation,0),excluded.generation)",
+                params![principal, target_key, found_gen as i64],
+            )?;
+        }
         Ok(visible_ids)
     }
 
@@ -3019,8 +3393,23 @@ impl Storage {
     ) -> Result<Vec<MessageRow>, StorageError> {
         check_principal(principal)?;
         check_conversation_key(conversation_key)?;
-        let limit = (limit.clamp(1, 500)) as i64;
         let conn = self.lock()?;
+        Self::message_rows(
+            &conn,
+            principal,
+            conversation_key,
+            limit.clamp(1, 500),
+            before_id,
+        )
+    }
+
+    fn message_rows(
+        conn: &Connection,
+        principal: &str,
+        conversation_key: &str,
+        limit: u32,
+        before_id: Option<i64>,
+    ) -> Result<Vec<MessageRow>, StorageError> {
         let mut stmt = conn.prepare(
             "SELECT conversation_key, message_id, peer_kind, peer_id, from_id, body, proto,
                     origin_stream, accept_seq, edit_date_secs, edit_date_nanos
@@ -3225,16 +3614,33 @@ impl Storage {
         limit: u32,
     ) -> Result<Vec<DialogRow>, StorageError> {
         check_principal(principal)?;
-        let limit = (limit.clamp(1, 500)) as i64;
         let conn = self.lock()?;
+        Self::dialog_rows(&conn, principal, limit.clamp(1, 500))
+    }
+
+    fn dialog_rows(
+        conn: &Connection,
+        principal: &str,
+        limit: u32,
+    ) -> Result<Vec<DialogRow>, StorageError> {
+        Self::selected_dialog_rows(conn, principal, limit, None, None)
+    }
+    fn selected_dialog_rows(
+        conn: &Connection,
+        principal: &str,
+        limit: u32,
+        kind: Option<&str>,
+        id: Option<i64>,
+    ) -> Result<Vec<DialogRow>, StorageError> {
         let mut stmt = conn.prepare(
             "SELECT peer_kind, peer_id, top_message, unread_count, read_inbox_max_id,
                     read_outbox_max_id, pinned, proto, origin_stream, read_state_pending
              FROM dialogs WHERE principal=?1
+               AND (?3 IS NULL OR (peer_kind=?3 AND peer_id=?4))
                AND NOT EXISTS(SELECT 1 FROM message_tombstones t WHERE t.principal=dialogs.principal AND t.conversation_key='target:'||CASE dialogs.peer_kind WHEN 'chat' THEN 'room' ELSE dialogs.peer_kind END||':'||dialogs.peer_id AND t.message_id=dialogs.top_message)
-             ORDER BY pinned DESC, top_message DESC LIMIT ?2",
+             ORDER BY pinned DESC, top_message DESC, peer_kind, peer_id LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![principal, limit], |r| {
+        let rows = stmt.query_map(params![principal, limit, kind, id], |r| {
             Ok(DialogRow {
                 peer_kind: r.get(0)?,
                 peer_id: r.get(1)?,
@@ -3298,6 +3704,7 @@ impl Storage {
         tx: &rusqlite::Transaction<'_>,
         principal: &str,
         ops: &CacheOps,
+        stream: &str,
     ) -> Result<std::collections::HashSet<(&'static str, i64)>, StorageError> {
         let mut inserted = std::collections::HashSet::new();
         for u in &ops.users {
@@ -3350,11 +3757,17 @@ impl Storage {
                 }
             }
         }
+        for u in &ops.users {
+            tx.execute("INSERT OR IGNORE INTO entity_provenance(principal,kind,entity_id,stream) VALUES(?1,'user',?2,?3)", params![principal,u.user_id,stream])?;
+        }
+        for c in &ops.chats {
+            tx.execute("INSERT OR IGNORE INTO entity_provenance(principal,kind,entity_id,stream) VALUES(?1,'chat',?2,?3)", params![principal,c.chat_id,stream])?;
+        }
         Ok(inserted)
     }
 
-    /// Hydrate global entities and exact file refs atomically. Unversioned semantics stay
-    /// insert-only; an opted-in pure adapter may advance the same source's representations.
+    /// Hydrate a local snapshot. Delayed reads must use [`Self::hydrate_entity_snapshot_fenced`].
+    /// Unversioned semantics stay insert-only; a pure adapter may advance representations.
     /// Only users, chats, files and entity-file fields of `ops` are consumed.
     pub fn hydrate_entity_snapshot(
         &self,
@@ -3364,6 +3777,25 @@ impl Storage {
         check_principal(principal)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        Self::hydrate_entity_snapshot_tx(&tx, principal, ops)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Commit global entities and refs only under the projection captured by
+    /// [`Self::capture_dialog_scope`] before requesting the snapshot.
+    pub fn hydrate_entity_snapshot_fenced(
+        &self,
+        principal: &str,
+        ops: &CacheOps,
+        fence: &DialogCacheFence,
+    ) -> Result<(), StorageError> {
+        check_principal(principal)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::dialog_scope_tx(&tx, principal)? != *fence {
+            return Err(StorageError::CacheScopeChanged);
+        }
         Self::hydrate_entity_snapshot_tx(&tx, principal, ops)?;
         tx.commit()?;
         Ok(())
@@ -3385,13 +3817,7 @@ impl Storage {
                 "entity snapshot too large".into(),
             ));
         }
-        let inserted = Self::insert_hydrated_entities(tx, principal, ops)?;
-        for u in &ops.users {
-            tx.execute("INSERT OR IGNORE INTO entity_provenance(principal,kind,entity_id,stream) VALUES(?1,'user',?2,'')", params![principal,u.user_id])?;
-        }
-        for c in &ops.chats {
-            tx.execute("INSERT OR IGNORE INTO entity_provenance(principal,kind,entity_id,stream) VALUES(?1,'chat',?2,'')", params![principal,c.chat_id])?;
-        }
+        let inserted = Self::insert_hydrated_entities(tx, principal, ops, "")?;
         for f in &ops.files {
             check_file_scope(&f.scope)?;
             check_file_id(f.file_id)?;
@@ -3490,6 +3916,20 @@ impl Storage {
         Ok(())
     }
 
+    /// Last server snapshot only, never a head synthesized by a message page. Absence is
+    /// unknown; invalidated targets and removed heads are not returned as offline evidence.
+    pub fn own_dialog_proto(
+        &self,
+        principal: &str,
+        kind: &str,
+        id: i64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        check_principal(principal)?;
+        let key = format!("target:{kind}:{id}");
+        check_target_key(&key)?;
+        Ok(self.lock()?.query_row("SELECT d.proto FROM dialogs d WHERE d.principal=?1 AND d.peer_kind=?2 AND d.peer_id=?3 AND d.origin_stream='' AND NOT EXISTS(SELECT 1 FROM stream_state WHERE principal=?1 AND stream=?4 AND valid=0) AND NOT EXISTS(SELECT 1 FROM message_tombstones WHERE principal=?1 AND conversation_key=?4 AND message_id=d.top_message)",params![principal,kind,id,key],|r|r.get(0)).optional()?)
+    }
+
     /// Authoritative dialog write (e.g. GetDialogs refresh).
     pub fn upsert_dialog(&self, principal: &str, row: &DialogRow) -> Result<(), StorageError> {
         self.upsert_dialog_authoritative(principal, row, true)
@@ -3526,6 +3966,18 @@ impl Storage {
         if removed {
             return Err(StorageError::CacheScopeChanged);
         }
+        // A dialog page need not include its head body. Establish its cache scope
+        // in the same transaction, without manufacturing a journal checkpoint.
+        if tx.execute(
+            "INSERT INTO stream_state(principal,stream,valid,replay_floor,generation)
+             VALUES(?1,?2,1,0,COALESCE((SELECT incarnation FROM cache_incarnations WHERE principal=?1),0))
+             ON CONFLICT(principal,stream) DO NOTHING",
+            params![principal, target],
+        )? == 1
+        {
+            Self::purge_target_content(tx, principal, &target)?;
+            Self::bump_search_revision(tx, principal)?;
+        }
         let pending_new: i64 = if row.read_state_pending {
             1
         } else if clear_pending {
@@ -3540,6 +3992,29 @@ impl Storage {
                 .optional()?;
             existing.unwrap_or(0)
         };
+        if row.origin_stream.is_empty() {
+            let redisclosed = tx.execute(
+                "DELETE FROM dialog_absences WHERE principal=?1 AND peer_id=?3 AND
+                 (peer_kind=?2 OR (?2 IN ('room','chat') AND peer_kind IN ('room','chat')))",
+                params![principal, row.peer_kind, row.peer_id],
+            )?;
+            // Old databases can retain the other spelling behind the absence marker. Only
+            // the newly disclosed membership may become visible again, never that stale row.
+            if redisclosed != 0 && matches!(row.peer_kind.as_str(), "room" | "chat") {
+                tx.execute(
+                    "DELETE FROM dialogs WHERE principal=?1 AND peer_id=?2 AND peer_kind=?3",
+                    params![
+                        principal,
+                        row.peer_id,
+                        if row.peer_kind == "room" {
+                            "chat"
+                        } else {
+                            "room"
+                        }
+                    ],
+                )?;
+            }
+        }
         tx.execute(
             "INSERT INTO dialogs(principal, peer_kind, peer_id, top_message, unread_count,
                read_inbox_max_id, read_outbox_max_id, pinned, proto, origin_stream,
@@ -3592,7 +4067,7 @@ impl Storage {
                         |r| r.get(0),
                     )
                     .optional()?;
-                let found = (gen.unwrap_or(0) as u64).max(Self::cache_incarnation(&tx, principal)?);
+                let found = (gen.unwrap_or(0) as u64).max(Self::generation_floor(&tx, principal)?);
                 if found != expected_gen {
                     return Err(StorageError::GenerationMismatch {
                         stream: origin.clone(),
@@ -3647,9 +4122,9 @@ impl Storage {
                 {
                     return Ok(false);
                 }
-                tx.execute(
+                let changed = tx.execute(
                     "UPDATE dialogs SET top_message=?4, proto=?5, origin_stream=?6
-                      WHERE principal=?1 AND peer_kind=?2 AND peer_id=?3",
+                      WHERE principal=?1 AND peer_kind=?2 AND peer_id=?3 AND origin_stream <> ''",
                     params![
                         principal,
                         row.peer_kind,
@@ -3660,7 +4135,7 @@ impl Storage {
                     ],
                 )?;
                 tx.commit()?;
-                Ok(true)
+                Ok(changed != 0)
             }
         }
     }
@@ -4210,6 +4685,11 @@ impl Storage {
         Ok(rows?)
     }
 
+    /// Whether SQLite opened a file-backed main database rather than an anonymous one.
+    pub fn is_file_backed(&self) -> Result<bool, StorageError> {
+        Ok(self.lock()?.path().is_some_and(|path| !path.is_empty()))
+    }
+
     /// Enqueue persistent push/catch-up work. Idempotent replay
     /// (`INSERT OR IGNORE`): the first enqueue wins, retries are no-ops.
     pub fn enqueue_background_job(
@@ -4419,6 +4899,40 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_reopen_with_defensive_sqlite_retains_search_index() {
+        use rusqlite::config::DbConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite");
+        {
+            let db = Storage::open(path.to_str().unwrap()).unwrap();
+            let mut row = msg(17);
+            row.body = "needle".into();
+            let mut ops = CacheOps::default();
+            ops.messages.push(row);
+            db.apply_journal_page_fenced("user:1", "target:room:7", &ops, 0, 0)
+                .unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+            .unwrap();
+        let db = Storage {
+            inner: Mutex::new(conn),
+            wake: tokio::sync::watch::channel(()).0,
+        };
+        db.init().unwrap();
+        let conn = db.inner.lock().unwrap();
+        assert!(conn.db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE).unwrap());
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM message_search WHERE message_search MATCH 'needle'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
 
     /// Literal FTS input cannot activate operators; raw cached payloads are never rewritten.
     #[test]
@@ -4757,7 +5271,7 @@ mod tests {
             .unwrap();
     }
 
-    fn msg(id: i64) -> MessageRow {
+    pub(super) fn msg(id: i64) -> MessageRow {
         MessageRow {
             conversation_key: "target:room:7".into(),
             message_id: id,
@@ -4773,7 +5287,7 @@ mod tests {
         }
     }
 
-    fn dlg(peer_id: i64, top: i64) -> DialogRow {
+    pub(super) fn dlg(peer_id: i64, top: i64) -> DialogRow {
         DialogRow {
             peer_kind: "room".into(),
             peer_id,
@@ -5547,7 +6061,12 @@ mod tests {
         }
     }
 
-    fn msg_file(conv: &str, message_id: i64, file_scope: &str, file_id: i64) -> MessageFileRef {
+    pub(super) fn msg_file(
+        conv: &str,
+        message_id: i64,
+        file_scope: &str,
+        file_id: i64,
+    ) -> MessageFileRef {
         MessageFileRef {
             conversation_key: conv.into(),
             message_id,

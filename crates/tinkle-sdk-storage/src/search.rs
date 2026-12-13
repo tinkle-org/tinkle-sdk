@@ -88,6 +88,36 @@ impl Storage {
         ascending: bool,
         limit: u32,
     ) -> Result<Vec<SearchCandidate>, StorageError> {
+        self.scan_candidates(snapshot, target, after, ascending, limit, usize::MAX)
+    }
+
+    /// One local history batch shares a single input-byte budget, including rows which
+    /// the SDK later withholds. Ordinary search retains its existing scan/output budgets.
+    pub fn local_history_candidates(
+        &self,
+        snapshot: &MessageSearchSnapshot,
+        target: &str,
+        limit: u32,
+    ) -> Result<Vec<SearchCandidate>, StorageError> {
+        self.scan_candidates(
+            snapshot,
+            Some(target),
+            None,
+            false,
+            limit,
+            local_reads::PAGE_BYTES,
+        )
+    }
+
+    fn scan_candidates(
+        &self,
+        snapshot: &MessageSearchSnapshot,
+        target: Option<&str>,
+        after: Option<&SearchPosition>,
+        ascending: bool,
+        limit: u32,
+        mut remaining: usize,
+    ) -> Result<Vec<SearchCandidate>, StorageError> {
         if !(1..=16).contains(&limit) {
             return Err(StorageError::InvalidInput("bad scan limit".into()));
         }
@@ -111,12 +141,13 @@ impl Storage {
         ])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let size: i64 = row.get(5)?;
+            let size = row.get::<_, u32>(5)? as usize;
             if size > 2_000_000 {
                 return Err(StorageError::Corrupt(
                     "search message exceeds cache budget".into(),
                 ));
             }
+            local_reads::charge_proto(&mut remaining, size)?;
             let target_key: String = row.get(0)?;
             out.push(SearchCandidate {
                 position: SearchPosition(target_key.clone(), row.get(3)?, row.get(1)?),

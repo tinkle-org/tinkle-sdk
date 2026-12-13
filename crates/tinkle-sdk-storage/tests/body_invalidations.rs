@@ -28,6 +28,42 @@ fn body(revision: Option<i64>, file: i64) -> CacheOps {
     }
 }
 
+#[test]
+fn withholding_uncached_identity_retires_proofs_but_not_next_journal_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache");
+    let db = Storage::open(path.to_str().unwrap()).unwrap();
+    let user = "user:1";
+    let room = "target:room:7";
+    db.save_journal(user, room, 0).unwrap();
+    let held = db.capture_message_scope(user, room).unwrap();
+    let dialogs = db.capture_dialog_scope(user).unwrap();
+    let marker = CacheOps {
+        body_invalidations: vec![(room.into(), 1, 2)],
+        ..Default::default()
+    };
+    let next = db
+        .apply_journal_shard(user, room, &marker, 1, &held)
+        .unwrap();
+    drop(db);
+    let db = Storage::open(path.to_str().unwrap()).unwrap();
+    assert_ne!(db.capture_dialog_scope(user).unwrap(), dialogs);
+    assert!(db
+        .history_hydration(user, room, &body(Some(2), 10), &held)
+        .is_err());
+    assert!(db
+        .apply_journal_shard(user, room, &body(Some(2), 10), 2, &held)
+        .is_err());
+    assert!(db.list_message_files(user, room, 1).unwrap().is_empty());
+    db.apply_journal_shard(user, room, &CacheOps::default(), 2, &next)
+        .unwrap();
+    let fresh = db.capture_message_scope(user, room).unwrap();
+    db.history_hydration(user, room, &body(Some(2), 11), &fresh)
+        .unwrap();
+    assert_eq!(db.list_message_files(user, room, 1).unwrap()[0].file_id, 11);
+    assert_eq!(db.load_journal(user, room).unwrap(), Some(2));
+}
+
 /// A newer withheld body evicts the prior grant, rejects held/unknown replies,
 /// and allows an explicitly authorized same-revision body after reopen.
 #[test]
