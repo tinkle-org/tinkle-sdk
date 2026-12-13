@@ -1,0 +1,25 @@
+[package]
+build = "../../scripts/schema-cfg.rs"
+name = "tinkle-sdk-ffi"
+repository.workspace = true
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UniFFI C ABI bridge over tinkle-sdk."
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+tinkle-sdk = { path = "../../crates/tinkle-sdk" }
+tinkle-sdk-storage.workspace = true
+syntra-core.workspace = true
+tinkle-sdk-schema.workspace = true
+uniffi.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+prost.workspace = true
+tracing.workspace = true

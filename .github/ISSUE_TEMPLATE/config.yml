@@ -1,11 +1,11 @@
 blank_issues_enabled: false
 contact_links:
   - name: Questions & discussions
-    url: https://github.com/tinkle-org/libtinkle/discussions
+    url: https://github.com/tinkle-org/tinkle-sdk/discussions
     about: Ask Rust API, native C ABI integration, and design questions here instead of opening an issue.
   - name: Security vulnerability
-    url: https://github.com/tinkle-org/libtinkle/security/policy
+    url: https://github.com/tinkle-org/tinkle-sdk/security/policy
     about: Do not file public issues for vulnerabilities involving credentials, TLS, or E2EE. Use private reporting.
   - name: Protocol specs (syntra)
-    url: https://github.com/tinkle-org/libtinkle/blob/main/docs/architecture.md
+    url: https://github.com/tinkle-org/tinkle-sdk/blob/main/docs/architecture.md
     about: Check architecture, platform, reconnect/sync, and security docs before filing protocol issues.

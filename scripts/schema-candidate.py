@@ -18,9 +18,9 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 # Keep hashing and snapshot copying on the same generation-input boundary.
 SOURCE_EXCLUSIONS = (".git", "node_modules", "target", "__pycache__")
-# Explicit compatibility epoch for the global compact-numbering reset, not a descriptor digest.
-WIRE_ID = "compact-wire-reset-v1"
-MEDIA_CONTRACT = "singular-thumbnail-compact-wire-reset-v1"
+# Application wire compatibility epoch, not a descriptor digest.
+WIRE_ID = "compact-wire-reset-v2"
+MEDIA_CONTRACT = "singular-thumbnail-" + WIRE_ID
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--schema", type=Path, default=ROOT.parent / "schema")
 parser.add_argument("--output", type=Path)
@@ -30,7 +30,7 @@ parser.add_argument("--room-queries", action="store_true",
                     help="enable typed room query bindings for a candidate that contains both new RPCs")
 parser.add_argument("command", nargs=argparse.REMAINDER, help="command executed in the isolated workspace (default: cargo test)")
 args = parser.parse_args()
-output = (args.output or Path(tempfile.mkdtemp(prefix="libtinkle-schema-candidate-"))).resolve()
+output = (args.output or Path(tempfile.mkdtemp(prefix="tinkle-sdk-schema-candidate-"))).resolve()
 if output.is_relative_to(ROOT) or ROOT.is_relative_to(output):
     raise SystemExit("candidate output must be a separate temporary/build directory")
 schema = args.schema.resolve(strict=True)
@@ -86,11 +86,12 @@ if not generated.is_file() or generated.stat().st_size == 0:
 shutil.copy2(generated, crate / "src/tinkle.v1.rs")
 (crate / "src/public.binpb").write_bytes(descriptor.read_bytes())
 (crate / "src/lib.rs").write_text('pub mod tinkle { pub mod v1 { include!("tinkle.v1.rs"); pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!("public.binpb"); } }\n')
-(crate / "Cargo.toml").write_text(f'[package]\nname = "{package_name}"\nversion = "{pin}"\nedition = "2021"\npublish = false\n[dependencies]\nprost = "=0.14.4"\nprost-types = "=0.14.4"\nbytes = "1"\n')
+(crate / "Cargo.toml").write_text(f'[package]\nname = "{package_name}"\nversion = "{pin}"\nedition = "2021"\npublish = false\n[dependencies]\nprost = "=0.14.6"\nprost-types = "=0.14.4"\nbytes = "1"\n')
 workspace.mkdir()
 for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
     shutil.copy2(ROOT / name, workspace / name)
-for name in ("crates", "scripts", ".cargo"):
+members = tomllib.loads((workspace / "Cargo.toml").read_text())["workspace"]["members"]
+for name in (*members, "scripts", ".cargo"):
     shutil.copytree(ROOT / name, workspace / name, dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("target", "__pycache__", ".build", ".gradle", "build", "node_modules"))
 config = workspace / ".cargo/config.toml"
@@ -118,12 +119,12 @@ if any(p["name"] in {"tonic", "tonic-prost", "tinkle-org_schema_community_neoein
     raise SystemExit("native schema candidate unexpectedly depends on tonic")
 for name in ("syntra-core", "syntra-runtime", "syntra-net"):
     packages = [p for p in resolved["packages"] if p["name"] == name]
-    if len(packages) != 1 or packages[0]["version"] != "1.0.0-rc.5" or packages[0].get("source") != "registry+https://github.com/rust-lang/crates.io-index":
-        raise SystemExit("candidate must use the exact published Syntra rc.5 crates")
+    if len(packages) != 1 or packages[0]["version"] != "1.0.0-rc.12" or packages[0].get("source") != "registry+https://github.com/rust-lang/crates.io-index":
+        raise SystemExit("candidate must use the exact published Syntra rc.12 crates")
     if name == "syntra-net":
         node = next(n for n in resolved["resolve"]["nodes"] if n["id"] == packages[0]["id"])
-        if node["features"] != ["tcp"]:
-            raise SystemExit("candidate must enable syntra-net TCP only")
+        if set(node["features"]) != {"tcp", "media", "managed", "reconnect"}:
+            raise SystemExit("candidate must enable syntra-net TCP and media and their implied features only")
 command = args.command
 if command[:1] == ["--"]:
     command = command[1:]

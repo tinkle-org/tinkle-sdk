@@ -43,7 +43,7 @@ class NativeFixtureRunnerTests(unittest.TestCase):
         cargo = self.root / "bin/cargo"
         cargo.write_text(
             f"#!{sys.executable}\nimport json, sys\n"
-            "assert sys.argv[1:] == ['build', '--locked', '-p', 'libtinkle', '--example', "
+            "assert sys.argv[1:] == ['build', '--locked', '-p', 'tinkle-sdk', '--example', "
             "'native-fixture', '--target', 'host-tuple', '--message-format=json-render-diagnostics']\n"
             "print('non-JSON build output')\n"
             f"for message in {messages!r}: print(json.dumps(message))\n"

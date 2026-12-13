@@ -1,7 +1,7 @@
 //! The published pin and isolated replacement use the same compact contract.
 fn main() {
-    const WIRE: &str = "compact-wire-reset-v1";
-    const MEDIA: &str = "singular-thumbnail-compact-wire-reset-v1";
+    const WIRE: &str = "compact-wire-reset-v2";
+    const MEDIA: &str = "singular-thumbnail-compact-wire-reset-v2";
     let keys = [
         "TINKLE_SCHEMA_CANDIDATE_WIRE_ID",
         "TINKLE_SCHEMA_CANDIDATE_ASYNC_ACTIONS",
@@ -41,4 +41,5 @@ fn main() {
         println!("cargo:rustc-cfg={capability}");
     }
     println!("cargo:rustc-env=TINKLE_SCHEMA_WIRE_ID={WIRE}");
+    println!("cargo:rustc-env=TINKLE_SCHEMA_MEDIA_CONTRACT={MEDIA}");
 }

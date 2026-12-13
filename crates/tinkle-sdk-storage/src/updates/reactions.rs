@@ -1,0 +1,159 @@
+//! Private, ordered identities. Neither table participates in file or entity membership.
+use super::*;
+use std::collections::HashSet;
+
+// The collection row distinguishes an authoritative empty result from no read.
+// Its lifetime follows the recipient position, including principal wipes.
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS recipient_recent_reactions_v1(
+    principal TEXT NOT NULL, deployment TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0),
+    PRIMARY KEY(principal,deployment),
+    FOREIGN KEY(principal,deployment) REFERENCES recipient_updates_v1 ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS recipient_reaction_items_v1(
+    principal TEXT NOT NULL, deployment TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 31),
+    emoticon TEXT NOT NULL CHECK(length(CAST(emoticon AS BLOB)) BETWEEN 1 AND 64),
+    custom_emoji_id INTEGER, asset_version BLOB,
+    CHECK((custom_emoji_id IS NULL AND asset_version IS NULL) OR
+          (custom_emoji_id IS NOT NULL AND custom_emoji_id>0 AND typeof(asset_version)='blob' AND length(asset_version)=8)),
+    PRIMARY KEY(principal,deployment,ordinal),
+    FOREIGN KEY(principal,deployment) REFERENCES recipient_recent_reactions_v1 ON DELETE CASCADE);";
+
+/// One display choice, never an asset read capability.
+#[derive(PartialEq, Eq)]
+pub enum RecentReaction {
+    /// Exact plain text, without normalization.
+    Plain { emoticon: String },
+    /// The fallback belongs to this exact version, not the current catalog head.
+    Custom {
+        custom_emoji_id: i64,
+        asset_version: u64,
+        emoticon: String,
+    },
+}
+
+/// A complete, validated replacement in most-recent-first order.
+pub struct RecentReactions(Vec<RecentReaction>);
+
+impl RecentReactions {
+    /// A different fallback does not make a repeated custom version a new identity.
+    pub fn new(items: Vec<RecentReaction>) -> Result<Self, StorageError> {
+        let mut plain = HashSet::new();
+        let mut custom = HashSet::new();
+        if items.len() > 32
+            || !items.iter().all(|item| {
+                let text = match item {
+                    RecentReaction::Plain { emoticon } if plain.insert(emoticon) => emoticon,
+                    RecentReaction::Custom {
+                        custom_emoji_id,
+                        asset_version,
+                        emoticon,
+                    } if *custom_emoji_id > 0
+                        && *asset_version > 0
+                        && custom.insert((custom_emoji_id, asset_version)) =>
+                    {
+                        emoticon
+                    }
+                    _ => return false,
+                };
+                (1..=64).contains(&text.len())
+            })
+        {
+            return Err(StorageError::InvalidInput(
+                "invalid recent reactions".into(),
+            ));
+        }
+        Ok(Self(items))
+    }
+
+    /// Take the validated display choices in source order.
+    pub fn into_items(self) -> Vec<RecentReaction> {
+        self.0
+    }
+
+    pub(super) fn replace(&self, tx: &Transaction<'_>, pos: &Position) -> Result<(), StorageError> {
+        let p = &pos.pass.principal;
+        check_owner(p, &pos.deployment)?;
+        clear(tx, pos)?;
+        let revision = pos
+            .revision
+            .checked_add(1)
+            .ok_or(StorageError::CacheScopeChanged)?;
+        if tx.execute(
+            "INSERT INTO recipient_recent_reactions_v1 VALUES(?,?,?)",
+            params![p, pos.deployment, revision],
+        )? != 1
+        {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        let mut insert =
+            tx.prepare("INSERT INTO recipient_reaction_items_v1 VALUES(?,?,?,?,?,?)")?;
+        for (ordinal, item) in (0i64..).zip(&self.0) {
+            // SQLite INTEGER is signed. Store the full unsigned version as eight bytes.
+            let (text, id, version) = match item {
+                RecentReaction::Plain { emoticon } => (emoticon, None, None),
+                RecentReaction::Custom {
+                    emoticon,
+                    custom_emoji_id,
+                    asset_version,
+                } => (
+                    emoticon,
+                    Some(custom_emoji_id),
+                    Some(asset_version.to_be_bytes()),
+                ),
+            };
+            if insert.execute(params![p, pos.deployment, ordinal, text, id, version])? != 1 {
+                return Err(StorageError::CacheScopeChanged);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_owner(principal: &str, deployment: &str) -> Result<(), StorageError> {
+    check_principal(principal)?;
+    if !principal.starts_with("user:") || deployment.is_empty() {
+        return Err(StorageError::CacheScopeChanged);
+    }
+    Ok(())
+}
+
+pub(super) fn clear(tx: &Transaction<'_>, pos: &Position) -> Result<(), StorageError> {
+    tx.execute(
+        "DELETE FROM recipient_recent_reactions_v1 WHERE principal=? AND deployment=?",
+        params![pos.pass.principal, pos.deployment],
+    )?;
+    Ok(())
+}
+
+/// Fence a live read against reset, wipe and a concurrent collection replacement.
+#[derive(PartialEq, Eq)]
+pub struct ReactionScope {
+    principal: String,
+    deployment: String,
+    database: String,
+    generation: u64,
+    revision: Option<i64>,
+}
+
+impl Storage {
+    /// Capture without installing a checkpoint or starting a recipient pass.
+    pub fn reaction_scope(
+        &self,
+        principal: &str,
+        deployment: &str,
+    ) -> Result<ReactionScope, StorageError> {
+        check_owner(principal, deployment)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        Ok(ReactionScope {
+            principal: principal.into(),
+            deployment: deployment.into(),
+            database: Self::search_snapshot(&tx, principal)?.database_id,
+            generation: Self::generation_floor(&tx, principal)?,
+            revision: tx.query_row(
+                "SELECT revision FROM recipient_recent_reactions_v1 WHERE principal=? AND deployment=?",
+                params![principal, deployment], |r| r.get(0),
+            ).optional()?,
+        })
+    }
+}

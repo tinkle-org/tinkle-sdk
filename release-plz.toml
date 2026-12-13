@@ -14,7 +14,7 @@
 semver_check = true
 # Update CHANGELOG.md per crate with git-cliff (keep-a-changelog style).
 changelog_update = true
-# Tag format `<package_name>-v<version>` (e.g. libtinkle-v0.2.0).
+# Tag format `<package_name>-v<version>` (e.g. tinkle-sdk-v0.2.0).
 git_tag_name = "{{ package }}-v{{ version }}"
 # Create a GitHub release per tag.
 git_release_enable = true

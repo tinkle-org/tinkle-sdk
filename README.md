@@ -1,16 +1,58 @@
-# libtinkle
+# tinkle-sdk
 
-Native Rust client runtime for Tinkle, with a UniFFI C ABI bridge. Application
-RPCs, history, cache hydration, journal reconciliation and file transfers use
-encrypted Syntra TCP. The SDK uses exact rc.5 pins for
-`syntra-core`, `syntra-runtime`, and TCP-only `syntra-net`; see
-[dependency pins, upstream release links, and qualification requirements](PROTO_PINNING.md#sdk-pins-and-qualification).
-`Cargo.toml` / `Cargo.lock` own the installed pins.
+`tinkle-sdk` is Tinkle’s standalone, headless Rust client engine. Native apps can
+use it without React Native. It manages a client session; the server remains
+authoritative for account access and shared state.
+
+## Current implementation
+
+`crates/tinkle-sdk` runs the session, `crates/tinkle-sdk-schema` supplies shared types and validation,
+and `crates/tinkle-sdk-storage` stores application state in SQLite. `crates/tinkle-sdk-web` supports
+portable schema checks, not browser networking. `bindings/tinkle-sdk-ffi` exposes the
+native API through UniFFI; [`bindings/apple/`](bindings/apple/README.md) owns the Swift package,
+Apple binary producer, and consumer checks. Select the FFI package with `-p tinkle-sdk-ffi`;
+its library and UniFFI component are `tinkle_sdk_ffi`. Both Apple and the
+[hosted Android AAR producer](bindings/android/README.md) use the same
+[native binding configuration](bindings/tinkle-sdk-ffi/uniffi.toml).
+
+`Cargo.toml` and `Cargo.lock` pin the published schema from PR #69
+(`95f17503ad84`) and `syntra-core`, `syntra-runtime`, and `syntra-net` at
+`1.0.0-rc.12`. Native requests, synchronization, and file transfers use encrypted
+Syntra with the `tcp` and `media` features. See [dependency pins and qualification](PROTO_PINNING.md#sdk-pins-and-qualification).
+
+## Agreed target
+
+One Rust core owns each admitted session. Hosts issue typed application commands
+and observe domain updates after Rust reconciles and commits changes to scoped
+SQLite state. Rust owns request keys, checkpoints, and recovery; it supplies no
+screens, navigation, or screen-specific view models.
+
+For purchases, native providers own store UI and transaction evidence. Rust
+reconciles the client operation. The current iOS lab path submits evidence via
+`VerifyStorePurchase`. The server verifies it and determines current entitlements;
+a store receipt alone does not grant access.
+
+### Enrollment storage decision
+
+Rust conditionally saves, restores, and clears enrollment through a native
+protected-store provider. Schema #69 keeps the existing storage identities:
+
+- **iOS:** Keep the same deployment-scoped Keychain item (service
+  `<bundle-id>.tinkle.<namespace>`, account `enrollment.v1`), with
+  `WhenUnlockedThisDeviceOnly` and synchronization disabled.
+- **Android:** Keep the encrypted file `noBackupFilesDir/tinkle.enrollment.v1.<namespace>`
+  and its OS Keystore key alias `tinkle.enrollment.v1.<namespace>`. The namespace
+  scopes both to the deployment.
+
+There is no new on-device tinkle-sdk credential file. `libtinkle.enrollment.enc`
+is reserved for a future file provider. Enrollment credentials never enter SQLite
+or JavaScript. An unavailable store is an error, not evidence of sign-out or a
+reason to clear the record. See the [enrollment contract](docs/device-enrollment.md).
 
 ## Native configuration
 
 ```rust,no_run
-use libtinkle::{Client, ClientConfig, ClientInfo, InMemoryCursorStore, ServerTrust, TrustSource};
+use tinkle_sdk::{Client, ClientConfig, ClientInfo, InMemoryCursorStore, ServerTrust, TrustSource};
 
 // Provision these public trust values through a trusted application channel.
 let trust = ServerTrust {
@@ -46,8 +88,8 @@ uses the supervisor's typed failure policy without changing the selected port.
 There is no HTTP/TLS wrapper or alternate network transport. Custom ports use the
 same encryption and trust checks as the defaults.
 
-Socket selection is retained across reconnects and suspend/resume. The TCP-only
-SDK does not expose its private post-ready failure category, so opaque channel
+Socket selection is retained across reconnects and suspend/resume. The TCP
+handle does not expose its private post-ready failure category, so opaque channel
 loss cannot authorize trying another port. Explicit `replace_trust_source`
 resets port selection; callers can then establish afresh under that source.
 
@@ -64,7 +106,7 @@ resets port selection; callers can then establish afresh under that source.
   in their protected platform secret store, bound to the provisioned trust.
 - `replace_trust_source(next).await` retires the connection and installs a raw
   source only with identical `ServerTrust` (pin, key ID, and scope). It clears
-  the application principal and retained targets, watches, and pending catch-up
+  the application principal, retained targets, and pending catch-up
   state; raw credentials do not establish a verified user identity. A different
   deployment requires a new client with a separate cache/cursor namespace.
   Normal enrollment/rotation uses the typed coordinator described below.
@@ -114,7 +156,7 @@ Its `next()` yields the initial/latest retained `SessionState`, including lifecy
 first sign-out reason, and an optional complete session list. `stop()` unblocks
 waiters and releases the consumer slot. The SDK refreshes the list automatically;
 hosts do not need a polling loop or a second connection. This account stream is
-separate from `next_event()` and contact connectivity.
+separate from `next_event()` and user presence reads.
 
 ## Application lifecycle and synchronization
 
@@ -139,14 +181,13 @@ See [reconnect/sync](docs/reconnect-sync.md) and [mobile lifecycle](docs/mobile-
 
 ## Native C ABI
 
-`crates/tinkle-ffi` exposes the shared core through UniFFI `0.31.2`.
-This repository provides Rust source. Consumer repositories own native builds,
-language binding generation, packaging, and application integration.
-
-Consumers pin the source revision and matching UniFFI generator, build an
-unstripped library for metadata extraction, and generate their bindings from
-that exact build. Their generated runtime handles UniFFI record serialization,
-object ownership, async operations, and callbacks.
+`bindings/tinkle-sdk-ffi` (`tinkle-sdk-ffi`) exposes the shared core through UniFFI `0.32.2`.
+The [Apple artifact producer](bindings/apple/README.md) emits both arm64 static-library
+slices in `TinkleSDKFFI.xcframework`, matching Swift/C/module-map bindings, and a
+source/build/digest manifest. Mobile validates the exact identity in its approved
+manifest until it adopts a matched candidate. Pod installation and app compilation
+do not invoke Cargo. The generated runtime
+handles UniFFI record serialization, object ownership, async operations, and callbacks.
 
 `ClientConfigFfi { client_info, host, primary_port, fallback_port }` uses bare TCP addresses.
 `ServerTrustFfi { server_public_key, server_key_id, scope }` carries public trust.
@@ -156,8 +197,10 @@ opaque `EnrollmentOperation` and `StoredEnrollment` objects guard the staged
 flow. Activation or `restore_active_enrollment` installs Returning only from
 validated ACTIVE records. Hosts must erase their foreign secret byte copies.
 
-Run `cargo test --locked -p tinkle-ffi` for the Rust adapter tests. Generated
-bindings and ABI execution are verified by consumers against their own builds.
+Run `cargo test --locked -p tinkle-sdk-ffi` for the Rust adapter tests. Generated
+bindings are compared across both shipping Apple slices by the producer. Consumers
+verify the source/build lock and every payload digest before native compilation;
+ABI execution still needs a separately authorized consumer smoke test.
 See [native integration](docs/platform-ios-android-wasm.md).
 
 ## Managed media preparation
@@ -324,10 +367,10 @@ unknown fields against the selected descriptor before decoding. They never edit
 retained requests or keys. `thumbnail_from_protobuf` returns the shared owned
 `FfiThumbnail` projection.
 
-Regenerate bindings from the exact native build; do not mix them with bindings
-generated before the cutover. This repository has no binding generator or
-committed Swift/Kotlin bindings. Consumers own binding generation and device
-qualification.
+Generate bindings from the exact native build; do not mix them with bindings
+generated before the cutover. The [Apple producer](bindings/apple/README.md) generates
+Swift bindings from the matching archives. No Swift/Kotlin bindings are checked
+in; consumers own device qualification.
 
 The wire change is not an in-place upgrade. Follow the
 [clean cutover gate](PROTO_PINNING.md#clean-media-cutover-gate) before using the
@@ -370,10 +413,16 @@ Raw calls retain their selected timeout; see the
 
 ## Portable schema checks
 
-Browser networking is unsupported. `libtinkle-web` has no dependency on the
-native client. It exports `network_supported() == false`, an explicit unsupported
-`tinkle_connect()`, and portable connectivity schema validation. Portable schema
-checks remain available in `tinkle-schema`.
+Browser networking is unsupported. `tinkle-sdk-web` has no dependency on the
+native client. `network_supported()` returns `false` and `tinkle_connect()`
+returns an unsupported error. The schema no longer includes connectivity
+watches, so the web adapter no longer exports `validate_connectivity`.
+
+With the published schema, the web adapter validates room membership requests
+and pages (`validate_room_members_request`, `validate_room_members_page`) and
+online count requests and responses (`validate_room_online_count_request`,
+`validate_room_online_count_response`) offline. Rust callers can use
+`tinkle-sdk-schema` directly.
 
 ## Checks
 
@@ -382,7 +431,8 @@ cargo test --locked --workspace --all-features --verbose
 cargo clippy --locked --workspace --all-targets --all-features --no-deps -- -D warnings
 cargo fmt --all -- --check
 python3 -m unittest discover -s tests -p 'test_*.py' -v
-cargo check --locked -p libtinkle-web -p tinkle-schema --target wasm32-unknown-unknown
+cargo check --locked -p tinkle-sdk-web -p tinkle-sdk-schema --target wasm32-unknown-unknown
+cargo check --locked -p tinkle-sdk --target wasm32-unknown-unknown
 ```
 
 Use the [exact published schema pin](PROTO_PINNING.md#current-published-schema-pin)
@@ -412,12 +462,12 @@ and reads application request logs; it is test harness code only.
 
 For host tests, use `--port 0` to avoid fixed-port collisions in Linux's ephemeral
 range. The wrapper passes the OS-assigned control port to the consumer through
-`TINKLE_NATIVE_FIXTURE_CONTROL_PORT`, which `crates/libtinkle/tests/mobile_fixture.rs`
+`TINKLE_NATIVE_FIXTURE_CONTROL_PORT`, which `crates/tinkle-sdk/tests/mobile_fixture.rs`
 reads. The default control port is 48080; see
 [Rust transport fixtures](docs/platform-ios-android-wasm.md#rust-transport-fixtures).
 
 ```sh
-python3 scripts/with-native-fixture.py --port 0 cargo test --locked -p libtinkle --test mobile_fixture -- --ignored
+python3 scripts/with-native-fixture.py --port 0 cargo test --locked -p tinkle-sdk --test mobile_fixture -- --ignored
 ```
 
 The native examples `send-message` and `subscribe` require `TINKLE_HOST`,

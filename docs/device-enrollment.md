@@ -2,9 +2,8 @@
 
 The Rust `Auth` facade implements the published public `AuthService` contract.
 The network binding is pinned Syntra TCP. The SDK initializes every new
-connection before metadata-dependent application work. The published schema's
-`compact-wire-reset-v1` break includes enrollment and `InitConnect`; use matching
-peers and follow the [clean cutover gate](../PROTO_PINNING.md#clean-media-cutover-gate).
+connection before metadata-dependent application work. Use matching peers for
+`compact-wire-reset-v2` and follow the [clean cutover gate](../PROTO_PINNING.md#clean-media-cutover-gate).
 Cutover does not clear protected enrollment records.
 
 ## Initialization
@@ -45,6 +44,20 @@ let signed_in = client.auth().sign_in(
 let status = client.auth().activate_enrollment(&signed_in.enrollment).await?;
 // ACTIVE was verified and durably installed; a fresh Returning connection exists.
 ```
+
+**iOS debug regression check.** Use a Cargo **dev** `tinkle-sdk-ffi` simulator
+staticlib, not a release slice linked into an Xcode Debug test. Run the flow
+above through the async Swift bindings with a fresh fixture enrollment and
+require a successful Returning-only RPC after activation. A host Tokio test
+alone does not exercise the Swift cooperative executor's stack.
+
+The direct-call lab's `DirectLab-2026-11-28-041920.ips` recorded a stack guard
+fault in `ClientHandshake::start_with_resolver` while UniFFI polled `sign_in`.
+The client now boxes the connection-generation future inside the existing
+revocation race; it does not move the handshake to a detached task. On the
+arm64 iPhone 12 mini simulator (iOS 27.2), the source-built debug slice passed
+the flow through `ListActiveCalls` on Returning. This checks enrollment, not
+media or the packaged XCFramework.
 
 `SignInDetails`, `DurableOperation`, `PersistedEnrollment` and `SecretBlob` are
 non-Clone, Debug-redacted secret owners. Generated secret-bearing protobufs stay
@@ -97,7 +110,7 @@ namespace. UniFFI uses the same callbacks with `ProtectedEnrollmentNamespace`.
   creates a new incarnation; the old coordinator cannot clear or write into it.
 
 Conditional ACTIVE installation additionally requires `begin_restore` /
-`end_restore` from `crates/libtinkle/src/enrollment.rs`. Atomically compare the
+`end_restore` from `crates/tinkle-sdk/src/enrollment.rs`. Atomically compare the
 incarnation, revision, and complete ACTIVE record, reject cleanup markers, and
 exclude writes, clearing, and namespace reset until the matching permit releases.
 The exclusion applies across Clients/processes. Idempotent release/cancellation
@@ -134,7 +147,7 @@ requires that receipt. Activation uses a separate, single-attempt pinned
 Bootstrap client with the original operation capability. The parent transport is
 retired and joined before that connection opens; fresh Returning waits for the
 Bootstrap transport to join. It never attempts Returning with STAGED material or
-promotes Bootstrap's principal. `crates/libtinkle/src/client.rs` retains these
+promotes Bootstrap's principal. `crates/tinkle-sdk/src/client.rs` retains these
 transport owners even if a host waiter is cancelled.
 
 An active provisioning caller owns its registered child slot. Ordinary
@@ -153,7 +166,7 @@ retained operation, rather than by inventing a new operation or repeating SMS.
 
 ## Local sign-out and remote revocation
 
-`crates/libtinkle/src/{logout,client,push}.rs` capture one remote-eligibility
+`crates/tinkle-sdk/src/{logout,client,push}.rs` capture one remote-eligibility
 budget of `min(3s, config.connection.max_rpc_timeout)` at high-level Logout entry, before the irreversible
 fence and before lifecycle, connection, or initialization waits, retaining it with
 the first cleanup cause. Concurrent callers join that owner; neither joining,
@@ -170,7 +183,7 @@ does not prove rollback. Raw request APIs keep their selected timeout rather tha
 implicitly using this high-level policy; see
 [request-budget integration](architecture.md#request-budget-integration-contract).
 
-`crates/libtinkle/src/logout.rs` attaches the retained budget to the first cleanup
+`crates/tinkle-sdk/src/logout.rs` attaches the retained budget to the first cleanup
 cause; `client.rs` consumes it without restarting the call budget after lifecycle
 waits. See [qualification requirements](../PROTO_PINNING.md#sdk-pins-and-qualification)
 for the separate verification lanes and evidence requirements.
@@ -212,7 +225,7 @@ Logout outcomes are deliberately separate:
   required local step completed. Errors are sanitized, and `logout()` on this
   Client retries unfinished cleanup without another remote mutation.
 
-`crates/libtinkle/src/logout.rs:finish_logout` does not let incomplete
+`crates/tinkle-sdk/src/logout.rs:finish_logout` does not let incomplete
 carrier/policy shutdown suppress protected-store invalidation. A store may have
 acknowledged durable clearing while cleanup still reports `Failed` because a
 retained transport has not joined. Retrying rechecks that owner and skips
@@ -236,7 +249,7 @@ block automatic restoration before constructing a new authenticated coordinator.
 
 ## Session review and state
 
-`crates/libtinkle/src/session.rs` provides
+`crates/tinkle-sdk/src/session.rs` provides
 `Client::subscribe_session_state() -> Result<SessionStateSubscription, TinkleError>`.
 It registers one application consumer atomically with the latest retained state.
 A second active consumer returns a subscription error. `next().await` returns
@@ -252,7 +265,7 @@ The subscription does not keep the Client alive or wait for host UI callbacks.
 ends waiting. A later subscription receives the retained current state.
 
 ```rust,no_run
-use libtinkle::{Client, SessionState, TinkleError};
+use tinkle_sdk::{Client, SessionState, TinkleError};
 
 async fn observe_account(
     client: &Client,
@@ -281,8 +294,8 @@ Failed reads remain dirty and retry with bounded backoff. A hint during a read
 requires another fetch; stale-generation responses and confirmation replies
 cannot replace the full retained list. No host polling loop is required.
 
-`crates/libtinkle/src/services.rs` owns the account facade; native hosts use the
-corresponding `TinkleClient` methods in `crates/tinkle-ffi/src/account.rs`:
+`crates/tinkle-sdk/src/services.rs` owns the account facade; native hosts use the
+corresponding `TinkleClient` methods in `bindings/tinkle-sdk-ffi/src/account.rs`:
 
 | Host action | Rust facade | Result / rule |
 | --- | --- | --- |
@@ -307,11 +320,10 @@ confirmed eligible target is idempotent, but the SDK never automatically replays
 confirmation or revocation after an unknown outcome. Refresh authoritatively;
 neither a denial nor a lost response proves retirement or rollback.
 
-Account state is separate from contact connectivity and message synchronization.
-`crates/tinkle-schema/src/sync.rs` recognizes exact typed `Any` notifications:
-`type.googleapis.com/tinkle.v1.SessionChanged` only demands a session read, and
-`type.googleapis.com/tinkle.v1.ConnectivityChanged` only updates ephemeral
-presence. A hint cannot grant access, populate a session row,
+Account state is separate from user presence and message synchronization.
+`crates/tinkle-sdk-schema/src/sync.rs` recognizes exact typed `Any` notifications:
+`type.googleapis.com/tinkle.v1.SessionChanged` only demands a session read.
+A hint cannot grant access, populate a session row,
 erase credentials, or advance a durable message checkpoint.
 
 ## Enrollment recovery
@@ -352,7 +364,7 @@ enrollment can progress; there is no implicit persistence acknowledgement.
 
 ## Permanent retirement observation
 
-`crates/libtinkle/src/retirement.rs` uses the published
+`crates/tinkle-sdk/src/retirement.rs` uses the published
 `AuthService/GetEnrollmentDisposition` API from the
 [current schema pin](../PROTO_PINNING.md#current-published-schema-pin).
 The request contains one reference:
@@ -431,7 +443,7 @@ or production authority acceptance.
 
 ## Published schema checks
 
-Run from the original libtinkle workspace with the pinned Rust toolchain and
+Run from the original tinkle-sdk workspace with the pinned Rust toolchain and
 [published Cargo dependency](../PROTO_PINNING.md#current-published-schema-pin).
 Required CI uses ordinary `--locked` checks without extra environment variables,
 Buf, or schema-candidate generation:
@@ -451,7 +463,7 @@ qualify the registry build.
 To exercise the shared mobile fixture in the original workspace:
 
 ```sh
-python3 scripts/with-native-fixture.py --port 0 cargo test --locked -p libtinkle \
+python3 scripts/with-native-fixture.py --port 0 cargo test --locked -p tinkle-sdk \
   --test mobile_fixture -- --ignored
 ```
 

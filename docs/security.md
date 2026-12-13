@@ -1,6 +1,6 @@
 # Native transport and trust
 
-Application traffic uses encrypted Syntra TCP. In `libtinkle::ClientConfig`, `primary_port`
+Application traffic uses encrypted Syntra TCP. In `tinkle_sdk::ClientConfig`, `primary_port`
 defaults to 443, and optional `fallback_port` defaults to `Some(80)` (`None`
 disables fallback). Fallback is available only after an initial primary dial
 failure, before any socket has been selected. Custom ports use the same encryption
@@ -13,7 +13,7 @@ There is
 no HTTP/TLS wrapper, alternate carrier, insecure mode or mode downgrade.
 
 After socket selection the chosen port remains fixed for reconnects. The
-TCP-only SDK does not publicly expose its private pump failure classification,
+TCP handle does not publicly expose its private pump failure classification,
 so a post-ready close cannot authorize alternate-port selection either.
 Successful explicit trust replacement within the same deployment resets this
 local route choice; its scope restrictions are described below.
@@ -24,7 +24,7 @@ local route choice; its scope restrictions are described below.
 published SDK owns all cryptographic operations and checks. Rejected Returning
 proof must be resolved by explicit host policy, never by switching to Bootstrap.
 
-`crates/libtinkle/src/retirement.rs` observes negative-only retirement at
+`crates/tinkle-sdk/src/retirement.rs` observes negative-only retirement at
 conditional restore/foreground entry and after coalesced loss or denial of the
 current foreground Returning generation. A 60-second offline fallback skips
 healthy Returning sockets. Before status Bootstrap opens, the old transport is
@@ -40,7 +40,7 @@ proof serialization. A parked parent cannot dial a fresh child or send a retaine
 capability; child rejection also parks parent/sibling uses. This is independent of
 foreground scheduling and clears only through explicit configuration recovery.
 
-`crates/libtinkle/src/client.rs` also preserves an active provisioning caller's
+`crates/tinkle-sdk/src/client.rs` also preserves an active provisioning caller's
 registered slot against ordinary admission and retirement observation. Abandoned
 or explicitly closing children are joined before replacement. An incomplete
 carrier/policy shutdown retains its owner and blocks a new dial; neither timeout
@@ -65,10 +65,10 @@ journal/cursor stores, URLs, headers or logs.
 The host stores enrollment material separately in protected Keychain/Keystore
 storage, bound to scope and server trust, and supplies it on process restart.
 
-`libtinkle::Client::replace_trust_source` accepts only an identical `ServerTrust`
+`tinkle_sdk::Client::replace_trust_source` accepts only an identical `ServerTrust`
 (server pin, key ID, and exact scope); a different deployment requires a new client
 with a separate cache/cursor namespace. Raw replacement retires the old connection,
-clears the application principal and retained targets, watches, and pending
+clears the application principal, retained targets, and pending
 catch-up state, and installs the supplied source. It does not establish a verified
 user identity; normal activation/restoration uses the typed enrollment coordinator.
 

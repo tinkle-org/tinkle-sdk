@@ -1,0 +1,237 @@
+//! UniFFI push adapters: provider-neutral parsing + bounded wake handling.
+//!
+//! The core pipeline lives in `tinkle_sdk::push` (`PushManager`); this
+//! module only maps between FFI-safe types and the async core.
+//!
+//! Host integration (see `docs/mobile-lifecycle.md` for the full guide):
+//!
+//! - iOS: `NotificationServiceExtension` (OneSignal: `OneSignalExtension`
+//!   runs first, then call `parsePushPayload` on the mutated content's
+//!   `userInfo` JSON and `handlePushWake` with a ~25s budget) plus
+//!   background `BGAppRefreshTask` callbacks. The extension and the app
+//!   open the SAME SQLite file via an App Group container
+//!   (`FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:)`).
+//! - Android: OneSignal `INotificationServiceExtension` (foreground
+//!   service path) or a `WorkManager` worker for FCM data messages with
+//!   `setExpedited` + constraints; cold start calls `tinkle_sdk_ffi_init()`
+//!   then opens the app-private database file shared with the UI process.
+//! - Token lifecycle: `registerPush` after sign-in and on every rotation
+//!   (`didRegisterForRemoteNotifications` / `onNewToken`), `unregisterPush`
+//!   BEFORE `logout` so a signed-out device stops receiving wakes.
+//! - Foreground open: `pushTargetKey(envelope)` returns the canonical
+//!   `target:user:<id>` / `target:room:<id>` to navigate to. Use
+//!   `openPushNotification(envelope)` to also refresh that target.
+//!
+//! OneSignal is the first delivery integration: backend places the
+//! envelope under Additional Data; iOS reads
+//! `bestAttemptContent.userInfo["custom"]["a"]`, Android reads
+//! `OSNotification.additionalData`. Large ids SHOULD be decimal strings.
+
+use std::sync::Arc;
+
+use crate::{FfiError, TinkleClient};
+
+/// FFI-safe push envelope (mirrors `tinkle_sdk::PushEnvelope`).
+///
+/// All ids accept decimal strings on the wire (parsed in
+/// `tinkle_sdk::parse_push_payload`); this record already carries `i64`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPushEnvelope {
+    pub version: u32,
+    pub account_user_id: Option<i64>,
+    pub target_kind: Option<String>,
+    pub target_id: Option<i64>,
+    pub message_ids: Vec<i64>,
+    pub event_id: String,
+}
+
+impl From<tinkle_sdk::PushEnvelope> for FfiPushEnvelope {
+    fn from(e: tinkle_sdk::PushEnvelope) -> Self {
+        Self {
+            version: e.version,
+            account_user_id: e.account_user_id,
+            target_kind: e.target_kind,
+            target_id: e.target_id,
+            message_ids: e.message_ids,
+            event_id: e.event_id,
+        }
+    }
+}
+
+impl From<FfiPushEnvelope> for tinkle_sdk::PushEnvelope {
+    fn from(e: FfiPushEnvelope) -> Self {
+        Self {
+            version: e.version,
+            account_user_id: e.account_user_id,
+            target_kind: e.target_kind,
+            target_id: e.target_id,
+            message_ids: e.message_ids,
+            event_id: e.event_id,
+        }
+    }
+}
+
+/// FFI-safe push wake outcome (mirrors `tinkle_sdk::PushOutcome`).
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiPushOutcome {
+    /// Bodies are durable in SQLite (plus best-effort reconcile).
+    Committed {
+        target_key: String,
+        message_ids: Vec<i64>,
+    },
+    /// Not yet committed; the durable job is (re)queued for retry.
+    Deferred { reason: String },
+    /// Terminal for this wake (never retries with the same inputs).
+    Failed { reason: String },
+}
+
+impl From<tinkle_sdk::PushOutcome> for FfiPushOutcome {
+    fn from(o: tinkle_sdk::PushOutcome) -> Self {
+        match o {
+            tinkle_sdk::PushOutcome::Committed {
+                target_key,
+                message_ids,
+            } => Self::Committed {
+                target_key,
+                message_ids,
+            },
+            tinkle_sdk::PushOutcome::Deferred { reason } => Self::Deferred { reason },
+            tinkle_sdk::PushOutcome::Failed { reason } => Self::Failed { reason },
+        }
+    }
+}
+
+/// Parse a provider push payload into an envelope.
+///
+/// `payload` is the raw JSON bytes: the full APNs `userInfo` dictionary
+/// (iOS, including OneSignal `custom.a`), the `additionalData` JSONObject
+/// string (Android/OneSignal), or the backend handoff object directly.
+/// Display text (`aps.alert`, titles, bodies) is ignored by construction
+/// and must NEVER be persisted as a message row.
+#[uniffi::export]
+pub fn parse_push_payload(payload: Vec<u8>) -> Result<FfiPushEnvelope, FfiError> {
+    tinkle_sdk::parse_push_payload(&payload)
+        .map(FfiPushEnvelope::from)
+        .map_err(FfiError::from)
+}
+
+/// Canonical target key for an envelope, if it routes
+/// (`target:user:<id>` / `target:room:<id>`).
+///
+/// Foreground/open-event hook: when the user taps the notification, pass
+/// the parsed envelope here for routing only, or use `openPushNotification`
+/// to also refresh that conversation.
+#[uniffi::export]
+pub fn push_target_key(envelope: FfiPushEnvelope) -> Option<String> {
+    tinkle_sdk::push_envelope_target_key(&tinkle_sdk::PushEnvelope::from(envelope))
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl TinkleClient {
+    /// Bounded wake for this already enrolled foreground client. A durable
+    /// job and a verified Returning connection are required for fetching.
+    /// `timeout_secs=0` selects the 25s default; capped at 120s.
+    ///
+    /// Cancellation-safe: dropping the foreign future leaves the durable
+    /// job `claimed`; the next wake requeues stale claims and retries.
+    pub async fn handle_push_wake(
+        &self,
+        envelope: FfiPushEnvelope,
+        timeout_secs: u64,
+    ) -> Result<FfiPushOutcome, FfiError> {
+        let budget = if timeout_secs == 0 {
+            tinkle_sdk::PUSH_DEFAULT_BUDGET_SECS
+        } else {
+            timeout_secs.min(120)
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(budget);
+        let mgr = tinkle_sdk::PushManager::new(self.core_client().clone());
+        Ok(mgr
+            .process_push_with_deadline(tinkle_sdk::PushEnvelope::from(envelope), deadline)
+            .await
+            .into())
+    }
+
+    /// Register a push token (`AccountService/RegisterPush`).
+    ///
+    /// `token_type` is `"apns"`, `"apns_voip"`, or `"fcm"` (unknown
+    /// strings are codec errors, never guessed). Call after sign-in and
+    /// on every rotation; the server keeps the latest token per device.
+    pub async fn register_push(
+        &self,
+        token: String,
+        token_type: String,
+        lang_code: String,
+    ) -> Result<(), FfiError> {
+        let kind = tinkle_sdk::PushTokenKind::parse(&token_type).map_err(FfiError::from)?;
+        self.core_client()
+            .register_push(token, kind, lang_code)
+            .await
+            .map_err(FfiError::from)
+    }
+
+    /// Unregister a push token (`AccountService/UnregisterPush`).
+    /// Returns the server's `removed` flag. Call BEFORE `logout`.
+    pub async fn unregister_push(&self, token: String) -> Result<bool, FfiError> {
+        self.core_client()
+            .unregister_push(token)
+            .await
+            .map_err(FfiError::from)
+    }
+
+    /// Permanently sign this Client out, retire keys/channel/liveness work and
+    /// require acknowledged full secure-store clearing. True confirms remote
+    /// revocation; false leaves it unconfirmed after successful local clearing.
+    /// A cleanup error never reverses isSignedOut and never claims durability;
+    /// resolve host clearing before permitting restoration on a new Client.
+    pub async fn logout(&self) -> Result<bool, FfiError> {
+        self.core_client().logout().await.map_err(FfiError::from)
+    }
+
+    /// Foreground open-event hook: navigate to the envelope's target and
+    /// refresh it. Returns the canonical target key when the envelope
+    /// routes, after running a bounded reconcile pass for that
+    /// conversation (`None` when the envelope carries no routing — show
+    /// the conversation list instead).
+    ///
+    /// Refresh requires matching ACTIVE enrollment and Returning proof, but
+    /// not a wake job or SQLite. The key is not proof of access or completion.
+    pub async fn open_push_notification(
+        &self,
+        envelope: FfiPushEnvelope,
+    ) -> Result<Option<String>, FfiError> {
+        Ok(self
+            .core_client()
+            .open_push_notification(&envelope.into())
+            .await)
+    }
+}
+
+/// Requeue expired claims after an interrupted foreground wake. This only
+/// changes queue metadata and does not authorize fetching. Returns the count.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn push_recover_stale_jobs(
+    storage: Arc<crate::sqlite::SqliteStorage>,
+    principal: String,
+    lease_secs: i64,
+) -> Result<u64, FfiError> {
+    if principal.trim().is_empty() {
+        return Err(FfiError::Codec("principal must not be blank".into()));
+    }
+    if lease_secs <= 0 {
+        return Err(FfiError::Codec("lease_secs must be positive".into()));
+    }
+    let native = storage.native_handle();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let requeued = tokio::task::spawn_blocking(move || {
+        native
+            .requeue_stale_background_jobs(&principal, now - lease_secs, now, now)
+            .map_err(|e| FfiError::Storage(e.to_string()))
+    })
+    .await
+    .map_err(|e| FfiError::Storage(format!("storage task failed: {e}")))??;
+    Ok(requeued as u64)
+}

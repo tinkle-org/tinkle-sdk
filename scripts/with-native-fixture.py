@@ -27,7 +27,7 @@ if not args.command:
 root = Path(__file__).resolve().parents[1]
 # Explicit host selection overrides both CARGO_BUILD_TARGET and build.target.
 build = subprocess.run([
-    "cargo", "build", "--locked", "-p", "libtinkle", "--example", "native-fixture",
+    "cargo", "build", "--locked", "-p", "tinkle-sdk", "--example", "native-fixture",
     "--target", "host-tuple", "--message-format=json-render-diagnostics",
 ], cwd=root, check=True, stdout=subprocess.PIPE, text=True)
 binaries = set()

@@ -18,10 +18,10 @@ body:
       options:
         - syntra-core (codec, state, handshake, ids, pending, timeouts, reconnect)
         - syntra-net (encrypted native TCP)
-        - tinkle-schema (methods, realtime validation)
-        - libtinkle (Client, facades, CursorStore)
-        - tinkle-ffi (UniFFI C ABI)
-        - libtinkle-web (wasm-bindgen, browser)
+        - tinkle-sdk-schema (methods, realtime validation)
+        - tinkle-sdk (Client, facades, CursorStore)
+        - tinkle-sdk-ffi (UniFFI C ABI)
+        - tinkle-sdk-web (wasm-bindgen, browser)
         - Docs / examples
         - CI / tooling
         - Not sure
@@ -59,20 +59,20 @@ body:
       placeholder: |
         ```rust
         async fn reproduce(
-          provisioned_trust_source: libtinkle::TrustSource,
-        ) -> Result<(), libtinkle::TinkleError> {
-          let client_info = libtinkle::ClientInfo::new(
+          provisioned_trust_source: tinkle_sdk::TrustSource,
+        ) -> Result<(), tinkle_sdk::TinkleError> {
+          let client_info = tinkle_sdk::ClientInfo::new(
             "Mac".into(),     // device_model
             "macos".into(),   // platform
             "15.0".into(),    // os_version
             "1.0.0".into(),   // app_version
             "1".into(),       // app_build
-            libtinkle::ClientOptions::default(),
+            tinkle_sdk::ClientOptions::default(),
           )?;
-          let client = libtinkle::Client::new(
-            libtinkle::ClientConfig::new("gateway.test.example.com", client_info),
+          let client = tinkle_sdk::Client::new(
+            tinkle_sdk::ClientConfig::new("gateway.test.example.com", client_info),
             provisioned_trust_source,
-            libtinkle::InMemoryCursorStore::new(),
+            tinkle_sdk::InMemoryCursorStore::new(),
           );
           client.connect().await?;
           Ok(())
@@ -88,7 +88,7 @@ body:
       label: Environment
       description: Versions that matter for this SDK.
       placeholder: |
-        libtinkle version / git sha:
+        tinkle-sdk version / git sha:
         rustc --version --verbose:
         tokio / uniffi / wasm-bindgen versions (if known):
         iOS: Xcode + native target + deployment target (if applicable):
@@ -104,7 +104,7 @@ body:
       label: Relevant logs
       description: Paste redacted logs, backtrace, or RpcError code. Never paste tokens, ClientHello bytes, or raw Frame dumps.
       placeholder: |
-        RUST_LOG=... cargo test -p libtinkle --test client_integration -- --nocapture
+        RUST_LOG=... cargo test -p tinkle-sdk --test client_integration -- --nocapture
       render: shell
     validations:
       required: false

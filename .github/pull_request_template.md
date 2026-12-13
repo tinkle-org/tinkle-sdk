@@ -21,14 +21,14 @@
 
 ## Crates / areas touched
 
-<!-- Check all that apply. Apps must only depend on `libtinkle` / `tinkle-ffi` / `libtinkle-web`. -->
+<!-- Check all that apply. Apps must only depend on `tinkle-sdk` / `tinkle-sdk-ffi` / `tinkle-sdk-web`. -->
 
 - [ ] `syntra-core` (codec, state, handshake, ids, pending, timeouts, reconnect)
 - [ ] `syntra-net` (encrypted native TCP)
-- [ ] `tinkle-schema` (methods, realtime validation)
-- [ ] `libtinkle` (public `Client`, facades, `CursorStore`)
-- [ ] `tinkle-ffi` (UniFFI C ABI)
-- [ ] `libtinkle-web` (wasm-bindgen — browser/WASM)
+- [ ] `tinkle-sdk-schema` (methods, realtime validation)
+- [ ] `tinkle-sdk` (public `Client`, facades, `CursorStore`)
+- [ ] `tinkle-sdk-ffi` (UniFFI C ABI)
+- [ ] `tinkle-sdk-web` (wasm-bindgen — browser/WASM)
 - [ ] Docs (`docs/`, `README.md`, examples)
 - [ ] CI / release (`.github/workflows`, `release-plz`, BSR pinning)
 
@@ -49,7 +49,7 @@
 
 - [ ] No Syntra wire change (frame, handshake, `request_id`, `RpcResult`, notifications, reconnect)
 - [ ] Syntra change is spec-aligned and covered by `CONF-CORE-*` vectors in `syntra-core/tests/conformance.rs`
-- [ ] Tinkle app change keeps `tinkle-schema` single-decoder (`RealtimeNotification`, complete-batch grammar, cursor rules)
+- [ ] Tinkle app change keeps `tinkle-sdk-schema` single-decoder (`RealtimeNotification`, complete-batch grammar, cursor rules)
 - [ ] No change to public API, or public API change is documented below
 - [ ] BSR / `tinkle-proto` pin unchanged, or `PROTO_PINNING.md` updated with `buf registry sdk version` output
 
@@ -75,15 +75,15 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features --no-deps -- -D warnings
 cargo test --locked --workspace --all-features --verbose
 python3 -m unittest discover -s tests -p 'test_*.py' -v
-cargo check --locked -p tinkle-schema -p libtinkle-web --target wasm32-unknown-unknown
+cargo check --locked -p tinkle-sdk-schema -p tinkle-sdk-web --target wasm32-unknown-unknown
 ```
 
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --locked --workspace --all-targets --all-features --no-deps -- -D warnings`
 - [ ] `cargo test --locked --workspace --all-features --verbose` (incl. `client_integration` live mock gateway if touched)
 - [ ] `python3 -m unittest discover -s tests -p 'test_*.py' -v` (Rust fixture-runner and schema-candidate tooling)
-- [ ] `cargo check --locked -p tinkle-schema -p libtinkle-web --target wasm32-unknown-unknown` (if portable schema/web touched)
-- [ ] Portable WASM schema checks (if `libtinkle-web` touched)
+- [ ] `cargo check --locked -p tinkle-sdk-schema -p tinkle-sdk-web --target wasm32-unknown-unknown` (if portable schema/web touched)
+- [ ] Portable WASM schema checks (if `tinkle-sdk-web` touched)
 
 ### Test evidence
 

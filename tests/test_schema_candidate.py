@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -24,7 +25,8 @@ class SchemaCandidateTests(unittest.TestCase):
         self.output = self.root.parent / "candidate"
         self.schema = self.root.parent / "schema"
         self.schema.mkdir()
-        for name in ("scripts", "crates", ".cargo"):
+        members = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]
+        for name in (*members, "scripts", ".cargo"):
             (self.root / name).mkdir(parents=True)
         self.script = self.root / "scripts/schema-candidate.py"
         shutil.copy2(ROOT / "scripts/schema-candidate.py", self.script)
@@ -32,15 +34,15 @@ class SchemaCandidateTests(unittest.TestCase):
             shutil.copy2(ROOT / name, self.root / name)
         (self.root / ".cargo/config.toml").write_text("")
 
-    def generate(self, syntra_version="1.0.0-rc.5", fail_command=False, room_queries=False,
-                 omit_output=None):
+    def generate(self, stale_crate=None, fail_command=False, room_queries=False,
+                 omit_output=None, local_crate=None):
         """Run the candidate helper on disposable fixtures with Buf and Cargo mocked."""
         commands = []
         def record(command, **kwargs):
             # Keep only assertions about owned overrides, never a diagnostic copy of the env.
             env = kwargs.pop("env", {})
-            options = {"WIRE_ID": "compact-wire-reset-v1", "ASYNC_ACTIONS": "1",
-                       "MEDIA_CONTRACT": "singular-thumbnail-compact-wire-reset-v1", "ROOM_QUERIES": "1"}
+            options = {"WIRE_ID": "compact-wire-reset-v2", "ASYNC_ACTIONS": "1",
+                       "MEDIA_CONTRACT": "singular-thumbnail-compact-wire-reset-v2", "ROOM_QUERIES": "1"}
             for name, expected in options.items():
                 key = "TINKLE_SCHEMA_CANDIDATE_" + name
                 if key in env:
@@ -61,10 +63,10 @@ class SchemaCandidateTests(unittest.TestCase):
 
         packages = [{"name": "tinkle-org_schema_community_neoeinstein-prost",
                      "manifest_path": str(self.output / "prost-candidate/Cargo.toml")}]
-        packages += [{"name": name, "id": name, "version": syntra_version,
-                      "source": "registry+https://github.com/rust-lang/crates.io-index"}
+        packages += [{"name": name, "id": name, "version": "1.0.0-rc.8" if name == stale_crate else "1.0.0-rc.12",
+                      "source": None if name == local_crate else "registry+https://github.com/rust-lang/crates.io-index"}
                      for name in ("syntra-core", "syntra-runtime", "syntra-net")]
-        metadata = {"packages": packages, "resolve": {"nodes": [{"id": "syntra-net", "features": ["tcp"]}]}}
+        metadata = {"packages": packages, "resolve": {"nodes": [{"id": "syntra-net", "features": ["managed", "media", "reconnect", "tcp"]}]}}
 
         def check_output(command, **kwargs):
             record(command, **kwargs)
@@ -85,7 +87,7 @@ class SchemaCandidateTests(unittest.TestCase):
         self.assertTrue(commands[-1][1].get("ASYNC_ACTIONS"))
         evidence = json.loads((self.output / "candidate.json").read_text())
         self.assertTrue(evidence["async_actions"])
-        self.assertEqual(evidence["media_contract"], "singular-thumbnail-compact-wire-reset-v1")
+        self.assertEqual(evidence["media_contract"], "singular-thumbnail-compact-wire-reset-v2")
         self.assertTrue(commands[-1][1].get("MEDIA_CONTRACT"))
 
     def test_reset_identity_overrides_stale_environment(self):
@@ -95,7 +97,7 @@ class SchemaCandidateTests(unittest.TestCase):
         }):
             commands = self.generate()
         evidence = json.loads((self.output / "candidate.json").read_text())
-        self.assertEqual(evidence["wire_identity"], "compact-wire-reset-v1")
+        self.assertEqual(evidence["wire_identity"], "compact-wire-reset-v2")
         for command, options in commands:
             if command[0] != "buf":
                 self.assertTrue(options.get("WIRE_ID"), f"wrong wire identity for {command[:2]}")
@@ -198,6 +200,31 @@ class SchemaCandidateTests(unittest.TestCase):
         for name, content in originals.items():
             self.assertEqual((self.root / name).read_bytes(), content)
 
+    def test_candidate_copies_member_manifests_and_shared_cfg(self):
+        members = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]
+        inputs = [Path(member) / "Cargo.toml" for member in members]
+        inputs.append(Path("scripts/schema-cfg.rs"))
+        for path in inputs:
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / path, self.root / path)
+        for unrelated in ("crates/not-a-member/Cargo.toml", "bindings/apple/Package.swift"):
+            path = self.root / unrelated
+            path.parent.mkdir(parents=True)
+            path.touch()
+
+        self.generate()
+
+        workspace = self.output / "workspace"
+        self.assertFalse((workspace / "crates/not-a-member").exists())
+        self.assertFalse((workspace / "bindings/apple").exists())
+        for path in inputs:
+            self.assertEqual((workspace / path).read_bytes(), (ROOT / path).read_bytes())
+        for member in members:
+            crate = workspace / member
+            manifest = tomllib.loads((crate / "Cargo.toml").read_text())
+            self.assertEqual((crate / manifest["package"]["build"]).resolve(),
+                             workspace / "scripts/schema-cfg.rs")
+
     def test_command_failure_propagates(self):
         self.generate()
         with self.assertRaises(subprocess.CalledProcessError):
@@ -205,12 +232,16 @@ class SchemaCandidateTests(unittest.TestCase):
         self.assertFalse((self.output / "candidate.json").exists())
 
     def test_dependency_pin_is_enforced(self):
-        with self.assertRaisesRegex(SystemExit, "exact published Syntra rc.5"):
-            self.generate(syntra_version="1.0.0-rc.4")
-        self.assertFalse((self.output / "candidate.json").exists())
+        for name in ("syntra-core", "syntra-runtime", "syntra-net"):
+            for use_local in (False, True):
+                with self.subTest(crate=name, use_local=use_local):
+                    with self.assertRaisesRegex(SystemExit, r"exact published Syntra rc\.12"):
+                        self.generate(stale_crate=None if use_local else name,
+                                      local_crate=name if use_local else None)
+                    self.assertFalse((self.output / "candidate.json").exists())
 
     def test_output_cannot_overwrite_sources_or_repository_ancestors(self):
-        for output in (self.root / "crates", self.root / "scripts", self.root.parent):
+        for output in (self.root / "crates", self.root / "bindings", self.root / "scripts", self.root.parent):
             with self.subTest(output=output), patch.object(sys, "argv", [
                 str(self.script), "--async-actions", "--output", str(output)
             ]), patch("subprocess.run") as invoke:
@@ -239,16 +270,16 @@ class SchemaCfgTests(unittest.TestCase):
         """Selecting a registry or isolated source does not change the wire contract."""
         published = self.configure()
         self.assertEqual(published.returncode, 0, published.stderr)
-        self.assertIn("cargo:rustc-env=TINKLE_SCHEMA_WIRE_ID=compact-wire-reset-v1", published.stdout)
+        self.assertIn("cargo:rustc-env=TINKLE_SCHEMA_WIRE_ID=compact-wire-reset-v2", published.stdout)
         self.assertIn("cargo:rustc-cfg=tinkle_schema_candidate", published.stdout)
         self.assertIn("cargo:rustc-cfg=tinkle_async_actions", published.stdout)
-        candidate = self.configure(WIRE_ID="compact-wire-reset-v1", ASYNC_ACTIONS="1",
-                                   MEDIA_CONTRACT="singular-thumbnail-compact-wire-reset-v1")
+        candidate = self.configure(WIRE_ID="compact-wire-reset-v2", ASYNC_ACTIONS="1",
+                                   MEDIA_CONTRACT="singular-thumbnail-compact-wire-reset-v2")
         self.assertEqual(candidate.returncode, 0, candidate.stderr)
         self.assertNotIn("cargo:rustc-cfg=tinkle_room_queries", candidate.stdout)
         self.assertIn("cargo:rustc-cfg=tinkle_async_actions", candidate.stdout)
         self.assertIn("cargo:rustc-cfg=tinkle_schema_candidate", candidate.stdout)
-        self.assertIn("cargo:rustc-env=TINKLE_SCHEMA_WIRE_ID=compact-wire-reset-v1", candidate.stdout)
+        self.assertIn("cargo:rustc-env=TINKLE_SCHEMA_WIRE_ID=compact-wire-reset-v2", candidate.stdout)
 
     def test_invalid_or_incomplete_build_flags_fail_closed(self):
         """Typos and the previous candidate capability cannot fall back to published identity."""
@@ -256,10 +287,11 @@ class SchemaCfgTests(unittest.TestCase):
             {"WIRE_ID": ""}, {"WIRE_ID": "unknown"}, {"ASYNC_ACTIONS": "true"},
             {"ASYNC_ACTIONS": ""}, {"ASYNC_ACTIONS": "1"},
             {"ASYNC_ACTIONS": "1", "MEDIA_CONTRACT": "singular-thumbnail-v1"},
-            {"WIRE_ID": "compact-wire-reset-v1", "ASYNC_ACTIONS": "1"},
-            {"WIRE_ID": "compact-wire-reset-v1", "ASYNC_ACTIONS": "1", "MEDIA_CONTRACT": "singular-thumbnail-v1"},
-            {"MEDIA_CONTRACT": "singular-thumbnail-compact-wire-reset-v1"},
-            {"WIRE_ID": "compact-wire-reset-v1", "ASYNC_ACTIONS": "0"},
+            {"WIRE_ID": "compact-wire-reset-v2", "ASYNC_ACTIONS": "1"},
+            {"WIRE_ID": "compact-wire-reset-v2", "ASYNC_ACTIONS": "1", "MEDIA_CONTRACT": "singular-thumbnail-v1"},
+            {"MEDIA_CONTRACT": "singular-thumbnail-compact-wire-reset-v2"},
+            {"WIRE_ID": "compact-wire-reset-v2", "ASYNC_ACTIONS": "0"},
+            {"WIRE_ID": "compact-wire-reset-v1", "ASYNC_ACTIONS": "1", "MEDIA_CONTRACT": "singular-thumbnail-compact-wire-reset-v1"},
         ):
             with self.subTest(variables=variables):
                 self.assertNotEqual(self.configure(**variables).returncode, 0)
@@ -267,8 +299,8 @@ class SchemaCfgTests(unittest.TestCase):
     def test_room_queries_are_published_or_explicitly_selected_for_candidates(self):
         self.assertIn("cargo:rustc-cfg=tinkle_room_queries", self.configure().stdout)
         self.assertNotEqual(self.configure(ROOM_QUERIES="1").returncode, 0)
-        candidate = {"WIRE_ID": "compact-wire-reset-v1", "ASYNC_ACTIONS": "1",
-                     "MEDIA_CONTRACT": "singular-thumbnail-compact-wire-reset-v1"}
+        candidate = {"WIRE_ID": "compact-wire-reset-v2", "ASYNC_ACTIONS": "1",
+                     "MEDIA_CONTRACT": "singular-thumbnail-compact-wire-reset-v2"}
         selected = self.configure(**candidate, ROOM_QUERIES="1")
         self.assertEqual(selected.returncode, 0, selected.stderr)
         self.assertIn("cargo:rustc-cfg=tinkle_room_queries", selected.stdout)

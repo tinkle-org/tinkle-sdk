@@ -1,0 +1,11 @@
+[bindings.swift]
+module_name = "TinkleSDK"
+ffi_module_name = "TinkleSDKFFI"
+ffi_module_filename = "TinkleSDKFFI"
+omit_checksums = false
+
+[bindings.kotlin]
+package_name = "com.tinkle.sdk"
+cdylib_name = "tinkle_sdk_ffi"
+android = true
+omit_checksums = false

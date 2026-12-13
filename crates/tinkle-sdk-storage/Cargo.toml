@@ -1,0 +1,18 @@
+[package]
+build = "../../scripts/schema-cfg.rs"
+name = "tinkle-sdk-storage"
+repository.workspace = true
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared native SQLite cache + checkpoints for tinkle-sdk (rusqlite bundled)."
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+rusqlite.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+tempfile.workspace = true

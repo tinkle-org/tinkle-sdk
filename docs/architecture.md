@@ -3,30 +3,62 @@
 ```text
 Consumer-owned bindings     native configuration, platform secret/cursor stores
         ↓
-tinkle-ffi                  UniFFI C ABI, owned records, handles and callbacks
+tinkle-sdk-ffi              UniFFI C ABI, owned records, handles and callbacks
         ↓
-libtinkle                   typed/raw application requests, one supervisor,
+tinkle-sdk                  typed/raw application requests, one supervisor,
                             paged history, journals, cache projection, file/push sync
         ↓
 syntra-runtime              RPC correlation, deadlines, cancellation, notifications
         ↓
-syntra-net (tcp only)        single-attempt encrypted native TCP, owned pumps
+syntra-net (tcp, media)     encrypted native TCP, owned pumps
         ↓
 syntra-core                 framing, secure channel, pinned server + Returning proof
 ```
 
-`tinkle-schema` owns application payloads and validation. It is independent of
+`tinkle-sdk-schema` owns application payloads and validation. It is independent of
 transport selection. The [published schema pin](../PROTO_PINNING.md#current-published-schema-pin)
-uses `compact-wire-reset-v1` and async actions in ordinary registry builds.
-`tinkle-storage` owns application SQLite rows, journals, transfer state and
+uses `compact-wire-reset-v2` and async actions in ordinary registry builds.
+`tinkle-sdk-storage` owns application SQLite rows, journals, transfer state and
 background jobs; authorization keys never enter that database.
 
-All three Syntra crates use exact crates.io rc.5 dependencies without local
+All three Syntra crates use exact crates.io rc.12 dependencies without local
 patches. Installed versions, crate-specific release tags, upstream budget APIs,
 and qualification requirements are in [dependency pinning](../PROTO_PINNING.md#sdk-pins-and-qualification).
 The application/runtime boundary is
 opaque protobuf payload bytes. Device enrollment maps the public schema's exact
 messages into zeroizing native owners and secret-free status projections.
+
+## Call update binding
+
+On a proven Returning connection whose ACTIVE enrollment owns the cache principal,
+the SDK accepts a Syntra Notification payload of `google.protobuf.Any` with the
+**exact** URL `type.tinkle.org/syntra/call-updates/v2/tinkle.v1.Update`. Its value is
+one binary `tinkle.v1.Update` (pin `95f17503ad84`, call cases 57–66, at most 16 KiB).
+This URL is the SDK's application binding, not a Syntra feature or a schema-defined
+subscription RPC. A producer must opt in; v1 and unversioned envelopes are ignored
+before payload decoding. Typed mutation replies select `updates` by field and
+require the matching server contract.
+
+Chorus `c01683d4`'s `presentation/client-api/internal/native/delivery.go`
+uses `anypb.New(m)`, which normally emits `type.googleapis.com/<full message name>`.
+Packing `CallChanged` that way carries a **leaf**, while packing `Update` uses
+the ambiguous replay-era name. Neither is this live binding. No call push producer
+was found in that checkout. For interoperation the backend must explicitly set
+the URL above, wrap the leaf in the corresponding current `Update.change`, and
+deliver only to freshly authorized recipient sockets (selected endpoint for private
+signals/connection hints). The Rust direct-call lab does this; it is not evidence
+of deployment support. There is no fallback alias or byte-sniffing decoder.
+
+Both inputs reduce to one pending reread per connection. Only bounded identity,
+revision/generation and terminal markers survive decoding; no call snapshot, room
+title, signaling, credential or private membership crosses the event boundary. A new
+signal can wake the same negotiation generation again after delivery. Neither path
+writes a conversation cursor. Devices recover missed wakes and reauthorize via reads.
+Installing a replacement active Returning connection for the same call owner marks
+the fresh inbox dirty once, even if the backend sends nothing. The consumer reads
+current visibility; no snapshot, revision floor or queued wake from the old inbox is replayed.
+`next_event` lowers the wake as `MessagesChanged("calls:v1", [])` (not a `target:`
+key); on iOS the session reader posts `TinkleCallUpdate` with no object or userInfo.
 
 ## Establishment
 
@@ -35,7 +67,7 @@ the exact source. One 15-second budget covers TCP dial selection, channel proof
 and Core readiness. The primary port defaults to 443; the optional dial-failure
 fallback defaults to 80.
 After socket selection, no establishment error selects another port.
-The selected port remains fixed through reconnects because the TCP-only SDK
+The selected port remains fixed through reconnects because the TCP handle
 does not publicly expose its private post-ready failure classification. A
 successful explicit same-deployment trust replacement authorizes fresh route selection.
 
@@ -43,18 +75,18 @@ successful explicit same-deployment trust replacement authorizes fresh route sel
 handle8 and epoch. The key is copied only into a fresh SDK `Secret32` for each
 attempt. The host owns protected enrollment storage; the typed enrollment
 coordinator installs verified material and its principal. Raw
-`libtinkle::Client::replace_trust_source` requires identical server trust and clears
+`tinkle_sdk::Client::replace_trust_source` requires identical server trust and clears
 the principal and retained application interests; it is not verified enrollment
 installation or a deployment switch. See [trust replacement](security.md#secret-ownership).
 No rejected Returning proof grants Bootstrap authority or persists a key.
 
-`crates/libtinkle/src/client.rs` serializes ordinary, provisioning, and status
+`crates/tinkle-sdk/src/client.rs` serializes ordinary, provisioning, and status
 connections through one shared dial/retirement owner. A replacement waits for
 the old transport's shutdown and join; it does not overlap a second TCP socket.
 Cancellation retains join ownership for the next lifecycle operation. Status
 Bootstrap performs only the negative-only query, not account work.
 
-`crates/libtinkle/src/liveness.rs:transport_joined` accepts only complete SDK
+`crates/tinkle-sdk/src/liveness.rs:transport_joined` accepts only complete SDK
 transport shutdown. An incomplete carrier/policy shutdown or an error retains
 the ordinary, establishing, provisioning, or status handle and blocks another
 dial; a timeout or lifecycle method return does not attest join completion.
@@ -64,11 +96,11 @@ An active provisioning caller retains its registered slot. Ordinary admission,
 reconnect, and retirement observation defer rather than abort its request.
 An abandoned or explicitly closing child is joined before replacement; a late
 child close cannot release a newer child's slot. These boundaries are owned by
-`crates/libtinkle/src/client.rs` and `crates/libtinkle/src/retirement.rs`.
+`crates/tinkle-sdk/src/client.rs` and `crates/tinkle-sdk/src/retirement.rs`.
 
 The existing application supervisor schedules reconnect attempts. The SDK's
-reconnecting client is not enabled. Manual `reconnect` makes one attempt and
-restores retained application interests/watch sets. Requests are never replayed
+reconnecting client is not used for ordinary connections. Manual `reconnect` makes one attempt and
+restores retained conversation interests. Requests are never replayed
 by transport reconnection.
 
 Each ACTIVE Returning generation owns one bounded five-second application
@@ -95,14 +127,14 @@ cleanup marker, and reject stale writes or clears after replacement. Uncondition
 stores cannot attest restart-safe cleanup. The account lifecycle query keeps
 network availability, authorization knowledge and cleanup progress distinct.
 
-`crates/libtinkle/src/logout.rs` invalidates protected storage independently of
+`crates/tinkle-sdk/src/logout.rs` invalidates protected storage independently of
 whether retained transport work can finish joining. Cleanup remains `Failed`
 when a join is incomplete, even if storage and cache clearing already succeeded.
 Retry joins unfinished work and preserves acknowledged steps, the first sign-out
 cause, and remote confirmation without replaying Logout. See
 [the cleanup contract](device-enrollment.md#local-sign-out-and-remote-revocation).
 
-`crates/libtinkle/src/retirement.rs` owns status-first restore/foreground entry,
+`crates/tinkle-sdk/src/retirement.rs` owns status-first restore/foreground entry,
 coalesced current-generation loss/denial checks, and a 60-second offline fallback.
 A healthy Returning socket skips periodic observation. Each status-only Bootstrap
 connection shares the selected route/trust and a five-second evidence budget;
@@ -113,7 +145,7 @@ observation; exact current retirement invokes retained local-only cleanup. See
 
 ## Account state and review
 
-`crates/libtinkle/src/session.rs` owns the single retained `SessionState`
+`crates/tinkle-sdk/src/session.rs` owns the single retained `SessionState`
 projection. Typed producers enter a bounded MPSC queue consumed by one serialized
 reducer, which assigns local revisions without awaiting UI, network, or storage.
 `Client::session_status()` reads the same lifecycle view delivered by
@@ -137,7 +169,7 @@ host actions and confirmation eligibility.
 
 ### Request-budget integration contract
 
-`crates/libtinkle/src/client.rs` selects the initial requested timeout (or runtime
+`crates/tinkle-sdk/src/client.rs` selects the initial requested timeout (or runtime
 default for zero), clamps it to the configured maximum, and retains that one
 budget through live-connection acquisition and initialization-lock waiting.
 Immediately before either the direct call or first InitConnect-wrapped call, it
@@ -154,7 +186,7 @@ Raw `call_raw` / `call_raw_cancellable` calls retain the caller-selected timeout
 policy, including raw Logout; they do not acquire the high-level three-second
 Logout policy by method name. The high-level remote-eligibility contract belongs
 to [device enrollment](device-enrollment.md#local-sign-out-and-remote-revocation),
-with application integration in `crates/libtinkle/src/{logout,client,push}.rs`.
+with application integration in `crates/tinkle-sdk/src/{logout,client,push}.rs`.
 SDK timing and emission semantics remain in the published references in
 `PROTO_PINNING.md`, not reproduced here.
 
@@ -170,11 +202,12 @@ or establish a global suspension or `logout()` wall-clock guarantee.
 ### Data flow
 
 Typed request → application protobuf → Syntra RPC → encrypted TCP → response
-correlation → application decode. `crates/tinkle-schema/src/sync.rs` dispatches
+correlation → application decode. `crates/tinkle-sdk-schema/src/sync.rs` dispatches
 recognized runtime notifications by exact `google.protobuf.Any` type URL:
-`SessionChanged` demands an authoritative session refresh, while
-`ConnectivityChanged` is ephemeral contact presence. Neither changes authorization
-or advances a message checkpoint. Malformed recognized payloads are discarded;
+`SessionChanged` demands an authoritative session refresh; it cannot change
+authorization or advance a message checkpoint. Retired connectivity notifications
+are ignored. Current user profiles expose viewer-filtered presence where disclosed;
+omission or explicit unknown is not offline. Malformed recognized payloads are discarded;
 other payloads remain conversation reconciliation hints. Per-target `ListMessageChanges`
 pages hydrate with `GetMessages`, then cache rows and accept positions commit
 atomically. Paged history repair retains continuation, window budgets and scope
@@ -419,7 +452,7 @@ ID and is not part of the durable sending queue.
 UniFFI wraps the native client over one process-wide Tokio runtime. The C ABI
 uses one-use trust objects for secret inputs. Consumer repositories own language
 bindings, platform callback implementations, and application runtime qualification.
-`libtinkle-web` exports portable schema checks and explicit unsupported network
+`tinkle-sdk-web` exports portable schema checks and explicit unsupported network
 status, with no native client dependency.
 
 Rust tests and the host-only mobile fixture use published `syntra-net::tcp`

@@ -1,0 +1,110 @@
+//! `tinkle-sdk-ffi`: UniFFI C ABI bridge over `tinkle-sdk` for native hosts.
+//!
+//! This crate is a thin boundary adapter. It owns no protocol behavior:
+//! framing, handshake, RPC correlation, sync validation, cursors, and
+//! reconnect all live in `tinkle-sdk` (and below). The facade only maps
+//! between FFI-safe types (owned `String`/`Vec`/records/enums) and the
+//! async `tinkle_sdk::Client` API.
+//!
+//! Rules at this boundary:
+//! - All method params are owned (`String`, `Vec`, records, `Arc<...>`).
+//!   No `&str`, no borrowed slices.
+//! - No Syntra, prost, or `tinkle-sdk-schema` types in exported signatures.
+//!   (`tinkle-sdk-schema` is used internally to build the single write path.)
+//! - No cancellation tokens cross FFI. Dropping the foreign future/suspend
+//!   task cancels the Rust future, which is then dropped. Retained logout cleanup
+//!   continues independently of its foreign waiter.
+//! - Async methods run under Tokio (`async_runtime = "tokio"`); the host
+//!   app must call `tinkle_sdk_ffi_init()` once at startup so `tinkle-sdk`'s
+//!   background tasks (`tokio::spawn`) have a process-wide runtime.
+
+uniffi::setup_scaffolding!();
+
+mod account;
+pub mod billing;
+mod community;
+pub mod contact_reads;
+mod direct_calls;
+pub mod group_membership;
+pub use direct_calls::{
+    DirectFinish, DirectHostEffect, DirectIntentCommand, DirectMediaReport, DirectObservation,
+    DirectSignalLane,
+};
+mod cloud_config;
+pub use cloud_config::CloudConfigSummary;
+mod actions;
+mod thumbnails;
+pub use thumbnails::{
+    chat_photo_source_with_thumbnail, media_source_with_thumbnail,
+    profile_photo_source_with_thumbnail, sticker_asset_source_with_thumbnail,
+    thumbnail_from_protobuf, FfiThumbnail, FfiThumbnailSource, FfiUploadedThumbnail,
+};
+#[cfg(tinkle_async_actions)]
+mod attachments;
+mod authored_sends;
+pub mod own_dialog;
+#[cfg(tinkle_async_actions)]
+pub mod photo_replacement;
+pub mod publications;
+pub mod recent_reactions;
+mod sending;
+mod text;
+pub mod thread_messages;
+pub use authored_sends::{AuthoredSendInput, AuthoredSendSnapshot, AuthoredSendState};
+pub use text::{ComposerTextResult, ComposerTextState};
+pub mod local_reads;
+mod service_catalog;
+mod services;
+mod transfers;
+mod video;
+mod views;
+pub use account::AccountEnrollmentObservation;
+pub use account::{
+    AccountAuthorization, AccountAuthorizationState, AccountAuthorizationSubscription,
+    AccountCleanup, AccountDeletion, AccountNetwork, AccountSession, AccountSignOutReason,
+    AccountState, AccountStateSubscription, AccountStatus, OwnerPhotoGalleryView, SelfProfile,
+    SensitiveContentOutcome, SensitiveContentPreference,
+};
+pub use sending::{
+    FfiMediaError, FfiOutgoingJob, FfiOutgoingJobSummary, FfiOutgoingState, FfiSendError,
+    FfiSendRetry,
+};
+pub use transfers::{
+    FfiMediaKind, FfiPreparedAttachment, FfiTransferCheckpoint, FfiTransferPhase,
+    FfiTransferProgress, FfiUploadOptions, TransferControl,
+};
+pub use video::{
+    FfiDecodedVideo, FfiDecodedVideoFrame, FfiPlatformVideoDecoder, FfiVideoDecodeLimits,
+    FfiVideoEvidence, FfiVideoInput,
+};
+pub use views::{AppViewBody, AppViewDialog, AppViewReset, AppViewSubscription};
+pub mod client;
+pub mod config;
+pub mod error;
+mod mobile_push;
+pub mod push;
+pub use mobile_push::{AppPushHint, AppPushPlatform, AppPushRoute};
+pub mod runtime;
+pub mod sqlite;
+pub mod store;
+
+pub use client::{
+    FfiCloudSyncStatus, FfiDialogsRequest, FfiHistoryRequest, FfiLoadPolicy, FfiReconcileStatus,
+    FfiSubscribeResponse, FfiSyncEvent, TargetSub, TinkleClient,
+};
+pub use config::{
+    ClientConfigFfi, ClientInfoFfi, ClientOptionsFfi, ServerTrustFfi, TrustSourceFfi,
+};
+mod enrollment;
+pub use enrollment::{
+    CodeDelivery, EnrollmentOperation, EnrollmentSignInResult, EnrollmentStatus,
+    FfiSecureEnrollmentStore, ProtectedEnrollmentNamespace, ProtectedEnrollmentRecord,
+    SecureEnrollmentWrite, StoredEnrollment,
+};
+pub use error::FfiError;
+pub use push::{
+    parse_push_payload, push_recover_stale_jobs, push_target_key, FfiPushEnvelope, FfiPushOutcome,
+};
+pub use runtime::tinkle_sdk_ffi_init;
+pub use sqlite::{FfiDialog, FfiMessage, SqliteStorage};
+pub use store::{FfiCursorStore, InMemoryFfiStore};

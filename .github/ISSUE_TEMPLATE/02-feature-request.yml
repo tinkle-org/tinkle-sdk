@@ -11,7 +11,7 @@ body:
     id: problem
     attributes:
       label: Problem / motivation
-      description: What job can't you do today with libtinkle / tinkle-ffi / libtinkle-web?
+      description: What job can't you do today with tinkle-sdk / tinkle-sdk-ffi / tinkle-sdk-web?
       placeholder: |
         As an iOS dev I need durable cursor resubscribe after APNs wake without holding a background socket...
     validations:
@@ -36,10 +36,10 @@ body:
       options:
         - syntra-core
         - syntra-net native TCP
-        - tinkle-schema
-        - libtinkle
-        - tinkle-ffi (UniFFI C ABI)
-        - libtinkle-web (WASM/JS)
+        - tinkle-sdk-schema
+        - tinkle-sdk
+        - tinkle-sdk-ffi (UniFFI C ABI)
+        - tinkle-sdk-web (WASM/JS)
         - Docs / examples
         - Not sure — needs triage
     validations:
