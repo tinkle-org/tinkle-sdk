@@ -1,0 +1,79 @@
+bindings/android/README.md
+  s_345e771245ba4c::t_590150b3cd83eb 1-86
+bindings/android/build.gradle
+  s_17db0da07ed295::t_38089d8bd03493 1-36
+bindings/apple/README.md
+  s_345e771245ba4c::t_6148690dfc2e82 1-138
+.github/workflows/swift-package.yml
+  s_6bb3da4447c4ab::t_0c6949f2b38199 1-43
+.gitignore
+  s_6bb3da4447c4ab::t_b19c5872a6f3a4 12-15
+bindings/android/consumer-rules.pro
+  s_a111b5bd8397ba::t_fdb4ab3cc76d3f 1-5
+bindings/android/settings.gradle
+  s_a111b5bd8397ba::t_6275522d0f507f 1-14
+bindings/android/src/main/AndroidManifest.xml
+  s_a111b5bd8397ba::t_33906c591b55cb 1
+bindings/apple/Package.swift
+  s_6bb3da4447c4ab::t_2f4ca81fcfbd41 1-25
+bindings/apple/Tests/LinkCheck/main.swift
+  s_6bb3da4447c4ab::t_fde231363858eb 1-3
+bindings/apple/Tests/PackageConsumer/Package.swift
+  s_6bb3da4447c4ab::t_4004fff84f95af 1-11
+bindings/apple/Tests/PackageConsumer/Sources/NativeConsumer/main.swift
+  s_6bb3da4447c4ab::t_60605b5cadc935 1-45
+bindings/apple/apple-artifact.py
+  s_4501baecf9159b::t_3197ebf26ad71d 1-259
+bindings/apple/build-apple.sh
+  s_4501baecf9159b::t_071aee75de71f3 1-115
+bindings/apple/run-native-consumer.sh
+  s_6bb3da4447c4ab::t_c8bbf715b33eff 1-19
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ba31cc592da8f65b9a7a5b77f823b0d72a8b9bc9",
+  "prompts": {},
+  "sessions": {
+    "s_17db0da07ed295": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d988ec6a6ffefXscj7wt7yhQJA",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_345e771245ba4c": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d99020808ffeW0o2s0Xxf3WK14",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_4501baecf9159b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d981b3108ffe8jVY1s03y12y1w",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_6bb3da4447c4ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9a076423ffeOMvJ2HIaiS9Q7F",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_a111b5bd8397ba": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d988ec698ffeli57YuB2WjsAIA",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
