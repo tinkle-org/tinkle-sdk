@@ -165,7 +165,7 @@ async fn cancelled_retained_prefix_worker_cannot_commit_after_principal_recreati
                 old_storage
                     .upsert_file_transfer(
                         &scope.principal,
-                        &tinkle_storage::FileTransferJob {
+                        &tinkle_sdk_storage::FileTransferJob {
                             job_id: "download:late".into(),
                             kind: "download".into(),
                             file_scope: String::new(),
@@ -276,7 +276,7 @@ async fn transfer_caller_preserves_inherited_application_fence() {
         matches!(
             scope
                 .caller()
-                .get_file_info(tinkle_schema::proto::GetFileInfoRequest {
+                .get_file_info(tinkle_sdk_schema::proto::GetFileInfoRequest {
                     file_id: 1,
                     file_access_context: None,
                 })

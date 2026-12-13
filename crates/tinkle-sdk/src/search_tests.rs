@@ -28,7 +28,7 @@ fn cache_fallback_requires_a_known_local_error_variant() {
 /// Test cache initialized through the same projector as history/sync, never a fake response.
 fn fixture() -> (Client, Arc<Storage>) {
     let storage = Arc::new(Storage::open_in_memory().unwrap());
-    let mut ops = tinkle_storage::CacheOps::default();
+    let mut ops = tinkle_sdk_storage::CacheOps::default();
     for id in 1..=3 {
         let message = p::Message {
             message_id: id,
@@ -186,7 +186,7 @@ async fn malformed_cache_is_not_a_miss_and_missing_dates_do_not_match() {
         .apply_journal_page_fenced(
             "user:42",
             "target:room:7",
-            &tinkle_storage::CacheOps {
+            &tinkle_sdk_storage::CacheOps {
                 messages: vec![row],
                 ..Default::default()
             },

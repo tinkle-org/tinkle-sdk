@@ -32,7 +32,7 @@ fn source(
     main: i64,
     value: Option<FfiThumbnailSource>,
     edge: u32,
-) -> Result<Option<tinkle_schema::proto::ThumbnailSource>, FfiSendError> {
+) -> Result<Option<tinkle_sdk_schema::proto::ThumbnailSource>, FfiSendError> {
     if main <= 0
         || value.is_some_and(|v| {
             v.file_id <= 0
@@ -43,7 +43,7 @@ fn source(
     {
         return Err(FfiSendError::InvalidRequest);
     }
-    Ok(value.map(|v| tinkle_schema::proto::ThumbnailSource {
+    Ok(value.map(|v| tinkle_sdk_schema::proto::ThumbnailSource {
         file_id: v.file_id,
         width: v.width,
         height: v.height,
@@ -58,11 +58,11 @@ pub fn media_source_with_thumbnail(
 ) -> Result<Vec<u8>, FfiSendError> {
     #[cfg(tinkle_async_actions)]
     {
-        use tinkle_schema::proto as p;
+        use tinkle_sdk_schema::proto as p;
         if bytes.len() > 262144 {
             return Err(FfiSendError::InvalidRequest);
         }
-        tinkle_schema::wire::validate_message(".tinkle.v1.MediaSource", &bytes)
+        tinkle_sdk_schema::wire::validate_message(".tinkle.v1.MediaSource", &bytes)
             .map_err(|_| FfiSendError::InvalidRequest)?;
         let mut media =
             p::MediaSource::decode(bytes.as_slice()).map_err(|_| FfiSendError::InvalidRequest)?;
@@ -108,12 +108,12 @@ macro_rules! assemble {
                 if bytes.len() > 262144 {
                     return Err(FfiSendError::InvalidRequest);
                 }
-                tinkle_schema::wire::validate_message(
+                tinkle_sdk_schema::wire::validate_message(
                     concat!(".tinkle.v1.", stringify!($ty)),
                     &bytes,
                 )
                 .map_err(|_| FfiSendError::InvalidRequest)?;
-                let mut value = tinkle_schema::proto::$ty::decode(bytes.as_slice())
+                let mut value = tinkle_sdk_schema::proto::$ty::decode(bytes.as_slice())
                     .map_err(|_| FfiSendError::InvalidRequest)?;
                 value.thumbnail = source(value.file_id, thumbnail, $edge)?;
                 Ok(value.encode_to_vec())
@@ -139,8 +139,8 @@ pub fn chat_photo_source_with_thumbnail(
 ) -> Result<Vec<u8>, FfiSendError> {
     #[cfg(tinkle_async_actions)]
     {
-        use tinkle_schema::proto as p;
-        tinkle_schema::wire::validate_message(".tinkle.v1.ChatPhotoSource", &bytes)
+        use tinkle_sdk_schema::proto as p;
+        tinkle_sdk_schema::wire::validate_message(".tinkle.v1.ChatPhotoSource", &bytes)
             .map_err(|_| FfiSendError::InvalidRequest)?;
         let mut value = p::ChatPhotoSource::decode(bytes.as_slice())
             .map_err(|_| FfiSendError::InvalidRequest)?;
@@ -167,9 +167,9 @@ pub fn thumbnail_from_protobuf(bytes: Vec<u8>) -> Result<FfiThumbnail, FfiSendEr
         if bytes.len() > 128 {
             return Err(FfiSendError::InvalidRequest);
         }
-        tinkle_schema::wire::validate_message(".tinkle.v1.Thumbnail", &bytes)
+        tinkle_sdk_schema::wire::validate_message(".tinkle.v1.Thumbnail", &bytes)
             .map_err(|_| FfiSendError::InvalidRequest)?;
-        let v = tinkle_schema::proto::Thumbnail::decode(bytes.as_slice())
+        let v = tinkle_sdk_schema::proto::Thumbnail::decode(bytes.as_slice())
             .map_err(|_| FfiSendError::InvalidRequest)?;
         if v.file_id <= 0 || v.width == 0 || v.height == 0 {
             return Err(FfiSendError::InvalidRequest);
@@ -192,7 +192,7 @@ pub fn thumbnail_from_protobuf(bytes: Vec<u8>) -> Result<FfiThumbnail, FfiSendEr
 #[cfg(all(test, tinkle_async_actions))]
 mod tests {
     use super::*;
-    use tinkle_schema::proto as p;
+    use tinkle_sdk_schema::proto as p;
 
     /// Every source purpose uses the same singular record; voice never gains a thumbnail.
     #[test]

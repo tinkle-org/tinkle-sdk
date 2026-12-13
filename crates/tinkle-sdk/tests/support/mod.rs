@@ -18,8 +18,8 @@ use syntra_runtime::{
 };
 
 /// Build valid client metadata with a stable build identifier for fixture assertions.
-pub fn client_info() -> libtinkle::ClientInfo {
-    libtinkle::ClientInfo::new(
+pub fn client_info() -> tinkle_sdk::ClientInfo {
+    tinkle_sdk::ClientInfo::new(
         "fixture-device".into(),
         "test".into(),
         "1".into(),
@@ -37,8 +37,8 @@ fn keys() -> &'static (Secret32, [u8; 32]) {
 }
 
 /// Pin the fixture server's public key, key ID, and scope.
-pub fn trust() -> libtinkle::ServerTrust {
-    libtinkle::ServerTrust {
+pub fn trust() -> tinkle_sdk::ServerTrust {
+    tinkle_sdk::ServerTrust {
         server_public_key: keys().1,
         server_key_id: 7,
         scope: "tinkle-fixture".into(),
@@ -46,13 +46,13 @@ pub fn trust() -> libtinkle::ServerTrust {
 }
 
 /// Select Bootstrap admission using the fixture's pinned server identity.
-pub fn source() -> libtinkle::TrustSource {
-    libtinkle::TrustSource::Bootstrap(trust())
+pub fn source() -> tinkle_sdk::TrustSource {
+    tinkle_sdk::TrustSource::Bootstrap(trust())
 }
 
 /// Target the listener's allocated port without allowing fallback to another port.
-pub fn config(addr: SocketAddr) -> libtinkle::ClientConfig {
-    let mut cfg = libtinkle::ClientConfig::new(addr.ip().to_string(), client_info());
+pub fn config(addr: SocketAddr) -> tinkle_sdk::ClientConfig {
+    let mut cfg = tinkle_sdk::ClientConfig::new(addr.ip().to_string(), client_info());
     cfg.primary_port = addr.port();
     cfg.fallback_port = None;
     cfg
@@ -125,9 +125,10 @@ where
                         );
                     }
                     let (method, payload) = if initialized {
-                        let init =
-                            tinkle_schema::proto::InitConnectRequest::decode(payload.as_slice())
-                                .unwrap();
+                        let init = tinkle_sdk_schema::proto::InitConnectRequest::decode(
+                            payload.as_slice(),
+                        )
+                        .unwrap();
                         let info = init.client.unwrap();
                         assert!(
                             !info.device_model.is_empty()
@@ -154,7 +155,7 @@ where
                     );
                     return match result {
                         HandlerOutcome::Payload(payload) if initialized => HandlerOutcome::Payload(
-                            tinkle_schema::proto::InitConnectResponse {
+                            tinkle_sdk_schema::proto::InitConnectResponse {
                                 payload: payload.into(),
                             }
                             .encode_to_vec(),

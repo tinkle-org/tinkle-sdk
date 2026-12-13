@@ -15,7 +15,7 @@ fn message<'a>(set: &'a FileDescriptorSet, name: &str) -> &'a DescriptorProto {
 /// The caller must retain the deletion UUID and distinguish progress from completion.
 #[test]
 fn delete_history_operation_identity_and_completion_are_explicit() {
-    let set = FileDescriptorSet::decode(tinkle_schema::proto::FILE_DESCRIPTOR_SET).unwrap();
+    let set = FileDescriptorSet::decode(tinkle_sdk_schema::proto::FILE_DESCRIPTOR_SET).unwrap();
     let request = message(&set, "DeleteHistoryRequest");
     let operation = request
         .field
@@ -54,7 +54,7 @@ fn delete_history_operation_identity_and_completion_are_explicit() {
 /// Profile facades bind concrete request shapes and public file declarations expose no encryption mode.
 #[test]
 fn profile_reads_and_file_declarations_match_current_shapes() {
-    let set = FileDescriptorSet::decode(tinkle_schema::proto::FILE_DESCRIPTOR_SET).unwrap();
+    let set = FileDescriptorSet::decode(tinkle_sdk_schema::proto::FILE_DESCRIPTOR_SET).unwrap();
     assert_eq!(
         message(&set, "GetUsersRequest").field[0].name.as_deref(),
         Some("users")

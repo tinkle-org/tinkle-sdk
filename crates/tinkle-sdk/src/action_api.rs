@@ -4,7 +4,7 @@ use crate::{
     services::{Account, Messages, Stickers},
     Client, TinkleError,
 };
-use tinkle_schema::proto as p;
+use tinkle_sdk_schema::proto as p;
 
 /// Channel-owned photo methods use the original channel selector, never a global lookup.
 pub struct Channels<'a> {
@@ -76,7 +76,7 @@ fn invalid() -> TinkleError {
     TinkleError::Codec("invalid domain action status".into())
 }
 fn uuid(id: &str) -> bool {
-    tinkle_schema::sync::session_id(id)
+    tinkle_sdk_schema::sync::session_id(id)
 }
 
 /// Optional original bodies must match disclosed receipts; absence never erases acceptance.

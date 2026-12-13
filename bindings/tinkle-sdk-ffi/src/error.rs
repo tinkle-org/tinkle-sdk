@@ -2,7 +2,7 @@
 //!
 //! Foreign sees named variants with message payloads (e.g. `Storage(String)`);
 //! no Syntra, prost, or schema types cross the boundary. [`FfiError`] is built
-//! from [`libtinkle::TinkleError`] via codes, preserving variant structure so
+//! from [`tinkle_sdk::TinkleError`] via codes, preserving variant structure so
 //! foreign cursor-store failures round-trip instead of panicking.
 //!
 //! Received RPC failures retain exact status/raw code, outcome uncertainty and conditional
@@ -63,13 +63,13 @@ pub enum FfiError {
     Retryable(String),
 }
 
-impl From<libtinkle::TinkleError> for FfiError {
+impl From<tinkle_sdk::TinkleError> for FfiError {
     /// Map core failures by typed code while preserving storage, sync, and lifecycle distinctions.
-    fn from(e: libtinkle::TinkleError) -> Self {
+    fn from(e: tinkle_sdk::TinkleError) -> Self {
         match e {
-            libtinkle::TinkleError::SignedOut => Self::Auth(e.to_string()),
-            libtinkle::TinkleError::SecureStore => Self::Storage(e.to_string()),
-            libtinkle::TinkleError::Syntra(s) => {
+            tinkle_sdk::TinkleError::SignedOut => Self::Auth(e.to_string()),
+            tinkle_sdk::TinkleError::SecureStore => Self::Storage(e.to_string()),
+            tinkle_sdk::TinkleError::Syntra(s) => {
                 if let syntra_core::error::SyntraError::Rpc {
                     code,
                     raw_code,
@@ -116,28 +116,28 @@ impl From<libtinkle::TinkleError> for FfiError {
                     | syntra_core::ErrorCode::Unimplemented => Self::Network(msg),
                 }
             }
-            libtinkle::TinkleError::NotConnected(_) => Self::NotConnected,
-            libtinkle::TinkleError::ReconnectExhausted { .. } => Self::ReconnectExhausted,
-            libtinkle::TinkleError::Sync(msg) => Self::Sync(msg),
-            libtinkle::TinkleError::SyncError(e) => Self::Sync(e.to_string()),
-            libtinkle::TinkleError::NetworkUnavailable => Self::Retryable(e.to_string()),
-            libtinkle::TinkleError::TrustRejected => Self::Auth(e.to_string()),
-            libtinkle::TinkleError::EstablishmentFailed => Self::Network(e.to_string()),
-            libtinkle::TinkleError::Configuration(msg) => Self::Internal(msg),
-            libtinkle::TinkleError::Codec(msg) => Self::Codec(msg),
-            libtinkle::TinkleError::CursorStore(msg) => Self::Storage(msg),
+            tinkle_sdk::TinkleError::NotConnected(_) => Self::NotConnected,
+            tinkle_sdk::TinkleError::ReconnectExhausted { .. } => Self::ReconnectExhausted,
+            tinkle_sdk::TinkleError::Sync(msg) => Self::Sync(msg),
+            tinkle_sdk::TinkleError::SyncError(e) => Self::Sync(e.to_string()),
+            tinkle_sdk::TinkleError::NetworkUnavailable => Self::Retryable(e.to_string()),
+            tinkle_sdk::TinkleError::TrustRejected => Self::Auth(e.to_string()),
+            tinkle_sdk::TinkleError::EstablishmentFailed => Self::Network(e.to_string()),
+            tinkle_sdk::TinkleError::Configuration(msg) => Self::Internal(msg),
+            tinkle_sdk::TinkleError::Codec(msg) => Self::Codec(msg),
+            tinkle_sdk::TinkleError::CursorStore(msg) => Self::Storage(msg),
             // Subscription setup failures are sync-domain failures.
-            libtinkle::TinkleError::Subscription(msg) => Self::Sync(msg),
+            tinkle_sdk::TinkleError::Subscription(msg) => Self::Sync(msg),
             // Per-target journal failures surface structurally as
             // `ReconcileFailed` events + `Failed` target status; as returned
             // errors they stay sync-domain with full context preserved.
-            libtinkle::TinkleError::CheckpointFailed { .. } => Self::Sync(e.to_string()),
-            libtinkle::TinkleError::Reconcile { .. } => Self::Sync(e.to_string()),
+            tinkle_sdk::TinkleError::CheckpointFailed { .. } => Self::Sync(e.to_string()),
+            tinkle_sdk::TinkleError::Reconcile { .. } => Self::Sync(e.to_string()),
         }
     }
 }
 
-impl From<FfiError> for libtinkle::TinkleError {
+impl From<FfiError> for tinkle_sdk::TinkleError {
     /// Folds a foreign store failure back into the core error type. Every
     /// cursor-store operation failure is storage-domain by construction.
     fn from(e: FfiError) -> Self {
@@ -152,8 +152,8 @@ impl From<FfiError> for libtinkle::TinkleError {
 mod tests {
     use super::*;
 
-    fn syntra_error(code: syntra_core::ErrorCode) -> libtinkle::TinkleError {
-        libtinkle::TinkleError::Syntra(syntra_core::error::SyntraError::Rpc {
+    fn syntra_error(code: syntra_core::ErrorCode) -> tinkle_sdk::TinkleError {
+        tinkle_sdk::TinkleError::Syntra(syntra_core::error::SyntraError::Rpc {
             code,
             raw_code: None,
             message: "injected".into(),
@@ -225,7 +225,7 @@ mod tests {
     /// Future status codes retain the exact received number and conservative outcome certainty.
     #[test]
     fn future_rpc_code_is_retained() {
-        let error = FfiError::from(libtinkle::TinkleError::Syntra(
+        let error = FfiError::from(tinkle_sdk::TinkleError::Syntra(
             syntra_core::error::SyntraError::Rpc {
                 code: syntra_core::ErrorCode::Unknown,
                 raw_code: Some(1234),

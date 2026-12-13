@@ -1,21 +1,21 @@
-//! `tinkle-ffi`: UniFFI C ABI bridge over `libtinkle` for native hosts.
+//! `tinkle-sdk-ffi`: UniFFI C ABI bridge over `tinkle-sdk` for native hosts.
 //!
 //! This crate is a thin boundary adapter. It owns no protocol behavior:
 //! framing, handshake, RPC correlation, sync validation, cursors, and
-//! reconnect all live in `libtinkle` (and below). The facade only maps
+//! reconnect all live in `tinkle-sdk` (and below). The facade only maps
 //! between FFI-safe types (owned `String`/`Vec`/records/enums) and the
-//! async `libtinkle::Client` API.
+//! async `tinkle_sdk::Client` API.
 //!
 //! Rules at this boundary:
 //! - All method params are owned (`String`, `Vec`, records, `Arc<...>`).
 //!   No `&str`, no borrowed slices.
-//! - No Syntra, prost, or `tinkle-schema` types in exported signatures.
-//!   (`tinkle-schema` is used internally to build the single write path.)
+//! - No Syntra, prost, or `tinkle-sdk-schema` types in exported signatures.
+//!   (`tinkle-sdk-schema` is used internally to build the single write path.)
 //! - No cancellation tokens cross FFI. Dropping the foreign future/suspend
 //!   task cancels the Rust future, which is then dropped. Retained logout cleanup
 //!   continues independently of its foreign waiter.
 //! - Async methods run under Tokio (`async_runtime = "tokio"`); the host
-//!   app must call `tinkle_ffi_init()` once at startup so `libtinkle`'s
+//!   app must call `tinkle_sdk_ffi_init()` once at startup so `tinkle-sdk`'s
 //!   background tasks (`tokio::spawn`) have a process-wide runtime.
 
 uniffi::setup_scaffolding!();
@@ -74,6 +74,6 @@ pub use error::FfiError;
 pub use push::{
     parse_push_payload, push_recover_stale_jobs, push_target_key, FfiPushEnvelope, FfiPushOutcome,
 };
-pub use runtime::tinkle_ffi_init;
+pub use runtime::tinkle_sdk_ffi_init;
 pub use sqlite::{FfiDialog, FfiMessage, SqliteStorage};
 pub use store::{FfiCursorStore, InMemoryFfiStore};

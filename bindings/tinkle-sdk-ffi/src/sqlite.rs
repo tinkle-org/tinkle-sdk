@@ -39,8 +39,8 @@ pub struct FfiDialog {
     pub read_state_pending: bool,
 }
 
-impl From<tinkle_storage::MessageRow> for FfiMessage {
-    fn from(r: tinkle_storage::MessageRow) -> Self {
+impl From<tinkle_sdk_storage::MessageRow> for FfiMessage {
+    fn from(r: tinkle_sdk_storage::MessageRow) -> Self {
         Self {
             conversation_key: r.conversation_key,
             message_id: r.message_id,
@@ -54,8 +54,8 @@ impl From<tinkle_storage::MessageRow> for FfiMessage {
     }
 }
 
-impl From<tinkle_storage::DialogRow> for FfiDialog {
-    fn from(r: tinkle_storage::DialogRow) -> Self {
+impl From<tinkle_sdk_storage::DialogRow> for FfiDialog {
+    fn from(r: tinkle_sdk_storage::DialogRow) -> Self {
         Self {
             peer_kind: r.peer_kind,
             peer_id: r.peer_id,
@@ -70,18 +70,18 @@ impl From<tinkle_storage::DialogRow> for FfiDialog {
     }
 }
 
-fn map_err(e: tinkle_storage::StorageError) -> FfiError {
+fn map_err(e: tinkle_sdk_storage::StorageError) -> FfiError {
     FfiError::Storage(e.to_string())
 }
 
 /// Rust-owned SQLite database shared by iOS and Android.
 #[derive(uniffi::Object)]
 pub struct SqliteStorage {
-    inner: Arc<tinkle_storage::Storage>,
+    inner: Arc<tinkle_sdk_storage::Storage>,
 }
 
 impl SqliteStorage {
-    pub(crate) fn native_handle(&self) -> Arc<tinkle_storage::Storage> {
+    pub(crate) fn native_handle(&self) -> Arc<tinkle_sdk_storage::Storage> {
         self.inner.clone()
     }
 }
@@ -97,11 +97,11 @@ impl SqliteStorage {
         if path.is_empty() {
             return Err(FfiError::Storage("db path must not be empty".into()));
         }
-        let inner = Arc::new(tinkle_storage::Storage::open(&path).map_err(map_err)?);
+        let inner = Arc::new(tinkle_sdk_storage::Storage::open(&path).map_err(map_err)?);
         Ok(Arc::new(Self { inner }))
     }
 
-    /// Non-blocking open for UI callers: runs [`tinkle_storage::Storage::open`]
+    /// Non-blocking open for UI callers: runs [`tinkle_sdk_storage::Storage::open`]
     /// on Tokio's blocking pool.
     #[uniffi::constructor]
     pub async fn open_async(path: String) -> Result<Arc<Self>, FfiError> {
@@ -109,7 +109,7 @@ impl SqliteStorage {
             return Err(FfiError::Storage("db path must not be empty".into()));
         }
         let inner = tokio::task::spawn_blocking(move || {
-            tinkle_storage::Storage::open(&path).map_err(map_err)
+            tinkle_sdk_storage::Storage::open(&path).map_err(map_err)
         })
         .await
         .map_err(|e| FfiError::Storage(format!("storage task failed: {e}")))??;
@@ -120,7 +120,7 @@ impl SqliteStorage {
 
     #[uniffi::constructor]
     pub fn open_in_memory() -> Result<Arc<Self>, FfiError> {
-        let inner = Arc::new(tinkle_storage::Storage::open_in_memory().map_err(map_err)?);
+        let inner = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().map_err(map_err)?);
         Ok(Arc::new(Self { inner }))
     }
 
@@ -196,11 +196,11 @@ impl SqliteStorage {
         }
         {
             use prost::Message as _;
-            let decoded = tinkle_schema::proto::User::decode(&*user_proto)
+            let decoded = tinkle_sdk_schema::proto::User::decode(&*user_proto)
                 .map_err(|e| FfiError::Codec(format!("user_proto decode failed: {e}")))?;
             let embedded = match decoded.user_type.as_ref() {
-                Some(tinkle_schema::proto::user::UserType::Data(d)) => d.id,
-                Some(tinkle_schema::proto::user::UserType::Empty(e)) => e.id,
+                Some(tinkle_sdk_schema::proto::user::UserType::Data(d)) => d.id,
+                Some(tinkle_sdk_schema::proto::user::UserType::Empty(e)) => e.id,
                 None => {
                     return Err(FfiError::Codec("user_proto missing user id".into()));
                 }
@@ -221,7 +221,7 @@ impl SqliteStorage {
             inner
                 .upsert_user(
                     &principal,
-                    &tinkle_storage::UserRow {
+                    &tinkle_sdk_storage::UserRow {
                         user_id,
                         proto: user_proto,
                     },
@@ -251,7 +251,7 @@ impl SqliteStorage {
         }
         {
             use prost::Message as _;
-            let decoded = tinkle_schema::proto::Chat::decode(&*chat_proto)
+            let decoded = tinkle_sdk_schema::proto::Chat::decode(&*chat_proto)
                 .map_err(|e| FfiError::Codec(format!("chat_proto decode failed: {e}")))?;
             if decoded.chat_id <= 0 {
                 return Err(FfiError::Codec(
@@ -270,7 +270,7 @@ impl SqliteStorage {
             inner
                 .upsert_chat(
                     &principal,
-                    &tinkle_storage::ChatRow {
+                    &tinkle_sdk_storage::ChatRow {
                         chat_id,
                         proto: chat_proto,
                     },
@@ -339,16 +339,18 @@ mod tests {
 
     fn user_bytes(id: Option<i64>) -> Vec<u8> {
         let user_type = id.map(|v| {
-            tinkle_schema::proto::user::UserType::Data(tinkle_schema::proto::user::UserData {
-                id: v,
-                ..Default::default()
-            })
+            tinkle_sdk_schema::proto::user::UserType::Data(
+                tinkle_sdk_schema::proto::user::UserData {
+                    id: v,
+                    ..Default::default()
+                },
+            )
         });
-        tinkle_schema::proto::User { user_type }.encode_to_vec()
+        tinkle_sdk_schema::proto::User { user_type }.encode_to_vec()
     }
 
     fn chat_bytes(chat_id: i64) -> Vec<u8> {
-        tinkle_schema::proto::Chat {
+        tinkle_sdk_schema::proto::Chat {
             chat_id,
             ..Default::default()
         }
@@ -380,7 +382,7 @@ mod tests {
     #[tokio::test]
     async fn save_user_proto_rejects_missing_user_type() {
         let db = SqliteStorage::open_in_memory().unwrap();
-        let bytes = tinkle_schema::proto::User { user_type: None }.encode_to_vec();
+        let bytes = tinkle_sdk_schema::proto::User { user_type: None }.encode_to_vec();
         let err = db
             .save_user_proto("user:42".into(), 42, bytes)
             .await

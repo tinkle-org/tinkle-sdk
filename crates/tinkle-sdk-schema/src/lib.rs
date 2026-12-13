@@ -1,4 +1,4 @@
-//! `tinkle-schema`: Tinkle v1 schema bindings above Syntra.
+//! `tinkle-sdk-schema`: Tinkle v1 schema bindings above Syntra.
 //!
 //! Owns Tinkle semantics only: prost types for `tinkle.v1`, canonical
 //! method identifiers (`/tinkle.v1.<Service>/<Method>`), and validation

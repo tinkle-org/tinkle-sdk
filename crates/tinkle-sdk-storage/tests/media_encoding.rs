@@ -1,5 +1,5 @@
 //! Cache encoding cutover rejects incompatible durable state without deleting or rewriting it.
-use tinkle_storage::Storage;
+use tinkle_sdk_storage::Storage;
 
 #[cfg(tinkle_schema_candidate)]
 fn assert_unmarked_state_is_rejected(table: &str, fixture: &str) {
@@ -20,7 +20,7 @@ fn assert_unmarked_state_is_rejected(table: &str, fixture: &str) {
     assert!(
         matches!(
             Storage::open(path),
-            Err(tinkle_storage::StorageError::Corrupt(_))
+            Err(tinkle_sdk_storage::StorageError::Corrupt(_))
         ),
         "unmarked {table} must fail the compatibility gate"
     );

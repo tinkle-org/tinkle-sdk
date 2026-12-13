@@ -2,7 +2,7 @@
 //!
 //! Spins a minimal in-process Syntra mock gateway (handshake +
 //! `ListMessageChanges` / `GetMessages` / `GetHistory` / push-token RPCs)
-//! and drives `libtinkle::PushManager` through the required scenarios:
+//! and drives `tinkle_sdk::PushManager` through the required scenarios:
 //! duplicate idempotent, cold-start persist, app/extension race fenced,
 //! logout fencing, deadline expiry → deferred, and the KEY test (a
 //! new-message push with an EMPTY mutation journal produces a durable
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 use syntra_core::proto::{frame::Body, rpc_result::Outcome, Frame, RpcRequest, RpcResult};
-use tinkle_schema::proto::{
+use tinkle_sdk_schema::proto::{
     target, GetHistoryRequest, GetHistoryResponse, GetMessagesRequest, GetMessagesResponse,
     ListMessageChangesRequest, ListMessageChangesResponse, LogoutResponse, RegisterPushResponse,
     Target, UnregisterPushResponse,
@@ -71,7 +71,7 @@ async fn handle_mock_request(id: u64, req: RpcRequest) -> Frame {
                 if mid <= 0 {
                     continue;
                 }
-                messages.push(tinkle_schema::proto::Message {
+                messages.push(tinkle_sdk_schema::proto::Message {
                     message_id: mid,
                     target: r.target,
                     from_id: 42,
@@ -185,14 +185,14 @@ async fn start_mock() -> SocketAddr {
 }
 
 /// Attach a fixture-pinned Bootstrap client to the SQLite cache used for push assertions.
-fn push_client(addr: SocketAddr, storage: Arc<tinkle_storage::Storage>) -> libtinkle::Client {
+fn push_client(addr: SocketAddr, storage: Arc<tinkle_sdk_storage::Storage>) -> tinkle_sdk::Client {
     let cfg = support::config(addr);
-    libtinkle::Client::new_sqlite(cfg, support::source(), storage)
+    tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage)
 }
 
-fn push_envelope(event: &str, ids: Vec<i64>) -> libtinkle::PushEnvelope {
-    libtinkle::PushEnvelope {
-        version: libtinkle::PUSH_ENVELOPE_VERSION,
+fn push_envelope(event: &str, ids: Vec<i64>) -> tinkle_sdk::PushEnvelope {
+    tinkle_sdk::PushEnvelope {
+        version: tinkle_sdk::PUSH_ENVELOPE_VERSION,
         account_user_id: Some(42),
         target_kind: Some("room".to_string()),
         target_id: Some(10),
@@ -209,17 +209,17 @@ fn push_envelope(event: &str, ids: Vec<i64>) -> libtinkle::PushEnvelope {
 #[tokio::test]
 async fn push_new_message_with_empty_journal_persists() {
     let addr = start_mock().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let c = push_client(addr, storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
 
-    let mgr = libtinkle::PushManager::new(c.clone());
+    let mgr = tinkle_sdk::PushManager::new(c.clone());
     let outcome = mgr
         .process_push(push_envelope("evt-key-1", vec![100, 101]))
         .await;
     let (target_key, ids) = match outcome {
-        libtinkle::PushOutcome::Committed {
+        tinkle_sdk::PushOutcome::Committed {
             target_key,
             message_ids,
         } => (target_key, message_ids),
@@ -249,16 +249,16 @@ async fn push_new_message_with_empty_journal_persists() {
 #[tokio::test]
 async fn push_invalid_cache_input_fails_job_without_partial_commit() {
     let addr = start_mock().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let c = push_client(addr, storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
-    let mgr = libtinkle::PushManager::new(c.clone());
+    let mgr = tinkle_sdk::PushManager::new(c.clone());
     let env = push_envelope("evt-invalid-cache", vec![9099]);
-    let job_id = libtinkle::push_job_id(&env);
+    let job_id = tinkle_sdk::push_job_id(&env);
     let outcome = mgr.process_push(env).await;
     assert!(
-        matches!(outcome, libtinkle::PushOutcome::Failed { ref reason } if reason.starts_with("invalid:")),
+        matches!(outcome, tinkle_sdk::PushOutcome::Failed { ref reason } if reason.starts_with("invalid:")),
         "{outcome:?}"
     );
     assert_eq!(
@@ -286,21 +286,21 @@ async fn push_invalid_cache_input_fails_job_without_partial_commit() {
 #[tokio::test]
 async fn push_duplicate_event_is_idempotent() {
     let addr = start_mock().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let c = push_client(addr, storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
 
-    let mgr = libtinkle::PushManager::new(c.clone());
+    let mgr = tinkle_sdk::PushManager::new(c.clone());
     let env = push_envelope("evt-dup-1", vec![200]);
     let first = mgr.process_push(env.clone()).await;
     assert!(
-        matches!(first, libtinkle::PushOutcome::Committed { .. }),
+        matches!(first, tinkle_sdk::PushOutcome::Committed { .. }),
         "first wake must commit, got {first:?}"
     );
     let second = mgr.process_push(env).await;
     assert!(
-        matches!(second, libtinkle::PushOutcome::Committed { .. }),
+        matches!(second, tinkle_sdk::PushOutcome::Committed { .. }),
         "duplicate wake must replay Committed, got {second:?}"
     );
     let rows = storage
@@ -317,22 +317,22 @@ async fn push_duplicate_event_is_idempotent() {
 #[tokio::test]
 async fn push_app_extension_race_is_fenced() {
     let addr = start_mock().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let c = push_client(addr, storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
 
-    let mgr_a = libtinkle::PushManager::new(c.clone());
-    let mgr_b = libtinkle::PushManager::new(c.clone());
+    let mgr_a = tinkle_sdk::PushManager::new(c.clone());
+    let mgr_b = tinkle_sdk::PushManager::new(c.clone());
     let env = push_envelope("evt-race-1", vec![300]);
     let (a, b) = tokio::join!(mgr_a.process_push(env.clone()), mgr_b.process_push(env));
     let mut committed = 0;
     let mut deferred = 0;
     for o in [a, b] {
         match o {
-            libtinkle::PushOutcome::Committed { .. } => committed += 1,
-            libtinkle::PushOutcome::Deferred { .. } => deferred += 1,
-            libtinkle::PushOutcome::Failed { reason } => {
+            tinkle_sdk::PushOutcome::Committed { .. } => committed += 1,
+            tinkle_sdk::PushOutcome::Deferred { .. } => deferred += 1,
+            tinkle_sdk::PushOutcome::Failed { reason } => {
                 panic!("race loser must defer, not fail: {reason}")
             }
         }
@@ -355,15 +355,15 @@ async fn push_app_extension_race_is_fenced() {
 #[tokio::test]
 async fn push_after_logout_defers_and_wipes() {
     let addr = start_mock().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let c = push_client(addr, storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
 
-    let mgr = libtinkle::PushManager::new(c.clone());
+    let mgr = tinkle_sdk::PushManager::new(c.clone());
     let committed = mgr.process_push(push_envelope("evt-lo-1", vec![400])).await;
     assert!(
-        matches!(committed, libtinkle::PushOutcome::Committed { .. }),
+        matches!(committed, tinkle_sdk::PushOutcome::Committed { .. }),
         "pre-logout wake must commit, got {committed:?}"
     );
     let pre_rows = storage
@@ -377,7 +377,7 @@ async fn push_after_logout_defers_and_wipes() {
 
     let after = mgr.process_push(push_envelope("evt-lo-2", vec![401])).await;
     match after {
-        libtinkle::PushOutcome::Deferred { reason } => assert_eq!(reason, "logged_out"),
+        tinkle_sdk::PushOutcome::Deferred { reason } => assert_eq!(reason, "logged_out"),
         other => panic!("post-logout wake must defer logged_out, got {other:?}"),
     }
     let rows = storage
@@ -397,16 +397,16 @@ async fn push_after_logout_defers_and_wipes() {
 #[tokio::test]
 async fn push_logged_out_wakes_do_not_self_resurrect() {
     let addr = start_mock().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let c = push_client(addr, storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     assert!(c.logout().await.is_ok());
 
-    let mgr = libtinkle::PushManager::new(c.clone());
+    let mgr = tinkle_sdk::PushManager::new(c.clone());
     for evt in ["evt-lo-self-1", "evt-lo-self-2"] {
         match mgr.process_push(push_envelope(evt, vec![401])).await {
-            libtinkle::PushOutcome::Deferred { reason } => assert_eq!(reason, "logged_out"),
+            tinkle_sdk::PushOutcome::Deferred { reason } => assert_eq!(reason, "logged_out"),
             other => panic!("logged-out wake must defer logged_out, got {other:?}"),
         }
     }
@@ -425,19 +425,19 @@ async fn push_logged_out_wakes_do_not_self_resurrect() {
 /// job survives for the next wake.
 #[tokio::test]
 async fn push_deadline_expiry_defers() {
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     // No connection: the expired deadline must win before any dial.
     let cfg = support::config("127.0.0.1:1".parse().unwrap());
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.set_principal_user_id(42).await;
 
-    let mgr = libtinkle::PushManager::new(c.clone());
+    let mgr = tinkle_sdk::PushManager::new(c.clone());
     let past = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
     let outcome = mgr
         .process_push_with_deadline(push_envelope("evt-dl-1", vec![500]), past)
         .await;
     match outcome {
-        libtinkle::PushOutcome::Deferred { reason } => assert_eq!(reason, "deadline"),
+        tinkle_sdk::PushOutcome::Deferred { reason } => assert_eq!(reason, "deadline"),
         other => panic!("expired deadline must defer, got {other:?}"),
     }
     let job = storage
@@ -469,10 +469,10 @@ async fn push_pending_work_survives_process_death() {
 
     let job_id = "push:evt-cold-1".to_string();
     {
-        let storage = Arc::new(tinkle_storage::Storage::open(&path_str).unwrap());
-        let job = tinkle_storage::BackgroundSyncJob {
+        let storage = Arc::new(tinkle_sdk_storage::Storage::open(&path_str).unwrap());
+        let job = tinkle_sdk_storage::BackgroundSyncJob {
             job_id: job_id.clone(),
-            kind: libtinkle::PUSH_JOB_KIND.to_string(),
+            kind: tinkle_sdk::PUSH_JOB_KIND.to_string(),
             target_key: "target:room:10".to_string(),
             state: "pending".to_string(),
             payload: br#"{"v":1}"#.to_vec(),
@@ -489,7 +489,7 @@ async fn push_pending_work_survives_process_death() {
         // `storage` (and its owner) drops here: process death.
     }
     {
-        let storage = Arc::new(tinkle_storage::Storage::open(&path_str).unwrap());
+        let storage = Arc::new(tinkle_sdk_storage::Storage::open(&path_str).unwrap());
         let job = storage
             .get_background_job("user:42", &job_id)
             .unwrap()
@@ -519,19 +519,19 @@ async fn push_pending_work_survives_process_death() {
 #[tokio::test]
 async fn push_token_lifecycle_round_trip() {
     let addr = start_mock().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let c = push_client(addr, storage);
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
 
     c.register_push(
         "apns-token-abc".to_string(),
-        libtinkle::PushTokenKind::Apns,
+        tinkle_sdk::PushTokenKind::Apns,
         "en".to_string(),
     )
     .await
     .unwrap();
-    assert!(libtinkle::PushTokenKind::parse("nope").is_err());
+    assert!(tinkle_sdk::PushTokenKind::parse("nope").is_err());
     let removed = c
         .unregister_push("apns-token-abc".to_string())
         .await

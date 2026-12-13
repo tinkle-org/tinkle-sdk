@@ -36,14 +36,14 @@ pub struct ClientInfoFfi {
 
 impl ClientInfoFfi {
     /// Validate required device labels while transferring optional metadata unchanged.
-    fn core(self) -> Result<libtinkle::ClientInfo, FfiError> {
-        libtinkle::ClientInfo::new(
+    fn core(self) -> Result<tinkle_sdk::ClientInfo, FfiError> {
+        tinkle_sdk::ClientInfo::new(
             self.device_model,
             self.platform,
             self.os_version,
             self.app_version,
             self.app_build,
-            libtinkle::ClientOptions {
+            tinkle_sdk::ClientOptions {
                 agent: self.options.agent,
                 device_id: self.options.device_id,
                 install_id: self.options.install_id,
@@ -66,8 +66,8 @@ pub struct ServerTrustFfi {
 
 impl ServerTrustFfi {
     /// Require a 32-byte public pin and validate its value and scope before construction.
-    fn core(self) -> Result<libtinkle::ServerTrust, FfiError> {
-        let trust = libtinkle::ServerTrust {
+    fn core(self) -> Result<tinkle_sdk::ServerTrust, FfiError> {
+        let trust = tinkle_sdk::ServerTrust {
             server_public_key: self
                 .server_public_key
                 .try_into()
@@ -83,7 +83,7 @@ impl ServerTrustFfi {
 /// One-use Bootstrap trust owner. Returning is installed only through validated
 /// ACTIVE secure-store restoration or the acknowledged enrollment coordinator.
 #[derive(uniffi::Object)]
-pub struct TrustSourceFfi(Mutex<Option<libtinkle::TrustSource>>);
+pub struct TrustSourceFfi(Mutex<Option<tinkle_sdk::TrustSource>>);
 
 #[uniffi::export]
 impl TrustSourceFfi {
@@ -91,14 +91,14 @@ impl TrustSourceFfi {
     #[uniffi::constructor]
     pub fn bootstrap(trust: ServerTrustFfi) -> Result<Arc<Self>, FfiError> {
         Ok(Arc::new(Self(Mutex::new(Some(
-            libtinkle::TrustSource::Bootstrap(trust.core()?),
+            tinkle_sdk::TrustSource::Bootstrap(trust.core()?),
         )))))
     }
 }
 
 impl TrustSourceFfi {
     /// Transfer trust to one client, rejecting repeated consumption or an unavailable lock.
-    pub(crate) fn take(&self) -> Result<libtinkle::TrustSource, FfiError> {
+    pub(crate) fn take(&self) -> Result<tinkle_sdk::TrustSource, FfiError> {
         self.0
             .lock()
             .map_err(|_| FfiError::Internal("trust source unavailable".into()))?
@@ -110,8 +110,8 @@ impl TrustSourceFfi {
 /// Validate native metadata and route settings before creating the core client configuration.
 pub(crate) fn validated_core_config(
     c: ClientConfigFfi,
-) -> Result<libtinkle::ClientConfig, FfiError> {
-    let mut cfg = libtinkle::ClientConfig::new(c.host, c.client_info.core()?);
+) -> Result<tinkle_sdk::ClientConfig, FfiError> {
+    let mut cfg = tinkle_sdk::ClientConfig::new(c.host, c.client_info.core()?);
     cfg.primary_port = c.primary_port;
     cfg.fallback_port = c.fallback_port;
     cfg.validate().map_err(FfiError::from)?;
@@ -137,7 +137,7 @@ mod tests {
         let source = TrustSourceFfi::bootstrap(trust()).unwrap();
         assert!(matches!(
             source.take().unwrap(),
-            libtinkle::TrustSource::Bootstrap(_)
+            tinkle_sdk::TrustSource::Bootstrap(_)
         ));
         assert!(source.take().is_err());
     }

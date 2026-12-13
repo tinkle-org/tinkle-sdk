@@ -1,13 +1,13 @@
-//! Shared native SQLite cache + per-conversation journal cursors for libtinkle.
+//! Shared native SQLite cache + per-conversation journal cursors for tinkle-sdk.
 //!
 //! Rust owns migrations, schema, transactions, and queries. Foreign hosts
-//! access the same file through UniFFI (`tinkle-ffi`). This crate exposes
+//! access the same file through UniFFI (`tinkle-sdk-ffi`). This crate exposes
 //! only owned, FFI-friendly values and never leaks SQL in errors.
 //!
 //! Threading: `Storage` holds one `Mutex<Connection>`. `rusqlite::Connection`
 //! is `Send` but not `Sync`; the mutex makes `Storage` `Send + Sync`.
 //! Calls are short, bounded, and synchronous. Async callers must run them
-//! via `spawn_blocking` (see `tinkle-ffi`) so Tokio workers are not blocked.
+//! via `spawn_blocking` (see `tinkle-sdk-ffi`) so Tokio workers are not blocked.
 //!
 //! Reconciliation model (v3):
 //! - `checkpoints(principal, stream, cursor)` rows are per-conversation

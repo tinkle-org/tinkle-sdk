@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use syntra_core::proto::{
     frame::Body, rpc_result::Outcome, Frame, RpcError as ProtoRpcError, RpcRequest, RpcResult,
 };
-use tinkle_schema::proto::{
+use tinkle_sdk_schema::proto::{
     AbortUploadRequest, AbortUploadResponse, BeginUploadRequest, BeginUploadResponse,
     CompleteUploadRequest, CompleteUploadResponse, DownloadPartRequest, DownloadPartResponse,
     GetFileInfoRequest, GetFileInfoResponse, GetUploadStatusRequest, GetUploadStatusResponse,
@@ -78,14 +78,14 @@ fn payload_frame(id: u64, bytes: Vec<u8>) -> Frame {
     }
 }
 
-fn file_info_for(file_id: i64, bytes: &[u8]) -> tinkle_schema::proto::FileInfo {
-    tinkle_schema::proto::FileInfo {
+fn file_info_for(file_id: i64, bytes: &[u8]) -> tinkle_sdk_schema::proto::FileInfo {
+    tinkle_sdk_schema::proto::FileInfo {
         file_id,
         size_bytes: bytes.len() as i64,
         // Real digest: `DownloadManager` verifies size + SHA-256, so the
         // mock must serve the truthful value (a placeholder would fail
         // verification and hide manager-level regressions).
-        sha256: libtinkle::sha256(bytes).to_vec().into(),
+        sha256: tinkle_sdk::sha256(bytes).to_vec().into(),
         mime_type: None,
         file_name: None,
         created_at: None,
@@ -427,17 +427,17 @@ async fn start_mock_logged() -> (SocketAddr, Shared) {
 }
 
 /// Create a fixture-pinned Bootstrap client with no alternate-port fallback.
-fn test_client(addr: SocketAddr) -> libtinkle::Client {
+fn test_client(addr: SocketAddr) -> tinkle_sdk::Client {
     let cfg = support::config(addr);
-    libtinkle::Client::new_sqlite(
+    tinkle_sdk::Client::new_sqlite(
         cfg,
         support::source(),
-        Arc::new(libtinkle::Storage::open_in_memory().unwrap()),
+        Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap()),
     )
 }
 
-fn is_codec(e: &libtinkle::TinkleError) -> bool {
-    matches!(e, libtinkle::TinkleError::Codec(_))
+fn is_codec(e: &tinkle_sdk::TinkleError) -> bool {
+    matches!(e, tinkle_sdk::TinkleError::Codec(_))
 }
 
 /// A completed attachment does not cancel sibling operations sharing the caller's token.
@@ -450,14 +450,14 @@ async fn attachment_success_preserves_shared_cancellation_token() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("document");
     std::fs::write(&path, b"attachment").unwrap();
-    let token = libtinkle::CancelToken::new();
+    let token = tinkle_sdk::CancelToken::new();
     for key in ["first", "second"] {
         client
             .sending()
             .prepare_attachment(
                 key.into(),
                 &path,
-                libtinkle::media::MediaKind::Document,
+                tinkle_sdk::media::MediaKind::Document,
                 Some(token.clone()),
             )
             .await
@@ -471,12 +471,12 @@ async fn attachment_success_preserves_shared_cancellation_token() {
             .prepare_attachment(
                 "cancelled".into(),
                 &path,
-                libtinkle::media::MediaKind::Document,
+                tinkle_sdk::media::MediaKind::Document,
                 Some(token),
             )
             .await,
-        Err(libtinkle::SendError::Media(
-            libtinkle::media::MediaError::Cancelled
+        Err(tinkle_sdk::SendError::Media(
+            tinkle_sdk::media::MediaError::Cancelled
         ))
     ));
     client.close().await;
@@ -857,17 +857,17 @@ async fn files_managers_upload_download_round_trip() {
     c.set_principal_user_id(9001).await;
 
     let data: Vec<u8> = b"manager round trip".to_vec();
-    let uploader = libtinkle::UploadManager::new(c.clone());
+    let uploader = tinkle_sdk::UploadManager::new(c.clone());
     let file = uploader
         .upload_bytes(
-            libtinkle::UploadParams::new("mgr-roundtrip-1".into(), data.len()),
+            tinkle_sdk::UploadParams::new("mgr-roundtrip-1".into(), data.len()),
             data.clone(),
         )
         .await
         .unwrap();
     assert_eq!(file.size_bytes, data.len() as i64);
 
-    let downloader = libtinkle::DownloadManager::new(c.clone());
+    let downloader = tinkle_sdk::DownloadManager::new(c.clone());
     let out = downloader.download_bytes(file.file_id, None).await.unwrap();
     assert_eq!(out, data);
     c.close().await;
@@ -889,9 +889,9 @@ async fn download_cancel_isolation_one_consumer_does_not_cancel_other() {
     // Keep the shared download multi-part (13 requests at MAX_DOWNLOAD = 5)
     // without thousands of sequential RPCs exhausting the CI timeout.
     let data: Vec<u8> = (0..64u32).map(|i| (i % 251) as u8).collect();
-    let file = libtinkle::UploadManager::new(c.clone())
+    let file = tinkle_sdk::UploadManager::new(c.clone())
         .upload_bytes(
-            libtinkle::UploadParams::new("mgr-cancel-1".into(), data.len()),
+            tinkle_sdk::UploadParams::new("mgr-cancel-1".into(), data.len()),
             data.clone(),
         )
         .await
@@ -901,10 +901,10 @@ async fn download_cancel_isolation_one_consumer_does_not_cancel_other() {
     let gate = Arc::new(DownloadGate::default());
     log.lock().unwrap().download_gate = Some(gate.clone());
 
-    let token = libtinkle::CancelToken::new();
+    let token = tinkle_sdk::CancelToken::new();
     let t = token.clone();
-    let mgr_a = libtinkle::DownloadManager::new(c.clone());
-    let mgr_b = libtinkle::DownloadManager::new(c.clone());
+    let mgr_a = tinkle_sdk::DownloadManager::new(c.clone());
+    let mgr_b = tinkle_sdk::DownloadManager::new(c.clone());
     let fid = file.file_id;
     let h_a = tokio::spawn(async move { mgr_a.download_bytes(fid, Some(t)).await });
     let h_b = tokio::spawn(async move { mgr_b.download_bytes(fid, None).await });
@@ -927,7 +927,7 @@ async fn download_cancel_isolation_one_consumer_does_not_cancel_other() {
     assert!(
         matches!(
             a,
-            Err(libtinkle::TinkleError::Syntra(
+            Err(tinkle_sdk::TinkleError::Syntra(
                 syntra_core::error::SyntraError::Cancelled(_)
             ))
         ),
@@ -963,15 +963,15 @@ async fn download_restarts_at_offset_zero() {
     c.set_principal_user_id(9003).await;
 
     let data: Vec<u8> = b"offset zero".to_vec();
-    let file = libtinkle::UploadManager::new(c.clone())
+    let file = tinkle_sdk::UploadManager::new(c.clone())
         .upload_bytes(
-            libtinkle::UploadParams::new("mgr-offset-1".into(), data.len()),
+            tinkle_sdk::UploadParams::new("mgr-offset-1".into(), data.len()),
             data.clone(),
         )
         .await
         .unwrap();
 
-    let mgr = libtinkle::DownloadManager::new(c.clone());
+    let mgr = tinkle_sdk::DownloadManager::new(c.clone());
     let base = log.lock().unwrap().downloads.len();
     let out = mgr.download_bytes(file.file_id, None).await.unwrap();
     assert_eq!(out, data);

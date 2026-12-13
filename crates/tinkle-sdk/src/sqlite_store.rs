@@ -1,8 +1,8 @@
 //! SQLite-backed journal `CursorStore` for native clients.
 //!
-//! Wraps `tinkle_storage::Storage` (rusqlite bundled). `Storage` is blocking
+//! Wraps `tinkle_sdk_storage::Storage` (rusqlite bundled). `Storage` is blocking
 //! rusqlite behind a mutex, so every method here hops to the blocking pool
-//! (mirroring `tinkle-ffi`); async reconcile loops never block a Tokio worker.
+//! (mirroring `tinkle-sdk-ffi`); async reconcile loops never block a Tokio worker.
 //!
 //! Journal cursors (`target:user:<id>` / `target:room:<id>` → `accept_seq`)
 //! are the reconciliation checkpoints. Dropping a target's cursor via
@@ -22,7 +22,7 @@ fn task_failed(e: tokio::task::JoinError) -> TinkleError {
 
 #[derive(Clone)]
 pub struct SqliteCursorStore {
-    inner: Arc<tinkle_storage::Storage>,
+    inner: Arc<tinkle_sdk_storage::Storage>,
 }
 
 impl std::fmt::Debug for SqliteCursorStore {
@@ -32,11 +32,11 @@ impl std::fmt::Debug for SqliteCursorStore {
 }
 
 impl SqliteCursorStore {
-    pub fn new(storage: Arc<tinkle_storage::Storage>) -> Self {
+    pub fn new(storage: Arc<tinkle_sdk_storage::Storage>) -> Self {
         Self { inner: storage }
     }
 
-    pub fn storage(&self) -> &Arc<tinkle_storage::Storage> {
+    pub fn storage(&self) -> &Arc<tinkle_sdk_storage::Storage> {
         &self.inner
     }
 }

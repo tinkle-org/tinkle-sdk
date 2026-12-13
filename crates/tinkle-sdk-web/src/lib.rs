@@ -18,14 +18,14 @@ pub fn network_supported() -> bool {
 #[wasm_bindgen]
 pub fn tinkle_connect() -> Result<(), JsValue> {
     Err(JsValue::from_str(
-        "unsupported: libtinkle networking requires native encrypted TCP",
+        "unsupported: tinkle-sdk networking requires native encrypted TCP",
     ))
 }
 
 /// Validate a serialized connectivity observation without a network dependency.
 #[wasm_bindgen]
 pub fn validate_connectivity(payload: &[u8]) -> Result<(), JsValue> {
-    tinkle_schema::sync::validate_connectivity_notification(payload)
+    tinkle_sdk_schema::sync::validate_connectivity_notification(payload)
         .map(|_| ())
         .map_err(|e| JsValue::from_str(&e.to_string()))
 }
@@ -41,6 +41,6 @@ mod tests {
     #[test]
     /// Malformed connectivity bytes must fail portable validation without opening a socket.
     fn portable_schema_checks_reject_malformed_payload() {
-        assert!(tinkle_schema::sync::validate_connectivity_notification(&[0xff]).is_err());
+        assert!(tinkle_sdk_schema::sync::validate_connectivity_notification(&[0xff]).is_err());
     }
 }

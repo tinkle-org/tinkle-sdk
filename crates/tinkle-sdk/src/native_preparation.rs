@@ -106,12 +106,12 @@ impl NativePreparedMedia {
     /// dimensions. This is display data, not main validation or a publication/access decision.
     pub fn inline_preview(
         &self,
-    ) -> Result<Option<tinkle_schema::proto::InlinePreview>, MediaError> {
+    ) -> Result<Option<tinkle_sdk_schema::proto::InlinePreview>, MediaError> {
         self.tiny_preview
             .as_ref()
             .map(|jpeg| {
                 validate_tiny_preview(jpeg).map(|(width, height)| {
-                    tinkle_schema::proto::InlinePreview {
+                    tinkle_sdk_schema::proto::InlinePreview {
                         width,
                         height,
                         jpeg: jpeg.clone().into(),

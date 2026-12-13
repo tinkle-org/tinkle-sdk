@@ -8,13 +8,13 @@
 //! `sync` validation helpers.
 
 use prost::Message as _;
-use tinkle_schema::methods::ALL_METHODS;
-use tinkle_schema::proto::{
+use tinkle_sdk_schema::methods::ALL_METHODS;
+use tinkle_sdk_schema::proto::{
     target, ConnectivityChanged, GetHistoryResponse, GetMessagesRequest, GetMessagesResponse,
     ListMessageChangesRequest, ListMessageChangesResponse, Message, Target, TargetChange,
     TargetChangeKind,
 };
-use tinkle_schema::sync::{
+use tinkle_sdk_schema::sync::{
     accept_seq_decision, chunk_message_ids, fresher_body, target_from_parts, target_key_for,
     validate_changes_page, validate_connectivity_notification, AcceptSeqDecision, PageMore,
     GET_HISTORY_METHOD, GET_MESSAGES_METHOD, LIST_MESSAGE_CHANGES_METHOD,
@@ -215,7 +215,7 @@ fn updates_inventory_stays_narrow() {
 
 #[test]
 fn updates_proto_surface_is_connectivity_only() {
-    let set = prost_types::FileDescriptorSet::decode(tinkle_schema::proto::FILE_DESCRIPTOR_SET)
+    let set = prost_types::FileDescriptorSet::decode(tinkle_sdk_schema::proto::FILE_DESCRIPTOR_SET)
         .expect("descriptor set decodes");
     let updates = set
         .file
@@ -639,7 +639,7 @@ fn connectivity_notification_round_trip() {
 #[test]
 /// Type URLs, not compatible protobuf field numbers, select notification behavior.
 fn notification_dispatch_never_guesses_session_or_connectivity_payloads() {
-    use tinkle_schema::{
+    use tinkle_sdk_schema::{
         proto::SessionChanged,
         sync::{notification, Notification},
     };
@@ -682,7 +682,7 @@ fn notification_dispatch_never_guesses_session_or_connectivity_payloads() {
     ));
     assert!(validate_connectivity_notification(&session.encode_to_vec()).is_err());
     // A response wrapper is not the agreed bare connectivity payload.
-    let wrapper = tinkle_schema::proto::ObserveConnectivityResponse {
+    let wrapper = tinkle_sdk_schema::proto::ObserveConnectivityResponse {
         update: Some(ConnectivityChanged {
             user_id: 42,
             online: true,

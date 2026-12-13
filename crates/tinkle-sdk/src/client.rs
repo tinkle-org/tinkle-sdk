@@ -208,7 +208,7 @@ impl TargetDemand {
 /// Sync interests carried across reconnects: tracked conversation targets.
 #[derive(Debug, Default, Clone)]
 struct Interests {
-    targets: Vec<tinkle_schema::proto::Target>,
+    targets: Vec<tinkle_sdk_schema::proto::Target>,
     subscribed: bool,
 }
 
@@ -246,16 +246,16 @@ enum CatchupCommitError {
 /// wasm has no SQLite commit to parameterize.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct IngestBatch<'a> {
-    pub messages: &'a [tinkle_schema::proto::Message],
-    pub users: &'a [tinkle_schema::proto::User],
-    pub chats: &'a [tinkle_schema::proto::Chat],
+    pub messages: &'a [tinkle_sdk_schema::proto::Message],
+    pub users: &'a [tinkle_sdk_schema::proto::User],
+    pub chats: &'a [tinkle_sdk_schema::proto::Chat],
     pub exclude: &'a HashSet<i64>,
 }
 
 /// Original application and durable cache scope of a read. Never recapture after receiving data.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct MessageIngestFence {
-    cache: tinkle_storage::MessageCacheFence,
+    cache: tinkle_sdk_storage::MessageCacheFence,
     authority: crate::authorization::EnrollmentEpoch,
     epoch: u64,
     source_revision: u64,
@@ -303,7 +303,7 @@ mod sending_scope_capture_regressions {
             Default::default(),
         )
         .unwrap();
-        let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+        let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
         let client = Client::new_sqlite(
             ClientConfig::new("127.0.0.1", info),
             TrustSource::Bootstrap(crate::ServerTrust {
@@ -478,7 +478,7 @@ pub struct Client {
     pub(crate) enrollment_lock: Arc<tokio::sync::Mutex<()>>,
     store: Arc<dyn CursorStore>,
     #[cfg(not(target_arch = "wasm32"))]
-    sqlite: Option<Arc<tinkle_storage::Storage>>,
+    sqlite: Option<Arc<tinkle_sdk_storage::Storage>>,
     /// Retain the terminal download group without a Client-to-manager ownership cycle.
     #[cfg(not(target_arch = "wasm32"))]
     downloads: Arc<std::sync::Mutex<Option<crate::DownloadManager>>>,
@@ -536,15 +536,15 @@ pub struct Client {
 }
 
 /// Validate a positive peer identity before constructing its canonical journal key.
-fn target_key_of(target: &tinkle_schema::proto::Target) -> Result<String, TinkleError> {
+fn target_key_of(target: &tinkle_sdk_schema::proto::Target) -> Result<String, TinkleError> {
     match &target.kind {
-        Some(tinkle_schema::proto::target::Kind::UserId(id)) => {
+        Some(tinkle_sdk_schema::proto::target::Kind::UserId(id)) => {
             if *id <= 0 {
                 return Err(TinkleError::Codec("target id must be positive".into()));
             }
             Ok(format!("target:user:{id}"))
         }
-        Some(tinkle_schema::proto::target::Kind::ChatId(id)) => {
+        Some(tinkle_sdk_schema::proto::target::Kind::ChatId(id)) => {
             if *id <= 0 {
                 return Err(TinkleError::Codec("target id must be positive".into()));
             }
@@ -555,7 +555,7 @@ fn target_key_of(target: &tinkle_schema::proto::Target) -> Result<String, Tinkle
 }
 
 /// Reject malformed journal keys before converting their peer kind and positive ID to a target.
-fn parse_target_key(target_key: &str) -> Result<tinkle_schema::proto::Target, TinkleError> {
+fn parse_target_key(target_key: &str) -> Result<tinkle_sdk_schema::proto::Target, TinkleError> {
     let rest = target_key.strip_prefix("target:").ok_or_else(|| {
         TinkleError::Codec("target_key must be target:user:<id> or target:room:<id>".into())
     })?;
@@ -568,7 +568,7 @@ fn parse_target_key(target_key: &str) -> Result<tinkle_schema::proto::Target, Ti
     if id <= 0 {
         return Err(TinkleError::Codec("target_key id must be positive".into()));
     }
-    tinkle_schema::sync::target_from_parts(kind, id).map_err(TinkleError::SyncError)
+    tinkle_sdk_schema::sync::target_from_parts(kind, id).map_err(TinkleError::SyncError)
 }
 
 impl Client {
@@ -851,8 +851,8 @@ impl Client {
             caller.logout_only = true;
             let result = caller
                 .call_initialized_with_budget(
-                    tinkle_schema::methods::accountservice::LOGOUT,
-                    Zeroizing::new(tinkle_schema::proto::LogoutRequest {}.encode_to_vec()),
+                    tinkle_sdk_schema::methods::accountservice::LOGOUT,
+                    Zeroizing::new(tinkle_sdk_schema::proto::LogoutRequest {}.encode_to_vec()),
                     budget,
                     &CancelToken::new(),
                     None,
@@ -860,7 +860,7 @@ impl Client {
                 )
                 .await;
             result.is_ok_and(|bytes| {
-                tinkle_schema::proto::LogoutResponse::decode(bytes.as_slice())
+                tinkle_sdk_schema::proto::LogoutResponse::decode(bytes.as_slice())
                     .is_ok_and(|response| response.logged_out)
             })
         } else {
@@ -1052,7 +1052,7 @@ impl Client {
     pub fn new_sqlite(
         config: ClientConfig,
         trust_source: TrustSource,
-        storage: Arc<tinkle_storage::Storage>,
+        storage: Arc<tinkle_sdk_storage::Storage>,
     ) -> Self {
         let session_state = crate::session::SessionCoordinator::new(matches!(
             trust_source,
@@ -1113,7 +1113,7 @@ impl Client {
 
     /// Return the shared native cache, or None for a cursor-only client.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn sqlite_storage(&self) -> Option<Arc<tinkle_storage::Storage>> {
+    pub fn sqlite_storage(&self) -> Option<Arc<tinkle_sdk_storage::Storage>> {
         self.sqlite.clone()
     }
 
@@ -1257,7 +1257,7 @@ impl Client {
         if !*initialized.lock().await {
             return Ok(());
         }
-        let req = tinkle_schema::proto::ObserveConnectivityRequest { user_ids: merged };
+        let req = tinkle_sdk_schema::proto::ObserveConnectivityRequest { user_ids: merged };
         if let Err(error) = self.updates().observe_connectivity(req).await {
             if matches!(error.recovery_decision(), RecoveryDecision::Retry) {
                 initialized.watch.notify_one();
@@ -1564,67 +1564,68 @@ impl Client {
         let effect_retirement = self.retirement.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let effect_authority = self.authorization.clone();
-        let pump = AbortTask::new(tokio::spawn(async move {
-            while let Some(payload) = pump_conn.next_notification().await {
-                #[cfg(tinkle_async_actions)]
-                macro_rules! emit_hint {
-                    ($kind:ident, $value:expr) => {
-                        if pump_generation.returning
-                            && principal != UNKNOWN_PRINCIPAL
-                            && pump_generation.open.load(Ordering::SeqCst)
-                        {
-                            pump_mgr.mark_action_hint();
-                            pump_mgr
-                                .emit_event(SyncEvent::$kind(crate::sync::MediaHintEvent {
-                                    notification: $value,
-                                    principal: principal.clone(),
-                                    epoch: effect_epoch,
-                                    source_revision: pump_generation.source_revision,
-                                }))
-                                .await;
-                        }
-                    };
-                }
-                match tinkle_schema::sync::notification(&payload) {
+        let pump =
+            AbortTask::new(tokio::spawn(async move {
+                while let Some(payload) = pump_conn.next_notification().await {
                     #[cfg(tinkle_async_actions)]
-                    Ok(tinkle_schema::sync::Notification::SendStatusChanged(value)) => {
+                    macro_rules! emit_hint {
+                        ($kind:ident, $value:expr) => {
+                            if pump_generation.returning
+                                && principal != UNKNOWN_PRINCIPAL
+                                && pump_generation.open.load(Ordering::SeqCst)
+                            {
+                                pump_mgr.mark_action_hint();
+                                pump_mgr
+                                    .emit_event(SyncEvent::$kind(crate::sync::MediaHintEvent {
+                                        notification: $value,
+                                        principal: principal.clone(),
+                                        epoch: effect_epoch,
+                                        source_revision: pump_generation.source_revision,
+                                    }))
+                                    .await;
+                            }
+                        };
+                    }
+                    match tinkle_sdk_schema::sync::notification(&payload) {
+                    #[cfg(tinkle_async_actions)]
+                    Ok(tinkle_sdk_schema::sync::Notification::SendStatusChanged(value)) => {
                         emit_hint!(SendStatusChanged, value);
                     }
                     #[cfg(tinkle_async_actions)]
-                    Ok(tinkle_schema::sync::Notification::ChatPhotoUpdateChanged(value)) => {
+                    Ok(tinkle_sdk_schema::sync::Notification::ChatPhotoUpdateChanged(value)) => {
                         emit_hint!(ChatPhotoUpdateChanged, value);
                     }
                     #[cfg(tinkle_async_actions)]
-                    Ok(tinkle_schema::sync::Notification::ChannelPhotoUpdateChanged(value)) => {
+                    Ok(tinkle_sdk_schema::sync::Notification::ChannelPhotoUpdateChanged(value)) => {
                         emit_hint!(ChannelPhotoUpdateChanged, value);
                     }
                     #[cfg(tinkle_async_actions)]
-                    Ok(tinkle_schema::sync::Notification::ProfilePhotoUpdateChanged(value)) => {
+                    Ok(tinkle_sdk_schema::sync::Notification::ProfilePhotoUpdateChanged(value)) => {
                         emit_hint!(ProfilePhotoUpdateChanged, value);
                     }
                     #[cfg(tinkle_async_actions)]
-                    Ok(tinkle_schema::sync::Notification::AssetChangeChanged(value)) => {
+                    Ok(tinkle_sdk_schema::sync::Notification::AssetChangeChanged(value)) => {
                         emit_hint!(AssetChangeChanged, value);
                     }
                     #[cfg(tinkle_async_actions)]
-                    Ok(tinkle_schema::sync::Notification::ProfilePhotoRepresentationChanged(
+                    Ok(tinkle_sdk_schema::sync::Notification::ProfilePhotoRepresentationChanged(
                         value,
                     )) => {
                         emit_hint!(ProfilePhotoRepresentationChanged, value);
                     }
                     #[cfg(tinkle_async_actions)]
-                    Ok(tinkle_schema::sync::Notification::ChatPhotoRepresentationChanged(
+                    Ok(tinkle_sdk_schema::sync::Notification::ChatPhotoRepresentationChanged(
                         value,
                     )) => {
                         emit_hint!(ChatPhotoRepresentationChanged, value);
                     }
                     #[cfg(tinkle_async_actions)]
-                    Ok(tinkle_schema::sync::Notification::StickerAssetRepresentationChanged(
+                    Ok(tinkle_sdk_schema::sync::Notification::StickerAssetRepresentationChanged(
                         value,
                     )) => {
                         emit_hint!(StickerAssetRepresentationChanged, value);
                     }
-                    Ok(tinkle_schema::sync::Notification::MessageChanged(notification)) => {
+                    Ok(tinkle_sdk_schema::sync::Notification::MessageChanged(notification)) => {
                         // Reconciliation is independent of effect validity, expiry, dedup or queue pressure.
                         pump_mgr.handle_hint(&payload).await;
                         #[cfg(not(target_arch = "wasm32"))]
@@ -1652,29 +1653,29 @@ impl Client {
                             }
                         }
                     }
-                    Ok(tinkle_schema::sync::Notification::Connectivity(obs)) => {
+                    Ok(tinkle_sdk_schema::sync::Notification::Connectivity(obs)) => {
                         pump_mgr.emit_connectivity(obs).await;
                     }
-                    Ok(tinkle_schema::sync::Notification::SessionChanged(_)) => {
+                    Ok(tinkle_sdk_schema::sync::Notification::SessionChanged(_)) => {
                         pump_state.dirty(Some(pump_generation.clone()));
                     }
-                    Ok(tinkle_schema::sync::Notification::Hint) => {
+                    Ok(tinkle_sdk_schema::sync::Notification::Hint) => {
                         pump_mgr.handle_hint(&payload).await;
                     }
                     Err(_) => {}
                 }
-            }
-            pump_generation.closed.cancel();
-            if pump_generation.open.swap(false, Ordering::SeqCst) {
-                pump_ok.store(false, Ordering::SeqCst);
-                pump_state.network(pump_generation.clone(), false);
-                // Returning failures are classified by its bounded in-flight
-                // KeepAlive (if any) before the supervisor may reconnect.
-                if !pump_generation.returning {
-                    pump_mgr.emit_signal(RecoverySignal::PumpDead).await;
                 }
-            }
-        }));
+                pump_generation.closed.cancel();
+                if pump_generation.open.swap(false, Ordering::SeqCst) {
+                    pump_ok.store(false, Ordering::SeqCst);
+                    pump_state.network(pump_generation.clone(), false);
+                    // Returning failures are classified by its bounded in-flight
+                    // KeepAlive (if any) before the supervisor may reconnect.
+                    if !pump_generation.returning {
+                        pump_mgr.emit_signal(RecoverySignal::PumpDead).await;
+                    }
+                }
+            }));
 
         let mut live_w = self.live.write().await;
         if live_w.is_some() {
@@ -1944,7 +1945,7 @@ impl Client {
     /// Check the actual principal as well as epochs: a principal writer can already have
     /// bumped its epoch before yielding on retained work and finally replacing the value.
     pub(crate) fn search_admission(&self, principal: &str) -> Result<(), TinkleError> {
-        self.check_call_admission(tinkle_schema::methods::messagesservice::SEARCH)?;
+        self.check_call_admission(tinkle_sdk_schema::methods::messagesservice::SEARCH)?;
         self.config.validate()?;
         let current = self
             .principal
@@ -1989,7 +1990,7 @@ impl Client {
             ));
         }
         if self.logout_only {
-            if method == tinkle_schema::methods::accountservice::LOGOUT
+            if method == tinkle_sdk_schema::methods::accountservice::LOGOUT
                 && self.call_generation.as_ref().is_some_and(|generation| {
                     generation.returning && generation.open.load(Ordering::SeqCst)
                 })
@@ -2081,12 +2082,12 @@ impl Client {
                 .await
                 .map_err(Into::into);
         }
-        if method == tinkle_schema::sync::OBSERVE_METHOD {
+        if method == tinkle_sdk_schema::sync::OBSERVE_METHOD {
             return Err(TinkleError::Configuration(
                 "initialize with a public unary call before observing connectivity".into(),
             ));
         }
-        let mut request = tinkle_schema::proto::InitConnectRequest {
+        let mut request = tinkle_sdk_schema::proto::InitConnectRequest {
             client: Some(self.config.client_info.proto()),
             method: method.into(),
             payload: payload.as_slice().to_vec().into(),
@@ -2115,7 +2116,7 @@ impl Client {
             )
             .await?,
         );
-        let mut decoded = tinkle_schema::proto::InitConnectResponse::default();
+        let mut decoded = tinkle_sdk_schema::proto::InitConnectResponse::default();
         let result = decoded.merge(response.as_slice());
         if result.is_err() {
             crate::enrollment::wipe_bytes(std::mem::take(&mut decoded.payload));
@@ -2230,10 +2231,11 @@ impl Client {
                         if user_ids.is_empty() {
                             break;
                         }
-                        let request = tinkle_schema::proto::ObserveConnectivityRequest { user_ids };
+                        let request =
+                            tinkle_sdk_schema::proto::ObserveConnectivityRequest { user_ids };
                         match conn
                             .call(
-                                tinkle_schema::sync::OBSERVE_METHOD,
+                                tinkle_sdk_schema::sync::OBSERVE_METHOD,
                                 request.encode_to_vec(),
                                 30_000,
                             )
@@ -2350,7 +2352,7 @@ impl Client {
         &self,
         params: crate::files::UploadParams,
         data: Vec<u8>,
-    ) -> Result<tinkle_schema::proto::FileInfo, TinkleError> {
+    ) -> Result<tinkle_sdk_schema::proto::FileInfo, TinkleError> {
         self.upload_manager().upload_bytes(params, data).await
     }
 
@@ -2371,9 +2373,9 @@ impl Client {
     /// internally, using the active Syntra connection for every chunk.
     pub async fn get_messages(
         &self,
-        target: tinkle_schema::proto::Target,
+        target: tinkle_sdk_schema::proto::Target,
         message_ids: Vec<i64>,
-    ) -> Result<tinkle_schema::proto::GetMessagesResponse, TinkleError> {
+    ) -> Result<tinkle_sdk_schema::proto::GetMessagesResponse, TinkleError> {
         if target.kind.is_none() {
             return Err(TinkleError::Codec("target kind missing".into()));
         }
@@ -2383,18 +2385,18 @@ impl Client {
             }
         }
         if message_ids.is_empty() {
-            return Ok(tinkle_schema::proto::GetMessagesResponse {
+            return Ok(tinkle_sdk_schema::proto::GetMessagesResponse {
                 messages: vec![],
                 users: vec![],
                 chats: vec![],
             });
         }
-        let chunks = tinkle_schema::sync::chunk_message_ids(&message_ids);
+        let chunks = tinkle_sdk_schema::sync::chunk_message_ids(&message_ids);
         let mut messages = Vec::new();
         let mut users = Vec::new();
         let mut chats = Vec::new();
         for chunk in chunks {
-            let req = tinkle_schema::proto::GetMessagesRequest {
+            let req = tinkle_sdk_schema::proto::GetMessagesRequest {
                 target: Some(target),
                 message_ids: chunk,
             };
@@ -2403,7 +2405,7 @@ impl Client {
             users.extend(resp.users);
             chats.extend(resp.chats);
         }
-        Ok(tinkle_schema::proto::GetMessagesResponse {
+        Ok(tinkle_sdk_schema::proto::GetMessagesResponse {
             messages,
             users,
             chats,
@@ -2413,8 +2415,8 @@ impl Client {
     /// Dispatch one already-chunked body fetch through the typed validation boundary.
     async fn get_messages_single(
         &self,
-        req: tinkle_schema::proto::GetMessagesRequest,
-    ) -> Result<tinkle_schema::proto::GetMessagesResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::GetMessagesRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetMessagesResponse, TinkleError> {
         self.messages().get_messages(req).await
     }
 
@@ -2422,10 +2424,10 @@ impl Client {
     /// Uses the active Syntra connection.
     pub async fn list_message_changes(
         &self,
-        target: tinkle_schema::proto::Target,
+        target: tinkle_sdk_schema::proto::Target,
         after_accept_seq: i64,
         limit: i32,
-    ) -> Result<tinkle_schema::proto::ListMessageChangesResponse, TinkleError> {
+    ) -> Result<tinkle_sdk_schema::proto::ListMessageChangesResponse, TinkleError> {
         if target.kind.is_none() {
             return Err(TinkleError::Codec("target kind missing".into()));
         }
@@ -2435,11 +2437,11 @@ impl Client {
             ));
         }
         let limit = if limit == 0 {
-            tinkle_schema::sync::MAX_TARGET_CHANGES_LIMIT
+            tinkle_sdk_schema::sync::MAX_TARGET_CHANGES_LIMIT
         } else {
-            limit.clamp(1, tinkle_schema::sync::MAX_TARGET_CHANGES_LIMIT)
+            limit.clamp(1, tinkle_sdk_schema::sync::MAX_TARGET_CHANGES_LIMIT)
         };
-        let req = tinkle_schema::proto::ListMessageChangesRequest {
+        let req = tinkle_sdk_schema::proto::ListMessageChangesRequest {
             target: Some(target),
             after_accept_seq,
             limit,
@@ -2451,56 +2453,56 @@ impl Client {
     /// lives in the `Files` facade.
     pub async fn begin_upload(
         &self,
-        req: tinkle_schema::proto::BeginUploadRequest,
-    ) -> Result<tinkle_schema::proto::BeginUploadResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::BeginUploadRequest,
+    ) -> Result<tinkle_sdk_schema::proto::BeginUploadResponse, TinkleError> {
         self.files().begin_upload(req).await
     }
 
     /// Upload one validated part using the active channel and the facade's size checks.
     pub async fn upload_part(
         &self,
-        req: tinkle_schema::proto::UploadPartRequest,
-    ) -> Result<tinkle_schema::proto::UploadPartResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::UploadPartRequest,
+    ) -> Result<tinkle_sdk_schema::proto::UploadPartResponse, TinkleError> {
         self.files().upload_part(req).await
     }
 
     /// Query upload progress without inferring that an unconfirmed mutation was rolled back.
     pub async fn get_upload_status(
         &self,
-        req: tinkle_schema::proto::GetUploadStatusRequest,
-    ) -> Result<tinkle_schema::proto::GetUploadStatusResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::GetUploadStatusRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetUploadStatusResponse, TinkleError> {
         self.files().get_upload_status(req).await
     }
 
     /// Submit upload completion once through the typed file service.
     pub async fn complete_upload(
         &self,
-        req: tinkle_schema::proto::CompleteUploadRequest,
-    ) -> Result<tinkle_schema::proto::CompleteUploadResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::CompleteUploadRequest,
+    ) -> Result<tinkle_sdk_schema::proto::CompleteUploadResponse, TinkleError> {
         self.files().complete_upload(req).await
     }
 
     /// Request server-side upload cancellation; local future cancellation alone is not this RPC.
     pub async fn abort_upload(
         &self,
-        req: tinkle_schema::proto::AbortUploadRequest,
-    ) -> Result<tinkle_schema::proto::AbortUploadResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::AbortUploadRequest,
+    ) -> Result<tinkle_sdk_schema::proto::AbortUploadResponse, TinkleError> {
         self.files().abort_upload(req).await
     }
 
     /// Fetch file metadata through the facade's identity validation.
     pub async fn get_file_info(
         &self,
-        req: tinkle_schema::proto::GetFileInfoRequest,
-    ) -> Result<tinkle_schema::proto::GetFileInfoResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::GetFileInfoRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetFileInfoResponse, TinkleError> {
         self.files().get_file_info(req).await
     }
 
     /// Fetch one bounded file range through the active encrypted connection.
     pub async fn download_part(
         &self,
-        req: tinkle_schema::proto::DownloadPartRequest,
-    ) -> Result<tinkle_schema::proto::DownloadPartResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::DownloadPartRequest,
+    ) -> Result<tinkle_sdk_schema::proto::DownloadPartResponse, TinkleError> {
         self.files().download_part(req).await
     }
 
@@ -2570,7 +2572,7 @@ impl Client {
         fence_principal: &str,
         fence_generation: u64,
         target_key: &str,
-        target: tinkle_schema::proto::Target,
+        target: tinkle_sdk_schema::proto::Target,
     ) -> Result<u64, TinkleError> {
         let run_epoch = self.reconcile_epoch();
         #[cfg(not(target_arch = "wasm32"))]
@@ -2605,7 +2607,7 @@ impl Client {
                     .list_message_changes(
                         target,
                         after,
-                        tinkle_schema::sync::MAX_TARGET_CHANGES_LIMIT,
+                        tinkle_sdk_schema::sync::MAX_TARGET_CHANGES_LIMIT,
                     )
                     .await
                 {
@@ -2623,12 +2625,12 @@ impl Client {
                     },
                 }
             };
-            let page = tinkle_schema::sync::validate_changes_page(after, &resp)
+            let page = tinkle_sdk_schema::sync::validate_changes_page(after, &resp)
                 .map_err(TinkleError::SyncError)?;
             if page.changes.is_empty() && page.last_accept_seq == after {
                 match page.more {
-                    tinkle_schema::sync::PageMore::No => break,
-                    tinkle_schema::sync::PageMore::Unknown if !unknown_repage_done => {
+                    tinkle_sdk_schema::sync::PageMore::No => break,
+                    tinkle_sdk_schema::sync::PageMore::Unknown if !unknown_repage_done => {
                         unknown_repage_done = true;
                         after = page.last_accept_seq;
                         continue;
@@ -2657,9 +2659,9 @@ impl Client {
             {
                 for c in &page.changes {
                     if matches!(
-                        tinkle_schema::proto::TargetChangeKind::try_from(c.kind),
-                        Ok(tinkle_schema::proto::TargetChangeKind::Deleted
-                            | tinkle_schema::proto::TargetChangeKind::Revoked)
+                        tinkle_sdk_schema::proto::TargetChangeKind::try_from(c.kind),
+                        Ok(tinkle_sdk_schema::proto::TargetChangeKind::Deleted
+                            | tinkle_sdk_schema::proto::TargetChangeKind::Revoked)
                     ) {
                         run_removals.insert(c.message_id);
                     }
@@ -2686,12 +2688,12 @@ impl Client {
             let new_cursor = page.last_accept_seq;
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(sqlite) = mgr.sqlite_clone().await {
-                let shards: Vec<&[tinkle_schema::proto::TargetChange]> = if page.changes.is_empty()
-                {
-                    vec![&[]]
-                } else {
-                    page.changes.chunks(JOURNAL_COMMIT_CHANGE_BUDGET).collect()
-                };
+                let shards: Vec<&[tinkle_sdk_schema::proto::TargetChange]> =
+                    if page.changes.is_empty() {
+                        vec![&[]]
+                    } else {
+                        page.changes.chunks(JOURNAL_COMMIT_CHANGE_BUDGET).collect()
+                    };
                 for (index, chunk) in shards.iter().enumerate() {
                     // Only the final shard owns the server's processed horizon,
                     // including settled positions hidden by privacy/retention.
@@ -2700,7 +2702,7 @@ impl Client {
                     } else {
                         chunk.last().map_or(after, |last| last.accept_seq)
                     };
-                    let sub_page = tinkle_schema::sync::ValidatedChangesPage {
+                    let sub_page = tinkle_sdk_schema::sync::ValidatedChangesPage {
                         changes: chunk.to_vec(),
                         last_accept_seq: shard_cursor,
                         more: page.more,
@@ -2750,7 +2752,7 @@ impl Client {
                         })?
                     };
                     if let Err(e) = apply {
-                        use tinkle_storage::StorageError as SE;
+                        use tinkle_sdk_storage::StorageError as SE;
                         match &e {
                             SE::GenerationMismatch { .. }
                             | SE::ScopeMismatch { .. }
@@ -2860,9 +2862,9 @@ impl Client {
                 }
             }
             match page.more {
-                tinkle_schema::sync::PageMore::Yes => continue,
-                tinkle_schema::sync::PageMore::No => break,
-                tinkle_schema::sync::PageMore::Unknown if !unknown_repage_done => {
+                tinkle_sdk_schema::sync::PageMore::Yes => continue,
+                tinkle_sdk_schema::sync::PageMore::No => break,
+                tinkle_sdk_schema::sync::PageMore::Unknown if !unknown_repage_done => {
                     unknown_repage_done = true;
                     continue;
                 }
@@ -3043,12 +3045,12 @@ impl Client {
         match result {
             Ok(Ok(ids)) => Ok(ids),
             Ok(Err(e)) => match e {
-                tinkle_storage::StorageError::GenerationMismatch { .. }
-                | tinkle_storage::StorageError::CacheScopeChanged => {
+                tinkle_sdk_storage::StorageError::GenerationMismatch { .. }
+                | tinkle_sdk_storage::StorageError::CacheScopeChanged => {
                     Err(TinkleError::Sync("message cache scope changed".into()))
                 }
                 // Invalid authoritative input is permanent, unlike a failed local write.
-                tinkle_storage::StorageError::InvalidInput(_) => {
+                tinkle_sdk_storage::StorageError::InvalidInput(_) => {
                     Err(TinkleError::Codec("invalid message cache input".into()))
                 }
                 _ => Err(TinkleError::CursorStore(
@@ -3068,9 +3070,9 @@ impl Client {
         &self,
         principal: &str,
         target_key: &str,
-        messages: &[tinkle_schema::proto::Message],
-        _users: &[tinkle_schema::proto::User],
-        _chats: &[tinkle_schema::proto::Chat],
+        messages: &[tinkle_sdk_schema::proto::Message],
+        _users: &[tinkle_sdk_schema::proto::User],
+        _chats: &[tinkle_sdk_schema::proto::Chat],
         exclude: &HashSet<i64>,
     ) -> Result<Vec<i64>, TinkleError> {
         let mut out = Vec::new();
@@ -3106,10 +3108,10 @@ impl Client {
     async fn build_page_ops(
         &self,
         target_key: &str,
-        target: tinkle_schema::proto::Target,
-        page: &tinkle_schema::sync::ValidatedChangesPage,
+        target: tinkle_sdk_schema::proto::Target,
+        page: &tinkle_sdk_schema::sync::ValidatedChangesPage,
         run_removals: &HashSet<i64>,
-    ) -> Result<(tinkle_storage::CacheOps, Vec<i64>), TinkleError> {
+    ) -> Result<(tinkle_sdk_storage::CacheOps, Vec<i64>), TinkleError> {
         // Hydrate edited bodies via chunked GetMessages, skipping ids
         // already known-deleted in this run.
         let edited_ids: Vec<i64> = page
@@ -3119,16 +3121,16 @@ impl Client {
                 if c.body_invalidated {
                     return false;
                 }
-                tinkle_schema::proto::TargetChangeKind::try_from(c.kind)
-                    .map(tinkle_schema::sync::semantic_change_kind)
+                tinkle_sdk_schema::proto::TargetChangeKind::try_from(c.kind)
+                    .map(tinkle_sdk_schema::sync::semantic_change_kind)
                     .map(|k| {
                         matches!(
                             k,
-                            tinkle_schema::proto::TargetChangeKind::Edited
-                                | tinkle_schema::proto::TargetChangeKind::Pin
-                                | tinkle_schema::proto::TargetChangeKind::Reaction
-                                | tinkle_schema::proto::TargetChangeKind::Poll
-                                | tinkle_schema::proto::TargetChangeKind::Ack
+                            tinkle_sdk_schema::proto::TargetChangeKind::Edited
+                                | tinkle_sdk_schema::proto::TargetChangeKind::Pin
+                                | tinkle_sdk_schema::proto::TargetChangeKind::Reaction
+                                | tinkle_sdk_schema::proto::TargetChangeKind::Poll
+                                | tinkle_sdk_schema::proto::TargetChangeKind::Ack
                         )
                     })
                     .unwrap_or(false)
@@ -3136,7 +3138,7 @@ impl Client {
             .map(|c| c.message_id)
             .filter(|id| !run_removals.contains(id))
             .collect();
-        let mut fetched: HashMap<i64, tinkle_schema::proto::Message> = HashMap::new();
+        let mut fetched: HashMap<i64, tinkle_sdk_schema::proto::Message> = HashMap::new();
         let mut fetched_users = Vec::new();
         let mut fetched_chats = Vec::new();
         if !edited_ids.is_empty() {
@@ -3159,21 +3161,20 @@ impl Client {
                 }
             }
         }
-        let mut ops = tinkle_storage::CacheOps::default();
+        let mut ops = tinkle_sdk_storage::CacheOps::default();
         let mut affected: Vec<i64> = Vec::with_capacity(page.changes.len());
         for change in &page.changes {
             affected.push(change.message_id);
-            let kind =
-                tinkle_schema::proto::TargetChangeKind::try_from(change.kind).map_err(|_| {
-                    TinkleError::Sync(format!("unknown target change kind {}", change.kind))
-                })?;
-            let kind = tinkle_schema::sync::semantic_change_kind(kind);
+            let kind = tinkle_sdk_schema::proto::TargetChangeKind::try_from(change.kind).map_err(
+                |_| TinkleError::Sync(format!("unknown target change kind {}", change.kind)),
+            )?;
+            let kind = tinkle_sdk_schema::sync::semantic_change_kind(kind);
             match kind {
-                tinkle_schema::proto::TargetChangeKind::Edited
-                | tinkle_schema::proto::TargetChangeKind::Pin
-                | tinkle_schema::proto::TargetChangeKind::Reaction
-                | tinkle_schema::proto::TargetChangeKind::Poll
-                | tinkle_schema::proto::TargetChangeKind::Ack => {
+                tinkle_sdk_schema::proto::TargetChangeKind::Edited
+                | tinkle_sdk_schema::proto::TargetChangeKind::Pin
+                | tinkle_sdk_schema::proto::TargetChangeKind::Reaction
+                | tinkle_sdk_schema::proto::TargetChangeKind::Poll
+                | tinkle_sdk_schema::proto::TargetChangeKind::Ack => {
                     if run_removals.contains(&change.message_id) {
                         continue;
                     }
@@ -3190,9 +3191,11 @@ impl Client {
                     #[cfg(tinkle_async_actions)]
                     let merged_body = match (journal_body, fetched_body) {
                         (Some(a), Some(b)) => Some(
-                            tinkle_schema::representations::merge_message(a, b).map_err(|_| {
-                                TinkleError::Sync("inconsistent message representations".into())
-                            })?,
+                            tinkle_sdk_schema::representations::merge_message(a, b).map_err(
+                                |_| {
+                                    TinkleError::Sync("inconsistent message representations".into())
+                                },
+                            )?,
                         ),
                         _ => None,
                     };
@@ -3204,11 +3207,13 @@ impl Client {
                         .ok_or_else(|| TinkleError::Sync("message body required".into()))?;
                     #[cfg(not(tinkle_async_actions))]
                     let body = match (journal_body, fetched_body) {
-                        (Some(a), Some(b)) => Some(if tinkle_schema::sync::fresher_body(a, b) {
-                            b
-                        } else {
-                            a
-                        }),
+                        (Some(a), Some(b)) => {
+                            Some(if tinkle_sdk_schema::sync::fresher_body(a, b) {
+                                b
+                            } else {
+                                a
+                            })
+                        }
                         (a, b) => a.or(b),
                     }
                     .ok_or_else(|| {
@@ -3222,8 +3227,8 @@ impl Client {
                     crate::cache_projector::merge_ops(&mut ops, extra)
                         .map_err(TinkleError::Sync)?;
                 }
-                tinkle_schema::proto::TargetChangeKind::Deleted
-                | tinkle_schema::proto::TargetChangeKind::Revoked => {
+                tinkle_sdk_schema::proto::TargetChangeKind::Deleted
+                | tinkle_sdk_schema::proto::TargetChangeKind::Revoked => {
                     let extra = crate::cache_projector::project_change_to_ops(target_key, change)
                         .map_err(TinkleError::Sync)?;
                     crate::cache_projector::merge_ops(&mut ops, extra)
@@ -3299,7 +3304,7 @@ impl Client {
     async fn reconcile_new_messages(
         &self,
         ctx: CatchupCommitCtx<'_>,
-        target: &tinkle_schema::proto::Target,
+        target: &tinkle_sdk_schema::proto::Target,
         run_removals: &HashSet<i64>,
     ) -> Result<u64, TinkleError> {
         let CatchupCommitCtx {
@@ -3409,7 +3414,7 @@ impl Client {
                     .await;
                 return Ok(total);
             }
-            let history_req = tinkle_schema::proto::GetHistoryRequest {
+            let history_req = tinkle_sdk_schema::proto::GetHistoryRequest {
                 target: Some(*target),
                 offset_id,
                 offset_date: None,
@@ -3511,7 +3516,7 @@ impl Client {
                     // edit_date / accept_seq from either source survive;
                     // prefer the GetMessages copy when both exist (it is
                     // the fresher read).
-                    let mut by_id: HashMap<i64, tinkle_schema::proto::Message> = HashMap::new();
+                    let mut by_id: HashMap<i64, tinkle_sdk_schema::proto::Message> = HashMap::new();
                     for m in history.messages {
                         if live_ids.contains(&m.message_id) && !run_removals.contains(&m.message_id)
                         {
@@ -3526,7 +3531,7 @@ impl Client {
                     // An all-deleted/all-omitted window ingests nothing but
                     // continues paging below; it never clears demand here.
                     if !by_id.is_empty() {
-                        let bodies: Vec<tinkle_schema::proto::Message> =
+                        let bodies: Vec<tinkle_sdk_schema::proto::Message> =
                             by_id.into_values().collect();
                         // Merge entity hydration from both reads.
                         let mut users = history.users;
@@ -3699,9 +3704,9 @@ impl Client {
     async fn ingest_catchup_window(
         &self,
         ctx: &CatchupCommitCtx<'_>,
-        messages: &[tinkle_schema::proto::Message],
-        users: &[tinkle_schema::proto::User],
-        chats: &[tinkle_schema::proto::Chat],
+        messages: &[tinkle_sdk_schema::proto::Message],
+        users: &[tinkle_sdk_schema::proto::User],
+        chats: &[tinkle_sdk_schema::proto::Chat],
         exclude: &HashSet<i64>,
         cache_fence: &MessageIngestFence,
     ) -> Result<Vec<i64>, CatchupCommitError> {
@@ -3851,7 +3856,7 @@ impl Client {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let job = tinkle_storage::BackgroundSyncJob {
+        let job = tinkle_sdk_storage::BackgroundSyncJob {
             job_id: job_id.clone(),
             kind: "new_messages".to_string(),
             target_key,
@@ -4039,10 +4044,10 @@ impl Client {
         fence_principal: &str,
         fence_generation: u64,
         run_epoch: u64,
-        target: &tinkle_schema::proto::Target,
+        target: &tinkle_sdk_schema::proto::Target,
         target_key: &str,
     ) {
-        let req = tinkle_schema::proto::GetHistoryRequest {
+        let req = tinkle_sdk_schema::proto::GetHistoryRequest {
             target: Some(*target),
             offset_id: None,
             offset_date: None,
@@ -4162,7 +4167,7 @@ impl Client {
     /// supervisor; under `start` the supervisor also reschedules demand.
     pub async fn subscribe(
         &self,
-        targets: Vec<tinkle_schema::proto::Target>,
+        targets: Vec<tinkle_sdk_schema::proto::Target>,
     ) -> Result<(), TinkleError> {
         let epoch = self.reconcile_epoch();
         let _sub = self.sub_lock.lock().await;
@@ -4718,7 +4723,7 @@ impl Client {
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn start(
         &self,
-        targets: Vec<tinkle_schema::proto::Target>,
+        targets: Vec<tinkle_sdk_schema::proto::Target>,
     ) -> Result<(), TinkleError> {
         self.authorization.generation()?;
         let _guard = self.start_lock.lock().await;
@@ -4769,7 +4774,7 @@ impl Client {
     #[cfg(target_arch = "wasm32")]
     pub async fn start(
         &self,
-        _targets: Vec<tinkle_schema::proto::Target>,
+        _targets: Vec<tinkle_sdk_schema::proto::Target>,
     ) -> Result<(), TinkleError> {
         let _guard = self.start_lock.lock().await;
         Err(TinkleError::NotConnected(
@@ -4781,7 +4786,7 @@ impl Client {
     #[cfg(not(target_arch = "wasm32"))]
     async fn establish(
         &self,
-        targets: Vec<tinkle_schema::proto::Target>,
+        targets: Vec<tinkle_sdk_schema::proto::Target>,
     ) -> Result<(), TinkleError> {
         let epoch = self.sup_state.lock().await.epoch;
         if !self.is_connected().await {
@@ -5128,8 +5133,8 @@ impl Client {
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn load_history(
         &self,
-        req: tinkle_schema::proto::GetHistoryRequest,
-    ) -> Result<tinkle_schema::proto::GetHistoryResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::GetHistoryRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetHistoryResponse, TinkleError> {
         let run_epoch = self.reconcile_epoch();
         let source_revision = self.retirement.revision();
         if req.target.is_none() {
@@ -5200,8 +5205,8 @@ impl Client {
             let mut seen_u = HashMap::new();
             for u in all_users {
                 let id = match u.user_type.as_ref() {
-                    Some(tinkle_schema::proto::user::UserType::Data(d)) => d.id,
-                    Some(tinkle_schema::proto::user::UserType::Empty(e)) => e.id,
+                    Some(tinkle_sdk_schema::proto::user::UserType::Data(d)) => d.id,
+                    Some(tinkle_sdk_schema::proto::user::UserType::Empty(e)) => e.id,
                     None => 0,
                 };
                 if id > 0 {
@@ -5248,7 +5253,7 @@ impl Client {
         if self.reconcile_epoch() != run_epoch || self.retirement.revision() != source_revision {
             return Err(TinkleError::Sync("history request scope changed".into()));
         }
-        Ok(tinkle_schema::proto::GetHistoryResponse {
+        Ok(tinkle_sdk_schema::proto::GetHistoryResponse {
             messages: all_messages,
             users: all_users,
             chats: all_chats,
@@ -5262,8 +5267,8 @@ impl Client {
     #[cfg(target_arch = "wasm32")]
     pub async fn load_history(
         &self,
-        req: tinkle_schema::proto::GetHistoryRequest,
-    ) -> Result<tinkle_schema::proto::GetHistoryResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::GetHistoryRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetHistoryResponse, TinkleError> {
         if req.target.is_none() {
             return Err(TinkleError::Codec(
                 "GetHistoryRequest.target missing".into(),
@@ -5313,7 +5318,7 @@ impl Client {
                 }
             }
         }
-        Ok(tinkle_schema::proto::GetHistoryResponse {
+        Ok(tinkle_sdk_schema::proto::GetHistoryResponse {
             messages: all_messages,
             users: all_users,
             chats: all_chats,
@@ -5328,8 +5333,8 @@ impl Client {
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn load_dialogs(
         &self,
-        req: tinkle_schema::proto::GetDialogsRequest,
-    ) -> Result<tinkle_schema::proto::GetDialogsResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::GetDialogsRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetDialogsResponse, TinkleError> {
         let epoch = self.reconcile_epoch();
         let source_revision = self.retirement.revision();
         let authority = Arc::new(self.authorization.generation()?);
@@ -5372,11 +5377,11 @@ impl Client {
             for d in &resp.dialogs {
                 crate::services::validate_target(d.target.as_ref())?;
                 let (peer_kind, peer_id) = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
-                    Some(tinkle_schema::proto::target::Kind::UserId(id)) => ("user", *id),
-                    Some(tinkle_schema::proto::target::Kind::ChatId(id)) => ("room", *id),
+                    Some(tinkle_sdk_schema::proto::target::Kind::UserId(id)) => ("user", *id),
+                    Some(tinkle_sdk_schema::proto::target::Kind::ChatId(id)) => ("room", *id),
                     None => return Err(TinkleError::Codec("dialog target missing".into())),
                 };
-                rows.push(tinkle_storage::DialogRow {
+                rows.push(tinkle_sdk_storage::DialogRow {
                     peer_kind: peer_kind.into(),
                     peer_id,
                     top_message: d.top_message,
@@ -5419,10 +5424,10 @@ impl Client {
                 storage
                     .hydrate_dialog_snapshot_fenced(&principal, &rows, &bodies, &ops, &proof)
                     .map_err(|error| match error {
-                        tinkle_storage::StorageError::CacheScopeChanged => {
+                        tinkle_sdk_storage::StorageError::CacheScopeChanged => {
                             TinkleError::Sync("dialog cache scope changed".into())
                         }
-                        tinkle_storage::StorageError::InvalidInput(_) => {
+                        tinkle_sdk_storage::StorageError::InvalidInput(_) => {
                             TinkleError::Codec("invalid dialog snapshot".into())
                         }
                         _ => TinkleError::CursorStore("dialog snapshot hydration failed".into()),
@@ -5441,8 +5446,8 @@ impl Client {
     #[cfg(target_arch = "wasm32")]
     pub async fn load_dialogs(
         &self,
-        req: tinkle_schema::proto::GetDialogsRequest,
-    ) -> Result<tinkle_schema::proto::GetDialogsResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::GetDialogsRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetDialogsResponse, TinkleError> {
         self.messages().get_dialogs(req).await
     }
 
@@ -5454,8 +5459,8 @@ impl Client {
         &self,
         principal: &str,
         epoch: u64,
-        users: &[tinkle_schema::proto::User],
-        chats: &[tinkle_schema::proto::Chat],
+        users: &[tinkle_sdk_schema::proto::User],
+        chats: &[tinkle_sdk_schema::proto::Chat],
     ) {
         let (principal, storage) = match (principal, self.sqlite.clone()) {
             (p, Some(s)) if p != UNKNOWN_PRINCIPAL => (p.to_string(), s),
@@ -5505,7 +5510,7 @@ impl Client {
         &self,
         principal: &str,
         epoch: u64,
-        dialogs: &[tinkle_schema::proto::Dialog],
+        dialogs: &[tinkle_sdk_schema::proto::Dialog],
     ) {
         use prost::Message as _;
         let (principal, storage) = match (principal, self.sqlite.clone()) {
@@ -5518,8 +5523,12 @@ impl Client {
         let mut rows = Vec::with_capacity(dialogs.len());
         for d in dialogs {
             let (peer_kind, peer_id) = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
-                Some(tinkle_schema::proto::target::Kind::ChatId(id)) => ("room".to_string(), *id),
-                Some(tinkle_schema::proto::target::Kind::UserId(id)) => ("user".to_string(), *id),
+                Some(tinkle_sdk_schema::proto::target::Kind::ChatId(id)) => {
+                    ("room".to_string(), *id)
+                }
+                Some(tinkle_sdk_schema::proto::target::Kind::UserId(id)) => {
+                    ("user".to_string(), *id)
+                }
                 None => continue,
             };
             if peer_id <= 0 {
@@ -5534,7 +5543,7 @@ impl Client {
             // global, so pin globally (clears pending on write).
             let origin = String::new();
             let _ = peer_kind.clone();
-            rows.push(tinkle_storage::DialogRow {
+            rows.push(tinkle_sdk_storage::DialogRow {
                 peer_kind,
                 peer_id,
                 top_message: d.top_message,
@@ -5672,7 +5681,7 @@ impl Client {
         user_id: i64,
         authorization: &crate::authorization::EnrollmentEpoch,
         observation: Option<(
-            tinkle_schema::proto::DeviceEnrollmentStatus,
+            tinkle_sdk_schema::proto::DeviceEnrollmentStatus,
             Arc<dyn crate::SecureEnrollmentStore>,
         )>,
         restoration: &mut crate::enrollment::RestorePermit,
@@ -5754,7 +5763,7 @@ impl Client {
         binding: &Arc<crate::retirement::RetainedEnrollment>,
         installed: Option<&(
             Arc<crate::authorization::SecretCell>,
-            tinkle_schema::proto::DeviceEnrollmentStatus,
+            tinkle_sdk_schema::proto::DeviceEnrollmentStatus,
         )>,
     ) {
         let _connection = self.connect_lock.lock().await;
@@ -5874,20 +5883,21 @@ mod tests {
             let wrapped = method == "/tinkle.v1.ConnectionService/InitConnect";
             let (method, payload) = if wrapped {
                 let request =
-                    tinkle_schema::proto::InitConnectRequest::decode(payload.as_slice()).unwrap();
+                    tinkle_sdk_schema::proto::InitConnectRequest::decode(payload.as_slice())
+                        .unwrap();
                 (request.method, request.payload.to_vec())
             } else {
                 (method, payload)
             };
             // Account review is an independent automatic read, not a tested
             // budget probe. Keep its traffic out of the probe log/gates.
-            if method == tinkle_schema::methods::accountservice::GET_SESSIONS {
-                let payload =
-                    tinkle_schema::proto::GetSessionsResponse { sessions: vec![] }.encode_to_vec();
+            if method == tinkle_sdk_schema::methods::accountservice::GET_SESSIONS {
+                let payload = tinkle_sdk_schema::proto::GetSessionsResponse { sessions: vec![] }
+                    .encode_to_vec();
                 return Box::pin(async move {
                     let _lease = lease;
                     syntra_runtime::HandlerOutcome::Payload(if wrapped {
-                        tinkle_schema::proto::InitConnectResponse {
+                        tinkle_sdk_schema::proto::InitConnectResponse {
                             payload: payload.into(),
                         }
                         .encode_to_vec()
@@ -5900,7 +5910,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((method.clone(), context.budget().remaining().unwrap()));
-            let unavailable = method == tinkle_schema::sync::OBSERVE_METHOD
+            let unavailable = method == tinkle_sdk_schema::sync::OBSERVE_METHOD
                 && self.1.swap(false, std::sync::atomic::Ordering::SeqCst);
             let hold = self.4.load(std::sync::atomic::Ordering::SeqCst);
             let entered = self.2.clone();
@@ -5922,11 +5932,12 @@ mod tests {
                     return syntra_runtime::HandlerOutcome::error(code, "denied");
                 }
                 let payload = if method.ends_with("/Logout") {
-                    tinkle_schema::proto::LogoutResponse { logged_out: true }.encode_to_vec()
+                    tinkle_sdk_schema::proto::LogoutResponse { logged_out: true }.encode_to_vec()
                 } else if method == crate::liveness::KEEP_ALIVE_METHOD {
                     let request =
-                        tinkle_schema::proto::KeepAliveRequest::decode(payload.as_slice()).unwrap();
-                    tinkle_schema::proto::KeepAliveResponse {
+                        tinkle_sdk_schema::proto::KeepAliveRequest::decode(payload.as_slice())
+                            .unwrap();
+                    tinkle_sdk_schema::proto::KeepAliveResponse {
                         sequence: request.sequence,
                     }
                     .encode_to_vec()
@@ -5934,7 +5945,7 @@ mod tests {
                     Vec::new()
                 };
                 syntra_runtime::HandlerOutcome::Payload(if wrapped {
-                    tinkle_schema::proto::InitConnectResponse {
+                    tinkle_sdk_schema::proto::InitConnectResponse {
                         payload: payload.into(),
                     }
                     .encode_to_vec()
@@ -6150,7 +6161,9 @@ mod tests {
                 .clone(),
         );
         heartbeat
-            .call_keep_alive(tinkle_schema::proto::KeepAliveRequest { sequence: 1 }.encode_to_vec())
+            .call_keep_alive(
+                tinkle_sdk_schema::proto::KeepAliveRequest { sequence: 1 }.encode_to_vec(),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -6161,7 +6174,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|(method, _)| method == tinkle_schema::sync::OBSERVE_METHOD)
+                    .filter(|(method, _)| method == tinkle_sdk_schema::sync::OBSERVE_METHOD)
                     .count();
                 if count >= 2 {
                     break;
@@ -6197,7 +6210,7 @@ mod tests {
         let mut heartbeat = client.clone();
         heartbeat.call_generation = Some(generation.clone());
         let waiting = heartbeat.call_keep_alive(
-            tinkle_schema::proto::KeepAliveRequest { sequence: 1 }.encode_to_vec(),
+            tinkle_sdk_schema::proto::KeepAliveRequest { sequence: 1 }.encode_to_vec(),
         );
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
@@ -6209,7 +6222,9 @@ mod tests {
         drop(lock);
         assert!(waiting.await.unwrap().is_ok());
         assert!(heartbeat
-            .call_keep_alive(tinkle_schema::proto::KeepAliveRequest { sequence: 2 }.encode_to_vec())
+            .call_keep_alive(
+                tinkle_sdk_schema::proto::KeepAliveRequest { sequence: 2 }.encode_to_vec()
+            )
             .await
             .unwrap()
             .is_ok());
@@ -6227,7 +6242,7 @@ mod tests {
         let (_, initialized) = client.live_conn().await.unwrap();
         let lock = initialized.lock().await;
         let heartbeat = client.call_keep_alive(
-            tinkle_schema::proto::KeepAliveRequest { sequence: 1 }.encode_to_vec(),
+            tinkle_sdk_schema::proto::KeepAliveRequest { sequence: 1 }.encode_to_vec(),
         );
         tokio::pin!(heartbeat);
         assert!(futures_util::poll!(&mut heartbeat).is_pending());
@@ -6266,7 +6281,7 @@ mod tests {
         });
         handler.2.notified().await;
         let heartbeat = client.call_keep_alive(
-            tinkle_schema::proto::KeepAliveRequest { sequence: 1 }.encode_to_vec(),
+            tinkle_sdk_schema::proto::KeepAliveRequest { sequence: 1 }.encode_to_vec(),
         );
         tokio::pin!(heartbeat);
         assert_eq!(
@@ -6310,7 +6325,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(150)).await;
             let error = client
                 .call_keep_alive(
-                    tinkle_schema::proto::KeepAliveRequest { sequence: 1 }.encode_to_vec(),
+                    tinkle_sdk_schema::proto::KeepAliveRequest { sequence: 1 }.encode_to_vec(),
                 )
                 .await
                 .unwrap()
@@ -6323,8 +6338,8 @@ mod tests {
     }
 
     /// Build synthetic reference metadata for local admission tests, not a usable ACTIVE receipt.
-    fn followup_status() -> tinkle_schema::proto::DeviceEnrollmentStatus {
-        tinkle_schema::proto::DeviceEnrollmentStatus {
+    fn followup_status() -> tinkle_sdk_schema::proto::DeviceEnrollmentStatus {
+        tinkle_sdk_schema::proto::DeviceEnrollmentStatus {
             session_id: "12345678-1234-4234-8234-123456789abc".into(),
             handle: vec![8; 8].into(),
             enrollment_epoch: 1,
@@ -6347,7 +6362,7 @@ mod tests {
             let (_, initialized) = client.live_conn().await.unwrap();
             let lock = initialized.lock().await;
             let heartbeat = client.call_keep_alive(
-                tinkle_schema::proto::KeepAliveRequest { sequence: 1 }.encode_to_vec(),
+                tinkle_sdk_schema::proto::KeepAliveRequest { sequence: 1 }.encode_to_vec(),
             );
             tokio::pin!(heartbeat);
             if after_wait {
@@ -6367,7 +6382,7 @@ mod tests {
             client.retirement.invalidate();
             client
                 .call_keep_alive(
-                    tinkle_schema::proto::KeepAliveRequest { sequence: 2 }.encode_to_vec(),
+                    tinkle_sdk_schema::proto::KeepAliveRequest { sequence: 2 }.encode_to_vec(),
                 )
                 .await
                 .unwrap()
@@ -6440,9 +6455,9 @@ mod tests {
                     } else {
                         client
                             .messages()
-                            .get_history(tinkle_schema::proto::GetHistoryRequest {
-                                target: Some(tinkle_schema::proto::Target {
-                                    kind: Some(tinkle_schema::proto::target::Kind::ChatId(7)),
+                            .get_history(tinkle_sdk_schema::proto::GetHistoryRequest {
+                                target: Some(tinkle_sdk_schema::proto::Target {
+                                    kind: Some(tinkle_sdk_schema::proto::target::Kind::ChatId(7)),
                                 }),
                                 limit: 20,
                                 ..Default::default()
@@ -6716,8 +6731,8 @@ mod tests {
         client.set_principal_user_id(1).await;
         let manager = client.live_mgr().await.unwrap();
         let lock = client.sub_lock.lock().await;
-        let subscribe = client.subscribe(vec![tinkle_schema::proto::Target {
-            kind: Some(tinkle_schema::proto::target::Kind::UserId(42)),
+        let subscribe = client.subscribe(vec![tinkle_sdk_schema::proto::Target {
+            kind: Some(tinkle_sdk_schema::proto::target::Kind::UserId(42)),
         }]);
         tokio::pin!(subscribe);
         assert!(futures_util::poll!(&mut subscribe).is_pending());
@@ -6821,7 +6836,9 @@ mod tests {
                 .await
                 .unwrap();
             if with_sqlite {
-                client.sqlite = Some(Arc::new(tinkle_storage::Storage::open_in_memory().unwrap()));
+                client.sqlite = Some(Arc::new(
+                    tinkle_sdk_storage::Storage::open_in_memory().unwrap(),
+                ));
             }
             client.set_principal_user_id(1).await;
             store.fail.store(true, Ordering::SeqCst);
@@ -6996,7 +7013,7 @@ mod tests {
             budget_fixture(true, Duration::from_secs(2), Duration::from_secs(2)).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("review-first-logout.db");
-        let storage = Arc::new(tinkle_storage::Storage::open(path.to_str().unwrap()).unwrap());
+        let storage = Arc::new(tinkle_sdk_storage::Storage::open(path.to_str().unwrap()).unwrap());
         client.sqlite = Some(storage.clone());
         client.set_principal_user_id(1).await;
         let store = Arc::new(BudgetStore::default());
@@ -7007,7 +7024,7 @@ mod tests {
             .store(&client, store.clone(), None, None)
             .unwrap();
         let (entered, release) = client.pause_cache_write();
-        let chats = [tinkle_schema::proto::Chat {
+        let chats = [tinkle_sdk_schema::proto::Chat {
             chat_id: 42,
             ..Default::default()
         }];
@@ -7079,8 +7096,8 @@ mod tests {
         client.set_principal_user_id(1).await;
         client.watch.lock().await.push(42);
         *client.interests.lock().await = Interests {
-            targets: vec![tinkle_schema::proto::Target {
-                kind: Some(tinkle_schema::proto::target::Kind::UserId(42)),
+            targets: vec![tinkle_sdk_schema::proto::Target {
+                kind: Some(tinkle_sdk_schema::proto::target::Kind::UserId(42)),
             }],
             subscribed: true,
         };
@@ -7159,7 +7176,8 @@ mod tests {
         for entities in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("review-cache.db");
-            let storage = Arc::new(tinkle_storage::Storage::open(path.to_str().unwrap()).unwrap());
+            let storage =
+                Arc::new(tinkle_sdk_storage::Storage::open(path.to_str().unwrap()).unwrap());
             let info = crate::ClientInfo::new(
                 "device".into(),
                 "test".into(),
@@ -7181,13 +7199,13 @@ mod tests {
             );
             client.set_principal_user_id(1).await;
             let epoch = client.reconcile_epoch();
-            let chats = vec![tinkle_schema::proto::Chat {
+            let chats = vec![tinkle_sdk_schema::proto::Chat {
                 chat_id: 42,
                 ..Default::default()
             }];
-            let dialogs = vec![tinkle_schema::proto::Dialog {
-                target: Some(tinkle_schema::proto::Target {
-                    kind: Some(tinkle_schema::proto::target::Kind::UserId(42)),
+            let dialogs = vec![tinkle_sdk_schema::proto::Dialog {
+                target: Some(tinkle_sdk_schema::proto::Target {
+                    kind: Some(tinkle_sdk_schema::proto::target::Kind::UserId(42)),
                 }),
                 ..Default::default()
             }];
@@ -7370,7 +7388,7 @@ mod tests {
             budget_fixture(true, Duration::from_secs(30), Duration::from_secs(120)).await;
         client
             .call_raw(
-                tinkle_schema::methods::accountservice::LOGOUT,
+                tinkle_sdk_schema::methods::accountservice::LOGOUT,
                 Vec::new(),
                 4_000,
             )
@@ -7632,7 +7650,7 @@ mod tests {
             Err(TinkleError::Configuration(_))
         ));
         assert!(matches!(
-            child.check_call_admission(tinkle_schema::methods::authservice::RESUME_ENROLLMENT),
+            child.check_call_admission(tinkle_sdk_schema::methods::authservice::RESUME_ENROLLMENT),
             Err(TinkleError::Configuration(_))
         ));
         assert!(!parent.endpoint_rejected.load(Ordering::SeqCst));

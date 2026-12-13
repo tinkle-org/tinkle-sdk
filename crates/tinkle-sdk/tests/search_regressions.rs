@@ -1,9 +1,9 @@
 //! Shared Search behavior over offline SQLite and encrypted native request dispatch.
 mod support;
-use libtinkle::{Client, Storage};
 use prost::Message as _;
 use std::sync::{Arc, Mutex};
-use tinkle_schema::proto as p;
+use tinkle_sdk::{Client, Storage};
+use tinkle_sdk_schema::proto as p;
 
 /// These scenarios deliberately occupy the global four-worker cache admission pool.
 static SEARCH_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -29,10 +29,10 @@ fn message(id: i64, seq: i64) -> p::Message {
 
 /// Commit full cached protobufs through the normal fenced journal transaction.
 fn seed(storage: &Storage, messages: Vec<p::Message>) {
-    let ops = tinkle_storage::CacheOps {
+    let ops = tinkle_sdk_storage::CacheOps {
         messages: messages
             .into_iter()
-            .map(|m| tinkle_storage::MessageRow {
+            .map(|m| tinkle_sdk_storage::MessageRow {
                 conversation_key: "target:room:7".into(),
                 message_id: m.message_id,
                 peer_kind: "room".into(),
@@ -476,7 +476,7 @@ async fn remote_errors_including_authority_unavailable_never_select_cache() {
             server.await.unwrap();
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert!(
-                matches!(result, Err(libtinkle::TinkleError::Syntra(syntra_core::SyntraError::Rpc { code: actual, .. }))
+                matches!(result, Err(tinkle_sdk::TinkleError::Syntra(syntra_core::SyntraError::Rpc { code: actual, .. }))
             if actual == syntra_core::ErrorCode::from_i32_lossy(code).0),
                 "populated={populated}, status={code}: {result:?}"
             );
@@ -711,7 +711,7 @@ async fn invalid_sender_is_rejected_before_either_backend() {
                 })
                 .await;
             assert!(
-                matches!(result, Err(libtinkle::TinkleError::Codec(_))),
+                matches!(result, Err(tinkle_sdk::TinkleError::Codec(_))),
                 "connected={connected}: {result:?}"
             );
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -798,8 +798,8 @@ async fn global_cache_paging_keeps_target_local_positions_separate() {
         .apply_journal_page_fenced(
             "user:42",
             "target:room:8",
-            &tinkle_storage::CacheOps {
-                messages: vec![tinkle_storage::MessageRow {
+            &tinkle_sdk_storage::CacheOps {
+                messages: vec![tinkle_sdk_storage::MessageRow {
                     conversation_key: "target:room:8".into(),
                     message_id: 1,
                     peer_kind: "room".into(),

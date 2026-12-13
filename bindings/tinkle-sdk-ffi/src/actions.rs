@@ -17,7 +17,7 @@ macro_rules! enqueue {
             ) -> Result<FfiOutgoingJob, FfiSendError> {
                 #[cfg(tinkle_async_actions)]
                 {
-                    tinkle_schema::wire::validate_request($method, &request)
+                    tinkle_sdk_schema::wire::validate_request($method, &request)
                         .map_err(|_| FfiSendError::InvalidRequest)?;
                     // Raw persistence retains legal field ordering and explicit scalar presence.
                     self.core_client()
@@ -178,12 +178,12 @@ macro_rules! direct {
                     if request.len() > 16384 {
                         return Err(FfiSendError::InvalidRequest);
                     }
-                    tinkle_schema::wire::validate_request(
+                    tinkle_sdk_schema::wire::validate_request(
                         concat!("/tinkle.v1.", $service, "/", $wire),
                         &request,
                     )
                     .map_err(|_| FfiSendError::InvalidRequest)?;
-                    let request = tinkle_schema::proto::$request::decode(request.as_slice())
+                    let request = tinkle_sdk_schema::proto::$request::decode(request.as_slice())
                         .map_err(|_| FfiSendError::InvalidRequest)?;
                     let mut lease = control
                         .begin(crate::transfers::FfiTransferPhase::Sending)
@@ -194,7 +194,7 @@ macro_rules! direct {
                         .$method(request, Some(control.token()))
                         .await
                         .map(|r| r.encode_to_vec())
-                        .map_err(|e| FfiSendError::from(libtinkle::SendError::from(e)));
+                        .map_err(|e| FfiSendError::from(tinkle_sdk::SendError::from(e)));
                     lease.finish(result.is_ok(), None);
                     result
                 }
@@ -303,8 +303,9 @@ impl TinkleClient {
             if reference.len() > 16384 {
                 return Err(FfiSendError::InvalidRequest);
             }
-            let reference = tinkle_schema::proto::FileAccessContext::decode(reference.as_slice())
-                .map_err(|_| FfiSendError::InvalidRequest)?;
+            let reference =
+                tinkle_sdk_schema::proto::FileAccessContext::decode(reference.as_slice())
+                    .map_err(|_| FfiSendError::InvalidRequest)?;
             self.core_client()
                 .refresh_media_representation(reference, main_file_id)
                 .await
@@ -386,7 +387,7 @@ mod tests {
     #[cfg(tinkle_async_actions)]
     #[tokio::test]
     async fn profile_adapter_preserves_request_and_rejects_unknown_fields() {
-        use tinkle_schema::proto as p;
+        use tinkle_sdk_schema::proto as p;
         let client = client();
         client.set_principal_user_id(42).await.unwrap();
         let request = p::SetProfilePhotoRequest {
@@ -430,7 +431,7 @@ mod tests {
     #[cfg(tinkle_async_actions)]
     #[tokio::test]
     async fn frontend_send_adapters_preserve_signed_extremes_and_typed_domain_selectors() {
-        use tinkle_schema::proto as p;
+        use tinkle_sdk_schema::proto as p;
         let client = client();
         client.set_principal_user_id(42).await.unwrap();
         let target = Some(p::Target {

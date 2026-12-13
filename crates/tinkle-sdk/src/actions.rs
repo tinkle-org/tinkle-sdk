@@ -771,7 +771,7 @@ pub(crate) fn validate_direct(method: &str, bytes: &[u8]) -> Result<(), SendErro
     }
 }
 fn uuid(id: &str) -> bool {
-    tinkle_schema::sync::session_id(id)
+    tinkle_sdk_schema::sync::session_id(id)
 }
 fn room(id: i64) -> p::Target {
     p::Target {
@@ -860,12 +860,12 @@ impl Sending<'_> {
         request: A,
         payload: Vec<u8>,
     ) -> Result<OutgoingJob, SendError> {
-        tinkle_schema::wire::validate_request(A::METHOD, &payload)
+        tinkle_sdk_schema::wire::validate_request(A::METHOD, &payload)
             .map_err(|_| SendError::InvalidRequest)?;
         let scope = Scope::capture(self.client).await?;
         let target = request.target(actor(&scope)?);
         crate::services::validate_target(Some(&target))?;
-        let target_key = tinkle_schema::sync::target_key_for(
+        let target_key = tinkle_sdk_schema::sync::target_key_for(
             target.kind.as_ref().ok_or(SendError::InvalidRequest)?,
         );
         let stream = target_key.clone();
@@ -943,7 +943,7 @@ impl Sending<'_> {
         method: String,
         payload: Vec<u8>,
     ) -> Result<OutgoingJob, SendError> {
-        tinkle_schema::wire::validate_request(&method, &payload)
+        tinkle_sdk_schema::wire::validate_request(&method, &payload)
             .map_err(|_| SendError::InvalidRequest)?;
         macro_rules! owner {
             ($ty:ty) => {{
@@ -999,7 +999,7 @@ impl Sending<'_> {
         if !action_state(job.state) || job.method != A::METHOD {
             return Err(SendError::Conflict);
         }
-        tinkle_schema::wire::validate_request(A::METHOD, &job.payload)
+        tinkle_sdk_schema::wire::validate_request(A::METHOD, &job.payload)
             .map_err(|_| SendError::InvalidRequest)?;
         let request: A = decode(&job.payload)?;
         request.validate()?;
@@ -1007,7 +1007,7 @@ impl Sending<'_> {
         if target
             .kind
             .as_ref()
-            .map(tinkle_schema::sync::target_key_for)
+            .map(tinkle_sdk_schema::sync::target_key_for)
             .as_deref()
             != Some(job.target_key.as_str())
         {
@@ -1459,7 +1459,7 @@ async fn reconcile_send(
     let bytes = scope
         .caller()
         .call_raw_cancellable(
-            tinkle_schema::sync::GET_MESSAGES_METHOD,
+            tinkle_sdk_schema::sync::GET_MESSAGES_METHOD,
             p::GetMessagesRequest {
                 target: status.target,
                 message_ids: ids.clone(),

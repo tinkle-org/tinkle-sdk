@@ -30,7 +30,7 @@ parser.add_argument("--room-queries", action="store_true",
                     help="enable typed room query bindings for a candidate that contains both new RPCs")
 parser.add_argument("command", nargs=argparse.REMAINDER, help="command executed in the isolated workspace (default: cargo test)")
 args = parser.parse_args()
-output = (args.output or Path(tempfile.mkdtemp(prefix="libtinkle-schema-candidate-"))).resolve()
+output = (args.output or Path(tempfile.mkdtemp(prefix="tinkle-sdk-sdk-schema-candidate-"))).resolve()
 if output.is_relative_to(ROOT) or ROOT.is_relative_to(output):
     raise SystemExit("candidate output must be a separate temporary/build directory")
 schema = args.schema.resolve(strict=True)

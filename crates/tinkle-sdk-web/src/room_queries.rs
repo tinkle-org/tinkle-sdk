@@ -1,7 +1,7 @@
 //! Offline validation of room query protobuf bytes; never opens a connection.
 
 use prost::Message;
-use tinkle_schema::room_queries;
+use tinkle_sdk_schema::room_queries;
 use wasm_bindgen::prelude::*;
 
 /// Bound the byte input before allocating a decoded message.
@@ -46,7 +46,7 @@ pub fn validate_room_online_count_response(payload: &[u8]) -> Result<(), JsValue
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tinkle_schema::proto as p;
+    use tinkle_sdk_schema::proto as p;
 
     #[test]
     fn offline_exports_validate_room_payloads_without_network() {

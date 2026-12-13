@@ -7,8 +7,8 @@ use std::{
     path::Path,
     sync::{atomic::Ordering, Arc},
 };
-use tinkle_schema::proto as p;
-pub use tinkle_storage::{OutgoingJob, OutgoingJobSummary, OutgoingState};
+use tinkle_sdk_schema::proto as p;
+pub use tinkle_sdk_storage::{OutgoingJob, OutgoingJobSummary, OutgoingState};
 #[cfg(tinkle_async_actions)]
 #[path = "actions.rs"]
 pub(crate) mod actions;
@@ -415,7 +415,7 @@ pub(crate) struct Scope {
     source: String,
     epoch: u64,
     revision: u64,
-    storage: Arc<tinkle_storage::Storage>,
+    storage: Arc<tinkle_sdk_storage::Storage>,
     incarnation: u64,
     #[cfg(tinkle_async_actions)]
     generation: Option<Arc<crate::liveness::LiveGeneration>>,
@@ -513,7 +513,11 @@ impl Scope {
     /// even if its waiter is dropped. No SQLite lock is held across an await.
     pub(crate) async fn store<T: Send + 'static>(
         self: &Arc<Self>,
-        f: impl FnOnce(&tinkle_storage::Storage, &str, &str) -> Result<T, tinkle_storage::StorageError>
+        f: impl FnOnce(
+                &tinkle_sdk_storage::Storage,
+                &str,
+                &str,
+            ) -> Result<T, tinkle_sdk_storage::StorageError>
             + Send
             + 'static,
     ) -> Result<T, SendError> {
@@ -541,9 +545,9 @@ impl Scope {
                     return Err(SendError::ScopeChanged);
                 }
                 f(&scope.storage, &scope.principal, &scope.source).map_err(|error| match error {
-                    tinkle_storage::StorageError::IntentConflict => SendError::Conflict,
-                    tinkle_storage::StorageError::CacheScopeChanged
-                    | tinkle_storage::StorageError::GenerationMismatch { .. } => {
+                    tinkle_sdk_storage::StorageError::IntentConflict => SendError::Conflict,
+                    tinkle_sdk_storage::StorageError::CacheScopeChanged
+                    | tinkle_sdk_storage::StorageError::GenerationMismatch { .. } => {
                         SendError::ScopeChanged
                     }
                     _ => SendError::Storage,
@@ -572,7 +576,7 @@ impl Scope {
         job: &mut OutgoingJob,
         state: OutgoingState,
         response: Vec<u8>,
-        outcome: Option<tinkle_storage::OutgoingOutcome>,
+        outcome: Option<tinkle_sdk_storage::OutgoingOutcome>,
     ) -> Result<(), SendError> {
         self.transition_inner(job, state, response, outcome, None)
             .await
@@ -584,7 +588,7 @@ impl Scope {
         job: &mut OutgoingJob,
         state: OutgoingState,
         response: Vec<u8>,
-        outcome: Option<tinkle_storage::OutgoingOutcome>,
+        outcome: Option<tinkle_sdk_storage::OutgoingOutcome>,
         evidence: Option<Vec<u8>>,
     ) -> Result<(), SendError> {
         #[cfg(not(tinkle_async_actions))]
@@ -790,7 +794,7 @@ impl<'a> Sending<'a> {
             .await?;
         request.keys(old.as_ref())?;
         let (method, target, payload) = request.encode()?;
-        let target_key = tinkle_schema::sync::target_key_for(
+        let target_key = tinkle_sdk_schema::sync::target_key_for(
             target.kind.as_ref().ok_or(SendError::InvalidRequest)?,
         );
         let stream = target_key.clone();
@@ -949,7 +953,7 @@ impl<'a> Sending<'a> {
                                 &mut job,
                                 OutgoingState::Unconfirmed,
                                 vec![],
-                                Some(tinkle_storage::OutgoingOutcome {
+                                Some(tinkle_sdk_storage::OutgoingOutcome {
                                     code: syntra_core::ErrorCode::DataLoss as i32,
                                     raw_code: None,
                                     unknown_outcome: true,
@@ -1077,7 +1081,7 @@ impl<'a> Sending<'a> {
         let retained = scope
             .store(move |s, p, _| {
                 s.file_transfer_intent(p, &read_id).map_err(|_| {
-                    tinkle_storage::StorageError::Unavailable("preparation unavailable".into())
+                    tinkle_sdk_storage::StorageError::Unavailable("preparation unavailable".into())
                 })
             })
             .await?;
@@ -1138,7 +1142,7 @@ impl<'a> Sending<'a> {
         prepared: crate::media::PreparedMediaPath,
     ) -> Result<
         (
-            tinkle_storage::transfer_intent::TransferIntentCheckpoint,
+            tinkle_sdk_storage::transfer_intent::TransferIntentCheckpoint,
             AttachmentManifest,
         ),
         SendError,
@@ -1151,7 +1155,7 @@ impl<'a> Sending<'a> {
             .store(move |s, p, source| {
                 let root = s.preparation_directory(p)?;
                 std::fs::create_dir_all(&root).map_err(|_| {
-                    tinkle_storage::StorageError::Unavailable(
+                    tinkle_sdk_storage::StorageError::Unavailable(
                         "preparation directory unavailable".into(),
                     )
                 })?;
@@ -1160,7 +1164,7 @@ impl<'a> Sending<'a> {
                     use std::os::unix::fs::PermissionsExt as _;
                     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
                         .map_err(|_| {
-                            tinkle_storage::StorageError::Unavailable(
+                            tinkle_sdk_storage::StorageError::Unavailable(
                                 "preparation directory unavailable".into(),
                             )
                         })?;
@@ -1178,22 +1182,24 @@ impl<'a> Sending<'a> {
                     .suffix(suffix)
                     .tempfile_in(&root)
                     .map_err(|_| {
-                        tinkle_storage::StorageError::Unavailable("artifact unavailable".into())
+                        tinkle_sdk_storage::StorageError::Unavailable("artifact unavailable".into())
                     })?;
                 std::fs::copy(prepared.path(), artifact.path()).map_err(|_| {
-                    tinkle_storage::StorageError::Unavailable("artifact copy failed".into())
+                    tinkle_sdk_storage::StorageError::Unavailable("artifact copy failed".into())
                 })?;
                 // Verify the adopted copy, not a pathname inspected before the copy. Never
                 // publish a manifest if an externally modified artifact no longer matches it.
                 use std::io::Read as _;
                 let mut copied = std::fs::File::open(artifact.path()).map_err(|_| {
-                    tinkle_storage::StorageError::Unavailable("artifact verification failed".into())
+                    tinkle_sdk_storage::StorageError::Unavailable(
+                        "artifact verification failed".into(),
+                    )
                 })?;
                 let mut hash = Sha256::new();
                 let mut buffer = [0u8; 65536];
                 loop {
                     let n = copied.read(&mut buffer).map_err(|_| {
-                        tinkle_storage::StorageError::Unavailable(
+                        tinkle_sdk_storage::StorageError::Unavailable(
                             "artifact verification failed".into(),
                         )
                     })?;
@@ -1203,26 +1209,28 @@ impl<'a> Sending<'a> {
                     hash.update(&buffer[..n]);
                 }
                 if <[u8; 32]>::from(hash.finalize()) != manifest.output_sha256 {
-                    return Err(tinkle_storage::StorageError::InvalidInput(
+                    return Err(tinkle_sdk_storage::StorageError::InvalidInput(
                         "artifact hash changed".into(),
                     ));
                 }
                 artifact.as_file().sync_all().map_err(|_| {
-                    tinkle_storage::StorageError::Unavailable("artifact sync failed".into())
+                    tinkle_sdk_storage::StorageError::Unavailable("artifact sync failed".into())
                 })?;
                 let mut manifest = manifest;
                 let thumbnail_artifact = if let Some(thumbnail) = &mut manifest.thumbnail {
                     use std::io::Write as _;
                     let bytes = prepared.thumbnail.as_ref().ok_or_else(|| {
-                        tinkle_storage::StorageError::InvalidInput("thumbnail unavailable".into())
+                        tinkle_sdk_storage::StorageError::InvalidInput(
+                            "thumbnail unavailable".into(),
+                        )
                     })?;
                     if bytes.len() > 1024 * 1024 {
-                        return Err(tinkle_storage::StorageError::InvalidInput(
+                        return Err(tinkle_sdk_storage::StorageError::InvalidInput(
                             "thumbnail exceeds budget".into(),
                         ));
                     }
                     if <[u8; 32]>::from(Sha256::digest(bytes)) != thumbnail.sha256 {
-                        return Err(tinkle_storage::StorageError::InvalidInput(
+                        return Err(tinkle_sdk_storage::StorageError::InvalidInput(
                             "thumbnail hash changed".into(),
                         ));
                     }
@@ -1231,14 +1239,14 @@ impl<'a> Sending<'a> {
                         .suffix(".png")
                         .tempfile_in(&root)
                         .map_err(|_| {
-                            tinkle_storage::StorageError::Unavailable(
+                            tinkle_sdk_storage::StorageError::Unavailable(
                                 "thumbnail unavailable".into(),
                             )
                         })?;
                     file.write_all(bytes)
                         .and_then(|_| file.as_file().sync_all())
                         .map_err(|_| {
-                            tinkle_storage::StorageError::Unavailable(
+                            tinkle_sdk_storage::StorageError::Unavailable(
                                 "thumbnail sync failed".into(),
                             )
                         })?;
@@ -1246,7 +1254,7 @@ impl<'a> Sending<'a> {
                         .path()
                         .to_str()
                         .ok_or_else(|| {
-                            tinkle_storage::StorageError::InvalidInput(
+                            tinkle_sdk_storage::StorageError::InvalidInput(
                                 "thumbnail path unavailable".into(),
                             )
                         })?
@@ -1259,17 +1267,17 @@ impl<'a> Sending<'a> {
                     .path()
                     .to_str()
                     .ok_or_else(|| {
-                        tinkle_storage::StorageError::InvalidInput(
+                        tinkle_sdk_storage::StorageError::InvalidInput(
                             "artifact path unavailable".into(),
                         )
                     })?
                     .into();
                 let proof = manifest.encode().map_err(|_| {
-                    tinkle_storage::StorageError::InvalidInput(
+                    tinkle_sdk_storage::StorageError::InvalidInput(
                         "invalid preparation manifest".into(),
                     )
                 })?;
-                let initial = tinkle_storage::FileTransferJob {
+                let initial = tinkle_sdk_storage::FileTransferJob {
                     job_id: id,
                     kind: "upload".into(),
                     file_scope: source.into(),
@@ -1293,20 +1301,22 @@ impl<'a> Sending<'a> {
                     std::fs::File::open(directory)
                         .and_then(|f| f.sync_all())
                         .map_err(|_| {
-                            tinkle_storage::StorageError::Unavailable(
+                            tinkle_sdk_storage::StorageError::Unavailable(
                                 "artifact directory sync failed".into(),
                             )
                         })?;
                 }
                 let intent = s
                     .create_or_compare_preparation_intent(p, incarnation, &initial, &proof)
-                    .map_err(tinkle_storage::StorageError::from)?;
+                    .map_err(tinkle_sdk_storage::StorageError::from)?;
                 artifact.keep().map_err(|_| {
-                    tinkle_storage::StorageError::Unavailable("artifact retention failed".into())
+                    tinkle_sdk_storage::StorageError::Unavailable(
+                        "artifact retention failed".into(),
+                    )
                 })?;
                 if let Some(file) = thumbnail_artifact {
                     file.keep().map_err(|_| {
-                        tinkle_storage::StorageError::Unavailable(
+                        tinkle_sdk_storage::StorageError::Unavailable(
                             "thumbnail retention failed".into(),
                         )
                     })?;
@@ -1596,7 +1606,7 @@ impl<'a> Sending<'a> {
         &self,
         scope: &Arc<Scope>,
         key: &str,
-        intent: tinkle_storage::transfer_intent::TransferIntentCheckpoint,
+        intent: tinkle_sdk_storage::transfer_intent::TransferIntentCheckpoint,
         manifest: AttachmentManifest,
         cancel: crate::CancelToken,
     ) -> Result<PreparedAttachment, SendError> {
@@ -1614,7 +1624,7 @@ impl<'a> Sending<'a> {
                     next.state = "active".into();
                 }
                 s.advance_upload_intent(p, &old, &next)
-                    .map_err(tinkle_storage::StorageError::from)
+                    .map_err(tinkle_sdk_storage::StorageError::from)
             })
             .await?;
         let caller = self
@@ -1663,7 +1673,7 @@ impl<'a> Sending<'a> {
                     next.state = "completing".into();
                 }
                 if next.file_id != 0 && next.file_id != main_id {
-                    return Err(tinkle_storage::StorageError::IntentConflict);
+                    return Err(tinkle_sdk_storage::StorageError::IntentConflict);
                 }
                 next.file_id = main_id;
                 s.advance_upload_intent(p, &intent, &next)
@@ -1739,7 +1749,7 @@ impl<'a> Sending<'a> {
                 next.state = "complete".into();
                 next.file_id = file_id;
                 s.advance_upload_intent(p, &intent, &next)
-                    .map_err(tinkle_storage::StorageError::from)
+                    .map_err(tinkle_sdk_storage::StorageError::from)
             })
             .await?;
         Ok(PreparedAttachment {
@@ -1848,7 +1858,7 @@ impl<'a> Sending<'a> {
         let job = scope
             .store(move |s, p, _| {
                 s.file_transfer_intent(p, &id).map_err(|_| {
-                    tinkle_storage::StorageError::Unavailable("preparation unavailable".into())
+                    tinkle_sdk_storage::StorageError::Unavailable("preparation unavailable".into())
                 })
             })
             .await?;
@@ -1895,7 +1905,7 @@ impl Client {
     pub async fn file_transfer_checkpoint(
         &self,
         job_id: String,
-    ) -> Result<Option<tinkle_storage::FileTransferJob>, SendError> {
+    ) -> Result<Option<tinkle_sdk_storage::FileTransferJob>, SendError> {
         Scope::capture(self)
             .await?
             .store(move |s, p, _| s.get_file_transfer(p, &job_id))
@@ -1907,7 +1917,7 @@ impl Client {
 type AcceptedBodies = (Vec<p::Message>, Vec<p::User>, Vec<p::Chat>);
 
 /// Only explicit transient refusal is retryable; loss/cancellation after dispatch is uncertain.
-fn failure_outcome(error: &TinkleError) -> (OutgoingState, tinkle_storage::OutgoingOutcome) {
+fn failure_outcome(error: &TinkleError) -> (OutgoingState, tinkle_sdk_storage::OutgoingOutcome) {
     use syntra_core::{error::SyntraError, ErrorCode as C};
     let (state, raw_code) = match error {
         TinkleError::Syntra(SyntraError::Rpc { code, raw_code, .. }) => (
@@ -1924,7 +1934,7 @@ fn failure_outcome(error: &TinkleError) -> (OutgoingState, tinkle_storage::Outgo
     };
     (
         state,
-        tinkle_storage::OutgoingOutcome {
+        tinkle_sdk_storage::OutgoingOutcome {
             code: error.code() as i32,
             raw_code,
             unknown_outcome: state == OutgoingState::Unconfirmed,
@@ -2042,7 +2052,7 @@ fn accepted_messages(job: &OutgoingJob, response: &[u8]) -> Result<AcceptedBodie
                 || m.target
                     .as_ref()
                     .and_then(|t| t.kind.as_ref())
-                    .map(tinkle_schema::sync::target_key_for)
+                    .map(tinkle_sdk_schema::sync::target_key_for)
                     .as_deref()
                     != Some(job.target_key.as_str())
         })

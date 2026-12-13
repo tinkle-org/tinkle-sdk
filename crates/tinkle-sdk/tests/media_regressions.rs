@@ -124,7 +124,7 @@ async fn native_voice_waveform_from_real_aac_fixture() {
     .await
     .unwrap();
     assert_eq!(result.main.mime_type, "audio/mp4");
-    assert_eq!(result.main.source_sha256, libtinkle::sha256(&pcm));
+    assert_eq!(result.main.source_sha256, tinkle_sdk::sha256(&pcm));
     assert_eq!(result.output.waveform.len(), 100);
     assert!(result
         .output
@@ -278,7 +278,7 @@ async fn native_explicit_scratch_root_isolated_from_readonly_source_and_poisoned
     assert_ne!(first.main.path(), second.main.path());
     assert_eq!(
         first.main.source_sha256,
-        libtinkle::sha256(b"read-only import")
+        tinkle_sdk::sha256(b"read-only import")
     );
     let artifact_path = first.main.path().to_path_buf();
     let retained = first.clone();
@@ -355,7 +355,7 @@ async fn native_owned_artifact_source_precedes_output_quota_and_precancel() {
     .unwrap();
     assert_eq!(
         artifact.main.source_sha256,
-        libtinkle::sha256(b"frozen source")
+        tinkle_sdk::sha256(b"frozen source")
     );
     assert_ne!(artifact.main.source_sha256, artifact.main.output_sha256);
     let preview = artifact.tiny_preview.as_ref().unwrap();
@@ -397,7 +397,7 @@ async fn native_owned_artifact_source_precedes_output_quota_and_precancel() {
         .await,
         Err(media::MediaError::SourceChanged)
     ));
-    let cancel = libtinkle::CancelToken::new();
+    let cancel = tinkle_sdk::CancelToken::new();
     cancel.cancel();
     assert!(matches!(
         media::prepare_native_media(
@@ -442,7 +442,7 @@ async fn native_cancel_has_bounded_join_and_retains_unjoined_lease() {
     let path = source.path().to_owned();
     let scratch = tempfile::tempdir().unwrap();
     let scratch_path = scratch.path().to_path_buf();
-    let cancel = libtinkle::CancelToken::new();
+    let cancel = tinkle_sdk::CancelToken::new();
     let h = host.clone();
     let token = cancel.clone();
     let work = tokio::spawn(async move {
@@ -538,7 +538,7 @@ async fn video_ceiling_is_enforced_by_the_snapshot_worker() {
             &self,
             _: std::sync::Arc<media::VideoInput>,
             _: media::VideoDecodeLimits,
-            _: libtinkle::CancelToken,
+            _: tinkle_sdk::CancelToken,
         ) -> Result<media::DecodedVideo, media::MediaError> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(media::MediaError::Unsupported)
@@ -595,7 +595,7 @@ fn lossless_image_preserves_transparent_pixels_and_never_upscales() {
     assert_eq!(decoded.as_raw(), &pixels);
     let thumb = image::load_from_memory(&result.thumbnail.unwrap()).unwrap();
     assert_eq!((thumb.width(), thumb.height()), (2, 2));
-    assert_eq!(result.source_sha256, libtinkle::sha256(&png));
+    assert_eq!(result.source_sha256, tinkle_sdk::sha256(&png));
     assert_eq!(result.profile, media::PREPARATION_PROFILE);
 }
 
@@ -748,7 +748,7 @@ async fn animated_gif_is_never_flattened() {
     assert_eq!(prepared.main.mime_type, "image/webp");
     assert_eq!(prepared.output.frame_count, 2);
     assert_eq!(prepared.output.duration_ms, 200);
-    assert_eq!(prepared.main.source_sha256, libtinkle::sha256(&gif));
+    assert_eq!(prepared.main.source_sha256, tinkle_sdk::sha256(&gif));
     assert!(prepared.main.main_facts.as_ref().unwrap().animated);
     assert_eq!(prepared.main.path().parent(), Some(scratch.path()));
     drop(prepared);
@@ -1016,7 +1016,7 @@ async fn large_document_disk_preparation_and_cancel() {
         40 * 1024 * 1024
     );
     assert_eq!(prepared.source_sha256, prepared.output_sha256);
-    let token = libtinkle::CancelToken::new();
+    let token = tinkle_sdk::CancelToken::new();
     token.cancel();
     assert!(matches!(
         media::prepare_path(&path, media::MediaKind::Document, Some(token)).await,
@@ -1102,7 +1102,7 @@ async fn metadata_only_host_video_decoder_cannot_author_pass_through() {
             &self,
             input: std::sync::Arc<media::VideoInput>,
             _limits: media::VideoDecodeLimits,
-            _cancel: libtinkle::CancelToken,
+            _cancel: tinkle_sdk::CancelToken,
         ) -> Result<media::DecodedVideo, media::MediaError> {
             let bytes = std::fs::read(input.path()).unwrap();
             Ok(media::DecodedVideo {
@@ -1143,7 +1143,7 @@ async fn foreign_video_read_lease_retains_admission_after_timeout() {
             &self,
             input: std::sync::Arc<media::VideoInput>,
             _limits: media::VideoDecodeLimits,
-            _cancel: libtinkle::CancelToken,
+            _cancel: tinkle_sdk::CancelToken,
         ) -> Result<media::DecodedVideo, media::MediaError> {
             self.inputs.lock().unwrap().push(input);
             self.entered.notify_one();

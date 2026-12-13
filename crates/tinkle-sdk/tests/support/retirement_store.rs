@@ -2,9 +2,6 @@
 //! This is not a platform secure-store implementation or encryption acceptance.
 
 use async_trait::async_trait;
-use libtinkle::{
-    EnrollmentNamespaceSnapshot, SecretBlob, SecureEnrollmentStore, SecureStoreError, SecureWrite,
-};
 use serde_json::{json, Value};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -13,6 +10,9 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
+};
+use tinkle_sdk::{
+    EnrollmentNamespaceSnapshot, SecretBlob, SecureEnrollmentStore, SecureStoreError, SecureWrite,
 };
 
 /// Each instance/process shares the same durable lock, incarnation and revision.

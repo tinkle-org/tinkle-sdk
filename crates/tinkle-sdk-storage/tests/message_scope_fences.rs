@@ -1,5 +1,5 @@
 //! Durable message scope proofs bind reads before I/O and cannot be refreshed by late results.
-use tinkle_storage::{CacheOps, MessageRow, Storage};
+use tinkle_sdk_storage::{CacheOps, MessageRow, Storage};
 
 /// Empty global snapshots still belong to their original database/principal/incarnation.
 #[test]

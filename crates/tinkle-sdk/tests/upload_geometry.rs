@@ -10,7 +10,7 @@ use std::{
     },
     time::Duration,
 };
-use tinkle_schema::proto as p;
+use tinkle_sdk_schema::proto as p;
 use tokio::sync::Barrier;
 
 #[derive(Default)]
@@ -125,7 +125,7 @@ async fn all_file_purposes_share_legal_parts_exact_bytes_and_server_parallelism(
                             let session = s.get_mut(&q.upload_id).unwrap();
                             let expected = (session.size - q.part_index * part).min(part);
                             assert_eq!(q.data.len() as i64, expected);
-                            assert_eq!(q.sha256.unwrap().as_ref(), libtinkle::sha256(&q.data));
+                            assert_eq!(q.sha256.unwrap().as_ref(), tinkle_sdk::sha256(&q.data));
                             assert!(session
                                 .parts
                                 .insert(q.part_index, q.data.to_vec())
@@ -156,7 +156,7 @@ async fn all_file_purposes_share_legal_parts_exact_bytes_and_server_parallelism(
                             file: Some(p::FileInfo {
                                 file_id: 7,
                                 size_bytes: session.size,
-                                sha256: libtinkle::sha256(&bytes).to_vec().into(),
+                                sha256: tinkle_sdk::sha256(&bytes).to_vec().into(),
                                 ..Default::default()
                             }),
                         }
@@ -173,9 +173,9 @@ async fn all_file_purposes_share_legal_parts_exact_bytes_and_server_parallelism(
         });
         let root = tempfile::tempdir().unwrap();
         let storage = Arc::new(
-            libtinkle::Storage::open(root.path().join("cache.sqlite").to_str().unwrap()).unwrap(),
+            tinkle_sdk::Storage::open(root.path().join("cache.sqlite").to_str().unwrap()).unwrap(),
         );
-        let client = libtinkle::Client::new_sqlite(config, support::source(), storage);
+        let client = tinkle_sdk::Client::new_sqlite(config, support::source(), storage);
         client.set_principal_user_id(42).await;
         client.connect().await.unwrap();
         for purpose in ["image", "video", "audio", "voice", "document", "thumbnail"] {
@@ -192,11 +192,11 @@ async fn all_file_purposes_share_legal_parts_exact_bytes_and_server_parallelism(
                 let result = client
                     .upload_manager()
                     .upload_path(
-                        libtinkle::UploadParams {
+                        tinkle_sdk::UploadParams {
                             idempotency_key: key.clone(),
                             file_name: None,
                             mime_type: Some("application/octet-stream".into()),
-                            sha256: Some(libtinkle::sha256(&bytes).to_vec()),
+                            sha256: Some(tinkle_sdk::sha256(&bytes).to_vec()),
                             processing_intent: intent,
                         },
                         &path,

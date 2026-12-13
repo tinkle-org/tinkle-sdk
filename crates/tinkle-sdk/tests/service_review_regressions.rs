@@ -2,11 +2,6 @@
 mod support;
 
 use async_trait::async_trait;
-use libtinkle::{
-    Client, Enrollment, InMemoryCursorStore, SecretBlob, SecureEnrollmentStore, SecureStoreError,
-    SecureWrite, SessionAuthorization, SessionCleanup, SessionNetwork, SignInDetails, TinkleError,
-    TrustSource,
-};
 use prost::Message;
 use std::sync::{Arc, Mutex};
 use syntra_core::{
@@ -15,10 +10,15 @@ use syntra_core::{
     ErrorCode,
 };
 use syntra_runtime::{ConnectionConfig, FnHandler, HandlerOutcome};
-use tinkle_schema::methods::accountservice as account_methods;
+use tinkle_sdk::{
+    Client, Enrollment, InMemoryCursorStore, SecretBlob, SecureEnrollmentStore, SecureStoreError,
+    SecureWrite, SessionAuthorization, SessionCleanup, SessionNetwork, SignInDetails, TinkleError,
+    TrustSource,
+};
+use tinkle_sdk_schema::methods::accountservice as account_methods;
 #[cfg(tinkle_room_queries)]
-use tinkle_schema::methods::messagesservice as message_methods;
-use tinkle_schema::proto::*;
+use tinkle_sdk_schema::methods::messagesservice as message_methods;
+use tinkle_sdk_schema::proto::*;
 use tokio::net::TcpListener;
 
 /// Build staged account enrollment for the supplied operation and fixture user.

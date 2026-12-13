@@ -1,6 +1,6 @@
 //! External application acceptance entry point. Parent starts the real gateway;
 //! this test never starts/builds Go or substitutes the SDK/transport.
-use libtinkle::{Client, ClientConfig, ClientInfo, InMemoryCursorStore, ServerTrust, TrustSource};
+use tinkle_sdk::{Client, ClientConfig, ClientInfo, InMemoryCursorStore, ServerTrust, TrustSource};
 
 /// Require a runner-provisioned input without echoing its value when it is missing.
 fn env(name: &str) -> String {
@@ -47,7 +47,7 @@ async fn pinned_client_api_bootstrap_initializes_and_accepts_send_code() {
     // The first wire RPC is InitConnect wrapping this exact SendCode request.
     let response = client
         .auth()
-        .send_code(tinkle_schema::proto::SendCodeRequest {
+        .send_code(tinkle_sdk_schema::proto::SendCodeRequest {
             phone_number: env("TINKLE_E2E_PHONE"),
             lang_code: env("TINKLE_E2E_LANG_CODE"),
         })

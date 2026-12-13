@@ -1,7 +1,7 @@
 //! Shared mobile harness regression, driven by the real native client/SDK.
-use libtinkle::{Client, ClientConfig, InMemoryCursorStore, ServerTrust, TrustSource};
 use serde_json::{json, Value};
-use tinkle_schema::proto::{target, GetHistoryRequest, Target};
+use tinkle_sdk::{Client, ClientConfig, InMemoryCursorStore, ServerTrust, TrustSource};
+use tinkle_sdk_schema::proto::{target, GetHistoryRequest, Target};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 /// Resolve the runner's allocated port, retaining the mobile harness default.
@@ -31,7 +31,7 @@ async fn control(request: Value) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "run via scripts/with-native-fixture.py cargo test -p libtinkle --test mobile_fixture -- --ignored"]
+#[ignore = "run via scripts/with-native-fixture.py cargo test -p tinkle-sdk --test mobile_fixture -- --ignored"]
 /// Malformed control connections must close without disrupting subsequent harness commands.
 async fn mobile_fixture_survives_faulty_control_requests() {
     for input in [&b""[..], b"\n", b"not json\n", b"\xff\n", b"{"] {
@@ -59,13 +59,13 @@ async fn mobile_fixture_survives_faulty_control_requests() {
 }
 
 #[tokio::test]
-#[ignore = "run via scripts/with-native-fixture.py cargo test -p libtinkle --test mobile_fixture -- --ignored"]
+#[ignore = "run via scripts/with-native-fixture.py cargo test -p tinkle-sdk --test mobile_fixture -- --ignored"]
 /// Exercise encrypted journal/history responses and preserve cursors larger than 32 bits.
 async fn mobile_fixture_serves_encrypted_journal_history_and_exact_i64_cursors() {
     let fixture = control(json!({"op":"create", "deletions":["target:room:7"]})).await;
     let id = fixture["id"].as_u64().unwrap();
     let pin: Vec<u8> = serde_json::from_value(fixture["pin"].clone()).unwrap();
-    let info = libtinkle::ClientInfo::new(
+    let info = tinkle_sdk::ClientInfo::new(
         "fixture".into(),
         "test".into(),
         "1".into(),

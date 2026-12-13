@@ -11,7 +11,7 @@
 //! Reconciliation model: notification frames are opaque hints that kick
 //! per-target `ListMessageChanges` paging; the journal cursor advances only
 //! inside an atomic `apply_journal_page_fenced` commit (see
-//! `tinkle-storage`). Connectivity observations are ephemeral and never
+//! `tinkle-sdk-storage`). Connectivity observations are ephemeral and never
 //! advance a cursor.
 
 use std::collections::HashMap;

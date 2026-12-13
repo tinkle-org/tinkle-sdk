@@ -2,7 +2,6 @@
 //! This fixture uses published Syntra TCP and does not implement core ping.
 #[allow(dead_code)] // Shared SDK fixture also provides journal helpers for other tests.
 mod support;
-use libtinkle::{Client, Enrollment, ErrorCode, InMemoryCursorStore, TrustSource};
 use prost::Message;
 use std::{
     sync::{
@@ -13,7 +12,8 @@ use std::{
 };
 use syntra_core::secure_channel::{self, Context, KeyStore, Mode, Secret32};
 use syntra_runtime::{ConnectionConfig, FnHandler, HandlerOutcome};
-use tinkle_schema::proto::{
+use tinkle_sdk::{Client, Enrollment, ErrorCode, InMemoryCursorStore, TrustSource};
+use tinkle_sdk_schema::proto::{
     DeviceEnrollmentStatus, InitConnectRequest, InitConnectResponse, KeepAliveRequest,
     KeepAliveResponse,
 };
@@ -136,8 +136,8 @@ impl Fixture {
                                 };
                                 // Authenticated startup now owns an automatic review read.
                                 // A valid response completes the same initialization gate.
-                                if method == tinkle_schema::methods::accountservice::GET_SESSIONS {
-                                    let bytes = tinkle_schema::proto::GetSessionsResponse { sessions: vec![] }.encode_to_vec();
+                                if method == tinkle_sdk_schema::methods::accountservice::GET_SESSIONS {
+                                    let bytes = tinkle_sdk_schema::proto::GetSessionsResponse { sessions: vec![] }.encode_to_vec();
                                     return HandlerOutcome::Payload(if wrapped {
                                         InitConnectResponse { payload: bytes.into() }.encode_to_vec()
                                     } else { bytes });
@@ -569,14 +569,14 @@ async fn logout_joins_inflight_liveness_even_when_no_secure_store_was_bound() {
     // durable clearing, but in-memory sign-out and task retirement are mandatory.
     assert!(matches!(
         client.logout().await,
-        Err(libtinkle::TinkleError::SecureStore)
+        Err(tinkle_sdk::TinkleError::SecureStore)
     ));
     assert!(client.is_signed_out());
     until(|| fixture.session(0).closed.load(Ordering::SeqCst)).await;
     assert_eq!(fixture.session(0).outstanding.load(Ordering::SeqCst), 0);
     assert!(matches!(
         client.connect().await,
-        Err(libtinkle::TinkleError::SignedOut)
+        Err(tinkle_sdk::TinkleError::SignedOut)
     ));
     elapse(20).await;
     assert_eq!(*fixture.session(0).sequences.lock().unwrap(), [1]);

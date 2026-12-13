@@ -2,7 +2,7 @@
 //! and return the corresponding response bytes. No arbitrary method dispatch here.
 use crate::{FfiError, TinkleClient};
 use prost::Message as _;
-use tinkle_schema::proto as p;
+use tinkle_sdk_schema::proto as p;
 
 /// Export concrete request adapters, preserving the application's protobuf boundary.
 macro_rules! service_methods {

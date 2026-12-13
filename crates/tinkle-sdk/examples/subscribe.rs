@@ -3,7 +3,7 @@
 //! Uses encrypted native TCP; see `support::client` for provisioned inputs.
 
 mod support;
-use tinkle_schema::proto::{target, Target};
+use tinkle_sdk_schema::proto::{target, Target};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

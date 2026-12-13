@@ -2,13 +2,13 @@
 //! The peer models the public visibility contract; it is not production-service acceptance.
 mod support;
 
-use libtinkle::{Client, Storage};
 use prost::Message as _;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use tinkle_schema::proto as p;
+use tinkle_sdk::{Client, Storage};
+use tinkle_sdk_schema::proto as p;
 
 /// The caller's view uses its peer ID, not the sender's view of the same direct conversation.
 fn target(actor: i64) -> p::Target {
@@ -248,7 +248,7 @@ async fn incoming_user_delete_isolated_across_network_recovery_rebuild_and_wipe(
             storage
                 .search_messages(
                     principal,
-                    &tinkle_storage::MessageSearchRequest {
+                    &tinkle_sdk_storage::MessageSearchRequest {
                         query: "privateviewneedle".into(),
                         ..Default::default()
                     }

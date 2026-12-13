@@ -760,49 +760,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libtinkle"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "bytes",
- "claxon",
- "crc32fast",
- "flacenc",
- "futures-util",
- "gif",
- "image",
- "libwebp-sys2 0.2.0",
- "png",
- "prost",
- "prost-types",
- "rand",
- "rusqlite",
- "serde_json",
- "sha2 0.10.9",
- "syntra-core",
- "syntra-net",
- "syntra-runtime",
- "tempfile",
- "thiserror",
- "tinkle-schema",
- "tinkle-storage",
- "tokio",
- "tokio-util",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "libtinkle-web"
-version = "0.1.0"
-dependencies = [
- "prost",
- "tinkle-schema",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "libwebp-sys2"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1525,22 +1482,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tinkle-ffi"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "libtinkle",
- "prost",
- "syntra-core",
- "thiserror",
- "tinkle-schema",
- "tinkle-storage",
- "tokio",
- "tracing",
- "uniffi",
-]
-
-[[package]]
 name = "tinkle-org_schema_community_neoeinstein-prost"
 version = "0.5.0-20261121050128-d22f8d315797.2"
 source = "sparse+https://buf.build/gen/cargo/public/"
@@ -1551,7 +1492,57 @@ dependencies = [
 ]
 
 [[package]]
-name = "tinkle-schema"
+name = "tinkle-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "claxon",
+ "crc32fast",
+ "flacenc",
+ "futures-util",
+ "gif",
+ "image",
+ "libwebp-sys2 0.2.0",
+ "png",
+ "prost",
+ "prost-types",
+ "rand",
+ "rusqlite",
+ "serde_json",
+ "sha2 0.10.9",
+ "syntra-core",
+ "syntra-net",
+ "syntra-runtime",
+ "tempfile",
+ "thiserror",
+ "tinkle-sdk-schema",
+ "tinkle-sdk-storage",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "tinkle-sdk-ffi"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "tinkle-sdk",
+ "prost",
+ "syntra-core",
+ "thiserror",
+ "tinkle-sdk-schema",
+ "tinkle-sdk-storage",
+ "tokio",
+ "tracing",
+ "uniffi",
+]
+
+[[package]]
+name = "tinkle-sdk-schema"
 version = "0.1.0"
 dependencies = [
  "bytes",
@@ -1562,12 +1553,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "tinkle-storage"
+name = "tinkle-sdk-storage"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "tinkle-sdk-web"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "tinkle-sdk-schema",
+ "wasm-bindgen",
 ]
 
 [[package]]

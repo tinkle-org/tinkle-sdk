@@ -11,21 +11,21 @@ use std::{
 };
 
 /// Decode exactly the caller's reference. Empty/malformed contexts never become uploader reads.
-fn decode_file_context(bytes: &[u8]) -> Result<libtinkle::FileAccessContext, FfiError> {
+fn decode_file_context(bytes: &[u8]) -> Result<tinkle_sdk::FileAccessContext, FfiError> {
     if bytes.is_empty() || bytes.len() > 4096 {
         return Err(FfiError::Codec("invalid file access context".into()));
     }
-    let context = libtinkle::FileAccessContext::decode(bytes)
+    let context = tinkle_sdk::FileAccessContext::decode(bytes)
         .map_err(|_| FfiError::Codec("invalid file access context".into()))?;
-    use tinkle_schema::proto::file_access_context::Reference;
+    use tinkle_sdk_schema::proto::file_access_context::Reference;
     let valid = match context.reference.as_ref() {
         Some(Reference::Message(m)) => {
             m.message_id > 0
                 && matches!(
                     m.target.as_ref().and_then(|t| t.kind.as_ref()),
                     Some(
-                        tinkle_schema::proto::target::Kind::UserId(1..)
-                            | tinkle_schema::proto::target::Kind::ChatId(1..)
+                        tinkle_sdk_schema::proto::target::Kind::UserId(1..)
+                            | tinkle_sdk_schema::proto::target::Kind::ChatId(1..)
                     )
                 )
         }
@@ -66,7 +66,7 @@ pub struct FfiTransferProgress {
 /// Keep this handle while awaiting an operation; cancel() stops local work, not remote effects.
 #[derive(uniffi::Object)]
 pub struct TransferControl {
-    token: libtinkle::CancelToken,
+    token: tinkle_sdk::CancelToken,
     used: AtomicBool,
     progress: Mutex<FfiTransferProgress>,
 }
@@ -102,7 +102,7 @@ impl TransferControl {
     }
 }
 impl TransferControl {
-    pub(crate) fn token(&self) -> libtinkle::CancelToken {
+    pub(crate) fn token(&self) -> tinkle_sdk::CancelToken {
         self.token.clone()
     }
     /// Single-flight and single-use: a cancelled owner cannot accidentally cancel a later operation.
@@ -183,7 +183,7 @@ pub enum FfiMediaProcessingIntent {
     Image,
     Video,
 }
-impl From<FfiUploadOptions> for libtinkle::UploadParams {
+impl From<FfiUploadOptions> for tinkle_sdk::UploadParams {
     fn from(v: FfiUploadOptions) -> Self {
         Self {
             idempotency_key: v.idempotency_key,
@@ -193,10 +193,10 @@ impl From<FfiUploadOptions> for libtinkle::UploadParams {
             #[cfg(tinkle_async_actions)]
             processing_intent: v.processing_intent.map(|v| match v {
                 FfiMediaProcessingIntent::Image => {
-                    tinkle_schema::proto::MediaProcessingIntent::Image
+                    tinkle_sdk_schema::proto::MediaProcessingIntent::Image
                 }
                 FfiMediaProcessingIntent::Video => {
-                    tinkle_schema::proto::MediaProcessingIntent::Video
+                    tinkle_sdk_schema::proto::MediaProcessingIntent::Video
                 }
             }),
         }
@@ -216,19 +216,19 @@ pub enum FfiMediaKind {
     Video,
     Audio,
 }
-impl From<FfiMediaKind> for libtinkle::sending::AttachmentKind {
+impl From<FfiMediaKind> for tinkle_sdk::sending::AttachmentKind {
     fn from(v: FfiMediaKind) -> Self {
         match v {
             FfiMediaKind::Document => Self::Document,
-            FfiMediaKind::Image => Self::Native(libtinkle::media::NativeMediaKind::Image),
-            FfiMediaKind::Video => Self::Native(libtinkle::media::NativeMediaKind::Video),
-            FfiMediaKind::Audio => Self::Native(libtinkle::media::NativeMediaKind::Audio),
+            FfiMediaKind::Image => Self::Native(tinkle_sdk::media::NativeMediaKind::Image),
+            FfiMediaKind::Video => Self::Native(tinkle_sdk::media::NativeMediaKind::Video),
+            FfiMediaKind::Audio => Self::Native(tinkle_sdk::media::NativeMediaKind::Audio),
             FfiMediaKind::Voice {
                 sample_rate,
                 channels,
                 bits_per_sample,
-            } => Self::Native(libtinkle::media::NativeMediaKind::Voice(
-                libtinkle::media::PcmFormat {
+            } => Self::Native(tinkle_sdk::media::NativeMediaKind::Voice(
+                tinkle_sdk::media::PcmFormat {
                     sample_rate,
                     channels,
                     bits_per_sample,
@@ -258,9 +258,9 @@ pub struct FfiPreparedAttachment {
 /// Bind the typed input to the ordinary completed FileInfo, never to a separate role/identity.
 #[cfg(tinkle_async_actions)]
 fn uploaded_thumbnail(
-    value: &libtinkle::sending::PreparedAttachment,
+    value: &tinkle_sdk::sending::PreparedAttachment,
 ) -> Result<Option<crate::FfiUploadedThumbnail>, FfiSendError> {
-    use tinkle_schema::proto::media_source::Media;
+    use tinkle_sdk_schema::proto::media_source::Media;
     let source = match value.source.media.as_ref() {
         Some(Media::Photo(v)) => v.thumbnail.as_ref(),
         Some(Media::Document(v)) => v.thumbnail.as_ref(),
@@ -514,7 +514,7 @@ impl TinkleClient {
             .prepare_attachment(
                 key,
                 Path::new(&path),
-                libtinkle::sending::AttachmentKind::from(kind),
+                tinkle_sdk::sending::AttachmentKind::from(kind),
                 Some(control.token()),
             )
             .await
@@ -664,13 +664,13 @@ impl TinkleClient {
 /// Configured callback uses the invocation's purpose, not a purpose captured by a prior call.
 struct ConfiguredPreparer(Arc<dyn crate::video::FfiPlatformMediaPreparer>);
 #[async_trait::async_trait]
-impl libtinkle::media::PlatformMediaPreparer for ConfiguredPreparer {
+impl tinkle_sdk::media::PlatformMediaPreparer for ConfiguredPreparer {
     async fn prepare(
         &self,
-        input: Arc<libtinkle::media::NativeMediaInput>,
-    ) -> Result<libtinkle::media::NativeMediaOutput, libtinkle::media::MediaError> {
+        input: Arc<tinkle_sdk::media::NativeMediaInput>,
+    ) -> Result<tinkle_sdk::media::NativeMediaOutput, tinkle_sdk::media::MediaError> {
         use crate::video::FfiNativeMediaKind as F;
-        use libtinkle::media::NativeMediaKind as N;
+        use tinkle_sdk::media::NativeMediaKind as N;
         let kind = match input.kind {
             N::Image => F::Image,
             N::Video => F::Video,
@@ -681,7 +681,7 @@ impl libtinkle::media::PlatformMediaPreparer for ConfiguredPreparer {
                 bits_per_sample: f.bits_per_sample,
             },
         };
-        libtinkle::media::PlatformMediaPreparer::prepare(
+        tinkle_sdk::media::PlatformMediaPreparer::prepare(
             &crate::video::NativeMediaPreparerAdapter(self.0.clone(), kind),
             input,
         )
@@ -704,8 +704,8 @@ mod tests {
     #[cfg(tinkle_async_actions)]
     #[test]
     fn uploaded_thumbnail_keeps_the_exact_file_identity() {
-        use tinkle_schema::proto as p;
-        let mut value = libtinkle::sending::PreparedAttachment {
+        use tinkle_sdk_schema::proto as p;
+        let mut value = tinkle_sdk::sending::PreparedAttachment {
             file: p::FileInfo {
                 file_id: 9,
                 ..Default::default()
@@ -748,10 +748,10 @@ mod tests {
     fn exact_file_context_decode_has_no_owner_fallback() {
         assert!(decode_file_context(&[]).is_err());
         assert!(decode_file_context(&[255]).is_err());
-        let context = libtinkle::FileAccessContext {
+        let context = tinkle_sdk::FileAccessContext {
             reference: Some(
-                tinkle_schema::proto::file_access_context::Reference::StickerAsset(
-                    tinkle_schema::proto::StickerAssetReference {
+                tinkle_sdk_schema::proto::file_access_context::Reference::StickerAsset(
+                    tinkle_sdk_schema::proto::StickerAssetReference {
                         asset_id: 7,
                         asset_version: 3,
                     },
@@ -762,10 +762,10 @@ mod tests {
             decode_file_context(&context.encode_to_vec()).unwrap(),
             context
         );
-        let invalid = libtinkle::FileAccessContext {
+        let invalid = tinkle_sdk::FileAccessContext {
             reference: Some(
-                tinkle_schema::proto::file_access_context::Reference::StickerAsset(
-                    tinkle_schema::proto::StickerAssetReference {
+                tinkle_sdk_schema::proto::file_access_context::Reference::StickerAsset(
+                    tinkle_sdk_schema::proto::StickerAssetReference {
                         asset_id: 7,
                         asset_version: 0,
                     },
@@ -774,10 +774,10 @@ mod tests {
         };
         assert!(decode_file_context(&invalid.encode_to_vec()).is_err());
         for (chat_id, photo_id) in [(7, 3), (0, 3), (-1, 3), (7, 0), (7, -1)] {
-            let context = libtinkle::FileAccessContext {
+            let context = tinkle_sdk::FileAccessContext {
                 reference: Some(
-                    tinkle_schema::proto::file_access_context::Reference::ChatPhoto(
-                        tinkle_schema::proto::ChatPhotoReference { chat_id, photo_id },
+                    tinkle_sdk_schema::proto::file_access_context::Reference::ChatPhoto(
+                        tinkle_sdk_schema::proto::ChatPhotoReference { chat_id, photo_id },
                     ),
                 ),
             };

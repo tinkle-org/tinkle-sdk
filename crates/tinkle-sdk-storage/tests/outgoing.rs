@@ -1,5 +1,5 @@
 //! Outgoing intent persistence, CAS and isolation regressions independent of schema candidates.
-use tinkle_storage::{OutgoingJob, OutgoingState as S, Storage};
+use tinkle_sdk_storage::{OutgoingJob, OutgoingState as S, Storage};
 
 /// A compact immutable intent whose bytes include an application operation key.
 fn job() -> OutgoingJob {
@@ -244,7 +244,7 @@ fn finite_outgoing_admission() {
 /// already-covered removals and rebuild generations, including replay of a retained outcome.
 #[test]
 fn accepted_hydration_cannot_resurrect_removed_or_rebuilt_messages() {
-    use tinkle_storage::{CacheOps, MessageRow};
+    use tinkle_sdk_storage::{CacheOps, MessageRow};
     let s = Storage::open_in_memory().unwrap();
     let j = job();
     s.insert_outgoing("user:1", &j).unwrap();
@@ -304,7 +304,7 @@ fn accepted_hydration_cannot_resurrect_removed_or_rebuilt_messages() {
 /// must suppress only removed IDs, not an unaffected item whose token happens to be smaller.
 #[test]
 fn replayed_accepted_jobs_never_order_message_acceptance_against_mutation_positions() {
-    use tinkle_storage::{CacheOps, MessageRow, MessageSearchRequest};
+    use tinkle_sdk_storage::{CacheOps, MessageRow, MessageSearchRequest};
     for (acceptance, removal_position) in [(100, 1), (1, 100)] {
         for album in [false, true] {
             let s = Storage::open_in_memory().unwrap();
@@ -386,7 +386,7 @@ fn replayed_accepted_jobs_never_order_message_acceptance_against_mutation_positi
 /// An accepted response has no entity version and cannot replace a separately fetched snapshot.
 #[test]
 fn accepted_response_preserves_existing_user_and_chat_snapshots() {
-    use tinkle_storage::{CacheOps, ChatRow, UserRow};
+    use tinkle_sdk_storage::{CacheOps, ChatRow, UserRow};
     let s = Storage::open_in_memory().unwrap();
     let initial = CacheOps {
         users: vec![UserRow {
@@ -438,7 +438,7 @@ fn structured_outcome_survives_restart() {
         s.transition_outgoing("user:1", &j, S::Dispatching, &[])
             .unwrap();
         let current = s.outgoing("user:1", &j.source, &j.job_id).unwrap().unwrap();
-        let outcome = tinkle_storage::OutgoingOutcome {
+        let outcome = tinkle_sdk_storage::OutgoingOutcome {
             code: 2,
             raw_code: Some(1234),
             unknown_outcome: true,

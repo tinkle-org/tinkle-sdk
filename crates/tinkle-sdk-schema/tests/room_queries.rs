@@ -6,7 +6,7 @@ use prost_types::{
     field_descriptor_proto::{Label, Type},
     FileDescriptorSet, Timestamp,
 };
-use tinkle_schema::{proto as p, proto::room_query_target::Room, room_queries::*};
+use tinkle_sdk_schema::{proto as p, proto::room_query_target::Room, room_queries::*};
 
 #[test]
 fn room_query_messages_and_unary_methods_match_descriptor() {

@@ -275,7 +275,7 @@ mod review_tests {
                         crate::client::IngestBatch {
                             messages: &[],
                             users: &[],
-                            chats: &[tinkle_schema::proto::Chat {
+                            chats: &[tinkle_sdk_schema::proto::Chat {
                                 chat_id: 42,
                                 ..Default::default()
                             }],
@@ -381,7 +381,7 @@ mod review_tests {
         let store = Arc::new(ReviewStore::default());
         client.bind_enrollment_store(store.clone()).await.unwrap();
         let epoch = client.reconcile_epoch();
-        let chats = [tinkle_schema::proto::Chat {
+        let chats = [tinkle_sdk_schema::proto::Chat {
             chat_id: 42,
             ..Default::default()
         }];

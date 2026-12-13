@@ -1,7 +1,7 @@
 //! Current owner-specific representation reads, independent of accepted action receipts.
 use crate::Client;
 use prost::Message;
-use tinkle_schema::proto as p;
+use tinkle_sdk_schema::proto as p;
 
 impl Client {
     /// Fetch a complete current representation projection under its exact original owner/version.
@@ -30,7 +30,7 @@ impl Client {
                             && p.representation_revision.is_some_and(|r| r > 0)
                     })
                     .ok_or(crate::SendError::NotFound)?;
-                tinkle_schema::representations::validate_thumbnail(
+                tinkle_sdk_schema::representations::validate_thumbnail(
                     photo.file_id,
                     photo.thumbnail.as_ref(),
                 )
@@ -74,7 +74,7 @@ impl Client {
                             && p.representation_revision.is_some_and(|r| r > 0)
                     })
                     .ok_or(crate::SendError::NotFound)?;
-                tinkle_schema::representations::validate_thumbnail(
+                tinkle_sdk_schema::representations::validate_thumbnail(
                     photo.file_id,
                     photo.thumbnail.as_ref(),
                 )
@@ -87,7 +87,7 @@ impl Client {
                             if let Some(row) = s.get_user(principal, photo.user_id)? {
                                 let mut user =
                                     p::User::decode(row.proto.as_slice()).map_err(|_| {
-                                        tinkle_storage::StorageError::Corrupt(
+                                        tinkle_sdk_storage::StorageError::Corrupt(
                                             "invalid cached user".into(),
                                         )
                                     })?;
@@ -139,7 +139,7 @@ impl Client {
                             && v.representation_revision.is_some_and(|r| r > 0)
                     })
                     .ok_or(crate::SendError::NotFound)?;
-                tinkle_schema::representations::validate_thumbnail(
+                tinkle_sdk_schema::representations::validate_thumbnail(
                     asset.file_id,
                     asset.thumbnail.as_ref(),
                 )
@@ -163,7 +163,7 @@ async fn current_photo_room(caller: &Client, id: i64) -> Result<p::Chat, crate::
     let budget = caller.call_budget(30_000)?;
     let bytes = caller
         .call_raw(
-            tinkle_schema::methods::channelsservice::GET_CHANNELS,
+            tinkle_sdk_schema::methods::channelsservice::GET_CHANNELS,
             p::GetChannelsRequest {
                 channel_ids: vec![id],
             }
@@ -178,7 +178,7 @@ async fn current_photo_room(caller: &Client, id: i64) -> Result<p::Chat, crate::
     }
     let bytes = caller
         .call_raw(
-            tinkle_schema::methods::messagesservice::GET_CHATS,
+            tinkle_sdk_schema::methods::messagesservice::GET_CHATS,
             p::GetChatsRequest { chat_ids: vec![id] }.encode_to_vec(),
             Client::remaining_timeout_ms(&budget)?,
         )

@@ -1,7 +1,7 @@
 //! Exact owner-specific action fields and ordered send receipts.
 #![cfg(tinkle_async_actions)]
 use prost::Message;
-use tinkle_schema::proto as p;
+use tinkle_sdk_schema::proto as p;
 
 /// Compact candidate tags retain each action's owning-domain request and status fields.
 #[test]
@@ -157,12 +157,12 @@ fn all_domain_hints_decode_and_reject_zero_revisions() {
             value: bytes,
         };
         assert!(
-            tinkle_schema::sync::notification(&any.encode_to_vec()).is_ok(),
+            tinkle_sdk_schema::sync::notification(&any.encode_to_vec()).is_ok(),
             "{name}"
         );
         any.value.clear();
         assert!(
-            tinkle_schema::sync::notification(&any.encode_to_vec()).is_err(),
+            tinkle_sdk_schema::sync::notification(&any.encode_to_vec()).is_err(),
             "{name}"
         );
     }

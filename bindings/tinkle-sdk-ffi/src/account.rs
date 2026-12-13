@@ -27,15 +27,15 @@ pub struct AccountState {
     pub sessions: Option<Vec<AccountSession>>,
 }
 
-impl From<libtinkle::SessionState> for AccountState {
+impl From<tinkle_sdk::SessionState> for AccountState {
     /// Project owned records only; no prost or credential-bearing objects cross UniFFI.
-    fn from(state: libtinkle::SessionState) -> Self {
+    fn from(state: tinkle_sdk::SessionState) -> Self {
         Self {
             revision: state.revision,
             status: state.status.into(),
             reason: state.reason.map(|r| match r {
-                libtinkle::SessionSignOutReason::SelfLogout => AccountSignOutReason::SelfLogout,
-                libtinkle::SessionSignOutReason::SessionRetired => {
+                tinkle_sdk::SessionSignOutReason::SelfLogout => AccountSignOutReason::SelfLogout,
+                tinkle_sdk::SessionSignOutReason::SessionRetired => {
                     AccountSignOutReason::SessionRetired
                 }
             }),
@@ -49,7 +49,7 @@ impl From<libtinkle::SessionState> for AccountState {
 /// Opaque one-consumer subscription. It does not retain TinkleClient or a foreign callback.
 #[derive(uniffi::Object)]
 pub struct AccountStateSubscription {
-    inner: libtinkle::SessionStateSubscription,
+    inner: tinkle_sdk::SessionStateSubscription,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -131,40 +131,40 @@ pub struct AccountStatus {
     pub enrollment_observation: AccountEnrollmentObservation,
 }
 
-impl From<libtinkle::SessionStatus> for AccountStatus {
+impl From<tinkle_sdk::SessionStatus> for AccountStatus {
     /// Preserve all lifecycle distinctions without inferring retirement from errors.
-    fn from(status: libtinkle::SessionStatus) -> Self {
+    fn from(status: tinkle_sdk::SessionStatus) -> Self {
         Self {
             network: match status.network {
-                libtinkle::SessionNetwork::Available => AccountNetwork::Available,
-                libtinkle::SessionNetwork::Unavailable => AccountNetwork::Unavailable,
+                tinkle_sdk::SessionNetwork::Available => AccountNetwork::Available,
+                tinkle_sdk::SessionNetwork::Unavailable => AccountNetwork::Unavailable,
             },
             authorization: match status.authorization {
-                libtinkle::SessionAuthorization::Unknown => AccountAuthorization::Unknown,
-                libtinkle::SessionAuthorization::Active => AccountAuthorization::Active,
-                libtinkle::SessionAuthorization::SignedOut => AccountAuthorization::SignedOut,
+                tinkle_sdk::SessionAuthorization::Unknown => AccountAuthorization::Unknown,
+                tinkle_sdk::SessionAuthorization::Active => AccountAuthorization::Active,
+                tinkle_sdk::SessionAuthorization::SignedOut => AccountAuthorization::SignedOut,
             },
             cleanup: match status.cleanup {
-                libtinkle::SessionCleanup::NotStarted => AccountCleanup::NotStarted,
-                libtinkle::SessionCleanup::Pending => AccountCleanup::Pending,
-                libtinkle::SessionCleanup::Complete => AccountCleanup::Complete,
-                libtinkle::SessionCleanup::Failed => AccountCleanup::Failed,
+                tinkle_sdk::SessionCleanup::NotStarted => AccountCleanup::NotStarted,
+                tinkle_sdk::SessionCleanup::Pending => AccountCleanup::Pending,
+                tinkle_sdk::SessionCleanup::Complete => AccountCleanup::Complete,
+                tinkle_sdk::SessionCleanup::Failed => AccountCleanup::Failed,
             },
             restart_safe_store: status.restart_safe_store,
             enrollment_observation: match status.enrollment_observation {
-                libtinkle::EnrollmentObservation::NotObserved => {
+                tinkle_sdk::EnrollmentObservation::NotObserved => {
                     AccountEnrollmentObservation::NotObserved
                 }
-                libtinkle::EnrollmentObservation::Unknown => AccountEnrollmentObservation::Unknown,
-                libtinkle::EnrollmentObservation::Retired => AccountEnrollmentObservation::Retired,
-                libtinkle::EnrollmentObservation::Superseded => {
+                tinkle_sdk::EnrollmentObservation::Unknown => AccountEnrollmentObservation::Unknown,
+                tinkle_sdk::EnrollmentObservation::Retired => AccountEnrollmentObservation::Retired,
+                tinkle_sdk::EnrollmentObservation::Superseded => {
                     AccountEnrollmentObservation::Superseded
                 }
-                libtinkle::EnrollmentObservation::Unavailable => {
+                tinkle_sdk::EnrollmentObservation::Unavailable => {
                     AccountEnrollmentObservation::Unavailable
                 }
-                libtinkle::EnrollmentObservation::Parked => AccountEnrollmentObservation::Parked,
-                libtinkle::EnrollmentObservation::Unsupported => {
+                tinkle_sdk::EnrollmentObservation::Parked => AccountEnrollmentObservation::Parked,
+                tinkle_sdk::EnrollmentObservation::Unsupported => {
                     AccountEnrollmentObservation::Unsupported
                 }
             },
@@ -203,9 +203,9 @@ pub struct AccountSession {
     pub unconfirmed: bool,
 }
 
-impl From<tinkle_schema::proto::Session> for AccountSession {
+impl From<tinkle_sdk_schema::proto::Session> for AccountSession {
     /// Transfer the complete secret-free projection without parsing labels or dates.
-    fn from(session: tinkle_schema::proto::Session) -> Self {
+    fn from(session: tinkle_sdk_schema::proto::Session) -> Self {
         Self {
             id: session.id,
             device_model: session.device_model,
@@ -283,7 +283,7 @@ impl TinkleClient {
 }
 
 /// Keep ambiguous revocation outcomes nonretryable without changing other error mappings.
-fn revocation_error(error: libtinkle::TinkleError) -> FfiError {
+fn revocation_error(error: tinkle_sdk::TinkleError) -> FfiError {
     if error.is_unknown_outcome() {
         FfiError::Network("revocation outcome unknown; do not retry automatically".into())
     } else {
@@ -292,7 +292,7 @@ fn revocation_error(error: libtinkle::TinkleError) -> FfiError {
 }
 
 /// A lost confirmation reply is not a retryable read or proof that the mutation did not commit.
-fn confirmation_error(error: libtinkle::TinkleError) -> FfiError {
+fn confirmation_error(error: tinkle_sdk::TinkleError) -> FfiError {
     if error.is_unknown_outcome() {
         FfiError::Network("confirmation outcome unknown; do not retry automatically".into())
     } else {
@@ -372,13 +372,13 @@ mod tests {
     #[test]
     /// Missing and explicitly empty snapshots stay distinct and review flags are not inferred.
     fn exported_state_projection_preserves_review_flags_and_absence() {
-        let session = AccountSession::from(tinkle_schema::proto::Session {
+        let session = AccountSession::from(tinkle_sdk_schema::proto::Session {
             unconfirmed: true,
             current: false,
             ..Default::default()
         });
         assert!(session.unconfirmed && !session.current);
-        let current = AccountSession::from(tinkle_schema::proto::Session {
+        let current = AccountSession::from(tinkle_sdk_schema::proto::Session {
             unconfirmed: true,
             current: true,
             ..Default::default()
@@ -387,7 +387,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "run via scripts/with-native-fixture.py --port 0 cargo test -p tinkle-ffi exported_targeted_revocation_returning_lost_response -- --ignored"]
+    #[ignore = "run via scripts/with-native-fixture.py --port 0 cargo test -p tinkle-sdk-ffi exported_targeted_revocation_returning_lost_response -- --ignored"]
     /// Lose a synthetic Returning mutation reply; reconnect must preserve peers without replay.
     /// This exercises SDK transport/exports, not account authority or retirement policy.
     async fn exported_targeted_revocation_returning_lost_response_is_unknown_and_never_replayed() {
@@ -515,27 +515,27 @@ mod tests {
             )
             .unwrap();
             // Test-only host adoption of validated synthetic ACTIVE material. No public bypass API.
-            let mut active = tinkle_schema::proto::DeviceEnrollmentStatus {
+            let mut active = tinkle_sdk_schema::proto::DeviceEnrollmentStatus {
                 operation_id: "11111111-1111-4111-8111-111111111111".into(),
                 session_id: "22222222-2222-4222-8222-222222222222".into(),
                 handle: vec![8; 8].into(),
                 enrollment_epoch: 1,
                 account_auth_epoch: 1,
                 user_id: 42,
-                scope: tinkle_schema::proto::DeviceKeyScope::Account as i32,
-                state: tinkle_schema::proto::DeviceEnrollmentState::Active as i32,
+                scope: tinkle_sdk_schema::proto::DeviceKeyScope::Account as i32,
+                state: tinkle_sdk_schema::proto::DeviceEnrollmentState::Active as i32,
                 expires_at: Some(Default::default()),
             };
             active.expires_at.as_mut().unwrap().seconds = 253_402_300_799;
             client
                 .core_client()
-                .replace_trust_source(libtinkle::TrustSource::Returning {
-                    trust: libtinkle::ServerTrust {
+                .replace_trust_source(tinkle_sdk::TrustSource::Returning {
+                    trust: tinkle_sdk::ServerTrust {
                         server_public_key: pin.try_into().unwrap(),
                         server_key_id: 7,
                         scope: "fixture".into(),
                     },
-                    enrollment: libtinkle::Enrollment::from_active_status([0x22; 32], &active)
+                    enrollment: tinkle_sdk::Enrollment::from_active_status([0x22; 32], &active)
                         .unwrap(),
                 })
                 .await
@@ -660,7 +660,7 @@ mod tests {
             });
         }
         for error in errors {
-            let error = libtinkle::TinkleError::Syntra(error);
+            let error = tinkle_sdk::TinkleError::Syntra(error);
             assert!(error.is_unknown_outcome());
             assert!(matches!(
                 confirmation_error(error.clone()),
@@ -679,11 +679,11 @@ mod tests {
     fn revocation_preserves_other_error_mappings() {
         use syntra_core::{ErrorCode, SyntraError};
         let mut errors = vec![
-            libtinkle::TinkleError::NotConnected("offline".into()),
-            libtinkle::TinkleError::SignedOut,
-            libtinkle::TinkleError::Codec("invalid input".into()),
-            libtinkle::TinkleError::NetworkUnavailable,
-            libtinkle::TinkleError::Syntra(SyntraError::Cancelled("cancelled".into())),
+            tinkle_sdk::TinkleError::NotConnected("offline".into()),
+            tinkle_sdk::TinkleError::SignedOut,
+            tinkle_sdk::TinkleError::Codec("invalid input".into()),
+            tinkle_sdk::TinkleError::NetworkUnavailable,
+            tinkle_sdk::TinkleError::Syntra(SyntraError::Cancelled("cancelled".into())),
         ];
         for code in [
             ErrorCode::Unauthenticated,
@@ -700,7 +700,7 @@ mod tests {
             ErrorCode::DataLoss,
             ErrorCode::Unspecified,
         ] {
-            errors.push(libtinkle::TinkleError::Syntra(SyntraError::Rpc {
+            errors.push(tinkle_sdk::TinkleError::Syntra(SyntraError::Rpc {
                 code,
                 raw_code: None,
                 message: "rejected".into(),
@@ -721,7 +721,7 @@ mod tests {
     /// Mapping preserves every public field, including large dates and build strings.
     #[test]
     fn session_projection_preserves_all_fields() {
-        let session = tinkle_schema::proto::Session {
+        let session = tinkle_sdk_schema::proto::Session {
             id: "78e5c289-656b-4428-a091-2dddf6828465".into(),
             device_model: "device".into(),
             platform: "ios".into(),

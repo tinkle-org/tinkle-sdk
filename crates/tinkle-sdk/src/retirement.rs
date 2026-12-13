@@ -9,7 +9,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
-use tinkle_schema::proto::{
+use tinkle_sdk_schema::proto::{
     DeviceEnrollmentDisposition, DeviceEnrollmentReference, DeviceEnrollmentStatus,
     GetEnrollmentDispositionRequest, GetEnrollmentDispositionResponse, InitConnectRequest,
     InitConnectResponse,
@@ -19,7 +19,8 @@ use tinkle_schema::proto::{
 pub const RETIREMENT_OBSERVATION_INTERVAL: Duration = Duration::from_secs(60);
 /// Absolute ceiling for snapshot, route selection, proof, RPC and evidence recheck.
 pub const RETIREMENT_OBSERVATION_BUDGET: Duration = Duration::from_secs(5);
-const DISPOSITION_METHOD: &str = tinkle_schema::methods::authservice::GET_ENROLLMENT_DISPOSITION;
+const DISPOSITION_METHOD: &str =
+    tinkle_sdk_schema::methods::authservice::GET_ENROLLMENT_DISPOSITION;
 
 /// Last independently authorized observation; unknown/error states neither grant
 /// account admission nor authorize credential erasure.

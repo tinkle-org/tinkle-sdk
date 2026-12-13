@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 use syntra_core::error::{ErrorCode, SyntraError};
-use tinkle_schema::sync::SyncError;
+use tinkle_sdk_schema::sync::SyncError;
 
 #[derive(Debug, Error, Clone)]
 pub enum TinkleError {

@@ -76,7 +76,7 @@ pub struct SessionState {
     /// First sign-out cause, retained through cleanup failure and retries.
     pub reason: Option<SessionSignOutReason>,
     /// Complete GetSessions snapshot, never synthesized from a hint or confirmation reply.
-    pub sessions: Option<Vec<tinkle_schema::proto::Session>>,
+    pub sessions: Option<Vec<tinkle_sdk_schema::proto::Session>>,
 }
 
 /// Typed, bounded ingress to the sole serialized account reducer.
@@ -88,7 +88,11 @@ enum Transition {
     Cleanup(SessionCleanup),
     Store(bool),
     Observation(crate::EnrollmentObservation),
-    Review(Arc<LiveGeneration>, u64, Vec<tinkle_schema::proto::Session>),
+    Review(
+        Arc<LiveGeneration>,
+        u64,
+        Vec<tinkle_sdk_schema::proto::Session>,
+    ),
     Dirty(Option<Arc<LiveGeneration>>),
 }
 
@@ -573,7 +577,7 @@ mod tests {
         let owner = SessionCoordinator::new(false);
         let generation = active(&owner);
         let demand = owner.owner.lock().unwrap().demand;
-        let sessions = vec![tinkle_schema::proto::Session {
+        let sessions = vec![tinkle_sdk_schema::proto::Session {
             id: "78e5c289-656b-4428-a091-2dddf6828465".into(),
             ..Default::default()
         }];

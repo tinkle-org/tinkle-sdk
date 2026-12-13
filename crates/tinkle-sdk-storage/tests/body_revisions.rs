@@ -1,5 +1,5 @@
 //! Authoritative body revision ordering and FTS snapshot invalidation, without journal forgery.
-use tinkle_storage::{CacheOps, MessageRow, MessageSearchRequest, Storage, StorageError};
+use tinkle_sdk_storage::{CacheOps, MessageRow, MessageSearchRequest, Storage, StorageError};
 
 /// Construct one row with an independently supplied body version, not a mutation position.
 fn ops(id: i64, revision: Option<i64>, body: &str, proto: u8) -> CacheOps {
@@ -148,7 +148,7 @@ fn absent_revision_uses_only_edit_date() {
 /// File references are replaced only by the transaction's winning body, including removal.
 #[test]
 fn winning_body_replaces_refs_and_stale_body_cannot_add_them() {
-    use tinkle_storage::MessageFileRef;
+    use tinkle_sdk_storage::MessageFileRef;
     let s = Storage::open_in_memory().unwrap();
     let with_file = |revision, file_id| {
         let mut value = ops(1, Some(revision), "body", revision as u8);
@@ -184,7 +184,7 @@ fn winning_body_replaces_refs_and_stale_body_cannot_add_them() {
 /// The head follows acceptance, not numeric IDs; an unknown position cannot replace it.
 #[test]
 fn dialog_head_uses_acceptance_order() {
-    use tinkle_storage::DialogRow;
+    use tinkle_sdk_storage::DialogRow;
     let s = Storage::open_in_memory().unwrap();
     for (id, position, expected_head) in [
         (900, Some(1), 900),
@@ -220,7 +220,7 @@ fn dialog_head_uses_acceptance_order() {
 /// A smaller-ID accepted successor can advance after reopen without affecting another account.
 #[test]
 fn removed_dialog_head_does_not_stall_the_next_accepted_message_after_reopen() {
-    use tinkle_storage::DialogRow;
+    use tinkle_sdk_storage::DialogRow;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cache.sqlite");
     let value = |id, accept| {
@@ -285,7 +285,7 @@ fn removed_dialog_head_does_not_stall_the_next_accepted_message_after_reopen() {
 /// Keep their current bodies and avatar refs together until an explicit authoritative refresh.
 #[test]
 fn unversioned_hydration_cannot_replace_entities_or_pin_stale_avatars() {
-    use tinkle_storage::{ChatRow, EntityFileRef, FileRow, UserRow};
+    use tinkle_sdk_storage::{ChatRow, EntityFileRef, FileRow, UserRow};
     let s = Storage::open_in_memory().unwrap();
     let entities = |version: u8| CacheOps {
         users: vec![UserRow {

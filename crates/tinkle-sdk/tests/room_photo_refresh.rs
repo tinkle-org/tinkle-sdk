@@ -1,10 +1,10 @@
 //! Native candidate boundary tests for kindless, exact-source room-photo references.
 #![cfg(tinkle_async_actions)]
 mod support;
-use libtinkle::{Client, SendError, Storage};
 use prost::Message;
 use std::sync::{Arc, Mutex};
-use tinkle_schema::proto as p;
+use tinkle_sdk::{Client, SendError, Storage};
+use tinkle_sdk_schema::proto as p;
 
 /// One globally identified room and its exact current photo representation.
 fn room(kind: p::ChatType) -> p::Chat {

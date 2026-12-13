@@ -1,11 +1,11 @@
 //! Typed Messages boundary regressions; invalid input must fail before transport admission.
-use libtinkle::sending::OutgoingState;
-use libtinkle::{
-    CancelToken, Client, InMemoryCursorStore, OutgoingRequest, SendRetry, TinkleError,
-};
 use prost::Message as _;
 use std::sync::{Arc, Mutex};
-use tinkle_schema::proto as p;
+use tinkle_sdk::sending::OutgoingState;
+use tinkle_sdk::{
+    CancelToken, Client, InMemoryCursorStore, OutgoingRequest, SendRetry, TinkleError,
+};
+use tinkle_sdk_schema::proto as p;
 mod support;
 
 /// A nonzero operation key does not make a missing conversation valid.
@@ -18,7 +18,7 @@ async fn send_rejects_missing_target_before_transport() {
     );
     let result = client
         .messages()
-        .send_message(tinkle_schema::proto::SendMessageRequest {
+        .send_message(tinkle_sdk_schema::proto::SendMessageRequest {
             idempotency_key: 7,
             message: "hello".into(),
             ..Default::default()
@@ -99,7 +99,7 @@ async fn scheduled_selection_and_poll_close_validate_before_transport() {
 /// durable-byte freezing in immediate and scheduled modes; no late token lookup.
 #[tokio::test]
 async fn draft_clear_target_send_matrix_freezes_original_pair() {
-    let storage = Arc::new(libtinkle::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap());
     let client = Client::new_sqlite(
         support::config("127.0.0.1:1".parse().unwrap()),
         support::source(),
@@ -333,7 +333,7 @@ async fn durable_send_cancel_restart_exact_retry_and_cache() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cache.sqlite");
     let path = path.to_str().unwrap();
-    let storage = Arc::new(libtinkle::Storage::open(path).unwrap());
+    let storage = Arc::new(tinkle_sdk::Storage::open(path).unwrap());
     let client = Client::new_sqlite(config.clone(), support::source(), storage.clone());
     client.set_principal_user_id(42).await;
     client.connect().await.unwrap();
@@ -404,7 +404,7 @@ async fn durable_send_cancel_restart_exact_retry_and_cache() {
     client.close().await;
     drop(client);
     drop(storage);
-    let storage = Arc::new(libtinkle::Storage::open(path).unwrap());
+    let storage = Arc::new(tinkle_sdk::Storage::open(path).unwrap());
     let client = Client::new_sqlite(config, support::source(), storage.clone());
     client.set_principal_user_id(42).await;
     // Retained outcome is inspectable offline, with no dial or replay.
@@ -433,7 +433,7 @@ async fn durable_send_cancel_restart_exact_retry_and_cache() {
     let hits = storage
         .search_messages(
             "user:42",
-            &tinkle_storage::MessageSearchRequest {
+            &tinkle_sdk_storage::MessageSearchRequest {
                 query: "durable".into(),
                 ..Default::default()
             },
@@ -846,7 +846,7 @@ async fn all_messages_methods_cross_the_encrypted_boundary() {
             limit: 20,
         }
     );
-    let expected: std::collections::BTreeSet<_> = tinkle_schema::methods::ALL_METHODS
+    let expected: std::collections::BTreeSet<_> = tinkle_sdk_schema::methods::ALL_METHODS
         .iter()
         .filter(|(m, _, _)| m.starts_with("/tinkle.v1.MessagesService/"))
         .map(|(m, _, _)| m.to_string())
@@ -987,9 +987,9 @@ async fn metadata_revisions_and_filtered_horizon_cross_encrypted_reconciliation(
         }
         handle.close().await;
     });
-    let storage = Arc::new(libtinkle::Storage::open_in_memory().unwrap());
-    let ops = tinkle_storage::CacheOps {
-        messages: vec![tinkle_storage::MessageRow {
+    let storage = Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap());
+    let ops = tinkle_sdk_storage::CacheOps {
+        messages: vec![tinkle_sdk_storage::MessageRow {
             conversation_key: "target:room:7".into(),
             message_id: 1,
             peer_kind: "room".into(),

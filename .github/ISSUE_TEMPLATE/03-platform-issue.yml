@@ -51,8 +51,8 @@ body:
       description: Include Rust repro commands and the exact source revision. Consumer integrations need separate evidence.
       placeholder: |
         ```sh
-        cargo check --locked -p tinkle-ffi
-        cargo check --locked -p tinkle-schema -p libtinkle-web --target wasm32-unknown-unknown
+        cargo check --locked -p tinkle-sdk-ffi
+        cargo check --locked -p tinkle-sdk-schema -p tinkle-sdk-web --target wasm32-unknown-unknown
         ```
     validations:
       required: true
@@ -62,7 +62,7 @@ body:
       label: Environment
       description: Toolchain pins that matter for bindings.
       placeholder: |
-        libtinkle git sha:
+        tinkle-sdk git sha:
         rustc --version --verbose:
         uniffi version:
         Xcode + native target + deployment target:

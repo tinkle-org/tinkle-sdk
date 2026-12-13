@@ -1,6 +1,6 @@
 //! UniFFI client object: the entry point for foreign hosts.
 //!
-//! [`TinkleClient`] wraps [`libtinkle::Client`]. All method params are
+//! [`TinkleClient`] wraps [`tinkle_sdk::Client`]. All method params are
 //! owned (`String`/`Vec`/records); no `&str`, no Syntra/prost types, and
 //! no cancellation tokens cross the boundary. Dropping the foreign
 //! future cancels the in-flight Rust future. Logout waiters detach from retained
@@ -46,7 +46,7 @@ pub struct FfiSubscribeResponse {
     pub targets: Vec<String>,
 }
 
-/// Per-target reconciliation status (see `libtinkle::ReconcileStatus`).
+/// Per-target reconciliation status (see `tinkle_sdk::ReconcileStatus`).
 ///
 /// `None` from [`TinkleClient::target_status`] means untracked (never
 /// subscribed or since removed); any returned variant is the live
@@ -58,12 +58,12 @@ pub enum FfiReconcileStatus {
     Failed,
 }
 
-impl From<libtinkle::ReconcileStatus> for FfiReconcileStatus {
-    fn from(s: libtinkle::ReconcileStatus) -> Self {
+impl From<tinkle_sdk::ReconcileStatus> for FfiReconcileStatus {
+    fn from(s: tinkle_sdk::ReconcileStatus) -> Self {
         match s {
-            libtinkle::ReconcileStatus::Idle => Self::Idle,
-            libtinkle::ReconcileStatus::Reconciling => Self::Reconciling,
-            libtinkle::ReconcileStatus::Failed => Self::Failed,
+            tinkle_sdk::ReconcileStatus::Idle => Self::Idle,
+            tinkle_sdk::ReconcileStatus::Reconciling => Self::Reconciling,
+            tinkle_sdk::ReconcileStatus::Failed => Self::Failed,
         }
     }
 }
@@ -169,76 +169,80 @@ pub enum FfiSyncEvent {
     ReactionEffect { payload: Vec<u8> },
 }
 
-impl From<libtinkle::SyncEvent> for FfiSyncEvent {
-    fn from(e: libtinkle::SyncEvent) -> Self {
+impl From<tinkle_sdk::SyncEvent> for FfiSyncEvent {
+    fn from(e: tinkle_sdk::SyncEvent) -> Self {
         match e {
             #[cfg(tinkle_async_actions)]
-            libtinkle::SyncEvent::SendStatusChanged(v) => Self::SendStatusChanged {
+            tinkle_sdk::SyncEvent::SendStatusChanged(v) => Self::SendStatusChanged {
                 payload: v.notification.encode_to_vec(),
             },
             #[cfg(tinkle_async_actions)]
-            libtinkle::SyncEvent::ChatPhotoUpdateChanged(v) => Self::ChatPhotoUpdateChanged {
+            tinkle_sdk::SyncEvent::ChatPhotoUpdateChanged(v) => Self::ChatPhotoUpdateChanged {
                 payload: v.notification.encode_to_vec(),
             },
             #[cfg(tinkle_async_actions)]
-            libtinkle::SyncEvent::ChannelPhotoUpdateChanged(v) => Self::ChannelPhotoUpdateChanged {
+            tinkle_sdk::SyncEvent::ChannelPhotoUpdateChanged(v) => {
+                Self::ChannelPhotoUpdateChanged {
+                    payload: v.notification.encode_to_vec(),
+                }
+            }
+            #[cfg(tinkle_async_actions)]
+            tinkle_sdk::SyncEvent::ProfilePhotoUpdateChanged(v) => {
+                Self::ProfilePhotoUpdateChanged {
+                    payload: v.notification.encode_to_vec(),
+                }
+            }
+            #[cfg(tinkle_async_actions)]
+            tinkle_sdk::SyncEvent::AssetChangeChanged(v) => Self::AssetChangeChanged {
                 payload: v.notification.encode_to_vec(),
             },
             #[cfg(tinkle_async_actions)]
-            libtinkle::SyncEvent::ProfilePhotoUpdateChanged(v) => Self::ProfilePhotoUpdateChanged {
-                payload: v.notification.encode_to_vec(),
-            },
-            #[cfg(tinkle_async_actions)]
-            libtinkle::SyncEvent::AssetChangeChanged(v) => Self::AssetChangeChanged {
-                payload: v.notification.encode_to_vec(),
-            },
-            #[cfg(tinkle_async_actions)]
-            libtinkle::SyncEvent::ProfilePhotoRepresentationChanged(v) => {
+            tinkle_sdk::SyncEvent::ProfilePhotoRepresentationChanged(v) => {
                 Self::ProfilePhotoRepresentationChanged {
                     payload: v.notification.encode_to_vec(),
                 }
             }
             #[cfg(tinkle_async_actions)]
-            libtinkle::SyncEvent::ChatPhotoRepresentationChanged(v) => {
+            tinkle_sdk::SyncEvent::ChatPhotoRepresentationChanged(v) => {
                 Self::ChatPhotoRepresentationChanged {
                     payload: v.notification.encode_to_vec(),
                 }
             }
             #[cfg(tinkle_async_actions)]
-            libtinkle::SyncEvent::StickerAssetRepresentationChanged(v) => {
+            tinkle_sdk::SyncEvent::StickerAssetRepresentationChanged(v) => {
                 Self::StickerAssetRepresentationChanged {
                     payload: v.notification.encode_to_vec(),
                 }
             }
-            libtinkle::SyncEvent::ReactionEffect(effect) => Self::ReactionEffect {
+            tinkle_sdk::SyncEvent::ReactionEffect(effect) => Self::ReactionEffect {
                 payload: effect.notification.encode_to_vec(),
             },
-            libtinkle::SyncEvent::ConversationChanged {
+            tinkle_sdk::SyncEvent::ConversationChanged {
                 target_key,
                 applied_accept_seq,
             } => Self::ConversationChanged {
                 target_key,
                 applied_accept_seq,
             },
-            libtinkle::SyncEvent::MessagesChanged {
+            tinkle_sdk::SyncEvent::MessagesChanged {
                 target_key,
                 message_ids,
             } => Self::MessagesChanged {
                 target_key,
                 message_ids,
             },
-            libtinkle::SyncEvent::ConversationRemoved { target_key } => {
+            tinkle_sdk::SyncEvent::ConversationRemoved { target_key } => {
                 Self::ConversationRemoved { target_key }
             }
-            libtinkle::SyncEvent::ReconcileFailed { target_key, error } => {
+            tinkle_sdk::SyncEvent::ReconcileFailed { target_key, error } => {
                 Self::ReconcileFailed { target_key, error }
             }
-            libtinkle::SyncEvent::Connectivity(c) => Self::Connectivity {
+            tinkle_sdk::SyncEvent::Connectivity(c) => Self::Connectivity {
                 user_id: c.user_id,
                 online: c.online,
                 known: c.known,
             },
-            libtinkle::SyncEvent::CheckpointFailed {
+            tinkle_sdk::SyncEvent::CheckpointFailed {
                 target_key,
                 accept_seq,
                 error,
@@ -254,12 +258,12 @@ impl From<libtinkle::SyncEvent> for FfiSyncEvent {
 /// UniFFI client object.
 #[derive(uniffi::Object)]
 pub struct TinkleClient {
-    inner: libtinkle::Client,
+    inner: tinkle_sdk::Client,
 }
 
 impl TinkleClient {
     /// Borrow the same core coordinator used by every exported service adapter.
-    pub(crate) fn core_client(&self) -> &libtinkle::Client {
+    pub(crate) fn core_client(&self) -> &tinkle_sdk::Client {
         &self.inner
     }
 }
@@ -267,9 +271,9 @@ impl TinkleClient {
 #[cfg(all(test, tinkle_room_queries))]
 #[tokio::test]
 async fn room_query_adapters_reject_bad_bytes_and_validate_before_transport() {
-    use tinkle_schema::proto as p;
+    use tinkle_sdk_schema::proto as p;
 
-    let info = libtinkle::ClientInfo::new(
+    let info = tinkle_sdk::ClientInfo::new(
         "test".into(),
         "test".into(),
         "1".into(),
@@ -279,14 +283,14 @@ async fn room_query_adapters_reject_bad_bytes_and_validate_before_transport() {
     )
     .unwrap();
     let client = TinkleClient {
-        inner: libtinkle::Client::new(
-            libtinkle::ClientConfig::new("127.0.0.1", info),
-            libtinkle::TrustSource::Bootstrap(libtinkle::ServerTrust {
+        inner: tinkle_sdk::Client::new(
+            tinkle_sdk::ClientConfig::new("127.0.0.1", info),
+            tinkle_sdk::TrustSource::Bootstrap(tinkle_sdk::ServerTrust {
                 server_public_key: [7; 32],
                 server_key_id: 1,
                 scope: "test".into(),
             }),
-            libtinkle::InMemoryCursorStore::new(),
+            tinkle_sdk::InMemoryCursorStore::new(),
         ),
     };
     for bytes in [vec![], vec![0xff], vec![0; 262145]] {
@@ -310,15 +314,17 @@ async fn room_query_adapters_reject_bad_bytes_and_validate_before_transport() {
 }
 
 /// Validate native route and metadata inputs through the shared FFI configuration adapter.
-fn build_config(config: ClientConfigFfi) -> Result<libtinkle::ClientConfig, FfiError> {
+fn build_config(config: ClientConfigFfi) -> Result<tinkle_sdk::ClientConfig, FfiError> {
     crate::config::validated_core_config(config)
 }
 
-fn build_targets(targets: Vec<TargetSub>) -> Result<Vec<tinkle_schema::proto::Target>, FfiError> {
+fn build_targets(
+    targets: Vec<TargetSub>,
+) -> Result<Vec<tinkle_sdk_schema::proto::Target>, FfiError> {
     targets
         .into_iter()
         .map(|t| {
-            tinkle_schema::sync::target_from_parts(&t.target_kind, t.target_id)
+            tinkle_sdk_schema::sync::target_from_parts(&t.target_kind, t.target_id)
                 .map_err(|e| FfiError::Codec(e.to_string()))
         })
         .collect()
@@ -335,7 +341,7 @@ fn check_watch(watch: &[i64]) -> Result<(), FfiError> {
     Ok(())
 }
 
-async fn observe_watch(inner: &libtinkle::Client, watch: Vec<i64>) -> Result<(), FfiError> {
+async fn observe_watch(inner: &tinkle_sdk::Client, watch: Vec<i64>) -> Result<(), FfiError> {
     // Persist + (re)issue via the retained core watch set. The core stores
     // the union and reissues it on every new connection (connect/reconnect/
     // supervisor reestablish), so presence survives reconnects.
@@ -358,7 +364,7 @@ impl TinkleClient {
         store: Arc<dyn FfiCursorStore>,
     ) -> Result<Arc<Self>, FfiError> {
         crate::runtime::init();
-        let inner = libtinkle::Client::new(
+        let inner = tinkle_sdk::Client::new(
             build_config(config)?,
             trust_source.take()?,
             Arc::new(crate::store::FfiStoreAdapter(store)),
@@ -379,7 +385,7 @@ impl TinkleClient {
         storage: Arc<crate::sqlite::SqliteStorage>,
     ) -> Result<Arc<Self>, FfiError> {
         crate::runtime::init();
-        let inner = libtinkle::Client::new_sqlite(
+        let inner = tinkle_sdk::Client::new_sqlite(
             build_config(config)?,
             trust_source.take()?,
             storage.native_handle(),
@@ -463,9 +469,9 @@ impl TinkleClient {
         text: String,
         idempotency_key: i64,
     ) -> Result<u64, FfiError> {
-        use tinkle_schema::proto::SendMessageRequest;
+        use tinkle_sdk_schema::proto::SendMessageRequest;
 
-        let target = tinkle_schema::sync::target_from_parts(&target_kind, target_id)
+        let target = tinkle_sdk_schema::sync::target_from_parts(&target_kind, target_id)
             .map_err(|e| FfiError::Codec(e.to_string()))?;
         if idempotency_key == 0 {
             return Err(FfiError::Codec(
@@ -617,9 +623,9 @@ impl TinkleClient {
         message_ids: Vec<i64>,
     ) -> Result<Vec<u8>, FfiError> {
         use prost::Message as _;
-        use tinkle_schema::proto::GetMessagesResponse;
+        use tinkle_sdk_schema::proto::GetMessagesResponse;
 
-        let target = tinkle_schema::sync::target_from_parts(&target_kind, target_id)
+        let target = tinkle_sdk_schema::sync::target_from_parts(&target_kind, target_id)
             .map_err(|e| FfiError::Codec(e.to_string()))?;
         if message_ids.is_empty() {
             return Err(FfiError::Codec("message_ids must not be empty".to_string()));
@@ -632,7 +638,7 @@ impl TinkleClient {
         let mut messages = Vec::new();
         let mut users = Vec::new();
         let mut chats = Vec::new();
-        for chunk in tinkle_schema::sync::chunk_message_ids(&message_ids) {
+        for chunk in tinkle_sdk_schema::sync::chunk_message_ids(&message_ids) {
             let resp = self
                 .inner
                 .get_messages(target, chunk)
@@ -673,14 +679,14 @@ impl TinkleClient {
     ) -> Result<Vec<u8>, FfiError> {
         use prost::Message as _;
 
-        let target = tinkle_schema::sync::target_from_parts(&target_kind, target_id)
+        let target = tinkle_sdk_schema::sync::target_from_parts(&target_kind, target_id)
             .map_err(|e| FfiError::Codec(e.to_string()))?;
         if after_accept_seq < 0 {
             return Err(FfiError::Codec(
                 "after_accept_seq must be non-negative".to_string(),
             ));
         }
-        if !(0..=tinkle_schema::sync::MAX_TARGET_CHANGES_LIMIT).contains(&limit) {
+        if !(0..=tinkle_sdk_schema::sync::MAX_TARGET_CHANGES_LIMIT).contains(&limit) {
             return Err(FfiError::Codec("limit must be 0..=500".to_string()));
         }
         let resp = self
@@ -699,7 +705,7 @@ impl TinkleClient {
     /// [`FfiError::Codec`].
     pub async fn files_begin_upload(&self, request: Vec<u8>) -> Result<Vec<u8>, FfiError> {
         use prost::Message as _;
-        let req = tinkle_schema::proto::BeginUploadRequest::decode(&*request)
+        let req = tinkle_sdk_schema::proto::BeginUploadRequest::decode(&*request)
             .map_err(|e| FfiError::Codec(e.to_string()))?;
         let resp = self.inner.begin_upload(req).await.map_err(FfiError::from)?;
         Ok(resp.encode_to_vec())
@@ -710,7 +716,7 @@ impl TinkleClient {
     /// Encoded `UploadPartRequest`/`UploadPartResponse` protobuf bytes.
     pub async fn files_upload_part(&self, request: Vec<u8>) -> Result<Vec<u8>, FfiError> {
         use prost::Message as _;
-        let req = tinkle_schema::proto::UploadPartRequest::decode(&*request)
+        let req = tinkle_sdk_schema::proto::UploadPartRequest::decode(&*request)
             .map_err(|e| FfiError::Codec(e.to_string()))?;
         let resp = self.inner.upload_part(req).await.map_err(FfiError::from)?;
         Ok(resp.encode_to_vec())
@@ -721,7 +727,7 @@ impl TinkleClient {
     /// Encoded `GetUploadStatusRequest`/`GetUploadStatusResponse` bytes.
     pub async fn files_get_upload_status(&self, request: Vec<u8>) -> Result<Vec<u8>, FfiError> {
         use prost::Message as _;
-        let req = tinkle_schema::proto::GetUploadStatusRequest::decode(&*request)
+        let req = tinkle_sdk_schema::proto::GetUploadStatusRequest::decode(&*request)
             .map_err(|e| FfiError::Codec(e.to_string()))?;
         let resp = self
             .inner
@@ -736,7 +742,7 @@ impl TinkleClient {
     /// Encoded `CompleteUploadRequest`/`CompleteUploadResponse` bytes.
     pub async fn files_complete_upload(&self, request: Vec<u8>) -> Result<Vec<u8>, FfiError> {
         use prost::Message as _;
-        let req = tinkle_schema::proto::CompleteUploadRequest::decode(&*request)
+        let req = tinkle_sdk_schema::proto::CompleteUploadRequest::decode(&*request)
             .map_err(|e| FfiError::Codec(e.to_string()))?;
         let resp = self
             .inner
@@ -751,7 +757,7 @@ impl TinkleClient {
     /// Encoded `AbortUploadRequest`/`AbortUploadResponse` bytes.
     pub async fn files_abort_upload(&self, request: Vec<u8>) -> Result<Vec<u8>, FfiError> {
         use prost::Message as _;
-        let req = tinkle_schema::proto::AbortUploadRequest::decode(&*request)
+        let req = tinkle_sdk_schema::proto::AbortUploadRequest::decode(&*request)
             .map_err(|e| FfiError::Codec(e.to_string()))?;
         let resp = self.inner.abort_upload(req).await.map_err(FfiError::from)?;
         Ok(resp.encode_to_vec())
@@ -762,7 +768,7 @@ impl TinkleClient {
     /// Encoded `GetFileInfoRequest`/`GetFileInfoResponse` bytes.
     pub async fn files_get_file_info(&self, request: Vec<u8>) -> Result<Vec<u8>, FfiError> {
         use prost::Message as _;
-        let req = tinkle_schema::proto::GetFileInfoRequest::decode(&*request)
+        let req = tinkle_sdk_schema::proto::GetFileInfoRequest::decode(&*request)
             .map_err(|e| FfiError::Codec(e.to_string()))?;
         let resp = self
             .inner
@@ -777,7 +783,7 @@ impl TinkleClient {
     /// Encoded `DownloadPartRequest`/`DownloadPartResponse` bytes.
     pub async fn files_download_part(&self, request: Vec<u8>) -> Result<Vec<u8>, FfiError> {
         use prost::Message as _;
-        let req = tinkle_schema::proto::DownloadPartRequest::decode(&*request)
+        let req = tinkle_sdk_schema::proto::DownloadPartRequest::decode(&*request)
             .map_err(|e| FfiError::Codec(e.to_string()))?;
         let resp = self
             .inner
@@ -789,7 +795,7 @@ impl TinkleClient {
 
     /// Rust-owned upload (bytes in, `FileInfo` bytes out).
     ///
-    /// Minimal pass-through over [`libtinkle::UploadManager`]: preserves the
+    /// Minimal pass-through over [`tinkle_sdk::UploadManager`]: preserves the
     /// EXACT `BeginUploadRequest` (incl. `Option` presence) across idempotency
     /// retries, decides SOLELY on `BeginUploadResponse.status`, and verifies
     /// the commit. `sha256` is the optional client declaration (32 bytes);
@@ -814,7 +820,7 @@ impl TinkleClient {
                 return Err(FfiError::Codec("sha256 must be 32 bytes".to_string()));
             }
         }
-        let params = libtinkle::UploadParams {
+        let params = tinkle_sdk::UploadParams {
             #[cfg(tinkle_async_actions)]
             processing_intent: None,
             idempotency_key,
@@ -832,7 +838,7 @@ impl TinkleClient {
 
     /// Rust-owned download (file id in, bytes out).
     ///
-    /// Minimal pass-through over [`libtinkle::DownloadManager`]: verifies
+    /// Minimal pass-through over [`tinkle_sdk::DownloadManager`]: verifies
     /// size + SHA-256 and joins in-flight downloads. Per-consumer cancel is
     /// cooperative via dropping the foreign future (no token crosses FFI);
     /// cancelling one consumer never cancels the shared download.
@@ -947,10 +953,10 @@ impl TinkleClient {
 
 fn build_history_request(
     req: FfiHistoryRequest,
-) -> Result<tinkle_schema::proto::GetHistoryRequest, FfiError> {
-    use tinkle_schema::proto::GetHistoryRequest;
+) -> Result<tinkle_sdk_schema::proto::GetHistoryRequest, FfiError> {
+    use tinkle_sdk_schema::proto::GetHistoryRequest;
 
-    let target = tinkle_schema::sync::target_from_parts(&req.target_kind, req.target_id)
+    let target = tinkle_sdk_schema::sync::target_from_parts(&req.target_kind, req.target_id)
         .map_err(|e| FfiError::Codec(e.to_string()))?;
     if req.limit <= 0 || req.limit > 100 {
         return Err(FfiError::Codec("limit must be 1..=100".to_string()));
@@ -983,8 +989,8 @@ fn build_history_request(
 
 fn build_dialogs_request(
     req: FfiDialogsRequest,
-) -> Result<tinkle_schema::proto::GetDialogsRequest, FfiError> {
-    use tinkle_schema::proto::GetDialogsRequest;
+) -> Result<tinkle_sdk_schema::proto::GetDialogsRequest, FfiError> {
+    use tinkle_sdk_schema::proto::GetDialogsRequest;
 
     if let Some(limit) = req.limit {
         if limit <= 0 || limit > 100 {

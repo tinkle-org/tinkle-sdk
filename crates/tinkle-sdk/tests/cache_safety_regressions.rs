@@ -40,10 +40,10 @@ fn action_reply(bytes: Vec<u8>) -> syntra_core::proto::Frame {
         )),
     }
 }
-use libtinkle::{Client, Storage};
 use prost::Message as _;
 use std::sync::Arc;
-use tinkle_schema::proto as p;
+use tinkle_sdk::{Client, Storage};
+use tinkle_sdk_schema::proto as p;
 
 /// Exercise deletion, rebuild/valid-snapshot replacement, and a durable external scope wipe.
 #[tokio::test]
@@ -131,7 +131,7 @@ async fn delayed_history_is_fenced_before_fetch_and_cannot_resurrect_removed_bod
                 .apply_journal_page_fenced(
                     "user:42",
                     "target:room:7",
-                    &tinkle_storage::CacheOps {
+                    &tinkle_sdk_storage::CacheOps {
                         remove_messages: vec![("target:room:7".into(), 1)],
                         ..Default::default()
                     },
@@ -158,7 +158,7 @@ async fn delayed_history_is_fenced_before_fetch_and_cannot_resurrect_removed_bod
         if mode == "delete" {
             assert!(result.unwrap().messages.is_empty());
         } else {
-            assert!(matches!(result, Err(libtinkle::TinkleError::Sync(_))));
+            assert!(matches!(result, Err(tinkle_sdk::TinkleError::Sync(_))));
         }
         assert!(
             storage
@@ -170,7 +170,7 @@ async fn delayed_history_is_fenced_before_fetch_and_cannot_resurrect_removed_bod
         assert!(storage
             .search_messages(
                 "user:42",
-                &tinkle_storage::MessageSearchRequest {
+                &tinkle_sdk_storage::MessageSearchRequest {
                     query: "retiredneedle".into(),
                     ..Default::default()
                 }
@@ -184,7 +184,7 @@ async fn delayed_history_is_fenced_before_fetch_and_cannot_resurrect_removed_bod
             storage
                 .search_messages(
                     "user:42",
-                    &tinkle_storage::MessageSearchRequest {
+                    &tinkle_sdk_storage::MessageSearchRequest {
                         query: "freshneedle".into(),
                         ..Default::default()
                     }
@@ -325,7 +325,7 @@ async fn accepted_album_rehydration_keeps_removals_out_of_offline_fts_without_rp
             .sending()
             .enqueue(
                 "album".into(),
-                libtinkle::OutgoingRequest::Album(p::SendAlbumRequest {
+                tinkle_sdk::OutgoingRequest::Album(p::SendAlbumRequest {
                     target,
                     items,
                     ..Default::default()
@@ -335,14 +335,14 @@ async fn accepted_album_rehydration_keeps_removals_out_of_offline_fts_without_rp
             .unwrap();
         client
             .sending()
-            .resume("album".into(), libtinkle::SendRetry::Never, None)
+            .resume("album".into(), tinkle_sdk::SendRetry::Never, None)
             .await
             .unwrap();
         assert_eq!(
             storage
                 .search_messages(
                     "user:42",
-                    &tinkle_storage::MessageSearchRequest {
+                    &tinkle_sdk_storage::MessageSearchRequest {
                         query: "retiredneedle".into(),
                         ..Default::default()
                     }
@@ -356,7 +356,7 @@ async fn accepted_album_rehydration_keeps_removals_out_of_offline_fts_without_rp
             .apply_journal_page_fenced(
                 "user:42",
                 "target:room:7",
-                &tinkle_storage::CacheOps {
+                &tinkle_sdk_storage::CacheOps {
                     remove_messages: vec![("target:room:7".into(), 1)],
                     ..Default::default()
                 },
@@ -368,7 +368,7 @@ async fn accepted_album_rehydration_keeps_removals_out_of_offline_fts_without_rp
             .sending()
             .resume(
                 "album".into(),
-                libtinkle::SendRetry::ExactKeyedRequest,
+                tinkle_sdk::SendRetry::ExactKeyedRequest,
                 None,
             )
             .await
@@ -376,7 +376,7 @@ async fn accepted_album_rehydration_keeps_removals_out_of_offline_fts_without_rp
         assert!(storage
             .search_messages(
                 "user:42",
-                &tinkle_storage::MessageSearchRequest {
+                &tinkle_sdk_storage::MessageSearchRequest {
                     query: "retiredneedle".into(),
                     ..Default::default()
                 }
@@ -388,7 +388,7 @@ async fn accepted_album_rehydration_keeps_removals_out_of_offline_fts_without_rp
             storage
                 .search_messages(
                     "user:42",
-                    &tinkle_storage::MessageSearchRequest {
+                    &tinkle_sdk_storage::MessageSearchRequest {
                         query: "survivorneedle".into(),
                         ..Default::default()
                     }
@@ -413,7 +413,7 @@ async fn accepted_album_rehydration_keeps_removals_out_of_offline_fts_without_rp
 struct ClientLogs(Arc<std::sync::Mutex<String>>);
 impl tracing::Subscriber for ClientLogs {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == "libtinkle::client"
+        metadata.target() == "tinkle_sdk::client"
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
@@ -554,8 +554,8 @@ async fn offline_sdk_search_does_not_revive_migrated_global_origin_rows() {
             .apply_journal_page_fenced(
                 "user:42",
                 "target:room:7",
-                &tinkle_storage::CacheOps {
-                    messages: vec![tinkle_storage::MessageRow {
+                &tinkle_sdk_storage::CacheOps {
+                    messages: vec![tinkle_sdk_storage::MessageRow {
                         conversation_key: "target:room:7".into(),
                         message_id: 1,
                         peer_kind: "room".into(),
@@ -662,7 +662,7 @@ async fn history_storage_failure_cannot_bypass_a_viewer_tombstone() {
         .apply_journal_page_fenced(
             "user:42",
             "target:room:7",
-            &tinkle_storage::CacheOps {
+            &tinkle_sdk_storage::CacheOps {
                 remove_messages: vec![("target:room:7".into(), 1)],
                 ..Default::default()
             },
@@ -685,7 +685,7 @@ async fn history_storage_failure_cannot_bypass_a_viewer_tombstone() {
         })
         .await;
     assert!(
-        matches!(result, Err(libtinkle::TinkleError::CursorStore(_))),
+        matches!(result, Err(tinkle_sdk::TinkleError::CursorStore(_))),
         "{result:?}"
     );
     assert!(storage

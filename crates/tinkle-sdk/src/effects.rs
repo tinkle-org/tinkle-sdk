@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tinkle_schema::proto::MessageChanged;
+use tinkle_sdk_schema::proto::MessageChanged;
 
 /// App-visible body-free notification; hosts must still check the original deadline at display time.
 /// Private scope/monotonic fences prevent queued events escaping through a retired app generation.
@@ -77,7 +77,7 @@ impl ReactionEffects {
         clocks: (Instant, SystemTime),
     ) -> Option<ReactionEffectEvent> {
         let effect = notification.reaction_effect.as_ref()?;
-        if !tinkle_schema::sync::valid_reaction_effect(effect) {
+        if !tinkle_sdk_schema::sync::valid_reaction_effect(effect) {
             return None;
         }
         // Sample monotonic time first: descheduling between clock reads must shorten, never
@@ -119,7 +119,7 @@ impl ReactionEffects {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tinkle_schema::proto as p;
+    use tinkle_sdk_schema::proto as p;
     /// A wall-clock rollback must not resurrect an operation whose original monotonic window ended.
     #[test]
     fn expired_operation_cannot_resurrect_after_wall_clock_rollback() {

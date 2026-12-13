@@ -1,5 +1,5 @@
 //! Storage-owned regressions use opaque payloads, independently of candidate protobuf generation.
-use tinkle_storage::{
+use tinkle_sdk_storage::{
     transfer_intent::TransferIntentError, CacheOps, ChatRow, EntityFileRef, FileRow,
     FileTransferJob, MessageFileRef, MessageRow, Storage, StorageError, UserRow,
 };

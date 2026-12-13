@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use prost::Message as _;
 
-use tinkle_schema::proto::{
+use tinkle_sdk_schema::proto::{
     target, Chat as TinkleChat, Message as TinkleMessage, TargetChange, TargetChangeKind,
     User as TinkleUser,
 };
@@ -40,11 +40,11 @@ fn edit_parts(msg: &TinkleMessage) -> (Option<i64>, Option<i32>) {
 pub fn project_change_to_ops(
     target_key: &str,
     change: &TargetChange,
-) -> Result<tinkle_storage::CacheOps, String> {
-    let mut ops = tinkle_storage::CacheOps::default();
+) -> Result<tinkle_sdk_storage::CacheOps, String> {
+    let mut ops = tinkle_sdk_storage::CacheOps::default();
     let kind = TargetChangeKind::try_from(change.kind)
         .map_err(|_| format!("unknown target change kind {}", change.kind))?;
-    let kind = tinkle_schema::sync::semantic_change_kind(kind);
+    let kind = tinkle_sdk_schema::sync::semantic_change_kind(kind);
     if change.body_invalidated {
         let revision = change
             .message_revision
@@ -114,20 +114,20 @@ pub fn project_change_to_ops(
 pub fn project_message_to_ops(
     target_key: &str,
     msg: &TinkleMessage,
-) -> Result<tinkle_storage::CacheOps, String> {
-    let mut ops = tinkle_storage::CacheOps::default();
+) -> Result<tinkle_sdk_storage::CacheOps, String> {
+    let mut ops = tinkle_sdk_storage::CacheOps::default();
     push_message(&mut ops, target_key, msg)?;
     Ok(ops)
 }
 
 fn push_message(
-    ops: &mut tinkle_storage::CacheOps,
+    ops: &mut tinkle_sdk_storage::CacheOps,
     target_key: &str,
     msg: &TinkleMessage,
 ) -> Result<(), String> {
     #[cfg(tinkle_async_actions)]
     {
-        tinkle_schema::representations::validate_message_representations(msg)
+        tinkle_sdk_schema::representations::validate_message_representations(msg)
             .map_err(|_| "invalid message thumbnail representation".to_string())?;
         ops.message_merger = Some(merge_cached_message);
     }
@@ -151,7 +151,7 @@ fn push_message(
         return Err("message proto too large".into());
     }
     let (edit_secs, edit_nanos) = edit_parts(msg);
-    ops.messages.push(tinkle_storage::MessageRow {
+    ops.messages.push(tinkle_sdk_storage::MessageRow {
         conversation_key: target_key.to_string(),
         message_id: msg.message_id,
         peer_kind: peer_kind.clone(),
@@ -166,7 +166,7 @@ fn push_message(
     });
     if peer_id != 0 {
         let dialog_proto = build_dialog_proto(&peer_kind, peer_id, msg.message_id);
-        ops.dialogs.push(tinkle_storage::DialogRow {
+        ops.dialogs.push(tinkle_sdk_storage::DialogRow {
             peer_kind,
             peer_id,
             top_message: msg.message_id,
@@ -196,8 +196,8 @@ fn push_message(
 /// File rows retain first-wins metadata only for the selected message/entity memberships.
 /// Conflicting clocks are errors: callers must discard the batch and must not commit its cursor.
 pub fn merge_ops(
-    base: &mut tinkle_storage::CacheOps,
-    extra: tinkle_storage::CacheOps,
+    base: &mut tinkle_sdk_storage::CacheOps,
+    extra: tinkle_sdk_storage::CacheOps,
 ) -> Result<(), String> {
     #[cfg(tinkle_async_actions)]
     let mut extra = extra;
@@ -257,7 +257,7 @@ pub fn merge_ops(
                 TinkleMessage::decode(old.proto.as_slice()),
                 TinkleMessage::decode(message.proto.as_slice()),
             ) {
-                return tinkle_schema::sync::fresher_body(&a, &b);
+                return tinkle_sdk_schema::sync::fresher_body(&a, &b);
             }
             match (old_revision, revision) {
                 (Some(a), Some(b)) => b > a,
@@ -308,7 +308,7 @@ pub fn merge_ops(
 }
 
 /// Match storage's first-wins immutable rows and omit files no longer in the selected projections.
-fn coalesce_file_rows(ops: &mut tinkle_storage::CacheOps) {
+fn coalesce_file_rows(ops: &mut tinkle_sdk_storage::CacheOps) {
     let projected = !ops.messages.is_empty() || !ops.users.is_empty() || !ops.chats.is_empty();
     let referenced: HashSet<_> = ops
         .message_files
@@ -331,13 +331,14 @@ fn coalesce_file_rows(ops: &mut tinkle_storage::CacheOps) {
 #[cfg(tinkle_async_actions)]
 fn merge_cached_message(
     old: &[u8],
-    incoming: &tinkle_storage::MessageRow,
-) -> Result<Option<tinkle_storage::CacheOps>, tinkle_storage::StorageError> {
-    let invalid = || tinkle_storage::StorageError::Corrupt("invalid representation body".into());
+    incoming: &tinkle_sdk_storage::MessageRow,
+) -> Result<Option<tinkle_sdk_storage::CacheOps>, tinkle_sdk_storage::StorageError> {
+    let invalid =
+        || tinkle_sdk_storage::StorageError::Corrupt("invalid representation body".into());
     let old = TinkleMessage::decode(old).map_err(|_| invalid())?;
     let new = TinkleMessage::decode(incoming.proto.as_slice()).map_err(|_| invalid())?;
     let merged =
-        tinkle_schema::representations::merge_message(&old, &new).map_err(|_| invalid())?;
+        tinkle_sdk_schema::representations::merge_message(&old, &new).map_err(|_| invalid())?;
     if merged == old {
         return Ok(None);
     }
@@ -352,13 +353,13 @@ fn merge_cached_message(
 /// conversation would exceed the SQLite 256-dialog
 /// `apply_journal_page_fenced` batch limit even though every touch targets
 /// the same peer.
-pub fn coalesce_dialog_touches(ops: &mut tinkle_storage::CacheOps) {
+pub fn coalesce_dialog_touches(ops: &mut tinkle_sdk_storage::CacheOps) {
     if ops.dialogs.len() <= 1 {
         return;
     }
     use std::collections::HashMap;
     let mut best: HashMap<(String, i64), usize> = HashMap::new();
-    let mut out: Vec<tinkle_storage::DialogRow> = Vec::with_capacity(ops.dialogs.len());
+    let mut out: Vec<tinkle_sdk_storage::DialogRow> = Vec::with_capacity(ops.dialogs.len());
     for d in ops.dialogs.drain(..) {
         let key = (d.peer_kind.clone(), d.peer_id);
         if let Some(&idx) = best.get(&key) {
@@ -382,10 +383,10 @@ pub fn coalesce_dialog_touches(ops: &mut tinkle_storage::CacheOps) {
 
 /// Encode one user row, skipping non-positive ids and encode failures
 /// (`None` when the row must be dropped).
-pub fn encode_user_row(user: &TinkleUser) -> Option<tinkle_storage::UserRow> {
+pub fn encode_user_row(user: &TinkleUser) -> Option<tinkle_sdk_storage::UserRow> {
     let id = match user.user_type.as_ref() {
-        Some(tinkle_schema::proto::user::UserType::Data(d)) => d.id,
-        Some(tinkle_schema::proto::user::UserType::Empty(e)) => e.id,
+        Some(tinkle_sdk_schema::proto::user::UserType::Data(d)) => d.id,
+        Some(tinkle_sdk_schema::proto::user::UserType::Empty(e)) => e.id,
         None => 0,
     };
     if id <= 0 {
@@ -395,11 +396,11 @@ pub fn encode_user_row(user: &TinkleUser) -> Option<tinkle_storage::UserRow> {
     if user.encode(&mut proto).is_err() {
         return None;
     }
-    Some(tinkle_storage::UserRow { user_id: id, proto })
+    Some(tinkle_sdk_storage::UserRow { user_id: id, proto })
 }
 
 /// Encode one chat row, skipping non-positive ids and encode failures.
-pub fn encode_chat_row(chat: &TinkleChat) -> Option<tinkle_storage::ChatRow> {
+pub fn encode_chat_row(chat: &TinkleChat) -> Option<tinkle_sdk_storage::ChatRow> {
     if chat.chat_id <= 0 {
         return None;
     }
@@ -407,7 +408,7 @@ pub fn encode_chat_row(chat: &TinkleChat) -> Option<tinkle_storage::ChatRow> {
     if chat.encode(&mut proto).is_err() {
         return None;
     }
-    Some(tinkle_storage::ChatRow {
+    Some(tinkle_sdk_storage::ChatRow {
         chat_id: chat.chat_id,
         proto,
     })
@@ -425,8 +426,8 @@ pub fn encode_chat_row(chat: &TinkleChat) -> Option<tinkle_storage::ChatRow> {
 pub fn project_entities_to_ops(
     users: &[TinkleUser],
     chats: &[TinkleChat],
-) -> tinkle_storage::CacheOps {
-    let mut ops = tinkle_storage::CacheOps::default();
+) -> tinkle_sdk_storage::CacheOps {
+    let mut ops = tinkle_sdk_storage::CacheOps::default();
     #[cfg(tinkle_async_actions)]
     {
         ops.entity_representation_advance = Some(advance_entity_representation);
@@ -467,16 +468,17 @@ fn advance_entity_representation(
     kind: &str,
     old: &[u8],
     new: &[u8],
-) -> Result<bool, tinkle_storage::StorageError> {
-    tinkle_schema::representations::entity_representation_advance(kind, old, new)
-        .map_err(|_| tinkle_storage::StorageError::Corrupt("invalid entity representation".into()))
+) -> Result<bool, tinkle_sdk_storage::StorageError> {
+    tinkle_sdk_schema::representations::entity_representation_advance(kind, old, new).map_err(
+        |_| tinkle_sdk_storage::StorageError::Corrupt("invalid entity representation".into()),
+    )
 }
 
 /// Rewrite placeholder file origins (`""`) to a journal `target_key` so the
 /// batch passes `apply_journal_page_fenced` validation
 /// (`file origin_stream must equal page target_key`). Global-pin snapshots
 /// keep `""`.
-pub fn rebase_file_origins(ops: &mut tinkle_storage::CacheOps, target_key: &str) {
+pub fn rebase_file_origins(ops: &mut tinkle_sdk_storage::CacheOps, target_key: &str) {
     for f in &mut ops.files {
         if f.origin_stream.is_empty() {
             f.origin_stream = target_key.to_string();
@@ -489,8 +491,8 @@ pub fn rebase_file_origins(ops: &mut tinkle_storage::CacheOps, target_key: &str)
 /// refs when the same `file_id` appears elsewhere.
 #[allow(dead_code)]
 pub fn project_stickers_to_ops(
-    stickers: &[tinkle_schema::proto::StickerView],
-) -> tinkle_storage::CacheOps {
+    stickers: &[tinkle_sdk_schema::proto::StickerView],
+) -> tinkle_sdk_storage::CacheOps {
     crate::files::project_sticker_files_to_ops(stickers)
 }
 
@@ -506,8 +508,8 @@ pub fn project_messages_to_ops(
     target_key: &str,
     messages: &[TinkleMessage],
     exclude: &HashSet<i64>,
-) -> Result<tinkle_storage::CacheOps, String> {
-    let mut ops = tinkle_storage::CacheOps::default();
+) -> Result<tinkle_sdk_storage::CacheOps, String> {
+    let mut ops = tinkle_sdk_storage::CacheOps::default();
     for m in messages {
         if exclude.contains(&m.message_id) {
             continue;
@@ -519,7 +521,7 @@ pub fn project_messages_to_ops(
 }
 
 fn build_dialog_proto(peer_kind: &str, peer_id: i64, top_message: i64) -> Vec<u8> {
-    use tinkle_schema::proto::{target::Kind, Dialog, Target};
+    use tinkle_sdk_schema::proto::{target::Kind, Dialog, Target};
     let kind = match peer_kind {
         "room" => Some(Kind::ChatId(peer_id)),
         "user" => Some(Kind::UserId(peer_id)),
@@ -553,12 +555,12 @@ mod tests {
         let mut m = message(10, Some(1), None);
         m.body_revision = Some(semantic);
         m.message = format!("semantic {semantic}");
-        m.media = Some(tinkle_schema::proto::Media {
-            media: Some(tinkle_schema::proto::media::Media::Photo(
-                tinkle_schema::proto::Photo {
+        m.media = Some(tinkle_sdk_schema::proto::Media {
+            media: Some(tinkle_sdk_schema::proto::media::Media::Photo(
+                tinkle_sdk_schema::proto::Photo {
                     file_id: 9,
                     representation_revision: Some(revision),
-                    thumbnail: Some(tinkle_schema::proto::Thumbnail {
+                    thumbnail: Some(tinkle_sdk_schema::proto::Thumbnail {
                         file_id: variant,
                         width: 1,
                         height: 1,
@@ -611,7 +613,7 @@ mod tests {
             for id in 1..=250 {
                 let mut m = representation_body(1, revision, 1000 + id * 2 + revision as i64);
                 m.message_id = id;
-                if let Some(tinkle_schema::proto::media::Media::Photo(photo)) =
+                if let Some(tinkle_sdk_schema::proto::media::Media::Photo(photo)) =
                     m.media.as_mut().unwrap().media.as_mut()
                 {
                     photo.file_id = id;
@@ -623,7 +625,7 @@ mod tests {
         assert_eq!(ops.messages.len(), 250);
         assert_eq!(ops.files.len(), 500);
         assert_eq!(ops.message_files.len(), 500);
-        let storage = tinkle_storage::Storage::open_in_memory().unwrap();
+        let storage = tinkle_sdk_storage::Storage::open_in_memory().unwrap();
         storage
             .apply_journal_page_fenced("user:42", "target:room:7", &ops, 500, 0)
             .unwrap();
@@ -641,9 +643,9 @@ mod tests {
     #[test]
     fn coalescing_repeated_identical_media_deduplicates_file_rows() {
         let mut m = message(10, Some(1), None);
-        m.media = Some(tinkle_schema::proto::Media {
-            media: Some(tinkle_schema::proto::media::Media::Photo(
-                tinkle_schema::proto::Photo {
+        m.media = Some(tinkle_sdk_schema::proto::Media {
+            media: Some(tinkle_sdk_schema::proto::media::Media::Photo(
+                tinkle_sdk_schema::proto::Photo {
                     file_id: 9,
                     ..Default::default()
                 },
@@ -654,7 +656,7 @@ mod tests {
         assert_eq!(ops.messages.len(), 1);
         assert_eq!(ops.files.len(), 1);
         assert_eq!(ops.message_files.len(), 1);
-        tinkle_storage::Storage::open_in_memory()
+        tinkle_sdk_storage::Storage::open_in_memory()
             .unwrap()
             .apply_journal_page_fenced("user:42", "target:room:7", &ops, 500, 0)
             .unwrap();
@@ -668,9 +670,9 @@ mod tests {
             for id in 1..=200 {
                 let mut m = message(id, Some(id), None);
                 m.body_revision = Some(revision);
-                m.media = Some(tinkle_schema::proto::Media {
-                    media: Some(tinkle_schema::proto::media::Media::Photo(
-                        tinkle_schema::proto::Photo {
+                m.media = Some(tinkle_sdk_schema::proto::Media {
+                    media: Some(tinkle_sdk_schema::proto::media::Media::Photo(
+                        tinkle_sdk_schema::proto::Photo {
                             file_id: revision * 1000 + id,
                             ..Default::default()
                         },
@@ -683,7 +685,7 @@ mod tests {
         assert_eq!(ops.messages.len(), 200);
         assert_eq!(ops.files.len(), 200);
         assert!(ops.files.iter().all(|f| f.file_id > 3000));
-        tinkle_storage::Storage::open_in_memory()
+        tinkle_sdk_storage::Storage::open_in_memory()
             .unwrap()
             .apply_journal_page_fenced("user:42", "target:room:7", &ops, 600, 0)
             .unwrap();
@@ -696,8 +698,9 @@ mod tests {
     fn storage_merger_persists_its_semantic_clock_before_later_invalidation() {
         fn hybrid(
             old: &[u8],
-            incoming: &tinkle_storage::MessageRow,
-        ) -> Result<Option<tinkle_storage::CacheOps>, tinkle_storage::StorageError> {
+            incoming: &tinkle_sdk_storage::MessageRow,
+        ) -> Result<Option<tinkle_sdk_storage::CacheOps>, tinkle_sdk_storage::StorageError>
+        {
             let mut merged = TinkleMessage::decode(old).unwrap();
             let incoming = TinkleMessage::decode(incoming.proto.as_slice()).unwrap();
             merged.media = incoming.media;
@@ -707,7 +710,7 @@ mod tests {
         }
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("cache.sqlite");
-        let storage = tinkle_storage::Storage::open(path.to_str().unwrap()).unwrap();
+        let storage = tinkle_sdk_storage::Storage::open(path.to_str().unwrap()).unwrap();
         storage
             .apply_journal_page_fenced(
                 "user:42",
@@ -742,7 +745,7 @@ mod tests {
             .apply_journal_page_fenced(
                 "user:42",
                 "target:room:7",
-                &tinkle_storage::CacheOps {
+                &tinkle_sdk_storage::CacheOps {
                     body_invalidations: vec![("target:room:7".into(), 10, 9)],
                     ..Default::default()
                 },
@@ -768,17 +771,17 @@ mod tests {
     #[cfg(tinkle_async_actions)]
     #[test]
     fn independent_representations_keep_newer_semantics_and_fence_replacement_mains() {
-        let storage = tinkle_storage::Storage::open_in_memory().unwrap();
+        let storage = tinkle_sdk_storage::Storage::open_in_memory().unwrap();
         let body = |semantic, representation, main, variant: Option<i64>, text: &str| {
             let mut m = message(10, Some(1), None);
             m.body_revision = Some(semantic);
             m.message = text.into();
-            m.media = Some(tinkle_schema::proto::Media {
-                media: Some(tinkle_schema::proto::media::Media::Photo(
-                    tinkle_schema::proto::Photo {
+            m.media = Some(tinkle_sdk_schema::proto::Media {
+                media: Some(tinkle_sdk_schema::proto::media::Media::Photo(
+                    tinkle_sdk_schema::proto::Photo {
                         file_id: main,
                         representation_revision: Some(representation),
-                        thumbnail: variant.map(|file_id| tinkle_schema::proto::Thumbnail {
+                        thumbnail: variant.map(|file_id| tinkle_sdk_schema::proto::Thumbnail {
                             file_id,
                             width: 1,
                             height: 1,
@@ -839,8 +842,8 @@ mod tests {
     #[cfg(tinkle_async_actions)]
     #[test]
     fn avatar_representation_updates_do_not_replace_semantics_or_source_identity() {
-        use tinkle_schema::proto as p;
-        let storage = tinkle_storage::Storage::open_in_memory().unwrap();
+        use tinkle_sdk_schema::proto as p;
+        let storage = tinkle_sdk_storage::Storage::open_in_memory().unwrap();
         let user = |revision, variant: Option<i64>, name: &str, photo_id, file_id| p::User {
             user_type: Some(p::user::UserType::Data(p::user::UserData {
                 id: 42,
@@ -888,7 +891,7 @@ mod tests {
         assert_eq!(storage.file_refcount("user:1", "", 13).unwrap(), 0);
         assert_eq!(storage.file_refcount("user:1", "", 21).unwrap(), 0);
     }
-    use tinkle_schema::proto::{target::Kind, Target, TargetChange};
+    use tinkle_sdk_schema::proto::{target::Kind, Target, TargetChange};
 
     fn target_room7() -> Target {
         Target {
@@ -913,7 +916,7 @@ mod tests {
 
     #[test]
     fn key_for_targets() {
-        use tinkle_schema::sync::target_key_for;
+        use tinkle_sdk_schema::sync::target_key_for;
         assert_eq!(target_key_for(&Kind::UserId(7)), "target:user:7");
         assert_eq!(target_key_for(&Kind::ChatId(7)), "target:room:7");
     }
@@ -937,7 +940,7 @@ mod tests {
         assert!(ops.remove_messages.is_empty());
         assert!(ops.messages.is_empty());
         assert!(ops.message_files.is_empty());
-        let mut merged = tinkle_storage::CacheOps::default();
+        let mut merged = tinkle_sdk_storage::CacheOps::default();
         merge_ops(&mut merged, ops).unwrap();
         assert_eq!(merged.body_invalidations.len(), 1);
     }
@@ -1009,7 +1012,7 @@ mod tests {
     /// Coalescing several metadata markers preserves the freshest body's own revision and bytes.
     #[test]
     fn metadata_projection_coalesces_without_mislabeling_old_bodies() {
-        let mut base = tinkle_storage::CacheOps::default();
+        let mut base = tinkle_sdk_storage::CacheOps::default();
         for revision in [2, 5, 3, 5] {
             let mut body = message(10, Some(1), None);
             body.body_revision = Some(revision);
@@ -1050,7 +1053,7 @@ mod tests {
 
     #[test]
     fn dialog_touches_coalesce_per_peer() {
-        let mut ops = tinkle_storage::CacheOps::default();
+        let mut ops = tinkle_sdk_storage::CacheOps::default();
         for id in [10, 11, 12] {
             let extra =
                 project_message_to_ops("target:room:7", &message(id, Some(id), None)).unwrap();
@@ -1071,10 +1074,10 @@ mod tests {
         let users: Vec<_> = [10, 20]
             .into_iter()
             .map(|file_id| TinkleUser {
-                user_type: Some(tinkle_schema::proto::user::UserType::Data(
-                    tinkle_schema::proto::user::UserData {
+                user_type: Some(tinkle_sdk_schema::proto::user::UserType::Data(
+                    tinkle_sdk_schema::proto::user::UserData {
                         id: 9,
-                        photo: Some(tinkle_schema::proto::UserPhoto {
+                        photo: Some(tinkle_sdk_schema::proto::UserPhoto {
                             file_id,
                             ..Default::default()
                         }),

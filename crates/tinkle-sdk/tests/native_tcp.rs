@@ -1,7 +1,6 @@
 //! Transport/trust boundaries exercised through published encrypted TCP APIs.
 mod support;
 
-use libtinkle::{Client, ClientConfig, Enrollment, InMemoryCursorStore, TinkleError, TrustSource};
 use prost::Message;
 use std::{
     sync::{
@@ -15,6 +14,7 @@ use syntra_core::{
     secure_channel::{self, Context, KeyStore, Mode, Secret32},
 };
 use syntra_runtime::{ConnectionConfig, FnHandler, HandlerOutcome};
+use tinkle_sdk::{Client, ClientConfig, Enrollment, InMemoryCursorStore, TinkleError, TrustSource};
 use tokio::net::TcpListener;
 
 /// Supply a fixed successful payload for the support adapter to correlate with its request.
@@ -36,7 +36,7 @@ fn active_enrollment(
 ) -> Result<Enrollment, TinkleError> {
     Enrollment::from_active_status(
         key,
-        &tinkle_schema::proto::DeviceEnrollmentStatus {
+        &tinkle_sdk_schema::proto::DeviceEnrollmentStatus {
             operation_id: "96007910-fd5b-4ef2-bf0c-2e4ae1d44b1b".into(),
             session_id: "95007910-fd5b-4ef2-bf0c-2e4ae1d44b1b".into(),
             handle: handle.to_vec().into(),
@@ -197,8 +197,8 @@ async fn fixture_requires_initialization_per_connection_only_for_tinkle_rpcs() {
                 .unwrap_err();
             assert_eq!(error.code(), syntra_core::ErrorCode::FailedPrecondition);
             assert_eq!(calls.load(Ordering::SeqCst), before);
-            let init = tinkle_schema::proto::InitConnectRequest {
-                client: Some(tinkle_schema::proto::ClientInfo {
+            let init = tinkle_sdk_schema::proto::InitConnectRequest {
+                client: Some(tinkle_sdk_schema::proto::ClientInfo {
                     device_model: "fixture-device".into(),
                     platform: "test".into(),
                     os_version: "1".into(),
@@ -219,7 +219,7 @@ async fn fixture_requires_initialization_per_connection_only_for_tinkle_rpcs() {
                 .await
                 .unwrap();
             assert_eq!(
-                tinkle_schema::proto::InitConnectResponse::decode(response.as_slice())
+                tinkle_sdk_schema::proto::InitConnectResponse::decode(response.as_slice())
                     .unwrap()
                     .payload
                     .as_ref(),

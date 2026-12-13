@@ -1,10 +1,10 @@
 //! Encrypted candidate reconciliation must not commit progress over conflicting representation clocks.
 #![cfg(tinkle_async_actions)]
 mod support;
-use libtinkle::{Client, Storage};
 use prost::Message;
 use std::sync::Arc;
-use tinkle_schema::proto as p;
+use tinkle_sdk::{Client, Storage};
+use tinkle_sdk_schema::proto as p;
 
 /// Same target, message, main and authored clock; only the independent representation differs.
 fn body(revision: u64, variant: i64) -> p::Message {
@@ -116,8 +116,8 @@ async fn encrypted_representation_pages_preserve_membership_or_stop_progress() {
             .apply_journal_page_fenced(
                 "user:42",
                 "target:room:7",
-                &tinkle_storage::CacheOps {
-                    messages: vec![tinkle_storage::MessageRow {
+                &tinkle_sdk_storage::CacheOps {
+                    messages: vec![tinkle_sdk_storage::MessageRow {
                         conversation_key: "target:room:7".into(),
                         message_id: 10,
                         peer_kind: "room".into(),
@@ -133,7 +133,7 @@ async fn encrypted_representation_pages_preserve_membership_or_stop_progress() {
                     message_body_revisions: vec![(10, 1)],
                     files: [9, 12]
                         .into_iter()
-                        .map(|file_id| tinkle_storage::FileRow {
+                        .map(|file_id| tinkle_sdk_storage::FileRow {
                             scope: String::new(),
                             file_id,
                             size_bytes: 0,
@@ -147,7 +147,7 @@ async fn encrypted_representation_pages_preserve_membership_or_stop_progress() {
                         .collect(),
                     message_files: [9, 12]
                         .into_iter()
-                        .map(|file_id| tinkle_storage::MessageFileRef {
+                        .map(|file_id| tinkle_sdk_storage::MessageFileRef {
                             conversation_key: "target:room:7".into(),
                             message_id: 10,
                             file_scope: String::new(),

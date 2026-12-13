@@ -25,7 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{atomic::Ordering, Arc, Mutex, OnceLock};
 
-use tinkle_schema::proto::{
+use tinkle_sdk_schema::proto::{
     BeginUploadRequest, BeginUploadResponse, CompleteUploadRequest, DownloadPartResponse, FileInfo,
     GetFileInfoResponse, GetUploadStatusRequest, Message, StickerView, UploadStatus, User,
 };
@@ -35,10 +35,10 @@ use sha2::{Digest, Sha256};
 #[cfg(target_arch = "wasm32")]
 use std::sync::atomic::AtomicBool;
 /// Exact application reference for non-owner reads, never an inferred grant.
-pub use tinkle_schema::proto::FileAccessContext;
+pub use tinkle_sdk_schema::proto::FileAccessContext;
 
 #[cfg(not(target_arch = "wasm32"))]
-use tinkle_storage::Storage;
+use tinkle_sdk_storage::Storage;
 
 // ---------------------------------------------------------------------------
 // SHA-256: RustCrypto in production; legacy implementation retained as a test oracle.
@@ -222,7 +222,7 @@ pub fn extract_message_files(msg: &Message) -> Vec<(i64, String)> {
         None => return out,
     };
     match media {
-        tinkle_schema::proto::media::Media::Photo(p) => {
+        tinkle_sdk_schema::proto::media::Media::Photo(p) => {
             if valid_file_id(p.file_id) {
                 out.push((p.file_id, ROLE_PHOTO.to_string()));
             }
@@ -237,7 +237,7 @@ pub fn extract_message_files(msg: &Message) -> Vec<(i64, String)> {
                 out.push((id, ROLE_PHOTO_VARIANT.to_string()));
             }
         }
-        tinkle_schema::proto::media::Media::Document(d) => {
+        tinkle_sdk_schema::proto::media::Media::Document(d) => {
             if valid_file_id(d.file_id) {
                 out.push((d.file_id, ROLE_DOCUMENT.to_string()));
             }
@@ -262,7 +262,7 @@ pub fn extract_message_files(msg: &Message) -> Vec<(i64, String)> {
 pub fn extract_user_files(user: &User) -> Vec<(i64, String)> {
     let mut out = Vec::new();
     let data = match user.user_type.as_ref() {
-        Some(tinkle_schema::proto::user::UserType::Data(d)) => d,
+        Some(tinkle_sdk_schema::proto::user::UserType::Data(d)) => d,
         _ => return out,
     };
     if let Some(photo) = data.photo.as_ref() {
@@ -286,8 +286,8 @@ pub fn extract_user_files(user: &User) -> Vec<(i64, String)> {
 /// Entity id for a user row (0 when the user id is not positive).
 pub fn user_entity_id(user: &User) -> i64 {
     match user.user_type.as_ref() {
-        Some(tinkle_schema::proto::user::UserType::Data(d)) if d.id > 0 => d.id,
-        Some(tinkle_schema::proto::user::UserType::Empty(e)) if e.id > 0 => e.id,
+        Some(tinkle_sdk_schema::proto::user::UserType::Data(d)) if d.id > 0 => d.id,
+        Some(tinkle_sdk_schema::proto::user::UserType::Empty(e)) if e.id > 0 => e.id,
         _ => 0,
     }
 }
@@ -311,17 +311,21 @@ pub fn extract_sticker_files(sticker: &StickerView) -> Vec<(i64, String)> {
 
 /// Malformed display metadata never creates membership for another file.
 #[cfg(tinkle_async_actions)]
-fn thumbnail_file(main: i64, thumbnail: Option<&tinkle_schema::proto::Thumbnail>) -> Option<i64> {
+fn thumbnail_file(
+    main: i64,
+    thumbnail: Option<&tinkle_sdk_schema::proto::Thumbnail>,
+) -> Option<i64> {
     thumbnail
         .filter(|t| {
-            main > 0 && tinkle_schema::representations::validate_thumbnail(main, Some(t)).is_ok()
+            main > 0
+                && tinkle_sdk_schema::representations::validate_thumbnail(main, Some(t)).is_ok()
         })
         .map(|t| t.file_id)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn file_row_for(file_id: i64, origin_stream: &str) -> tinkle_storage::FileRow {
-    tinkle_storage::FileRow {
+fn file_row_for(file_id: i64, origin_stream: &str) -> tinkle_sdk_storage::FileRow {
+    tinkle_sdk_storage::FileRow {
         scope: SHARED_FILE_SCOPE.to_string(),
         file_id,
         size_bytes: 0,
@@ -342,8 +346,8 @@ pub fn project_message_files_to_ops(
     target_key: &str,
     message_id: i64,
     msg: &Message,
-) -> tinkle_storage::CacheOps {
-    let mut ops = tinkle_storage::CacheOps::default();
+) -> tinkle_sdk_storage::CacheOps {
+    let mut ops = tinkle_sdk_storage::CacheOps::default();
     if message_id <= 0 {
         return ops;
     }
@@ -353,7 +357,7 @@ pub fn project_message_files_to_ops(
             continue;
         }
         ops.files.push(file_row_for(fid, target_key));
-        ops.message_files.push(tinkle_storage::MessageFileRef {
+        ops.message_files.push(tinkle_sdk_storage::MessageFileRef {
             conversation_key: target_key.to_string(),
             message_id,
             file_scope: SHARED_FILE_SCOPE.to_string(),
@@ -369,9 +373,9 @@ pub fn project_message_files_to_ops(
 #[cfg(not(target_arch = "wasm32"))]
 pub fn project_entity_files_to_ops(
     users: &[User],
-    chats: &[tinkle_schema::proto::Chat],
-) -> tinkle_storage::CacheOps {
-    let mut ops = tinkle_storage::CacheOps::default();
+    chats: &[tinkle_sdk_schema::proto::Chat],
+) -> tinkle_sdk_storage::CacheOps {
+    let mut ops = tinkle_sdk_storage::CacheOps::default();
     #[cfg(not(tinkle_async_actions))]
     let _ = chats;
     let mut seen_files: HashSet<i64> = HashSet::new();
@@ -393,7 +397,7 @@ pub fn project_entity_files_to_ops(
                 // overwrite with the page target via `with_origin`.
                 ops.files.push(file_row_for(fid, ""));
             }
-            ops.entity_files.push(tinkle_storage::EntityFileRef {
+            ops.entity_files.push(tinkle_sdk_storage::EntityFileRef {
                 kind: "user".to_string(),
                 entity_id: eid,
                 file_scope: SHARED_FILE_SCOPE.to_string(),
@@ -413,7 +417,7 @@ pub fn project_entity_files_to_ops(
                 if seen_files.insert(fid) {
                     ops.files.push(file_row_for(fid, ""));
                 }
-                ops.entity_files.push(tinkle_storage::EntityFileRef {
+                ops.entity_files.push(tinkle_sdk_storage::EntityFileRef {
                     kind: "chat".into(),
                     entity_id: chat.chat_id,
                     file_scope: SHARED_FILE_SCOPE.into(),
@@ -428,8 +432,8 @@ pub fn project_entity_files_to_ops(
 
 /// Project sticker main/thumbnail refs into `CacheOps` with `kind = "sticker"`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn project_sticker_files_to_ops(stickers: &[StickerView]) -> tinkle_storage::CacheOps {
-    let mut ops = tinkle_storage::CacheOps::default();
+pub fn project_sticker_files_to_ops(stickers: &[StickerView]) -> tinkle_sdk_storage::CacheOps {
+    let mut ops = tinkle_sdk_storage::CacheOps::default();
     let mut seen: HashSet<i64> = HashSet::new();
     let mut seen_entities: HashSet<i64> = HashSet::new();
     for s in stickers {
@@ -443,7 +447,7 @@ pub fn project_sticker_files_to_ops(stickers: &[StickerView]) -> tinkle_storage:
             if seen.insert(fid) {
                 ops.files.push(file_row_for(fid, ""));
             }
-            ops.entity_files.push(tinkle_storage::EntityFileRef {
+            ops.entity_files.push(tinkle_sdk_storage::EntityFileRef {
                 kind: "sticker".to_string(),
                 entity_id: s.id,
                 file_scope: SHARED_FILE_SCOPE.to_string(),
@@ -462,9 +466,9 @@ pub fn project_sticker_files_to_ops(stickers: &[StickerView]) -> tinkle_storage:
 #[allow(dead_code)]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn with_origin(
-    mut ops: tinkle_storage::CacheOps,
+    mut ops: tinkle_sdk_storage::CacheOps,
     target_key: &str,
-) -> tinkle_storage::CacheOps {
+) -> tinkle_sdk_storage::CacheOps {
     for f in &mut ops.files {
         if f.origin_stream.is_empty() {
             f.origin_stream = target_key.to_string();
@@ -937,7 +941,7 @@ impl TransferScope {
     async fn load_job(
         &self,
         id: &str,
-    ) -> Result<Option<tinkle_storage::FileTransferJob>, TinkleError> {
+    ) -> Result<Option<tinkle_sdk_storage::FileTransferJob>, TinkleError> {
         self.check()?;
         let Some(storage) = self.client.sqlite_storage() else {
             return Ok(None);
@@ -956,7 +960,7 @@ impl TransferScope {
     }
     async fn save_job(
         self: &Arc<Self>,
-        job: tinkle_storage::FileTransferJob,
+        job: tinkle_sdk_storage::FileTransferJob,
     ) -> Result<(), TinkleError> {
         self.check()?;
         let Some(storage) = self.client.sqlite_storage() else {
@@ -980,8 +984,8 @@ impl TransferScope {
     /// Freeze an upload's canonical intent atomically before any remote request.
     async fn claim_upload_job(
         self: &Arc<Self>,
-        job: tinkle_storage::FileTransferJob,
-    ) -> Result<tinkle_storage::transfer_intent::TransferIntentCheckpoint, TinkleError> {
+        job: tinkle_sdk_storage::FileTransferJob,
+    ) -> Result<tinkle_sdk_storage::transfer_intent::TransferIntentCheckpoint, TinkleError> {
         self.check()?;
         let Some(storage) = self.client.sqlite_storage() else {
             return Err(transfer_error(
@@ -1012,8 +1016,8 @@ impl TransferScope {
     /// progress. Never recreate deleted work or regress a terminal checkpoint.
     async fn save_upload_job(
         self: &Arc<Self>,
-        job: tinkle_storage::FileTransferJob,
-        intent: &mut tinkle_storage::transfer_intent::TransferIntentCheckpoint,
+        job: tinkle_sdk_storage::FileTransferJob,
+        intent: &mut tinkle_sdk_storage::transfer_intent::TransferIntentCheckpoint,
     ) -> Result<(), TinkleError> {
         self.check()?;
         let storage = self
@@ -1038,7 +1042,7 @@ impl TransferScope {
     /// Retain immutable negotiated boundaries before emitting any part, including after restart.
     async fn bind_upload_geometry(
         self: &Arc<Self>,
-        intent: tinkle_storage::transfer_intent::TransferIntentCheckpoint,
+        intent: tinkle_sdk_storage::transfer_intent::TransferIntentCheckpoint,
         upload_id: String,
         part_size: i64,
     ) -> Result<(), TinkleError> {
@@ -1154,14 +1158,15 @@ pub struct UploadParams {
     pub sha256: Option<Vec<u8>>,
     /// Explicit immutable main processing request; absent for legacy uploads and regular thumbnails.
     #[cfg(tinkle_async_actions)]
-    pub processing_intent: Option<tinkle_schema::proto::MediaProcessingIntent>,
+    pub processing_intent: Option<tinkle_sdk_schema::proto::MediaProcessingIntent>,
 }
 
 impl UploadParams {
     /// Explicit unknown/unspecified processing never silently becomes an omitted intent.
     fn validate_processing(&self) -> Result<(), TinkleError> {
         #[cfg(tinkle_async_actions)]
-        if self.processing_intent == Some(tinkle_schema::proto::MediaProcessingIntent::Unspecified)
+        if self.processing_intent
+            == Some(tinkle_sdk_schema::proto::MediaProcessingIntent::Unspecified)
         {
             return Err(transfer_error("invalid processing intent"));
         }
@@ -1286,7 +1291,7 @@ pub fn part_byte_range(
 /// entries are ignored, never trusted blindly).
 #[cfg(any(test, target_arch = "wasm32"))]
 pub fn received_set(
-    ranges: &[tinkle_schema::proto::PartIndexRange],
+    ranges: &[tinkle_sdk_schema::proto::PartIndexRange],
     size_bytes: i64,
     part_size: i64,
 ) -> HashSet<i64> {
@@ -1542,7 +1547,7 @@ impl UploadManager {
         if let Some(barrier) = &self.intent_barrier {
             barrier.wait().await;
         }
-        let mut job = tinkle_storage::FileTransferJob {
+        let mut job = tinkle_sdk_storage::FileTransferJob {
             job_id,
             kind: "upload".into(),
             file_scope: SHARED_FILE_SCOPE.into(),
@@ -1634,7 +1639,7 @@ impl UploadManager {
                     check_cancel(Some(&token))?;
                     let (offset, len) = part_byte_range(index, part_size, size)?;
                     let bytes = disk(move || source.read_part(offset as u64, len)).await?;
-                    let request = tinkle_schema::proto::UploadPartRequest {
+                    let request = tinkle_sdk_schema::proto::UploadPartRequest {
                         upload_id,
                         part_index: index,
                         sha256: Some(sha256(&bytes).to_vec().into()),
@@ -1936,7 +1941,7 @@ impl UploadManager {
             let (offset, len) = part_byte_range(idx, part_size, size)?;
             let chunk = data[offset as usize..offset as usize + len].to_vec();
             let part_sha = sha256(&chunk).to_vec();
-            let req = tinkle_schema::proto::UploadPartRequest {
+            let req = tinkle_sdk_schema::proto::UploadPartRequest {
                 upload_id: upload_id.clone(),
                 part_index: idx,
                 data: chunk.into(),
@@ -2043,7 +2048,7 @@ impl UploadManager {
                     // session so it cannot leak, then require a fresh key.
                     let _ = self
                         .client
-                        .abort_upload(tinkle_schema::proto::AbortUploadRequest {
+                        .abort_upload(tinkle_sdk_schema::proto::AbortUploadRequest {
                             upload_id: upload_id.clone(),
                         })
                         .await;
@@ -2539,7 +2544,7 @@ impl DownloadManager {
         let token = cancel.clone().unwrap_or_default();
         let info = tokio::select! { biased;
             _ = token.cancelled() => return Err(TinkleError::Syntra(syntra_core::error::SyntraError::Cancelled("download cancelled".into()))),
-            result = caller.get_file_info(tinkle_schema::proto::GetFileInfoRequest { file_id, file_access_context: context }) => result?,
+            result = caller.get_file_info(tinkle_sdk_schema::proto::GetFileInfoRequest { file_id, file_access_context: context }) => result?,
         };
         scope.check()?;
         let file = info
@@ -2766,7 +2771,7 @@ impl DownloadManager {
             Ok((output, temporary, 0, Sha256::new(), path, false))
         })
         .await?;
-        let mut job = tinkle_storage::FileTransferJob {
+        let mut job = tinkle_sdk_storage::FileTransferJob {
             job_id,
             kind: "download".into(),
             file_scope: SHARED_FILE_SCOPE.into(),
@@ -2788,7 +2793,7 @@ impl DownloadManager {
                 .acquire()
                 .await
                 .map_err(|_| transfer_error("part admission closed"))?;
-            let request = tinkle_schema::proto::DownloadPartRequest {
+            let request = tinkle_sdk_schema::proto::DownloadPartRequest {
                 file_id,
                 offset,
                 limit,
@@ -2859,7 +2864,7 @@ impl DownloadManager {
                         storage
                             .upsert_file_cache_entry(
                                 &captured.principal,
-                                &tinkle_storage::FileCacheEntry {
+                                &tinkle_sdk_storage::FileCacheEntry {
                                     scope: SHARED_FILE_SCOPE.into(),
                                     file_id,
                                     relative_path: relative,
@@ -3062,7 +3067,7 @@ impl DownloadManager {
         check_cancel(&cancel)?;
         let info = self
             .client
-            .get_file_info(tinkle_schema::proto::GetFileInfoRequest {
+            .get_file_info(tinkle_sdk_schema::proto::GetFileInfoRequest {
                 file_id,
                 file_access_context: None,
             })
@@ -3103,7 +3108,7 @@ impl DownloadManager {
         let mut out = Vec::with_capacity(initial_cap);
         loop {
             check_cancel(&cancel)?;
-            let req = tinkle_schema::proto::DownloadPartRequest {
+            let req = tinkle_sdk_schema::proto::DownloadPartRequest {
                 file_id,
                 offset,
                 limit,
@@ -3116,7 +3121,7 @@ impl DownloadManager {
                     // offset); the server returns identical bytes.
                     check_cancel(&cancel)?;
                     self.client
-                        .download_part(tinkle_schema::proto::DownloadPartRequest {
+                        .download_part(tinkle_sdk_schema::proto::DownloadPartRequest {
                             file_id,
                             offset,
                             limit,
@@ -3331,8 +3336,8 @@ mod tests {
         let key = |chat_id, photo_id| {
             context_bytes(Some(FileAccessContext {
                 reference: Some(
-                    tinkle_schema::proto::file_access_context::Reference::ChatPhoto(
-                        tinkle_schema::proto::ChatPhotoReference { chat_id, photo_id },
+                    tinkle_sdk_schema::proto::file_access_context::Reference::ChatPhoto(
+                        tinkle_sdk_schema::proto::ChatPhotoReference { chat_id, photo_id },
                     ),
                 ),
             }))
@@ -3460,7 +3465,7 @@ mod tests {
 
     #[test]
     fn received_ranges_coalesce_snapshot_consistent() {
-        use tinkle_schema::proto::PartIndexRange;
+        use tinkle_sdk_schema::proto::PartIndexRange;
         let ranges = vec![
             PartIndexRange {
                 start_index: 0,
@@ -3566,7 +3571,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn shared_refs_reuse_one_record_across_messages_and_entities() {
-        use tinkle_schema::proto::{media, Media, Photo, User as PUser};
+        use tinkle_sdk_schema::proto::{media, Media, Photo, User as PUser};
         // Two messages sharing file_id 50 in the same conversation.
         let msg = |id: i64| Message {
             message_id: id,
@@ -3613,12 +3618,12 @@ mod tests {
         assert_eq!(ops10.files[0].scope, ops11.files[0].scope);
         // Entity (user avatar) with the SAME file_id shares the record.
         let user = PUser {
-            user_type: Some(tinkle_schema::proto::user::UserType::Data(
-                tinkle_schema::proto::user::UserData {
+            user_type: Some(tinkle_sdk_schema::proto::user::UserType::Data(
+                tinkle_sdk_schema::proto::user::UserData {
                     id: 42,
                     phone_number: None,
                     username: None,
-                    photo: Some(tinkle_schema::proto::UserPhoto {
+                    photo: Some(tinkle_sdk_schema::proto::UserPhoto {
                         file_id: 50,
                         #[cfg(not(tinkle_async_actions))]
                         variants: vec![],
@@ -3643,9 +3648,9 @@ mod tests {
         // Storage first-wins: replay with different metadata keeps first.
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let s = tinkle_storage::Storage::open_in_memory().unwrap();
-            let mut ops = tinkle_storage::CacheOps::default();
-            ops.messages.push(tinkle_storage::MessageRow {
+            let s = tinkle_sdk_storage::Storage::open_in_memory().unwrap();
+            let mut ops = tinkle_sdk_storage::CacheOps::default();
+            ops.messages.push(tinkle_sdk_storage::MessageRow {
                 conversation_key: "target:room:7".into(),
                 message_id: 10,
                 peer_kind: "room".into(),
@@ -3710,9 +3715,10 @@ mod tests {
         let source = imports.path().join("source.bin");
         std::fs::write(&source, b"original").unwrap();
         let private = tempfile::tempdir().unwrap();
-        let storage =
-            tinkle_storage::Storage::open(private.path().join("cache.sqlite").to_str().unwrap())
-                .unwrap();
+        let storage = tinkle_sdk_storage::Storage::open(
+            private.path().join("cache.sqlite").to_str().unwrap(),
+        )
+        .unwrap();
         let root = storage.temporary_directory().unwrap();
         let snapshot = FrozenSource::capture(&source, &root, &crate::CancelToken::new()).unwrap();
         let path = snapshot.file.path().to_path_buf();

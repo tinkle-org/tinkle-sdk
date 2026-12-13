@@ -1,7 +1,7 @@
 //! Durable sending adapters. Request bytes are decoded to concrete types before enqueue.
 use crate::{FfiError, TinkleClient};
-use libtinkle::sending::{OutgoingJob, OutgoingState};
-use tinkle_schema::proto as p;
+use tinkle_sdk::sending::{OutgoingJob, OutgoingState};
+use tinkle_sdk_schema::proto as p;
 
 /// Retained state, independent of whether the foreign waiter remains alive.
 #[derive(Debug, Clone, Copy, uniffi::Enum)]
@@ -88,8 +88,8 @@ pub struct FfiOutgoingJobSummary {
     pub revision: i64,
 }
 
-impl From<libtinkle::sending::OutgoingJobSummary> for FfiOutgoingJobSummary {
-    fn from(j: libtinkle::sending::OutgoingJobSummary) -> Self {
+impl From<tinkle_sdk::sending::OutgoingJobSummary> for FfiOutgoingJobSummary {
+    fn from(j: tinkle_sdk::sending::OutgoingJobSummary) -> Self {
         Self {
             job_id: j.job_id,
             target_key: j.target_key,
@@ -143,9 +143,9 @@ pub enum FfiMediaError {
     #[error("media codec failed")]
     Codec,
 }
-impl From<libtinkle::media::MediaError> for FfiMediaError {
-    fn from(e: libtinkle::media::MediaError) -> Self {
-        use libtinkle::media::MediaError as E;
+impl From<tinkle_sdk::media::MediaError> for FfiMediaError {
+    fn from(e: tinkle_sdk::media::MediaError) -> Self {
+        use tinkle_sdk::media::MediaError as E;
         match e {
             E::Budget => Self::Budget,
             E::Invalid => Self::Invalid,
@@ -185,9 +185,9 @@ pub enum FfiSendError {
     #[error("send RPC failed: {error}")]
     Rpc { error: FfiError },
 }
-impl From<libtinkle::SendError> for FfiSendError {
-    fn from(e: libtinkle::SendError) -> Self {
-        use libtinkle::SendError as E;
+impl From<tinkle_sdk::SendError> for FfiSendError {
+    fn from(e: tinkle_sdk::SendError) -> Self {
+        use tinkle_sdk::SendError as E;
         match e {
             E::NoStorage => Self::NoStorage,
             E::NoPrincipal => Self::NoPrincipal,
@@ -225,14 +225,17 @@ impl TinkleClient {
         request: Vec<u8>,
     ) -> Result<FfiOutgoingJob, FfiSendError> {
         #[cfg(tinkle_async_actions)]
-        tinkle_schema::wire::validate_request("/tinkle.v1.MessagesService/SendMessage", &request)
-            .map_err(|_| FfiSendError::InvalidRequest)?;
+        tinkle_sdk_schema::wire::validate_request(
+            "/tinkle.v1.MessagesService/SendMessage",
+            &request,
+        )
+        .map_err(|_| FfiSendError::InvalidRequest)?;
         Ok(self
             .core_client()
             .sending()
             .enqueue(
                 job_id,
-                libtinkle::OutgoingRequest::Text(decode::<p::SendMessageRequest>(&request)?),
+                tinkle_sdk::OutgoingRequest::Text(decode::<p::SendMessageRequest>(&request)?),
             )
             .await
             .map_err(FfiSendError::from)?
@@ -245,14 +248,14 @@ impl TinkleClient {
         request: Vec<u8>,
     ) -> Result<FfiOutgoingJob, FfiSendError> {
         #[cfg(tinkle_async_actions)]
-        tinkle_schema::wire::validate_request("/tinkle.v1.MessagesService/SendMedia", &request)
+        tinkle_sdk_schema::wire::validate_request("/tinkle.v1.MessagesService/SendMedia", &request)
             .map_err(|_| FfiSendError::InvalidRequest)?;
         Ok(self
             .core_client()
             .sending()
             .enqueue(
                 job_id,
-                libtinkle::OutgoingRequest::Media(decode::<p::SendMediaRequest>(&request)?),
+                tinkle_sdk::OutgoingRequest::Media(decode::<p::SendMediaRequest>(&request)?),
             )
             .await
             .map_err(FfiSendError::from)?
@@ -265,14 +268,14 @@ impl TinkleClient {
         request: Vec<u8>,
     ) -> Result<FfiOutgoingJob, FfiSendError> {
         #[cfg(tinkle_async_actions)]
-        tinkle_schema::wire::validate_request("/tinkle.v1.MessagesService/SendAlbum", &request)
+        tinkle_sdk_schema::wire::validate_request("/tinkle.v1.MessagesService/SendAlbum", &request)
             .map_err(|_| FfiSendError::InvalidRequest)?;
         Ok(self
             .core_client()
             .sending()
             .enqueue(
                 job_id,
-                libtinkle::OutgoingRequest::Album(decode::<p::SendAlbumRequest>(&request)?),
+                tinkle_sdk::OutgoingRequest::Album(decode::<p::SendAlbumRequest>(&request)?),
             )
             .await
             .map_err(FfiSendError::from)?
@@ -290,8 +293,8 @@ impl TinkleClient {
             .begin(crate::transfers::FfiTransferPhase::Sending)
             .map_err(|error| FfiSendError::Rpc { error })?;
         let retry = match retry {
-            FfiSendRetry::Never => libtinkle::SendRetry::Never,
-            FfiSendRetry::ExactKeyedRequest => libtinkle::SendRetry::ExactKeyedRequest,
+            FfiSendRetry::Never => tinkle_sdk::SendRetry::Never,
+            FfiSendRetry::ExactKeyedRequest => tinkle_sdk::SendRetry::ExactKeyedRequest,
         };
         let result = self
             .core_client()

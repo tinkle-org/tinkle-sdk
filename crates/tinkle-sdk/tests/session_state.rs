@@ -1,5 +1,5 @@
 //! Public retained account-state subscription regressions (no network or credentials).
-use libtinkle::{
+use tinkle_sdk::{
     Client, ClientConfig, ClientInfo, InMemoryCursorStore, ServerTrust, SessionAuthorization,
     SessionCleanup, SessionSignOutReason, TrustSource,
 };

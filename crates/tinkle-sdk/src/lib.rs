@@ -1,20 +1,20 @@
-//! `libtinkle`: native Tinkle client runtime over encrypted Syntra TCP.
+//! `tinkle-sdk`: native Tinkle client runtime over encrypted Syntra TCP.
 //!
 //! Native platform adapters wrap this async core. Browser networking is
-//! unsupported; portable schema checks live in `libtinkle-web`.
+//! unsupported; portable schema checks live in `tinkle-sdk-web`.
 //!
 //! Boundaries:
 //! - `syntra-core` owns framing, handshake, correlation, errors.
 //! - `syntra-net` owns encrypted TCP byte transport.
-//! - `tinkle-schema` owns Tinkle payload schemas + journal validation.
+//! - `tinkle-sdk-schema` owns Tinkle payload schemas + journal validation.
 //! - This crate owns connection lifecycle, typed RPC dispatch,
 //!   reconcile coordination, journal cursors, reconnect, and backoff.
 //!
 //! Reconciliation model: per-conversation mutation journals
 //! (`MessagesService/ListMessageChanges` pages validated by
-//! `tinkle-schema::sync`, bodies fetched by `GetMessages` in chunks of at
+//! `tinkle-sdk-schema::sync`, bodies fetched by `GetMessages` in chunks of at
 //! most 100) commit atomically with their journal cursor via
-//! `tinkle-storage::Storage::apply_journal_page_fenced`. Notification frames
+//! `tinkle-sdk-storage::Storage::apply_journal_page_fenced`. Notification frames
 //! are opaque hints that kick per-target reconciles; connectivity
 //! observations (`UpdatesService/ObserveConnectivity`) are ephemeral and
 //! never advance a cursor. History windows (`GetHistory.more_available`:
@@ -55,7 +55,7 @@ pub(crate) mod services;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod session;
 #[cfg(test)]
-extern crate self as libtinkle;
+extern crate self as tinkle_sdk;
 #[cfg(test)]
 mod session_review_tests;
 #[cfg(not(target_arch = "wasm32"))]
@@ -108,9 +108,9 @@ pub use syntra_core::error::ErrorCode;
 /// Re-exported cancellation token.
 pub use syntra_runtime::CancelToken;
 /// Exact application reference authorizing a file read; an empty context is never a fallback.
-pub use tinkle_schema::proto::FileAccessContext;
+pub use tinkle_sdk_schema::proto::FileAccessContext;
 /// Re-exported native storage so public signatures naming `Storage`
-/// resolve via `libtinkle` without adding a direct `tinkle-storage`
+/// resolve via `tinkle-sdk` without adding a direct `tinkle-sdk-storage`
 /// dependency.
 #[cfg(not(target_arch = "wasm32"))]
-pub use tinkle_storage::Storage;
+pub use tinkle_sdk_storage::Storage;

@@ -50,8 +50,9 @@ async fn clients(
                         async move {
                             let wrapped = method.ends_with("/InitConnect");
                             let (method, bytes) = if wrapped {
-                                let r = tinkle_schema::proto::InitConnectRequest::decode(&*bytes)
-                                    .unwrap();
+                                let r =
+                                    tinkle_sdk_schema::proto::InitConnectRequest::decode(&*bytes)
+                                        .unwrap();
                                 (r.method, r.payload.to_vec())
                             } else {
                                 (method, bytes)
@@ -87,7 +88,7 @@ async fn clients(
                                 }
                             } else if method.ends_with("/GetUploadStatus") {
                                 let current = file.lock().unwrap().clone().unwrap();
-                                tinkle_schema::proto::GetUploadStatusResponse {
+                                tinkle_sdk_schema::proto::GetUploadStatusResponse {
                                     status: UploadStatus::Completed as i32,
                                     size_bytes: current.size_bytes,
                                     file: Some(current),
@@ -98,7 +99,7 @@ async fn clients(
                                 panic!("unexpected fixture RPC {method}")
                             };
                             syntra_runtime::HandlerOutcome::Payload(if wrapped {
-                                tinkle_schema::proto::InitConnectResponse {
+                                tinkle_sdk_schema::proto::InitConnectResponse {
                                     payload: payload.into(),
                                 }
                                 .encode_to_vec()

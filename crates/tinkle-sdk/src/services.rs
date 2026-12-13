@@ -1,7 +1,7 @@
 //! Typed service facades.
 //!
 //! Method bindings are maintained from BSR `tinkle-org/schema` descriptors
-//! (`tinkle-schema::methods::ALL_METHODS`). The generic
+//! (`tinkle-sdk-schema::methods::ALL_METHODS`). The generic
 //! [`call_typed`] serializes the request protobuf, constructs the
 //! Syntra `RpcRequest`, allocates a nonzero `request_id`, sends through
 //! the active connection, awaits the matching `RpcResult`, decodes the
@@ -15,7 +15,7 @@ use prost::Message;
 
 use crate::client::Client;
 use crate::errors::TinkleError;
-use tinkle_schema::proto as p;
+use tinkle_sdk_schema::proto as p;
 
 /// Reject malformed application input before allocating a transport request.
 fn require(valid: bool, reason: &'static str) -> Result<(), TinkleError> {
@@ -447,7 +447,7 @@ impl<'a> Messages<'a> {
     ) -> Result<p::GetRecentReactionsResponse, TinkleError> {
         let response: p::GetRecentReactionsResponse = call_typed(
             self.client,
-            tinkle_schema::methods::messagesservice::GET_RECENT_REACTIONS,
+            tinkle_sdk_schema::methods::messagesservice::GET_RECENT_REACTIONS,
             &req,
             30_000,
         )
@@ -471,7 +471,7 @@ impl<'a> Messages<'a> {
         {
             call_typed(
                 self.client,
-                tinkle_schema::methods::messagesservice::SEARCH,
+                tinkle_sdk_schema::methods::messagesservice::SEARCH,
                 &req,
                 30_000,
             )
@@ -482,12 +482,12 @@ impl<'a> Messages<'a> {
     /// Send a validated keyed text request once. Durable retries use `Client::sending`.
     pub async fn send_message(
         &self,
-        req: tinkle_schema::proto::SendMessageRequest,
-    ) -> Result<tinkle_schema::proto::SendMessageResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::SendMessageRequest,
+    ) -> Result<tinkle_sdk_schema::proto::SendMessageResponse, TinkleError> {
         validate_send(&req)?;
         call_typed(
             self.client,
-            tinkle_schema::methods::messagesservice::SEND_MESSAGE,
+            tinkle_sdk_schema::methods::messagesservice::SEND_MESSAGE,
             &req,
             30_000,
         )
@@ -499,13 +499,13 @@ impl<'a> Messages<'a> {
     /// for the chunking wrapper.
     pub async fn get_messages(
         &self,
-        req: tinkle_schema::proto::GetMessagesRequest,
-    ) -> Result<tinkle_schema::proto::GetMessagesResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::GetMessagesRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetMessagesResponse, TinkleError> {
         validate_target(req.target.as_ref())?;
         ids(&req.message_ids, 100, true)?;
         call_typed(
             self.client,
-            tinkle_schema::sync::GET_MESSAGES_METHOD,
+            tinkle_sdk_schema::sync::GET_MESSAGES_METHOD,
             &req,
             30_000,
         )
@@ -516,14 +516,14 @@ impl<'a> Messages<'a> {
     /// position (unary). Pages validate via `validate_changes_page`.
     pub async fn list_message_changes(
         &self,
-        req: tinkle_schema::proto::ListMessageChangesRequest,
-    ) -> Result<tinkle_schema::proto::ListMessageChangesResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::ListMessageChangesRequest,
+    ) -> Result<tinkle_sdk_schema::proto::ListMessageChangesResponse, TinkleError> {
         validate_target(req.target.as_ref())?;
         require(req.after_accept_seq >= 0, "negative journal position")?;
         page(req.limit, 500, true)?;
         call_typed(
             self.client,
-            tinkle_schema::sync::LIST_MESSAGE_CHANGES_METHOD,
+            tinkle_sdk_schema::sync::LIST_MESSAGE_CHANGES_METHOD,
             &req,
             30_000,
         )
@@ -536,8 +536,8 @@ impl<'a> Messages<'a> {
     /// offline cache.
     pub async fn get_history(
         &self,
-        req: tinkle_schema::proto::GetHistoryRequest,
-    ) -> Result<tinkle_schema::proto::GetHistoryResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::GetHistoryRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetHistoryResponse, TinkleError> {
         validate_target(req.target.as_ref())?;
         page(req.limit, 100, false)?;
         require(
@@ -546,7 +546,7 @@ impl<'a> Messages<'a> {
         )?;
         call_typed(
             self.client,
-            tinkle_schema::methods::messagesservice::GET_HISTORY,
+            tinkle_sdk_schema::methods::messagesservice::GET_HISTORY,
             &req,
             30_000,
         )
@@ -556,8 +556,8 @@ impl<'a> Messages<'a> {
     /// Read-only dialog snapshot. Never advances journal cursors.
     pub async fn get_dialogs(
         &self,
-        req: tinkle_schema::proto::GetDialogsRequest,
-    ) -> Result<tinkle_schema::proto::GetDialogsResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::GetDialogsRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetDialogsResponse, TinkleError> {
         if let Some(limit) = req.limit {
             page(limit, 100, false)?;
         }
@@ -569,7 +569,7 @@ impl<'a> Messages<'a> {
         )?;
         call_typed(
             self.client,
-            tinkle_schema::methods::messagesservice::GET_DIALOGS,
+            tinkle_sdk_schema::methods::messagesservice::GET_DIALOGS,
             &req,
             30_000,
         )
@@ -603,7 +603,7 @@ typed_methods! { Messages, "MessagesService",
     mark_history_read(MarkHistoryReadRequest) -> MarkHistoryReadResponse, "MarkHistoryRead", |r| { validate_target(r.target.as_ref())?; require(r.max_id >= 0, "negative read maximum")?; };
     delete_history(DeleteHistoryRequest) -> DeleteHistoryResponse, "DeleteHistory", |r| {
         validate_target(r.target.as_ref())?;
-        require(r.max_id >= 0 && tinkle_schema::sync::session_id(&r.operation_id)
+        require(r.max_id >= 0 && tinkle_sdk_schema::sync::session_id(&r.operation_id)
             && r.min_date.is_none_or(|v|v>=0) && r.max_date.is_none_or(|v|v>=0)
             && !matches!((r.min_date,r.max_date),(Some(a),Some(b)) if a>b), "invalid history selection or operation UUID")?;
     };
@@ -652,7 +652,7 @@ typed_methods! { Messages, "MessagesService",
     batch_get_message_reactions(BatchGetMessageReactionsRequest) -> BatchGetMessageReactionsResponse, "BatchGetMessageReactions", |r| { validate_target(r.target.as_ref())?; ids(&r.message_ids, 100, false)?; };
     list_message_reactions(ListMessageReactionsRequest) -> ListMessageReactionsResponse, "ListMessageReactions", |r| { validate_target(r.target.as_ref())?; require(r.message_id > 0, "invalid message")?; page(r.limit, 100, false)?; };
     send_reaction(SendReactionRequest) -> SendReactionResponse, "SendReaction", |r| { validate_target(r.target.as_ref())?;
-        require(if r.animate==Some(true) || r.save_to_recents==Some(true) {tinkle_schema::sync::session_id(&r.operation_id)} else {r.operation_id.is_empty() || tinkle_schema::sync::session_id(&r.operation_id)},"reaction effects require a retained operation UUID")?;
+        require(if r.animate==Some(true) || r.save_to_recents==Some(true) {tinkle_sdk_schema::sync::session_id(&r.operation_id)} else {r.operation_id.is_empty() || tinkle_sdk_schema::sync::session_id(&r.operation_id)},"reaction effects require a retained operation UUID")?;
         require(r.message_id > 0 && r.reactions.len() <= 100 && r.reactions.iter().all(|v| v.custom_emoji_id >= 0 && !v.emoticon.is_empty() && v.emoticon.len() <= 64 && if v.custom_emoji_id > 0 {v.asset_version.is_some_and(|n|n>0)}else{v.asset_version.is_none()}), "invalid reactions")?; };
     get_unread_mentions(GetUnreadMentionsRequest) -> GetUnreadMentionsResponse, "GetUnreadMentions", |r| { validate_target(r.target.as_ref())?; page(r.limit, 100, false)?; require(r.offset_id >= 0 && r.thread_root_id.is_none_or(|v| v > 0), "invalid mention offset/thread")?; };
     read_mentions(ReadMentionsRequest) -> ReadMentionsResponse, "ReadMentions", |r| { validate_target(r.target.as_ref())?; require(r.thread_root_id.is_none_or(|v| v > 0), "invalid thread")?; };
@@ -673,7 +673,7 @@ impl Messages<'_> {
         &self,
         req: p::GetRoomMembersRequest,
     ) -> Result<p::GetRoomMembersResponse, TinkleError> {
-        use tinkle_schema::{methods::messagesservice::GET_ROOM_MEMBERS, room_queries};
+        use tinkle_sdk_schema::{methods::messagesservice::GET_ROOM_MEMBERS, room_queries};
         room_queries::validate_members_request(&req).map_err(room_query_error)?;
         let page = self.call_room_query(GET_ROOM_MEMBERS, &req).await?;
         room_queries::validate_members_page(&req, &page).map_err(room_query_error)?;
@@ -686,7 +686,7 @@ impl Messages<'_> {
         &self,
         req: p::GetRoomOnlineCountRequest,
     ) -> Result<p::GetRoomOnlineCountResponse, TinkleError> {
-        use tinkle_schema::{methods::messagesservice::GET_ROOM_ONLINE_COUNT, room_queries};
+        use tinkle_sdk_schema::{methods::messagesservice::GET_ROOM_ONLINE_COUNT, room_queries};
         room_queries::validate_online_count_request(&req).map_err(room_query_error)?;
         let response = self.call_room_query(GET_ROOM_ONLINE_COUNT, &req).await?;
         room_queries::validate_online_count_response(&response).map_err(room_query_error)?;
@@ -722,7 +722,7 @@ impl Messages<'_> {
 
 #[cfg(all(tinkle_room_queries, not(target_arch = "wasm32")))]
 /// Keep room schema failures in the same error category as other invalid payloads.
-fn room_query_error(error: tinkle_schema::room_queries::RoomQueryError) -> TinkleError {
+fn room_query_error(error: tinkle_sdk_schema::room_queries::RoomQueryError) -> TinkleError {
     TinkleError::Codec(error.to_string())
 }
 
@@ -755,11 +755,13 @@ impl<'a> Account<'a> {
     }
 
     /// List active devices with neutral session IDs and descriptive metadata.
-    pub async fn get_sessions(&self) -> Result<Vec<tinkle_schema::proto::Session>, TinkleError> {
-        let response: tinkle_schema::proto::GetSessionsResponse = call_typed(
+    pub async fn get_sessions(
+        &self,
+    ) -> Result<Vec<tinkle_sdk_schema::proto::Session>, TinkleError> {
+        let response: tinkle_sdk_schema::proto::GetSessionsResponse = call_typed(
             self.client,
-            tinkle_schema::methods::accountservice::GET_SESSIONS,
-            &tinkle_schema::proto::GetSessionsRequest {},
+            tinkle_sdk_schema::methods::accountservice::GET_SESSIONS,
+            &tinkle_sdk_schema::proto::GetSessionsRequest {},
             3_000,
         )
         .await?;
@@ -771,19 +773,19 @@ impl<'a> Account<'a> {
     pub async fn confirm_session(
         &self,
         session_id: &str,
-    ) -> Result<tinkle_schema::proto::Session, TinkleError> {
-        if !tinkle_schema::sync::session_id(session_id) {
+    ) -> Result<tinkle_sdk_schema::proto::Session, TinkleError> {
+        if !tinkle_sdk_schema::sync::session_id(session_id) {
             return Err(TinkleError::Codec("invalid session identifier".into()));
         }
         let generation = self.client.session_generation()?;
         let caller = self.client.for_session_generation(generation.clone());
         // Invalidate an in-flight read before dispatch, including ambiguous outcomes.
         self.client.session_state.dirty(Some(generation.clone()));
-        let response: Result<tinkle_schema::proto::ConfirmSessionResponse, TinkleError> =
+        let response: Result<tinkle_sdk_schema::proto::ConfirmSessionResponse, TinkleError> =
             call_typed(
                 &caller,
-                tinkle_schema::methods::accountservice::CONFIRM_SESSION,
-                &tinkle_schema::proto::ConfirmSessionRequest {
+                tinkle_sdk_schema::methods::accountservice::CONFIRM_SESSION,
+                &tinkle_sdk_schema::proto::ConfirmSessionRequest {
                     session_id: session_id.into(),
                 },
                 3_000,
@@ -808,10 +810,10 @@ impl<'a> Account<'a> {
         if !crate::enrollment::uuid(session_id) {
             return Err(TinkleError::Codec("invalid session identifier".into()));
         }
-        let response: tinkle_schema::proto::RevokeSessionResponse = call_typed(
+        let response: tinkle_sdk_schema::proto::RevokeSessionResponse = call_typed(
             self.client,
-            tinkle_schema::methods::accountservice::REVOKE_SESSION,
-            &tinkle_schema::proto::RevokeSessionRequest {
+            tinkle_sdk_schema::methods::accountservice::REVOKE_SESSION,
+            &tinkle_sdk_schema::proto::RevokeSessionRequest {
                 session_id: session_id.into(),
             },
             3_000,
@@ -822,10 +824,10 @@ impl<'a> Account<'a> {
 
     /// Revoke every other device, preserving this device and its local enrollment.
     pub async fn revoke_other_sessions(&self) -> Result<bool, TinkleError> {
-        let response: tinkle_schema::proto::RevokeSessionsResponse = call_typed(
+        let response: tinkle_sdk_schema::proto::RevokeSessionsResponse = call_typed(
             self.client,
-            tinkle_schema::methods::accountservice::REVOKE_SESSIONS,
-            &tinkle_schema::proto::RevokeSessionsRequest {},
+            tinkle_sdk_schema::methods::accountservice::REVOKE_SESSIONS,
+            &tinkle_sdk_schema::proto::RevokeSessionsRequest {},
             3_000,
         )
         .await?;
@@ -970,11 +972,11 @@ impl<'a> Auth<'a> {
     /// Request a verification challenge, rejecting a missing identifier and sanitizing auth errors.
     pub async fn send_code(
         &self,
-        req: tinkle_schema::proto::SendCodeRequest,
-    ) -> Result<tinkle_schema::proto::SendCodeResponse, TinkleError> {
-        let response: tinkle_schema::proto::SendCodeResponse = call_typed(
+        req: tinkle_sdk_schema::proto::SendCodeRequest,
+    ) -> Result<tinkle_sdk_schema::proto::SendCodeResponse, TinkleError> {
+        let response: tinkle_sdk_schema::proto::SendCodeResponse = call_typed(
             self.client,
-            tinkle_schema::methods::authservice::SEND_CODE,
+            tinkle_sdk_schema::methods::authservice::SEND_CODE,
             &req,
             30_000,
         )
@@ -1006,11 +1008,11 @@ impl<'a> Auth<'a> {
             )
             .await?;
         let result: Result<
-            crate::enrollment::SecretReply<tinkle_schema::proto::SignInResponse>,
+            crate::enrollment::SecretReply<tinkle_sdk_schema::proto::SignInResponse>,
             TinkleError,
         > = crate::enrollment::secret_call(
             &provisioning,
-            tinkle_schema::methods::authservice::SIGN_IN,
+            tinkle_sdk_schema::methods::authservice::SIGN_IN,
             details.request(operation)?,
             &operation.epoch,
         )
@@ -1023,8 +1025,8 @@ impl<'a> Auth<'a> {
             .ok_or_else(|| TinkleError::Codec("missing enrollment".into()))?;
         if let Some(user) = &response.user {
             let id = match &user.user_type {
-                Some(tinkle_schema::proto::user::UserType::Data(data)) => data.id,
-                Some(tinkle_schema::proto::user::UserType::Empty(empty)) => empty.id,
+                Some(tinkle_sdk_schema::proto::user::UserType::Data(data)) => data.id,
+                Some(tinkle_sdk_schema::proto::user::UserType::Empty(empty)) => empty.id,
                 None => 0,
             };
             if id != delivery.user_id {
@@ -1062,7 +1064,7 @@ impl<'a> Auth<'a> {
             )
             .await?;
         let result: Result<
-            crate::enrollment::SecretReply<tinkle_schema::proto::ResumeEnrollmentResponse>,
+            crate::enrollment::SecretReply<tinkle_sdk_schema::proto::ResumeEnrollmentResponse>,
             TinkleError,
         > = crate::enrollment::secret_call(
             &provisioning,
@@ -1099,7 +1101,7 @@ impl<'a> Auth<'a> {
             ));
         }
         let mut result: crate::enrollment::SecretReply<
-            tinkle_schema::proto::RotateEnrollmentResponse,
+            tinkle_sdk_schema::proto::RotateEnrollmentResponse,
         > = crate::enrollment::secret_call(
             self.client,
             "/tinkle.v1.AuthService/RotateEnrollment",
@@ -1123,7 +1125,7 @@ impl<'a> Auth<'a> {
     pub async fn activate_enrollment(
         &self,
         persisted: &crate::PersistedEnrollment,
-    ) -> Result<tinkle_schema::proto::DeviceEnrollmentStatus, TinkleError> {
+    ) -> Result<tinkle_sdk_schema::proto::DeviceEnrollmentStatus, TinkleError> {
         persisted.epoch.check(self.client)?;
         let _flow = self.client.enrollment_lock.lock().await;
         persisted.epoch.check(self.client)?;
@@ -1147,8 +1149,8 @@ impl<'a> Files<'a> {
 
     pub async fn begin_upload(
         &self,
-        req: tinkle_schema::proto::BeginUploadRequest,
-    ) -> Result<tinkle_schema::proto::BeginUploadResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::BeginUploadRequest,
+    ) -> Result<tinkle_sdk_schema::proto::BeginUploadResponse, TinkleError> {
         #[cfg(tinkle_async_actions)]
         require(
             req.processing_intent.is_none_or(|v| matches!(v, 1 | 2)),
@@ -1173,7 +1175,7 @@ impl<'a> Files<'a> {
         }
         call_typed(
             self.client,
-            tinkle_schema::methods::filesservice::BEGIN_UPLOAD,
+            tinkle_sdk_schema::methods::filesservice::BEGIN_UPLOAD,
             &req,
             30_000,
         )
@@ -1182,8 +1184,8 @@ impl<'a> Files<'a> {
 
     pub async fn upload_part(
         &self,
-        req: tinkle_schema::proto::UploadPartRequest,
-    ) -> Result<tinkle_schema::proto::UploadPartResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::UploadPartRequest,
+    ) -> Result<tinkle_sdk_schema::proto::UploadPartResponse, TinkleError> {
         if req.upload_id.is_empty() {
             return Err(TinkleError::Codec(
                 "UploadPartRequest.upload_id must be non-empty".to_string(),
@@ -1208,7 +1210,7 @@ impl<'a> Files<'a> {
         }
         call_typed(
             self.client,
-            tinkle_schema::methods::filesservice::UPLOAD_PART,
+            tinkle_sdk_schema::methods::filesservice::UPLOAD_PART,
             &req,
             30_000,
         )
@@ -1217,8 +1219,8 @@ impl<'a> Files<'a> {
 
     pub async fn get_upload_status(
         &self,
-        req: tinkle_schema::proto::GetUploadStatusRequest,
-    ) -> Result<tinkle_schema::proto::GetUploadStatusResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::GetUploadStatusRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetUploadStatusResponse, TinkleError> {
         if req.upload_id.is_empty() {
             return Err(TinkleError::Codec(
                 "GetUploadStatusRequest.upload_id must be non-empty".to_string(),
@@ -1233,7 +1235,7 @@ impl<'a> Files<'a> {
         }
         call_typed(
             self.client,
-            tinkle_schema::methods::filesservice::GET_UPLOAD_STATUS,
+            tinkle_sdk_schema::methods::filesservice::GET_UPLOAD_STATUS,
             &req,
             30_000,
         )
@@ -1242,8 +1244,8 @@ impl<'a> Files<'a> {
 
     pub async fn complete_upload(
         &self,
-        req: tinkle_schema::proto::CompleteUploadRequest,
-    ) -> Result<tinkle_schema::proto::CompleteUploadResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::CompleteUploadRequest,
+    ) -> Result<tinkle_sdk_schema::proto::CompleteUploadResponse, TinkleError> {
         if req.upload_id.is_empty() {
             return Err(TinkleError::Codec(
                 "CompleteUploadRequest.upload_id must be non-empty".to_string(),
@@ -1258,7 +1260,7 @@ impl<'a> Files<'a> {
         }
         call_typed(
             self.client,
-            tinkle_schema::methods::filesservice::COMPLETE_UPLOAD,
+            tinkle_sdk_schema::methods::filesservice::COMPLETE_UPLOAD,
             &req,
             30_000,
         )
@@ -1267,8 +1269,8 @@ impl<'a> Files<'a> {
 
     pub async fn abort_upload(
         &self,
-        req: tinkle_schema::proto::AbortUploadRequest,
-    ) -> Result<tinkle_schema::proto::AbortUploadResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::AbortUploadRequest,
+    ) -> Result<tinkle_sdk_schema::proto::AbortUploadResponse, TinkleError> {
         if req.upload_id.is_empty() {
             return Err(TinkleError::Codec(
                 "AbortUploadRequest.upload_id must be non-empty".to_string(),
@@ -1276,7 +1278,7 @@ impl<'a> Files<'a> {
         }
         call_typed(
             self.client,
-            tinkle_schema::methods::filesservice::ABORT_UPLOAD,
+            tinkle_sdk_schema::methods::filesservice::ABORT_UPLOAD,
             &req,
             30_000,
         )
@@ -1285,8 +1287,8 @@ impl<'a> Files<'a> {
 
     pub async fn get_file_info(
         &self,
-        req: tinkle_schema::proto::GetFileInfoRequest,
-    ) -> Result<tinkle_schema::proto::GetFileInfoResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::GetFileInfoRequest,
+    ) -> Result<tinkle_sdk_schema::proto::GetFileInfoResponse, TinkleError> {
         file_context(req.file_access_context.as_ref())?;
         if req.file_id <= 0 {
             return Err(TinkleError::Codec(
@@ -1295,7 +1297,7 @@ impl<'a> Files<'a> {
         }
         call_typed(
             self.client,
-            tinkle_schema::methods::filesservice::GET_FILE_INFO,
+            tinkle_sdk_schema::methods::filesservice::GET_FILE_INFO,
             &req,
             30_000,
         )
@@ -1304,8 +1306,8 @@ impl<'a> Files<'a> {
 
     pub async fn download_part(
         &self,
-        req: tinkle_schema::proto::DownloadPartRequest,
-    ) -> Result<tinkle_schema::proto::DownloadPartResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::DownloadPartRequest,
+    ) -> Result<tinkle_sdk_schema::proto::DownloadPartResponse, TinkleError> {
         file_context(req.file_access_context.as_ref())?;
         if req.file_id <= 0 {
             return Err(TinkleError::Codec(
@@ -1324,7 +1326,7 @@ impl<'a> Files<'a> {
         }
         call_typed(
             self.client,
-            tinkle_schema::methods::filesservice::DOWNLOAD_PART,
+            tinkle_sdk_schema::methods::filesservice::DOWNLOAD_PART,
             &req,
             30_000,
         )
@@ -1361,11 +1363,11 @@ impl<'a> Updates<'a> {
     /// Start connectivity observations over Syntra (`ObserveConnectivity`).
     pub async fn observe_connectivity(
         &self,
-        req: tinkle_schema::proto::ObserveConnectivityRequest,
-    ) -> Result<tinkle_schema::proto::ObserveConnectivityResponse, TinkleError> {
+        req: tinkle_sdk_schema::proto::ObserveConnectivityRequest,
+    ) -> Result<tinkle_sdk_schema::proto::ObserveConnectivityResponse, TinkleError> {
         call_typed(
             self.client,
-            tinkle_schema::sync::OBSERVE_METHOD,
+            tinkle_sdk_schema::sync::OBSERVE_METHOD,
             &req,
             30_000,
         )

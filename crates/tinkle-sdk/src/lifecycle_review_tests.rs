@@ -6,7 +6,7 @@ use std::sync::{atomic::AtomicUsize, Condvar, Mutex};
 use std::time::Duration;
 use syntra_core::secure_channel::{self, Carrier, Mode, Secret32};
 use syntra_runtime::{FnHandler, HandlerOutcome};
-use tinkle_schema::proto::*;
+use tinkle_sdk_schema::proto::*;
 
 #[path = "retirement_loss_tests.rs"]
 mod retirement_loss_tests;
@@ -128,7 +128,7 @@ impl Fixture {
                         let observed = observed.clone();
                         async move {
                             let wrapped =
-                                method == tinkle_schema::methods::connectionservice::INIT_CONNECT;
+                                method == tinkle_sdk_schema::methods::connectionservice::INIT_CONNECT;
                             let (method, bytes) = if wrapped {
                                 let init = InitConnectRequest::decode(bytes.as_slice()).unwrap();
                                 (init.method, init.payload.to_vec())
@@ -142,7 +142,7 @@ impl Fixture {
                                     "fixture per-RPC access denial",
                                 );
                             }
-                            if method == tinkle_schema::methods::connectionservice::KEEP_ALIVE
+                            if method == tinkle_sdk_schema::methods::connectionservice::KEEP_ALIVE
                                 && denial.load(Ordering::SeqCst)
                             {
                                 return HandlerOutcome::error(
@@ -151,7 +151,7 @@ impl Fixture {
                                 );
                             }
                             let payload = match method.as_str() {
-                                tinkle_schema::methods::accountservice::GET_SESSIONS => {
+                                tinkle_sdk_schema::methods::accountservice::GET_SESSIONS => {
                                     reads.fetch_add(1, Ordering::SeqCst);
                                     if review_denial.swap(false, Ordering::SeqCst) {
                                         return HandlerOutcome::error(
@@ -161,7 +161,7 @@ impl Fixture {
                                     }
                                     GetSessionsResponse { sessions: vec![] }.encode_to_vec()
                                 }
-                                tinkle_schema::methods::authservice::GET_ENROLLMENT_DISPOSITION => {
+                                tinkle_sdk_schema::methods::authservice::GET_ENROLLMENT_DISPOSITION => {
                                     observed.fetch_add(1, Ordering::SeqCst);
                                     let req =
                                         GetEnrollmentDispositionRequest::decode(bytes.as_slice())
@@ -172,7 +172,7 @@ impl Fixture {
                                     }
                                     .encode_to_vec()
                                 }
-                                tinkle_schema::methods::connectionservice::KEEP_ALIVE => {
+                                tinkle_sdk_schema::methods::connectionservice::KEEP_ALIVE => {
                                     let req = KeepAliveRequest::decode(bytes.as_slice()).unwrap();
                                     KeepAliveResponse {
                                         sequence: req.sequence,
@@ -1027,7 +1027,7 @@ async fn review_round2_provisioning_slot_retained_during_dial_and_after_ready() 
         "the explicit close, not object drop, ends admission"
     );
     assert!(matches!(
-        child.check_call_admission(tinkle_schema::methods::authservice::RESUME_ENROLLMENT),
+        child.check_call_admission(tinkle_sdk_schema::methods::authservice::RESUME_ENROLLMENT),
         Err(TinkleError::NotConnected(_))
     ));
     client.reestablish().await;

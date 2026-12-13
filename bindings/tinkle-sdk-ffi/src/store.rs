@@ -3,7 +3,7 @@
 //! The durable store is implemented by the foreign host via
 //! the [`FfiCursorStore`] callback interface, or with the in-memory
 //! [`InMemoryFfiStore`] in tests. `FfiStoreAdapter` adapts either into
-//! the [`libtinkle::CursorStore`] expected by [`libtinkle::Client`].
+//! the [`tinkle_sdk::CursorStore`] expected by [`tinkle_sdk::Client`].
 //!
 //! Vocabulary is per-target journals: `target_key` is
 //! `target:user:<id>` / `target:room:<id>` and `accept_seq` is the last
@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use libtinkle::CursorStore as _;
+use tinkle_sdk::CursorStore as _;
 
 /// Foreign-implemented durable journal store.
 ///
@@ -53,20 +53,20 @@ pub trait FfiCursorStore: Send + Sync {
     async fn clear_principal(&self, principal: String) -> Result<(), crate::FfiError>;
 }
 
-/// Adapter: foreign/Rust [`FfiCursorStore`] -> [`libtinkle::CursorStore`].
+/// Adapter: foreign/Rust [`FfiCursorStore`] -> [`tinkle_sdk::CursorStore`].
 pub(crate) struct FfiStoreAdapter(pub Arc<dyn FfiCursorStore>);
 
 #[async_trait::async_trait]
-impl libtinkle::CursorStore for FfiStoreAdapter {
+impl tinkle_sdk::CursorStore for FfiStoreAdapter {
     async fn load_journal(
         &self,
         principal: &str,
         target_key: &str,
-    ) -> Result<Option<i64>, libtinkle::TinkleError> {
+    ) -> Result<Option<i64>, tinkle_sdk::TinkleError> {
         self.0
             .load_journal(principal.to_owned(), target_key.to_owned())
             .await
-            .map_err(libtinkle::TinkleError::from)
+            .map_err(tinkle_sdk::TinkleError::from)
     }
 
     async fn save_journal(
@@ -74,38 +74,38 @@ impl libtinkle::CursorStore for FfiStoreAdapter {
         principal: &str,
         target_key: &str,
         accept_seq: i64,
-    ) -> Result<(), libtinkle::TinkleError> {
+    ) -> Result<(), tinkle_sdk::TinkleError> {
         self.0
             .save_journal(principal.to_owned(), target_key.to_owned(), accept_seq)
             .await
-            .map_err(libtinkle::TinkleError::from)
+            .map_err(tinkle_sdk::TinkleError::from)
     }
 
     async fn remove_target(
         &self,
         principal: &str,
         target_key: &str,
-    ) -> Result<(), libtinkle::TinkleError> {
+    ) -> Result<(), tinkle_sdk::TinkleError> {
         self.0
             .remove_target(principal.to_owned(), target_key.to_owned())
             .await
-            .map_err(libtinkle::TinkleError::from)
+            .map_err(tinkle_sdk::TinkleError::from)
     }
 
-    async fn clear_principal(&self, principal: &str) -> Result<(), libtinkle::TinkleError> {
+    async fn clear_principal(&self, principal: &str) -> Result<(), tinkle_sdk::TinkleError> {
         self.0
             .clear_principal(principal.to_owned())
             .await
-            .map_err(libtinkle::TinkleError::from)
+            .map_err(tinkle_sdk::TinkleError::from)
     }
 }
 
 /// In-memory store for tests and ephemeral sessions. Wraps
-/// [`libtinkle::InMemoryCursorStore`]; production apps implement
+/// [`tinkle_sdk::InMemoryCursorStore`]; production apps implement
 /// [`FfiCursorStore`] over SQLite/Keychain/DataStore instead.
 #[derive(Debug, Default, uniffi::Object)]
 pub struct InMemoryFfiStore {
-    inner: libtinkle::InMemoryCursorStore,
+    inner: tinkle_sdk::InMemoryCursorStore,
 }
 
 #[uniffi::export]
@@ -113,7 +113,7 @@ impl InMemoryFfiStore {
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: libtinkle::InMemoryCursorStore::default(),
+            inner: tinkle_sdk::InMemoryCursorStore::default(),
         })
     }
 }

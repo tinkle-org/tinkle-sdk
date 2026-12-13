@@ -1,6 +1,6 @@
 //! Exact MessageChanged binding, with ephemeral presentation validated independently of body hints.
 use prost::Message as _;
-use tinkle_schema::{
+use tinkle_sdk_schema::{
     proto as p,
     sync::{notification, Notification},
 };
@@ -44,7 +44,7 @@ fn effect_identity_choices_and_timestamps_fail_closed_without_losing_reconcile()
             asset_version: Some(4),
         }],
     };
-    assert!(tinkle_schema::sync::valid_reaction_effect(&effect));
+    assert!(tinkle_sdk_schema::sync::valid_reaction_effect(&effect));
     for mode in 0..8 {
         let mut effect = effect.clone();
         match mode {

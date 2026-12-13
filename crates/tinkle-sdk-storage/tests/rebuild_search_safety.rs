@@ -1,5 +1,5 @@
 //! Migration-era global-origin rows belong to their canonical conversation, not a global grant.
-use tinkle_storage::{CacheOps, MessageRow, MessageSearchRequest, Storage};
+use tinkle_sdk_storage::{CacheOps, MessageRow, MessageSearchRequest, Storage};
 
 /// An old cache already marked invalid must stay non-searchable when a fresh snapshot validates it.
 #[test]

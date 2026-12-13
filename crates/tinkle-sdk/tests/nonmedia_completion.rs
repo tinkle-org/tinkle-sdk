@@ -1,9 +1,9 @@
 //! Native recovery of immutable preparations and typed profile/history boundaries.
 mod support;
-use libtinkle::{Client, Storage, TinkleError};
 use prost::Message as _;
 use std::sync::{Arc, Mutex};
-use tinkle_schema::proto as p;
+use tinkle_sdk::{Client, Storage, TinkleError};
+use tinkle_sdk_schema::proto as p;
 
 /// Native preparation tests share the production two-slot admission instead of racing each other.
 static PREPARATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -11,11 +11,11 @@ static PREPARATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// A real PNG artifact isolates durable handoff from platform encoder qualification.
 struct PngPreparer(Arc<std::sync::atomic::AtomicUsize>);
 #[async_trait::async_trait]
-impl libtinkle::media::PlatformMediaPreparer for PngPreparer {
+impl tinkle_sdk::media::PlatformMediaPreparer for PngPreparer {
     async fn prepare(
         &self,
-        input: Arc<libtinkle::media::NativeMediaInput>,
-    ) -> Result<libtinkle::media::NativeMediaOutput, libtinkle::media::MediaError> {
+        input: Arc<tinkle_sdk::media::NativeMediaInput>,
+    ) -> Result<tinkle_sdk::media::NativeMediaOutput, tinkle_sdk::media::MediaError> {
         use image::ImageEncoder as _;
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let file = std::fs::File::create(input.output_path()).unwrap();
@@ -27,7 +27,7 @@ impl libtinkle::media::PlatformMediaPreparer for PngPreparer {
                 image::ExtendedColorType::Rgba8,
             )
             .unwrap();
-        Ok(libtinkle::media::NativeMediaOutput {
+        Ok(tinkle_sdk::media::NativeMediaOutput {
             width: 2,
             height: 1,
             frame_count: 1,
@@ -118,12 +118,12 @@ async fn optional_thumbnail_unknown_outcome_has_separate_exact_restart_retry() {
         .prepare_attachment(
             "two-files".into(),
             &input,
-            libtinkle::media::NativeMediaKind::Image,
+            tinkle_sdk::media::NativeMediaKind::Image,
             None,
         )
         .await;
     assert!(
-        matches!(result,Err(libtinkle::SendError::Rpc(ref e)) if e.is_unknown_outcome()),
+        matches!(result,Err(tinkle_sdk::SendError::Rpc(ref e)) if e.is_unknown_outcome()),
         "{result:?}"
     );
     let before = client
@@ -184,11 +184,11 @@ async fn native_client_preparation_uses_database_parent_before_upload() {
     std::fs::write(&path, b"imported source").unwrap();
     struct RootedPreparer(std::path::PathBuf);
     #[async_trait::async_trait]
-    impl libtinkle::media::PlatformMediaPreparer for RootedPreparer {
+    impl tinkle_sdk::media::PlatformMediaPreparer for RootedPreparer {
         async fn prepare(
             &self,
-            input: Arc<libtinkle::media::NativeMediaInput>,
-        ) -> Result<libtinkle::media::NativeMediaOutput, libtinkle::media::MediaError> {
+            input: Arc<tinkle_sdk::media::NativeMediaInput>,
+        ) -> Result<tinkle_sdk::media::NativeMediaOutput, tinkle_sdk::media::MediaError> {
             assert_eq!(input.source_path().parent(), Some(self.0.as_path()));
             assert_eq!(
                 input.output_path().parent().unwrap().parent(),
@@ -217,12 +217,15 @@ async fn native_client_preparation_uses_database_parent_before_upload() {
         .prepare_attachment(
             "root".into(),
             &path,
-            libtinkle::media::NativeMediaKind::Image,
+            tinkle_sdk::media::NativeMediaKind::Image,
             None,
         )
         .await;
     assert!(
-        matches!(result, Err(libtinkle::SendError::Rpc(TinkleError::Sync(_)))),
+        matches!(
+            result,
+            Err(tinkle_sdk::SendError::Rpc(TinkleError::Sync(_)))
+        ),
         "{result:?}"
     );
     let manifest = client
@@ -233,7 +236,7 @@ async fn native_client_preparation_uses_database_parent_before_upload() {
         .unwrap();
     assert_eq!(
         manifest.source_sha256,
-        libtinkle::sha256(b"imported source")
+        tinkle_sdk::sha256(b"imported source")
     );
     assert!(std::path::Path::new(&manifest.artifact_path).is_file());
     // Only SQLite and the durable preparation namespace remain; scratch is not durable state.
@@ -331,7 +334,7 @@ async fn preparation_manifest_survives_restart_without_reencoding_and_logout_cle
                 .prepare_attachment(
                     "attachment".into(),
                     &input,
-                    libtinkle::media::NativeMediaKind::Image,
+                    tinkle_sdk::media::NativeMediaKind::Image,
                     None,
                 )
                 .await
@@ -341,7 +344,7 @@ async fn preparation_manifest_survives_restart_without_reencoding_and_logout_cle
                 .prepare_attachment(
                     "attachment".into(),
                     &input,
-                    libtinkle::media::MediaKind::Document,
+                    tinkle_sdk::media::MediaKind::Document,
                     None,
                 )
                 .await
@@ -349,7 +352,7 @@ async fn preparation_manifest_survives_restart_without_reencoding_and_logout_cle
         assert!(
             matches!(
                 &result,
-                Err(libtinkle::SendError::Rpc(TinkleError::Syntra(
+                Err(tinkle_sdk::SendError::Rpc(TinkleError::Syntra(
                     syntra_core::error::SyntraError::Rpc {
                         code: syntra_core::ErrorCode::InvalidArgument,
                         ..
@@ -368,7 +371,7 @@ async fn preparation_manifest_survives_restart_without_reencoding_and_logout_cle
             assert_ne!(t.artifact_path, manifest.artifact_path);
             assert!(t.artifact_path.ends_with(".png"));
             let bytes = std::fs::read(&t.artifact_path).unwrap();
-            assert_eq!(t.sha256, libtinkle::sha256(&bytes));
+            assert_eq!(t.sha256, tinkle_sdk::sha256(&bytes));
             bytes
         });
         assert_eq!(manifest.tiny_preview.is_some(), native);
@@ -399,7 +402,7 @@ async fn preparation_manifest_survives_restart_without_reencoding_and_logout_cle
                 .prepare_attachment(
                     "attachment".into(),
                     &input,
-                    libtinkle::media::NativeMediaKind::Image,
+                    tinkle_sdk::media::NativeMediaKind::Image,
                     None,
                 )
                 .await
@@ -409,7 +412,7 @@ async fn preparation_manifest_survives_restart_without_reencoding_and_logout_cle
                 .prepare_attachment(
                     "attachment".into(),
                     &input,
-                    libtinkle::media::MediaKind::Document,
+                    tinkle_sdk::media::MediaKind::Document,
                     None,
                 )
                 .await
@@ -509,9 +512,9 @@ async fn native_adoption_persists_hash_recipe_and_facts_before_network() {
     let input = dir.path().join("source.png");
     std::fs::write(&input, b"source fixture").unwrap();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepared = libtinkle::media::prepare_native_media(
+    let prepared = tinkle_sdk::media::prepare_native_media(
         &input,
-        libtinkle::media::NativeMediaKind::Image,
+        tinkle_sdk::media::NativeMediaKind::Image,
         Arc::new(PngPreparer(calls.clone())),
         None,
     )
@@ -527,7 +530,10 @@ async fn native_adoption_persists_hash_recipe_and_facts_before_network() {
         .adopt_native_attachment("adopt".into(), &input, prepared, None)
         .await;
     assert!(
-        matches!(result, Err(libtinkle::SendError::Rpc(TinkleError::Sync(_)))),
+        matches!(
+            result,
+            Err(tinkle_sdk::SendError::Rpc(TinkleError::Sync(_)))
+        ),
         "{result:?}"
     );
     let manifest = client
@@ -540,7 +546,7 @@ async fn native_adoption_persists_hash_recipe_and_facts_before_network() {
     assert_eq!(manifest.native_facts.as_ref().unwrap().width, 2);
     assert_eq!(
         manifest.profile,
-        libtinkle::media::NATIVE_PREPARATION_PROFILE
+        tinkle_sdk::media::NATIVE_PREPARATION_PROFILE
     );
     assert!(std::path::Path::new(&manifest.artifact_path).is_file());
     assert!(manifest.artifact_path.ends_with(".png"));
@@ -556,11 +562,11 @@ async fn native_adoption_persists_hash_recipe_and_facts_before_network() {
             .prepare_attachment(
                 "adopt".into(),
                 &input,
-                libtinkle::media::NativeMediaKind::Image,
+                tinkle_sdk::media::NativeMediaKind::Image,
                 None
             )
             .await,
-        Err(libtinkle::SendError::Rpc(TinkleError::Sync(_)))
+        Err(tinkle_sdk::SendError::Rpc(TinkleError::Sync(_)))
     ));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(
@@ -583,9 +589,9 @@ async fn modified_native_artifact_is_rejected_before_manifest_or_upload() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("input");
     std::fs::write(&source, b"input").unwrap();
-    let prepared = libtinkle::media::prepare_native_media(
+    let prepared = tinkle_sdk::media::prepare_native_media(
         &source,
-        libtinkle::media::NativeMediaKind::Image,
+        tinkle_sdk::media::NativeMediaKind::Image,
         Arc::new(PngPreparer(Arc::new(std::sync::atomic::AtomicUsize::new(
             0,
         )))),
@@ -605,7 +611,7 @@ async fn modified_native_artifact_is_rejected_before_manifest_or_upload() {
             .sending()
             .adopt_native_attachment("tampered".into(), &source, prepared, None)
             .await,
-        Err(libtinkle::SendError::Storage)
+        Err(tinkle_sdk::SendError::Storage)
     ));
     assert!(client
         .sending()
@@ -622,7 +628,7 @@ async fn typed_users_and_explicit_delete_operation_validation() {
     let client = Client::new(
         support::config("127.0.0.1:1".parse().unwrap()),
         support::source(),
-        libtinkle::InMemoryCursorStore::new(),
+        tinkle_sdk::InMemoryCursorStore::new(),
     );
     for users in [
         vec![],
@@ -738,7 +744,7 @@ async fn users_facade_crosses_the_encrypted_boundary() {
     let client = Client::new(
         config,
         support::source(),
-        libtinkle::InMemoryCursorStore::new(),
+        tinkle_sdk::InMemoryCursorStore::new(),
     );
     client.set_principal_user_id(42).await;
     client.connect().await.unwrap();

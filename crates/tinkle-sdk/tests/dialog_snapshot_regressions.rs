@@ -1,9 +1,9 @@
 //! Delayed encrypted dialog snapshots cannot revive caller-removed views or retired cache scopes.
 mod support;
-use libtinkle::{Client, Storage, TinkleError};
 use prost::Message as _;
 use std::sync::Arc;
-use tinkle_schema::proto as p;
+use tinkle_sdk::{Client, Storage, TinkleError};
+use tinkle_sdk_schema::proto as p;
 
 /// A dialog response must retain its pre-request principal/cache proof, reject a removed head,
 /// and propagate storage errors instead of returning unfiltered bodies or partially hydrating.
@@ -100,7 +100,7 @@ async fn held_dialog_snapshot_is_fenced_across_deletion_rebuild_wipe_and_princip
         match mode {
             "delete" | "body_delete" | "other_principal" => storage.apply_journal_page_fenced(
                 if mode=="other_principal" {"user:99"} else {"user:42"},"target:user:7",
-                &tinkle_storage::CacheOps {remove_messages:vec![("target:user:7".into(),1)],..Default::default()},1,0).unwrap(),
+                &tinkle_sdk_storage::CacheOps {remove_messages:vec![("target:user:7".into(),1)],..Default::default()},1,0).unwrap(),
             "rebuild" => { storage.mark_rebuild("user:42","target:user:7").unwrap(); storage.install_snapshot("user:42","target:user:7",0,0,None).unwrap(); }
             "wipe" => { storage.clear_principal("user:42").unwrap(); storage.install_snapshot("user:42","target:user:7",0,0,None).unwrap(); }
             "switch" => client.set_principal_user_id(99).await,

@@ -9,8 +9,8 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tinkle_schema::proto as p;
-use tinkle_storage::{MessageSearchSnapshot, SearchPosition, Storage, StorageError};
+use tinkle_sdk_schema::proto as p;
+use tinkle_sdk_storage::{MessageSearchSnapshot, SearchPosition, Storage, StorageError};
 
 /// Bound retained continuation state per logical Client (shared by its clones).
 const MAX_HANDLES: usize = 64;
@@ -219,7 +219,7 @@ pub(crate) async fn search(
             let caller = client.for_application_scope(fence.epoch, fence.revision);
             let remote = crate::services::call_typed::<_, p::SearchResponse>(
                 &caller,
-                tinkle_schema::methods::messagesservice::SEARCH,
+                tinkle_sdk_schema::methods::messagesservice::SEARCH,
                 &req,
                 30_000,
             )
@@ -374,7 +374,7 @@ fn reference(
         || m.target
             .as_ref()
             .and_then(|t| t.kind.as_ref())
-            .map(tinkle_schema::sync::target_key_for)
+            .map(tinkle_sdk_schema::sync::target_key_for)
             .as_deref()
             != Some(target)
         || m.accept_seq.is_none_or(|s| s <= 0)
@@ -395,7 +395,7 @@ fn scan_cache(
         .target
         .as_ref()
         .and_then(|t| t.kind.as_ref())
-        .map(tinkle_schema::sync::target_key_for);
+        .map(tinkle_sdk_schema::sync::target_key_for);
     let mut scan = match previous {
         Some(scan) => scan,
         None => {
@@ -480,7 +480,7 @@ fn scan_cache(
                     .target
                     .as_ref()
                     .and_then(|t| t.kind.as_ref())
-                    .map(tinkle_schema::sync::target_key_for)
+                    .map(tinkle_sdk_schema::sync::target_key_for)
                     .as_deref()
                     != Some(hit.target_key.as_str())
             {

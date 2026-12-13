@@ -3,9 +3,6 @@
 mod retirement_store;
 mod support;
 use async_trait::async_trait;
-use libtinkle::{
-    Client, SecretBlob, SecureEnrollmentStore, SecureStoreError, SecureWrite, SignInDetails,
-};
 use prost::Message;
 use std::{
     collections::HashMap,
@@ -20,7 +17,10 @@ use syntra_core::{
     ErrorCode,
 };
 use syntra_runtime::{ConnectionConfig, FnHandler, HandlerOutcome};
-use tinkle_schema::proto::*;
+use tinkle_sdk::{
+    Client, SecretBlob, SecureEnrollmentStore, SecureStoreError, SecureWrite, SignInDetails,
+};
+use tinkle_sdk_schema::proto::*;
 use tokio::net::TcpListener;
 
 const SESSION: &str = "96007910-fd5b-4ef2-bf0c-2e4ae1d44b1b";
@@ -516,7 +516,7 @@ async fn peek_mode(stream: &tokio::net::TcpStream) -> Mode {
 }
 
 struct Fixture {
-    config: libtinkle::ClientConfig,
+    config: tinkle_sdk::ClientConfig,
     state: Arc<Mutex<State>>,
     store: Arc<Store>,
     task: tokio::task::JoinHandle<()>,
@@ -703,7 +703,7 @@ impl Fixture {
         Client::new(
             self.config.clone(),
             support::source(),
-            libtinkle::InMemoryCursorStore::new(),
+            tinkle_sdk::InMemoryCursorStore::new(),
         )
     }
 }
@@ -847,10 +847,10 @@ impl SecureEnrollmentStore for FencedStore {
     /// Capture one namespace revision, optionally holding its delivery to exercise stale reads.
     async fn namespace_snapshot(
         &self,
-    ) -> Result<Option<libtinkle::EnrollmentNamespaceSnapshot>, SecureStoreError> {
+    ) -> Result<Option<tinkle_sdk::EnrollmentNamespaceSnapshot>, SecureStoreError> {
         let snapshot = {
             let state = self.state.lock().await;
-            libtinkle::EnrollmentNamespaceSnapshot {
+            tinkle_sdk::EnrollmentNamespaceSnapshot {
                 incarnation: format!(
                     "fixture-incarnation:{}",
                     self.incarnation.load(Ordering::SeqCst)
@@ -989,7 +989,7 @@ async fn full_range_epochs_survive_delivery_persistence_and_reference_query() {
             );
             assert_eq!(
                 restored.session_status().await.enrollment_observation,
-                libtinkle::EnrollmentObservation::Unknown
+                tinkle_sdk::EnrollmentObservation::Unknown
             );
             restored.account().get_sessions().await.unwrap();
             let after = store.namespace_snapshot().await.unwrap().unwrap();
@@ -1019,7 +1019,7 @@ async fn full_range_epochs_still_reject_zero_delivery() {
             .unwrap();
         assert!(matches!(
             client.auth().sign_in(details(), &operation).await,
-            Err(libtinkle::TinkleError::Codec(_))
+            Err(tinkle_sdk::TinkleError::Codec(_))
         ));
         assert!(!fixture
             .store
@@ -1068,7 +1068,7 @@ async fn full_range_epochs_unknown_mismatch_and_future_never_erase() {
                 );
                 assert_eq!(
                     restored.session_status().await.enrollment_observation,
-                    libtinkle::EnrollmentObservation::Unknown
+                    tinkle_sdk::EnrollmentObservation::Unknown
                 );
                 assert!(!restored.is_signed_out());
                 let after = store.namespace_snapshot().await.unwrap().unwrap();
@@ -1108,7 +1108,7 @@ async fn observer_retired_restore_fences_and_conditionally_clears_before_returni
         let restored = fixture.client();
         let result = restored.restore_active_enrollment(store.clone()).await;
         assert!(
-            matches!(result, Err(libtinkle::TinkleError::SignedOut)),
+            matches!(result, Err(tinkle_sdk::TinkleError::SignedOut)),
             "{result:?}"
         );
         assert!(restored.is_signed_out());
@@ -1157,7 +1157,7 @@ async fn observer_until(mut condition: impl FnMut() -> bool) {
 }
 
 /// Wait for the SDK to finish evidence comparison, not merely the server to send it.
-async fn observer_wait_result(client: &Client, expected: libtinkle::EnrollmentObservation) {
+async fn observer_wait_result(client: &Client, expected: tinkle_sdk::EnrollmentObservation) {
     tokio::time::timeout(Duration::from_secs(2), async {
         while client.session_status().await.enrollment_observation != expected {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1316,7 +1316,7 @@ async fn observer_delayed_predecessor_cannot_clear_rotation_or_pending_activatio
         control.released.notify_one();
         let operation = preparing.await.unwrap();
         observer_until(|| control.completed.load(Ordering::SeqCst) == 1).await;
-        observer_wait_result(&client, libtinkle::EnrollmentObservation::Superseded).await;
+        observer_wait_result(&client, tinkle_sdk::EnrollmentObservation::Superseded).await;
         client.reconnect().await.unwrap();
         let candidate = client.auth().rotate_enrollment(&operation).await.unwrap();
         if activate {
@@ -1431,7 +1431,8 @@ async fn observer_pin_rejection_parks_every_use_of_the_configuration() {
     assert!(
         matches!(
             rejection,
-            Err(libtinkle::TinkleError::TrustRejected | libtinkle::TinkleError::EstablishmentFailed)
+            Err(tinkle_sdk::TinkleError::TrustRejected
+                | tinkle_sdk::TinkleError::EstablishmentFailed)
         ),
         "{rejection:?}"
     );
@@ -1449,7 +1450,7 @@ async fn observer_pin_rejection_parks_every_use_of_the_configuration() {
         .unwrap();
     assert!(matches!(
         restored.restore_active_enrollment(store).await,
-        Err(libtinkle::TinkleError::SignedOut)
+        Err(tinkle_sdk::TinkleError::SignedOut)
     ));
 }
 
@@ -1472,7 +1473,7 @@ async fn observer_restore_cannot_install_across_source_replacement_during_store_
     store.snapshot_released.notify_one();
     assert!(matches!(
         restore.await.unwrap(),
-        Err(libtinkle::TinkleError::Configuration(_))
+        Err(tinkle_sdk::TinkleError::Configuration(_))
     ));
     assert!(fixture.state.lock().unwrap().queries.is_empty());
     assert!(!client.is_connected().await);
@@ -1496,7 +1497,7 @@ async fn observer_stale_query_cannot_clear_another_clients_pending_operation() {
     control.hold.store(false, Ordering::SeqCst);
     control.released.notify_one();
     observer_until(|| control.completed.load(Ordering::SeqCst) == 1).await;
-    observer_wait_result(&client, libtinkle::EnrollmentObservation::Superseded).await;
+    observer_wait_result(&client, tinkle_sdk::EnrollmentObservation::Superseded).await;
     client.stop().await;
     assert!(!client.is_signed_out());
     assert!(store
@@ -1534,7 +1535,7 @@ async fn observer_rechecks_bound_namespaces_after_the_response() {
     client.bind_enrollment_store(other.clone()).await.unwrap();
     control.hold.store(false, Ordering::SeqCst);
     control.released.notify_one();
-    observer_wait_result(&client, libtinkle::EnrollmentObservation::Superseded).await;
+    observer_wait_result(&client, tinkle_sdk::EnrollmentObservation::Superseded).await;
     assert!(!client.is_signed_out());
     assert!(fixture.store.load_active().await.unwrap().is_some());
     assert!(other
@@ -1555,7 +1556,7 @@ async fn observer_never_upgrades_an_unknown_logout_invocation() {
     store.fail_finish.store(true, Ordering::SeqCst);
     assert!(matches!(
         client.logout().await,
-        Err(libtinkle::TinkleError::SecureStore)
+        Err(tinkle_sdk::TinkleError::SecureStore)
     ));
     retire_current(&fixture);
     observer_elapse(120).await;
@@ -1584,21 +1585,21 @@ async fn observer_storage_failure_keeps_fence_marker_and_local_cleanup_cause() {
     let client = fixture.client();
     assert!(matches!(
         client.restore_active_enrollment(store.clone()).await,
-        Err(libtinkle::TinkleError::SecureStore)
+        Err(tinkle_sdk::TinkleError::SecureStore)
     ));
     assert!(client.is_signed_out());
     assert_eq!(
         client.session_status().await.cleanup,
-        libtinkle::SessionCleanup::Failed
+        tinkle_sdk::SessionCleanup::Failed
     );
     // No consumer was attached while retirement and the failed cleanup occurred.
     let stream = client.subscribe_session_state().await.unwrap();
     let failed = stream.next().await.unwrap();
     assert_eq!(
         failed.reason,
-        Some(libtinkle::SessionSignOutReason::SessionRetired)
+        Some(tinkle_sdk::SessionSignOutReason::SessionRetired)
     );
-    assert_eq!(failed.status.cleanup, libtinkle::SessionCleanup::Failed);
+    assert_eq!(failed.status.cleanup, tinkle_sdk::SessionCleanup::Failed);
     assert!(
         store
             .namespace_snapshot()
@@ -1616,7 +1617,10 @@ async fn observer_storage_failure_keeps_fence_marker_and_local_cleanup_cause() {
     assert!(!client.logout().await.unwrap());
     let complete = stream.next().await.unwrap();
     assert_eq!(complete.reason, failed.reason);
-    assert_eq!(complete.status.cleanup, libtinkle::SessionCleanup::Complete);
+    assert_eq!(
+        complete.status.cleanup,
+        tinkle_sdk::SessionCleanup::Complete
+    );
     assert_eq!(complete.status, client.session_status().await);
     assert!(complete.revision > failed.revision);
     assert_eq!(fixture.state.lock().unwrap().logouts, 0);
@@ -1660,7 +1664,7 @@ async fn observer_selected_fallback_is_shared_with_returning_and_later_observati
     let client = Client::new(
         config,
         support::source(),
-        libtinkle::InMemoryCursorStore::new(),
+        tinkle_sdk::InMemoryCursorStore::new(),
     );
     let control = fixture.state.lock().unwrap().probe_control.clone();
     control.hold.store(true, Ordering::SeqCst);
@@ -1845,24 +1849,24 @@ async fn observer_disk_restart_child() {
         *byte = u8::from_str_radix(&pin[index * 2..index * 2 + 2], 16).unwrap();
     }
     let store = Arc::new(retirement_store::DiskStore::new(path));
-    let trust = libtinkle::ServerTrust {
+    let trust = tinkle_sdk::ServerTrust {
         server_public_key: public_key,
         server_key_id: 7,
         scope: "tinkle-fixture".into(),
     };
     let client = Client::new(
         support::config(([127, 0, 0, 1], port).into()),
-        libtinkle::TrustSource::Bootstrap(trust),
-        libtinkle::InMemoryCursorStore::new(),
+        tinkle_sdk::TrustSource::Bootstrap(trust),
+        tinkle_sdk::InMemoryCursorStore::new(),
     );
     assert!(matches!(
         client.restore_active_enrollment(store.clone()).await,
-        Err(libtinkle::TinkleError::SignedOut)
+        Err(tinkle_sdk::TinkleError::SignedOut)
     ));
     assert!(client.session_status().await.restart_safe_store);
     assert_eq!(
         client.session_status().await.cleanup,
-        libtinkle::SessionCleanup::Complete
+        tinkle_sdk::SessionCleanup::Complete
     );
     assert!(!client.logout().await.unwrap());
     assert!(
@@ -2102,16 +2106,16 @@ async fn stalled_foreground_proof_must_park(cancel_waiter: bool) {
     assert!(began.elapsed() < Duration::from_secs(8));
     assert_eq!(
         observation,
-        libtinkle::EnrollmentObservation::Parked,
+        tinkle_sdk::EnrollmentObservation::Parked,
         "proof timeout skipped rejection finalization"
     );
     assert!(matches!(
         returning,
-        Err(libtinkle::TinkleError::TrustRejected)
+        Err(tinkle_sdk::TinkleError::TrustRejected)
     ));
     assert!(matches!(
         provisioning,
-        Err(libtinkle::TinkleError::TrustRejected)
+        Err(tinkle_sdk::TinkleError::TrustRejected)
     ));
     assert!(starting.is_err());
     assert_eq!(
@@ -2166,7 +2170,7 @@ async fn review_explicit_stop_cancels_stalled_foreground_proof_without_parking_o
         .unwrap();
     assert_ne!(
         client.session_status().await.enrollment_observation,
-        libtinkle::EnrollmentObservation::Parked
+        tinkle_sdk::EnrollmentObservation::Parked
     );
     assert_eq!(
         fixture.state.lock().unwrap().bootstrap_admissions,
@@ -2244,8 +2248,8 @@ async fn review_receipts(
 ) -> (
     Client,
     Arc<FencedStore>,
-    libtinkle::DurableOperation,
-    libtinkle::PersistedEnrollment,
+    tinkle_sdk::DurableOperation,
+    tinkle_sdk::PersistedEnrollment,
 ) {
     let client = fixture.client();
     let store = FencedStore::new(fixture.store.clone());
@@ -2296,7 +2300,10 @@ async fn review_parent_endpoint_park_blocks_every_provisioning_api() {
         "a capability reached the authority"
     );
     for result in [sign_in, resume, activate] {
-        assert!(matches!(result, Err(libtinkle::TinkleError::TrustRejected)));
+        assert!(matches!(
+            result,
+            Err(tinkle_sdk::TinkleError::TrustRejected)
+        ));
     }
 }
 
@@ -2316,12 +2323,12 @@ async fn review_provisioning_child_rejection_parks_parent_and_siblings() {
         .await
         .map(|_| ());
     assert!(
-        matches!(ordinary, Err(libtinkle::TinkleError::TrustRejected)),
+        matches!(ordinary, Err(tinkle_sdk::TinkleError::TrustRejected)),
         "child rejection did not park the parent"
     );
     assert!(matches!(
         sibling,
-        Err(libtinkle::TinkleError::TrustRejected)
+        Err(tinkle_sdk::TinkleError::TrustRejected)
     ));
     assert_eq!(
         fixture.state.lock().unwrap().bootstrap_admissions,
@@ -2406,7 +2413,7 @@ async fn lifecycle_restore_release_failure_clears_its_binding_before_retry() {
     store.fail_restore_release.store(true, Ordering::SeqCst);
     assert!(matches!(
         client.restore_active_enrollment(store.clone()).await,
-        Err(libtinkle::TinkleError::SecureStore)
+        Err(tinkle_sdk::TinkleError::SecureStore)
     ));
     assert!(!client.is_connected().await);
     assert!(!client.is_signed_out());
@@ -2543,7 +2550,7 @@ async fn conditional_logout_cannot_clear_a_newer_clients_enrollment() {
     let operation = second.prepare_enrollment(store.clone()).await.unwrap();
     assert!(matches!(
         first.logout().await,
-        Err(libtinkle::TinkleError::SecureStore)
+        Err(tinkle_sdk::TinkleError::SecureStore)
     ));
     assert!(first.is_signed_out());
     assert!(store
@@ -2566,7 +2573,7 @@ async fn conditional_cleanup_marker_blocks_restart_and_late_writes() {
     store.fail_finish.store(true, Ordering::SeqCst);
     assert!(matches!(
         client.logout().await,
-        Err(libtinkle::TinkleError::SecureStore)
+        Err(tinkle_sdk::TinkleError::SecureStore)
     ));
     assert!(
         store
@@ -2634,7 +2641,7 @@ async fn namespace_reset_rejects_old_cleanup_receipts_and_old_writes() {
 /// Transport availability, unknown account status, and cleanup completion are distinct.
 #[tokio::test]
 async fn session_status_distinguishes_unknown_authorization_and_cleanup() {
-    use libtinkle::{SessionAuthorization, SessionCleanup, SessionNetwork};
+    use tinkle_sdk::{SessionAuthorization, SessionCleanup, SessionNetwork};
     let fixture = Fixture::new().await;
     let initial = fixture.client().session_status().await;
     assert_eq!(initial.network, SessionNetwork::Unavailable);
@@ -2706,11 +2713,11 @@ async fn active_restore_reestablishes_principal_without_inheriting_raw_replaceme
         let active = state.active.as_ref().unwrap();
         let expected = status(active);
         let key = active.authorization_key.as_ref().try_into().unwrap();
-        let enrollment = libtinkle::Enrollment::from_active_status(key, &expected).unwrap();
+        let enrollment = tinkle_sdk::Enrollment::from_active_status(key, &expected).unwrap();
         (expected, enrollment)
     };
     client
-        .replace_trust_source(libtinkle::TrustSource::Returning {
+        .replace_trust_source(tinkle_sdk::TrustSource::Returning {
             trust: support::trust(),
             enrollment,
         })
@@ -2725,7 +2732,7 @@ async fn active_restore_reestablishes_principal_without_inheriting_raw_replaceme
     assert_eq!(client.principal().await, "unknown");
     assert!(matches!(
         client.subscribe(vec![target]).await,
-        Err(libtinkle::TinkleError::Subscription(_))
+        Err(tinkle_sdk::TinkleError::Subscription(_))
     ));
     assert!(client.tracked_targets().await.is_empty());
 
@@ -2739,7 +2746,7 @@ async fn active_restore_reestablishes_principal_without_inheriting_raw_replaceme
     assert_ne!(client.connection_id().await.unwrap(), raw_connection);
     assert_eq!(
         client.session_status().await.authorization,
-        libtinkle::SessionAuthorization::Active
+        tinkle_sdk::SessionAuthorization::Active
     );
     assert!(client.tracked_targets().await.is_empty());
     assert!(client.watch_list().await.is_empty());
@@ -2774,7 +2781,7 @@ async fn secure_persistence_precedes_bootstrap_activation_and_fresh_returning() 
         DeviceEnrollmentState::Staged as i32
     );
     assert!(
-        libtinkle::Enrollment::from_active_status([7; 32], outcome.enrollment.status()).is_err(),
+        tinkle_sdk::Enrollment::from_active_status([7; 32], outcome.enrollment.status()).is_err(),
         "STAGED cannot construct Returning material"
     );
     assert_eq!(
@@ -3043,31 +3050,31 @@ async fn lifecycle_returning_logout_without_store_can_bind_and_retry() {
         };
         old.stop().await;
         let active = fixture.state.lock().unwrap().active.clone().unwrap();
-        let libtinkle::TrustSource::Bootstrap(trust) = support::source() else {
+        let tinkle_sdk::TrustSource::Bootstrap(trust) = support::source() else {
             unreachable!()
         };
         let client = Client::new(
             fixture.config.clone(),
-            libtinkle::TrustSource::Returning {
+            tinkle_sdk::TrustSource::Returning {
                 trust,
-                enrollment: libtinkle::Enrollment::from_active_status(
+                enrollment: tinkle_sdk::Enrollment::from_active_status(
                     active.authorization_key.as_ref().try_into().unwrap(),
                     &status(&active),
                 )
                 .unwrap(),
             },
-            libtinkle::InMemoryCursorStore::new(),
+            tinkle_sdk::InMemoryCursorStore::new(),
         );
         client.connect().await.unwrap();
         assert!(matches!(
             client.logout().await,
-            Err(libtinkle::TinkleError::SecureStore)
+            Err(tinkle_sdk::TinkleError::SecureStore)
         ));
         assert!(client.is_signed_out());
         assert!(!client.is_connected().await);
         assert_eq!(
             client.session_status().await.cleanup,
-            libtinkle::SessionCleanup::Failed
+            tinkle_sdk::SessionCleanup::Failed
         );
         assert_eq!(fixture.state.lock().unwrap().logouts, 1);
         client.bind_enrollment_store(store.clone()).await.unwrap();
@@ -3081,7 +3088,7 @@ async fn lifecycle_returning_logout_without_store_can_bind_and_retry() {
             let expected = store.namespace_snapshot().await.unwrap().unwrap();
             assert!(matches!(
                 client.logout().await,
-                Err(libtinkle::TinkleError::SecureStore)
+                Err(tinkle_sdk::TinkleError::SecureStore)
             ));
             let current = store.namespace_snapshot().await.unwrap().unwrap();
             assert_eq!(current.revision, expected.revision);
@@ -3097,7 +3104,7 @@ async fn lifecycle_returning_logout_without_store_can_bind_and_retry() {
             assert!(client.is_signed_out());
             assert_eq!(
                 client.session_status().await.cleanup,
-                libtinkle::SessionCleanup::Failed
+                tinkle_sdk::SessionCleanup::Failed
             );
             successor.stop().await;
             continue;
@@ -3105,16 +3112,16 @@ async fn lifecycle_returning_logout_without_store_can_bind_and_retry() {
         assert!(client.logout().await.unwrap());
         assert!(matches!(
             client.connect().await,
-            Err(libtinkle::TinkleError::SignedOut)
+            Err(tinkle_sdk::TinkleError::SignedOut)
         ));
         assert!(matches!(
             client.prepare_enrollment(fixture.store.clone()).await,
-            Err(libtinkle::TinkleError::SignedOut)
+            Err(tinkle_sdk::TinkleError::SignedOut)
         ));
         assert!(client.is_signed_out());
         assert_eq!(
             client.session_status().await.cleanup,
-            libtinkle::SessionCleanup::Complete
+            tinkle_sdk::SessionCleanup::Complete
         );
         assert!(fixture.store.load_active().await.unwrap().is_none());
         assert_eq!(fixture.store.clears.load(Ordering::SeqCst), 1);
@@ -3208,7 +3215,7 @@ async fn client_initialization_is_once_per_connection_and_first_call_queue_is_bo
     let client = Client::new(
         config,
         support::source(),
-        libtinkle::InMemoryCursorStore::new(),
+        tinkle_sdk::InMemoryCursorStore::new(),
     );
     client.connect().await.unwrap();
     let first_client = client.clone();
@@ -3297,8 +3304,8 @@ async fn enrolled(
     fixture: &Fixture,
 ) -> (
     Client,
-    libtinkle::DurableOperation,
-    libtinkle::PersistedEnrollment,
+    tinkle_sdk::DurableOperation,
+    tinkle_sdk::PersistedEnrollment,
 ) {
     let client = fixture.client();
     let operation = client
@@ -3321,25 +3328,25 @@ async fn assert_signed_out(client: &Client, fixture: &Fixture) {
     assert_eq!(client.principal().await, "unknown");
     assert!(matches!(
         client.connect().await,
-        Err(libtinkle::TinkleError::SignedOut)
+        Err(tinkle_sdk::TinkleError::SignedOut)
     ));
     assert!(matches!(
         client.reconnect().await,
-        Err(libtinkle::TinkleError::SignedOut)
+        Err(tinkle_sdk::TinkleError::SignedOut)
     ));
     assert!(matches!(
         client
             .restore_active_enrollment(fixture.store.clone())
             .await,
-        Err(libtinkle::TinkleError::SignedOut)
+        Err(tinkle_sdk::TinkleError::SignedOut)
     ));
     assert!(matches!(
         client.prepare_enrollment(fixture.store.clone()).await,
-        Err(libtinkle::TinkleError::SignedOut)
+        Err(tinkle_sdk::TinkleError::SignedOut)
     ));
     assert!(matches!(
         client.replace_trust_source(support::source()).await,
-        Err(libtinkle::TinkleError::SignedOut)
+        Err(tinkle_sdk::TinkleError::SignedOut)
     ));
     client.resume().await;
     assert!(!client.is_connected().await);
@@ -3365,15 +3372,15 @@ async fn offline_logout_retires_keys_and_clears_active_and_all_pending_operation
     assert!(fixture.store.clears.load(Ordering::SeqCst) > 0);
     assert!(matches!(
         client.auth().resume_enrollment(&operation).await,
-        Err(libtinkle::TinkleError::SignedOut)
+        Err(tinkle_sdk::TinkleError::SignedOut)
     ));
     assert!(matches!(
         client.auth().activate_enrollment(&receipt).await,
-        Err(libtinkle::TinkleError::SignedOut)
+        Err(tinkle_sdk::TinkleError::SignedOut)
     ));
     assert!(matches!(
         client.auth().resume_enrollment(&pending).await,
-        Err(libtinkle::TinkleError::SignedOut)
+        Err(tinkle_sdk::TinkleError::SignedOut)
     ));
     let fresh = fixture.client();
     assert!(
@@ -3442,7 +3449,7 @@ async fn clear_failure_is_reported_but_cannot_restore_keys_on_the_same_client() 
     fixture.store.fail_clear.store(true, Ordering::SeqCst);
     assert!(matches!(
         client.logout().await,
-        Err(libtinkle::TinkleError::SecureStore)
+        Err(tinkle_sdk::TinkleError::SecureStore)
     ));
     // Deliberately retain disk contents on failure: no false tombstone/durable claim.
     assert!(fixture.store.load_active().await.unwrap().is_some());
@@ -3524,7 +3531,7 @@ async fn detached_cleanup_failure_can_be_retried_directly() {
     let _ = waiter.await;
     fixture.store.clear_released.notify_one();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while client.session_status().await.cleanup != libtinkle::SessionCleanup::Failed {
+        while client.session_status().await.cleanup != tinkle_sdk::SessionCleanup::Failed {
             tokio::task::yield_now().await;
         }
     })
@@ -3544,7 +3551,7 @@ async fn logout_storage_retry_keeps_remote_confirmation_without_another_mutation
     fixture.store.fail_clear.store(true, Ordering::SeqCst);
     assert!(matches!(
         client.logout().await,
-        Err(libtinkle::TinkleError::SecureStore)
+        Err(tinkle_sdk::TinkleError::SecureStore)
     ));
     assert_eq!(fixture.state.lock().unwrap().logouts, 1);
     fixture.store.fail_clear.store(false, Ordering::SeqCst);
@@ -3559,7 +3566,7 @@ async fn logout_cache_retry_keeps_original_principal_and_skips_cleared_stores() 
     let fixture = Fixture::new().await;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("cache.sqlite");
-    let storage = Arc::new(libtinkle::Storage::open(path.to_str().unwrap()).unwrap());
+    let storage = Arc::new(tinkle_sdk::Storage::open(path.to_str().unwrap()).unwrap());
     storage
         .save_journal("user:42", "target:user:7", 123)
         .unwrap();
@@ -3576,7 +3583,7 @@ async fn logout_cache_retry_keeps_original_principal_and_skips_cleared_stores() 
         .unwrap();
     assert!(matches!(
         client.logout().await,
-        Err(libtinkle::TinkleError::CursorStore(_))
+        Err(tinkle_sdk::TinkleError::CursorStore(_))
     ));
     assert_eq!(client.principal().await, "unknown");
     assert!(client.is_signed_out());
@@ -3634,7 +3641,7 @@ async fn account_sessions_list_and_revoke_use_the_published_contract() {
     client.logout().await.unwrap();
     assert!(matches!(
         client.account().get_sessions().await,
-        Err(libtinkle::TinkleError::SignedOut)
+        Err(tinkle_sdk::TinkleError::SignedOut)
     ));
 }
 
@@ -3683,7 +3690,7 @@ async fn queued_initialization_call_observes_sign_out_before_dispatch() {
     let client = Client::new(
         config,
         support::source(),
-        libtinkle::InMemoryCursorStore::new(),
+        tinkle_sdk::InMemoryCursorStore::new(),
     );
     client.connect().await.unwrap();
     let first_client = client.clone();
@@ -3707,7 +3714,7 @@ async fn queued_initialization_call_observes_sign_out_before_dispatch() {
         .await
         .unwrap();
     assert!(
-        matches!(result, Err(libtinkle::TinkleError::SignedOut)),
+        matches!(result, Err(tinkle_sdk::TinkleError::SignedOut)),
         "{result:?}"
     );
     release.notify_one();
@@ -3786,7 +3793,7 @@ async fn late_sign_in_rotation_and_active_install_cannot_repopulate_after_logout
         fixture.store.released.notify_one();
         assert!(matches!(
             flow.await.unwrap(),
-            Err(libtinkle::TinkleError::SignedOut)
+            Err(tinkle_sdk::TinkleError::SignedOut)
         ));
         assert!(!logout.await.unwrap().unwrap());
         assert_signed_out(&client, &fixture).await;

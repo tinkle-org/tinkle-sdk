@@ -1,5 +1,5 @@
 //! Nonterminal identity invalidations fence held bodies without preventing rehydration.
-use tinkle_storage::{CacheOps, MessageFileRef, MessageRow, Storage};
+use tinkle_sdk_storage::{CacheOps, MessageFileRef, MessageRow, Storage};
 
 fn body(revision: Option<i64>, file: i64) -> CacheOps {
     CacheOps {

@@ -1,6 +1,6 @@
 //! Wire compatibility for shared entities and source-qualified full Search pages.
 use prost::Message as _;
-use tinkle_schema::proto as p;
+use tinkle_sdk_schema::proto as p;
 
 /// Neutral entity/reaction names preserve messaging field numbers and exact captured versions.
 #[test]

@@ -5,7 +5,6 @@
 #[allow(dead_code)]
 mod support;
 
-use libtinkle::{CancelToken, Client, OutgoingRequest, OutgoingState, SendRetry, Storage};
 use prost::Message;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -14,7 +13,8 @@ use std::sync::{
 use std::time::Duration;
 use syntra_core::secure_channel::{self, Mode, Secret32};
 use syntra_runtime::{ConnectionConfig, FnHandler, HandlerOutcome};
-use tinkle_schema::proto as p;
+use tinkle_sdk::{CancelToken, Client, OutgoingRequest, OutgoingState, SendRetry, Storage};
+use tinkle_sdk_schema::proto as p;
 
 /// A nonzero signed key that cannot be normalized to a positive ID.
 const ORIGINAL_KEY: i64 = i64::MIN;
@@ -253,9 +253,9 @@ async fn held_journal_does_not_stall_actions(timeout_first_query: bool, lose_rep
         let storage = Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
         let client = Client::new_sqlite(
             config.clone(),
-            libtinkle::TrustSource::Returning {
+            tinkle_sdk::TrustSource::Returning {
                 trust: support::trust(),
-                enrollment: libtinkle::Enrollment::from_active_status([9; 32], &enrollment)
+                enrollment: tinkle_sdk::Enrollment::from_active_status([9; 32], &enrollment)
                     .unwrap(),
             },
             storage.clone(),
@@ -348,7 +348,8 @@ async fn held_journal_does_not_stall_actions(timeout_first_query: bool, lose_rep
     gates.journal_release.cancel();
     let reconciled = tokio::time::timeout(Duration::from_secs(2), async {
         while client.target_cursor("target:room:7").await != Some(1)
-            || client.target_status("target:room:7").await != Some(libtinkle::ReconcileStatus::Idle)
+            || client.target_status("target:room:7").await
+                != Some(tinkle_sdk::ReconcileStatus::Idle)
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -382,7 +383,7 @@ async fn held_journal_does_not_stall_actions(timeout_first_query: bool, lose_rep
         "action queries cannot advance journals"
     );
     assert_eq!(held_runs, 1, "recovery must stay single-flight");
-    assert_eq!(held_status, Some(libtinkle::ReconcileStatus::Reconciling));
+    assert_eq!(held_status, Some(tinkle_sdk::ReconcileStatus::Reconciling));
     assert!(
         reconciled.is_ok(),
         "the original reconcile must finish after release"

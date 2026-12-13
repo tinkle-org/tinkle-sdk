@@ -10,12 +10,14 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tinkle_schema::proto::{self, DeviceEnrollmentState, DeviceEnrollmentStatus, DeviceKeyScope};
+use tinkle_sdk_schema::proto::{
+    self, DeviceEnrollmentState, DeviceEnrollmentStatus, DeviceKeyScope,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Owned protected-store bytes. Non-Clone, Debug-redacted and zeroized on drop.
 /// ```compile_fail
-/// let secret = libtinkle::SecretBlob::new(vec![1; 32]);
+/// let secret = tinkle_sdk::SecretBlob::new(vec![1; 32]);
 /// let duplicate = secret.clone();
 /// ```
 pub struct SecretBlob(Zeroizing<Vec<u8>>);
@@ -2062,7 +2064,7 @@ pub(crate) mod review_tests {
                         let init = proto::InitConnectRequest::decode(bytes.as_slice()).unwrap();
                         assert_eq!(
                             init.method,
-                            tinkle_schema::methods::authservice::GET_ENROLLMENT_DISPOSITION
+                            tinkle_sdk_schema::methods::authservice::GET_ENROLLMENT_DISPOSITION
                         );
                         if temporary_error {
                             return syntra_runtime::HandlerOutcome::error(

@@ -1,11 +1,11 @@
 //! Disk transfer regressions over the published encrypted TCP fixture.
 mod support;
 
-use libtinkle::{CancelToken, Client, DownloadManager, UploadManager, UploadParams};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use tinkle_schema::proto::*;
+use tinkle_sdk::{CancelToken, Client, DownloadManager, UploadManager, UploadParams};
+use tinkle_sdk_schema::proto::*;
 
 // Leave room for each test's deliberate concurrent work under global fail-fast admission.
 static TEST_ADMISSION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -52,12 +52,12 @@ fn info(bytes: &[u8]) -> FileInfo {
     FileInfo {
         file_id: 1,
         size_bytes: bytes.len() as i64,
-        sha256: libtinkle::sha256(bytes).to_vec().into(),
+        sha256: tinkle_sdk::sha256(bytes).to_vec().into(),
         ..Default::default()
     }
 }
 
-async fn fixture(storage: Option<Arc<libtinkle::Storage>>) -> (Client, Arc<Mutex<State>>) {
+async fn fixture(storage: Option<Arc<tinkle_sdk::Storage>>) -> (Client, Arc<Mutex<State>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cfg = support::config(listener.local_addr().unwrap());
     let state = Arc::new(Mutex::new(State::default()));
@@ -240,7 +240,7 @@ async fn fixture(storage: Option<Arc<libtinkle::Storage>>) -> (Client, Arc<Mutex
         None => Client::new(
             cfg,
             support::source(),
-            libtinkle::InMemoryCursorStore::new(),
+            tinkle_sdk::InMemoryCursorStore::new(),
         ),
     };
     client.connect().await.unwrap();
@@ -252,7 +252,7 @@ async fn fixture(storage: Option<Arc<libtinkle::Storage>>) -> (Client, Arc<Mutex
 async fn disk_round_trip_and_durable_prefix_resume() {
     let _test = TEST_ADMISSION.acquire().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(libtinkle::Storage::open_in_memory().unwrap());
+    let store = Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap());
     let (client, state) = fixture(Some(store.clone())).await;
     let bytes: Vec<u8> = (0..262145).map(|i| (i % 251) as u8).collect();
     let source = dir.path().join("source");
@@ -309,7 +309,7 @@ async fn cancelled_path_never_publishes() {
 #[tokio::test]
 async fn changed_source_and_changed_optional_presence_are_rejected() {
     let _test = TEST_ADMISSION.acquire().await.unwrap();
-    let store = Arc::new(libtinkle::Storage::open_in_memory().unwrap());
+    let store = Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap());
     let (client, _) = fixture(Some(store)).await;
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source");
@@ -336,7 +336,7 @@ async fn changed_source_and_changed_optional_presence_are_rejected() {
 #[tokio::test]
 async fn server_snapshot_overrules_durable_local_acks_and_recovers_completion() {
     let _test = TEST_ADMISSION.acquire().await.unwrap();
-    let store = Arc::new(libtinkle::Storage::open_in_memory().unwrap());
+    let store = Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap());
     let (client, state) = fixture(Some(store.clone())).await;
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source");
@@ -383,7 +383,7 @@ async fn job_store_failure_is_not_ignored() {
     let _test = TEST_ADMISSION.acquire().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cache.sqlite");
-    let store = Arc::new(libtinkle::Storage::open(path.to_str().unwrap()).unwrap());
+    let store = Arc::new(tinkle_sdk::Storage::open(path.to_str().unwrap()).unwrap());
     let (client, state) = fixture(Some(store)).await;
     rusqlite::Connection::open(&path)
         .unwrap()
@@ -421,7 +421,7 @@ async fn independent_clients_do_not_cross_join_colliding_file_ids() {
 async fn mutable_source_never_changes_an_admitted_upload() {
     let _test = TEST_ADMISSION.acquire().await.unwrap();
     let (client, state) = fixture(Some(Arc::new(
-        libtinkle::Storage::open_in_memory().unwrap(),
+        tinkle_sdk::Storage::open_in_memory().unwrap(),
     )))
     .await;
     let dir = tempfile::tempdir().unwrap();
@@ -488,7 +488,7 @@ async fn cancelled_shutdown_retains_download_join_owner() {
 async fn large_paths_do_not_use_byte_convenience_buffers() {
     let _test = TEST_ADMISSION.acquire().await.unwrap();
     let (client, state) = fixture(Some(Arc::new(
-        libtinkle::Storage::open_in_memory().unwrap(),
+        tinkle_sdk::Storage::open_in_memory().unwrap(),
     )))
     .await;
     let dir = tempfile::tempdir().unwrap();
@@ -521,7 +521,7 @@ async fn large_paths_do_not_use_byte_convenience_buffers() {
 #[tokio::test]
 async fn resume_job_cannot_claim_an_unowned_cache_path() {
     let _test = TEST_ADMISSION.acquire().await.unwrap();
-    let store = Arc::new(libtinkle::Storage::open_in_memory().unwrap());
+    let store = Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap());
     let (client, state) = fixture(Some(store.clone())).await;
     state.lock().unwrap().bytes = vec![19; 65537];
     state.lock().unwrap().fail_offset = Some(65536);
@@ -544,7 +544,7 @@ async fn resume_job_cannot_claim_an_unowned_cache_path() {
     job.session_json = format!(
         "{}:{}",
         job.session_json.split_once(':').unwrap().0,
-        libtinkle::sha256(&[])
+        tinkle_sdk::sha256(&[])
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
@@ -577,7 +577,7 @@ fn message_context(message_id: i64) -> FileAccessContext {
 async fn cached_download_rechecks_exact_context_without_owner_fallback() {
     let _test = TEST_ADMISSION.acquire().await.unwrap();
     let (client, state) = fixture(Some(Arc::new(
-        libtinkle::Storage::open_in_memory().unwrap(),
+        tinkle_sdk::Storage::open_in_memory().unwrap(),
     )))
     .await;
     state.lock().unwrap().bytes = vec![9; 17];

@@ -53,11 +53,11 @@ impl Enrollment {
     /// rejected; normal enrollment obtains this only after Bootstrap activation.
     pub fn from_active_status(
         authorization_key: [u8; 32],
-        status: &tinkle_schema::proto::DeviceEnrollmentStatus,
+        status: &tinkle_sdk_schema::proto::DeviceEnrollmentStatus,
     ) -> Result<Self, TinkleError> {
         let authorization_key = zeroize::Zeroizing::new(authorization_key);
         crate::enrollment::validate_status(status)?;
-        if status.state != tinkle_schema::proto::DeviceEnrollmentState::Active as i32 {
+        if status.state != tinkle_sdk_schema::proto::DeviceEnrollmentState::Active as i32 {
             return Err(TinkleError::Configuration(
                 "Returning requires ACTIVE enrollment".into(),
             ));

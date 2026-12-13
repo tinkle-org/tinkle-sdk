@@ -1,7 +1,6 @@
 //! Authenticated encrypted presentation notifications, independent of durable reconciliation.
 #[allow(dead_code)]
 mod support;
-use libtinkle::{Client, Enrollment, InMemoryCursorStore, TrustSource};
 use prost::Message as _;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -10,7 +9,8 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use syntra_core::secure_channel::{self, Mode, Secret32};
 use syntra_runtime::{ConnectionConfig, FnHandler, HandlerOutcome};
-use tinkle_schema::proto as p;
+use tinkle_sdk::{Client, Enrollment, InMemoryCursorStore, TrustSource};
+use tinkle_sdk_schema::proto as p;
 
 /// Fixture-only active credential; the real Returning channel proves this exact tuple/key.
 struct Keys;
@@ -71,7 +71,7 @@ async fn reconciled(pages: &AtomicUsize, before: usize) {
 async fn no_effect(client: &Client) {
     let _ = tokio::time::timeout(Duration::from_millis(200), async {
         while let Some(event) = client.next_event().await {
-            assert!(!matches!(event, libtinkle::SyncEvent::ReactionEffect(_)));
+            assert!(!matches!(event, tinkle_sdk::SyncEvent::ReactionEffect(_)));
         }
     })
     .await;
@@ -200,7 +200,7 @@ async fn effect_flow(mode: &str) {
     }
     let event = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if let Some(libtinkle::SyncEvent::ReactionEffect(event)) = client.next_event().await {
+            if let Some(tinkle_sdk::SyncEvent::ReactionEffect(event)) = client.next_event().await {
                 break event;
             }
         }
@@ -261,7 +261,7 @@ async fn effect_flow(mode: &str) {
         assert!(client.is_signed_out());
     }
     while let Some(event) = client.next_event().await {
-        assert!(!matches!(event, libtinkle::SyncEvent::ReactionEffect(_)));
+        assert!(!matches!(event, tinkle_sdk::SyncEvent::ReactionEffect(_)));
     }
     client.close().await;
     server.await.unwrap();

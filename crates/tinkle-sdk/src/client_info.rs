@@ -15,7 +15,7 @@ pub struct ClientOptions {
 /// Complete client snapshot. All fields are validated before a connection can
 /// use them. A Client owns an immutable copy; changing labels requires a new Client.
 #[derive(Debug, Clone)]
-pub struct ClientInfo(tinkle_schema::proto::ClientInfo);
+pub struct ClientInfo(tinkle_sdk_schema::proto::ClientInfo);
 
 /// Validate printable ASCII before trimming spaces, then enforce presence and byte limits.
 fn label(raw: String, maximum: usize, required: bool) -> Result<String, TinkleError> {
@@ -43,7 +43,7 @@ impl ClientInfo {
         app_build: String,
         options: ClientOptions,
     ) -> Result<Self, TinkleError> {
-        Ok(Self(tinkle_schema::proto::ClientInfo {
+        Ok(Self(tinkle_sdk_schema::proto::ClientInfo {
             device_model: label(device_model, 128, true)?,
             platform: label(platform, 32, true)?.to_ascii_lowercase(),
             os_version: label(os_version, 64, true)?,
@@ -59,7 +59,7 @@ impl ClientInfo {
     }
 
     /// Copy the complete validated snapshot for initialization on a fresh connection.
-    pub(crate) fn proto(&self) -> tinkle_schema::proto::ClientInfo {
+    pub(crate) fn proto(&self) -> tinkle_sdk_schema::proto::ClientInfo {
         self.0.clone()
     }
 }

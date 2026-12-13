@@ -1,7 +1,7 @@
 //! Descriptor-grounded checks of the public enrollment and initialization API.
 use prost::Message;
 use std::collections::BTreeSet;
-use tinkle_schema::proto::FILE_DESCRIPTOR_SET;
+use tinkle_sdk_schema::proto::FILE_DESCRIPTOR_SET;
 
 #[test]
 /// Compare every public method and request/response type with the pinned descriptor artifact.
@@ -40,7 +40,7 @@ fn canonical_method_inventory_matches_the_actual_message_artifact() {
             }
         }
     }
-    let expected: BTreeSet<_> = tinkle_schema::methods::ALL_METHODS
+    let expected: BTreeSet<_> = tinkle_sdk_schema::methods::ALL_METHODS
         .iter()
         .map(|(m, req, resp)| (m.to_string(), req.to_string(), resp.to_string()))
         .collect();
@@ -190,14 +190,14 @@ fn session_review_types_and_field_presence_are_exact() {
         Some(".tinkle.v1.Session")
     );
     assert_eq!(
-        tinkle_schema::methods::accountservice::CONFIRM_SESSION,
+        tinkle_sdk_schema::methods::accountservice::CONFIRM_SESSION,
         "/tinkle.v1.AccountService/ConfirmSession"
     );
-    let hint = tinkle_schema::proto::SessionChanged {
+    let hint = tinkle_sdk_schema::proto::SessionChanged {
         session_id: "78e5c289-656b-4428-a091-2dddf6828465".into(),
     };
     assert_eq!(
-        tinkle_schema::proto::SessionChanged::decode(hint.encode_to_vec().as_slice()).unwrap(),
+        tinkle_sdk_schema::proto::SessionChanged::decode(hint.encode_to_vec().as_slice()).unwrap(),
         hint
     );
 }

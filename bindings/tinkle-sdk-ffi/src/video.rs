@@ -1,7 +1,7 @@
 //! Retained native media leases, preparation outputs and asynchronous platform callback bridges.
 use crate::{FfiError, FfiMediaError, TinkleClient};
-use libtinkle::media as m;
 use std::sync::Arc;
+use tinkle_sdk::media as m;
 
 /// Local processing purpose, independent of a filename, MIME guess or upload intent.
 #[derive(Debug, Clone, Copy, uniffi::Enum)]
@@ -315,7 +315,7 @@ impl From<m::VideoDecodeLimits> for FfiVideoDecodeLimits {
 #[derive(uniffi::Object)]
 pub struct FfiVideoInput {
     inner: Arc<m::VideoInput>,
-    cancel: libtinkle::CancelToken,
+    cancel: tinkle_sdk::CancelToken,
 }
 #[uniffi::export]
 impl FfiVideoInput {
@@ -390,7 +390,7 @@ impl m::PlatformVideoDecoder for VideoDecoderAdapter {
         &self,
         input: Arc<m::VideoInput>,
         limits: m::VideoDecodeLimits,
-        cancel: libtinkle::CancelToken,
+        cancel: tinkle_sdk::CancelToken,
     ) -> Result<m::DecodedVideo, m::MediaError> {
         let input = Arc::new(FfiVideoInput {
             inner: input,
@@ -655,7 +655,7 @@ mod tests {
         #[cfg(tinkle_async_actions)]
         {
             use prost::Message;
-            let inline = tinkle_schema::proto::InlinePreview::decode(
+            let inline = tinkle_sdk_schema::proto::InlinePreview::decode(
                 prepared.inline_preview().unwrap().unwrap().as_slice(),
             )
             .unwrap();
@@ -676,9 +676,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let mut media =
-                tinkle_schema::proto::MediaSource::decode(manifest.media_source.as_slice())
+                tinkle_sdk_schema::proto::MediaSource::decode(manifest.media_source.as_slice())
                     .unwrap();
-            let Some(tinkle_schema::proto::media_source::Media::Video(v)) = media.media.as_mut()
+            let Some(tinkle_sdk_schema::proto::media_source::Media::Video(v)) =
+                media.media.as_mut()
             else {
                 panic!("video source")
             };
@@ -687,9 +688,9 @@ mod tests {
                 prepared.tiny_preview().unwrap()
             );
             v.file_id = 9;
-            let request = tinkle_schema::proto::SendMediaRequest {
-                target: Some(tinkle_schema::proto::Target {
-                    kind: Some(tinkle_schema::proto::target::Kind::UserId(42)),
+            let request = tinkle_sdk_schema::proto::SendMediaRequest {
+                target: Some(tinkle_sdk_schema::proto::Target {
+                    kind: Some(tinkle_sdk_schema::proto::target::Kind::UserId(42)),
                 }),
                 media: Some(media),
                 ..Default::default()
@@ -706,7 +707,7 @@ mod tests {
             assert!(matches!(a.state, crate::FfiOutgoingState::ActionPrepared));
             assert_eq!(a.request, b.request);
             let request =
-                tinkle_schema::proto::SendMediaRequest::decode(a.request.as_slice()).unwrap();
+                tinkle_sdk_schema::proto::SendMediaRequest::decode(a.request.as_slice()).unwrap();
             assert_ne!(request.idempotency_key, 0);
         }
         client.core_client().close().await;
@@ -883,7 +884,7 @@ mod tests {
     async fn normal_video_preparation_never_substitutes_a_decoder_for_the_encoder() {
         let _preparation = PREPARATIONS.lock().await;
         let source = Source::new();
-        let info = libtinkle::ClientInfo::new(
+        let info = tinkle_sdk::ClientInfo::new(
             "test-device".into(),
             "test".into(),
             "1".into(),
@@ -892,14 +893,14 @@ mod tests {
             Default::default(),
         )
         .unwrap();
-        let client = libtinkle::Client::new_sqlite(
-            libtinkle::ClientConfig::new("127.0.0.1", info),
-            libtinkle::TrustSource::Bootstrap(libtinkle::ServerTrust {
+        let client = tinkle_sdk::Client::new_sqlite(
+            tinkle_sdk::ClientConfig::new("127.0.0.1", info),
+            tinkle_sdk::TrustSource::Bootstrap(tinkle_sdk::ServerTrust {
                 server_public_key: [7; 32],
                 server_key_id: 1,
                 scope: "video-test".into(),
             }),
-            Arc::new(libtinkle::Storage::open_in_memory().unwrap()),
+            Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap()),
         );
         client.set_principal_user_id(1).await;
         assert!(matches!(
@@ -907,7 +908,7 @@ mod tests {
                 .sending()
                 .prepare_attachment("video".into(), &source.0, m::MediaKind::Video, None)
                 .await,
-            Err(libtinkle::SendError::Media(m::MediaError::Unsupported))
+            Err(tinkle_sdk::SendError::Media(m::MediaError::Unsupported))
         ));
         let host = Arc::new(Decoder {
             header_only: true,
@@ -921,7 +922,7 @@ mod tests {
                 .sending()
                 .prepare_attachment("video".into(), &source.0, m::MediaKind::Video, None)
                 .await,
-            Err(libtinkle::SendError::Media(m::MediaError::Unsupported))
+            Err(tinkle_sdk::SendError::Media(m::MediaError::Unsupported))
         ));
         assert!(host.retain.lock().unwrap().is_none());
         client.configure_video_decoder(None).unwrap();

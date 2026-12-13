@@ -1,6 +1,6 @@
 //! UniFFI push adapters: provider-neutral parsing + bounded wake handling.
 //!
-//! The core pipeline lives in `libtinkle::push` (`PushManager`); this
+//! The core pipeline lives in `tinkle_sdk::push` (`PushManager`); this
 //! module only maps between FFI-safe types and the async core.
 //!
 //! Host integration (see `docs/mobile-lifecycle.md` for the full guide):
@@ -13,7 +13,7 @@
 //!   (`FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:)`).
 //! - Android: OneSignal `INotificationServiceExtension` (foreground
 //!   service path) or a `WorkManager` worker for FCM data messages with
-//!   `setExpedited` + constraints; cold start calls `tinkle_ffi_init()`
+//!   `setExpedited` + constraints; cold start calls `tinkle_sdk_ffi_init()`
 //!   then opens the app-private database file shared with the UI process.
 //! - Token lifecycle: `registerPush` after sign-in and on every rotation
 //!   (`didRegisterForRemoteNotifications` / `onNewToken`), `unregisterPush`
@@ -31,10 +31,10 @@ use std::sync::Arc;
 
 use crate::{FfiError, TinkleClient};
 
-/// FFI-safe push envelope (mirrors `libtinkle::PushEnvelope`).
+/// FFI-safe push envelope (mirrors `tinkle_sdk::PushEnvelope`).
 ///
 /// All ids accept decimal strings on the wire (parsed in
-/// `libtinkle::parse_push_payload`); this record already carries `i64`.
+/// `tinkle_sdk::parse_push_payload`); this record already carries `i64`.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiPushEnvelope {
     pub version: u32,
@@ -45,8 +45,8 @@ pub struct FfiPushEnvelope {
     pub event_id: String,
 }
 
-impl From<libtinkle::PushEnvelope> for FfiPushEnvelope {
-    fn from(e: libtinkle::PushEnvelope) -> Self {
+impl From<tinkle_sdk::PushEnvelope> for FfiPushEnvelope {
+    fn from(e: tinkle_sdk::PushEnvelope) -> Self {
         Self {
             version: e.version,
             account_user_id: e.account_user_id,
@@ -58,7 +58,7 @@ impl From<libtinkle::PushEnvelope> for FfiPushEnvelope {
     }
 }
 
-impl From<FfiPushEnvelope> for libtinkle::PushEnvelope {
+impl From<FfiPushEnvelope> for tinkle_sdk::PushEnvelope {
     fn from(e: FfiPushEnvelope) -> Self {
         Self {
             version: e.version,
@@ -71,7 +71,7 @@ impl From<FfiPushEnvelope> for libtinkle::PushEnvelope {
     }
 }
 
-/// FFI-safe push wake outcome (mirrors `libtinkle::PushOutcome`).
+/// FFI-safe push wake outcome (mirrors `tinkle_sdk::PushOutcome`).
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiPushOutcome {
     /// Bodies are durable in SQLite (plus best-effort reconcile).
@@ -85,18 +85,18 @@ pub enum FfiPushOutcome {
     Failed { reason: String },
 }
 
-impl From<libtinkle::PushOutcome> for FfiPushOutcome {
-    fn from(o: libtinkle::PushOutcome) -> Self {
+impl From<tinkle_sdk::PushOutcome> for FfiPushOutcome {
+    fn from(o: tinkle_sdk::PushOutcome) -> Self {
         match o {
-            libtinkle::PushOutcome::Committed {
+            tinkle_sdk::PushOutcome::Committed {
                 target_key,
                 message_ids,
             } => Self::Committed {
                 target_key,
                 message_ids,
             },
-            libtinkle::PushOutcome::Deferred { reason } => Self::Deferred { reason },
-            libtinkle::PushOutcome::Failed { reason } => Self::Failed { reason },
+            tinkle_sdk::PushOutcome::Deferred { reason } => Self::Deferred { reason },
+            tinkle_sdk::PushOutcome::Failed { reason } => Self::Failed { reason },
         }
     }
 }
@@ -110,7 +110,7 @@ impl From<libtinkle::PushOutcome> for FfiPushOutcome {
 /// and must NEVER be persisted as a message row.
 #[uniffi::export]
 pub fn parse_push_payload(payload: Vec<u8>) -> Result<FfiPushEnvelope, FfiError> {
-    libtinkle::parse_push_payload(&payload)
+    tinkle_sdk::parse_push_payload(&payload)
         .map(FfiPushEnvelope::from)
         .map_err(FfiError::from)
 }
@@ -123,7 +123,7 @@ pub fn parse_push_payload(payload: Vec<u8>) -> Result<FfiPushEnvelope, FfiError>
 /// `reconcileNow()` to refresh that conversation from the durable cache.
 #[uniffi::export]
 pub fn push_target_key(envelope: FfiPushEnvelope) -> Option<String> {
-    libtinkle::push_envelope_target_key(&libtinkle::PushEnvelope::from(envelope))
+    tinkle_sdk::push_envelope_target_key(&tinkle_sdk::PushEnvelope::from(envelope))
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -131,7 +131,7 @@ impl TinkleClient {
     /// Bounded push wake: parse-then-commit without the foreground
     /// supervisor or socket.
     ///
-    /// Drives `libtinkle::PushManager` on this client's shared SQLite file
+    /// Drives `tinkle_sdk::PushManager` on this client's shared SQLite file
     /// with a bounded executor (`timeout_secs`, `0` selects the 25s
     /// default; capped at 120s): ensures a connection independent of any
     /// foreground supervisor, fetches authoritative bodies via
@@ -147,14 +147,14 @@ impl TinkleClient {
         timeout_secs: u64,
     ) -> Result<FfiPushOutcome, FfiError> {
         let budget = if timeout_secs == 0 {
-            libtinkle::PUSH_DEFAULT_BUDGET_SECS
+            tinkle_sdk::PUSH_DEFAULT_BUDGET_SECS
         } else {
             timeout_secs.min(120)
         };
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(budget);
-        let mgr = libtinkle::PushManager::new(self.core_client().clone());
+        let mgr = tinkle_sdk::PushManager::new(self.core_client().clone());
         Ok(mgr
-            .process_push_with_deadline(libtinkle::PushEnvelope::from(envelope), deadline)
+            .process_push_with_deadline(tinkle_sdk::PushEnvelope::from(envelope), deadline)
             .await
             .into())
     }
@@ -170,7 +170,7 @@ impl TinkleClient {
         token_type: String,
         lang_code: String,
     ) -> Result<(), FfiError> {
-        let kind = libtinkle::PushTokenKind::parse(&token_type).map_err(FfiError::from)?;
+        let kind = tinkle_sdk::PushTokenKind::parse(&token_type).map_err(FfiError::from)?;
         self.core_client()
             .register_push(token, kind, lang_code)
             .await
@@ -202,17 +202,17 @@ impl TinkleClient {
     /// the conversation list instead).
     ///
     /// The reconcile is best-effort and bounded by
-    /// [`libtinkle::PUSH_DEFAULT_BUDGET_SECS`]: failures and deadline expiry
+    /// [`tinkle_sdk::PUSH_DEFAULT_BUDGET_SECS`]: failures and deadline expiry
     /// are logged and still return the key for navigation.
     pub async fn open_push_notification(
         &self,
         envelope: FfiPushEnvelope,
     ) -> Result<Option<String>, FfiError> {
-        let core_envelope = libtinkle::PushEnvelope::from(envelope);
-        let key = libtinkle::push_envelope_target_key(&core_envelope);
+        let core_envelope = tinkle_sdk::PushEnvelope::from(envelope);
+        let key = tinkle_sdk::push_envelope_target_key(&core_envelope);
         if let Some(ref target_key) = key {
             let deadline = tokio::time::Instant::now()
-                + std::time::Duration::from_secs(libtinkle::PUSH_DEFAULT_BUDGET_SECS);
+                + std::time::Duration::from_secs(tinkle_sdk::PUSH_DEFAULT_BUDGET_SECS);
             match tokio::time::timeout_at(deadline, self.core_client().reconcile_target(target_key))
                 .await
             {

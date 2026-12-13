@@ -7,58 +7,58 @@
 //! `TINKLE_APP_VERSION`, `TINKLE_APP_BUILD`, and `TINKLE_SECURE_STORE_HELPER`.
 //! Optional `TINKLE_PORT` is a nonzero u16 TCP port and disables fallback dialing.
 //! Without it, the SDK defaults to TCP 443 with TCP 80 as dial-failure fallback.
-use libtinkle::{Client, ClientConfig, InMemoryCursorStore, ServerTrust, TrustSource};
+use tinkle_sdk::{Client, ClientConfig, InMemoryCursorStore, ServerTrust, TrustSource};
 use zeroize::Zeroize;
 
 struct PlatformStore(String);
 #[async_trait::async_trait]
-impl libtinkle::SecureEnrollmentStore for PlatformStore {
+impl tinkle_sdk::SecureEnrollmentStore for PlatformStore {
     /// Await helper-reported clearing and erase captured output without exposing diagnostics.
-    async fn clear(&self) -> Result<(), libtinkle::SecureStoreError> {
+    async fn clear(&self) -> Result<(), tinkle_sdk::SecureStoreError> {
         let output = tokio::process::Command::new(&self.0)
             .arg("clear")
             .kill_on_drop(true)
             .output()
             .await
-            .map_err(|_| libtinkle::SecureStoreError)?;
-        let _stdout = libtinkle::SecretBlob::new(output.stdout);
-        let _stderr = libtinkle::SecretBlob::new(output.stderr);
+            .map_err(|_| tinkle_sdk::SecureStoreError)?;
+        let _stdout = tinkle_sdk::SecretBlob::new(output.stdout);
+        let _stderr = tinkle_sdk::SecretBlob::new(output.stderr);
         if output.status.success() {
             Ok(())
         } else {
-            Err(libtinkle::SecureStoreError)
+            Err(tinkle_sdk::SecureStoreError)
         }
     }
     /// Reject writes because these examples restore enrollment rather than provision it.
     async fn commit(
         &self,
-        _: libtinkle::SecureWrite,
+        _: tinkle_sdk::SecureWrite,
         _: &str,
-        _: &libtinkle::SecretBlob,
-    ) -> Result<(), libtinkle::SecureStoreError> {
-        Err(libtinkle::SecureStoreError) // These examples only restore; never acknowledge a write.
+        _: &tinkle_sdk::SecretBlob,
+    ) -> Result<(), tinkle_sdk::SecureStoreError> {
+        Err(tinkle_sdk::SecureStoreError) // These examples only restore; never acknowledge a write.
     }
     /// Reject pending-operation recovery, which the restore-only helper does not implement.
     async fn load_operation(
         &self,
         _: &str,
-    ) -> Result<Option<libtinkle::SecretBlob>, libtinkle::SecureStoreError> {
-        Err(libtinkle::SecureStoreError)
+    ) -> Result<Option<tinkle_sdk::SecretBlob>, tinkle_sdk::SecureStoreError> {
+        Err(tinkle_sdk::SecureStoreError)
     }
     /// Load opaque active bytes from the secure-store helper, erasing its diagnostic output.
     async fn load_active(
         &self,
-    ) -> Result<Option<libtinkle::SecretBlob>, libtinkle::SecureStoreError> {
+    ) -> Result<Option<tinkle_sdk::SecretBlob>, tinkle_sdk::SecureStoreError> {
         let mut output = tokio::process::Command::new(&self.0)
             .arg("load-active")
             .kill_on_drop(true)
             .output()
             .await
-            .map_err(|_| libtinkle::SecureStoreError)?;
+            .map_err(|_| tinkle_sdk::SecureStoreError)?;
         output.stderr.zeroize();
-        let record = libtinkle::SecretBlob::new(output.stdout);
+        let record = tinkle_sdk::SecretBlob::new(output.stdout);
         if !output.status.success() {
-            return Err(libtinkle::SecureStoreError);
+            return Err(tinkle_sdk::SecureStoreError);
         }
         Ok(Some(record))
     }
@@ -83,7 +83,7 @@ pub async fn client() -> anyhow::Result<Client> {
     trust.validate()?;
     let mut config = ClientConfig::new(
         std::env::var("TINKLE_HOST")?,
-        libtinkle::ClientInfo::new(
+        tinkle_sdk::ClientInfo::new(
             std::env::var("TINKLE_DEVICE_MODEL")?,
             std::env::var("TINKLE_PLATFORM")?,
             std::env::var("TINKLE_OS_VERSION")?,

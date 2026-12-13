@@ -25,7 +25,7 @@
 //!
 //! Cancellation-safe: dropping the future never corrupts SQLite
 //! (transactions are atomic); a claimed-but-uncompleted job is recovered
-//! via [`Storage::requeue_stale_background_jobs`](tinkle_storage::Storage::requeue_stale_background_jobs)
+//! via [`Storage::requeue_stale_background_jobs`](tinkle_sdk_storage::Storage::requeue_stale_background_jobs)
 //! on the next wake/cold start. Deadline-aware: every network step races
 //! the caller deadline; expiry persists the job and defers.
 //!
@@ -106,13 +106,13 @@ impl PushEnvelope {
     pub fn target_key(&self) -> Option<String> {
         let kind = self.target_kind.as_deref()?;
         let id = self.target_id.filter(|v| *v > 0)?;
-        tinkle_schema::sync::target_from_parts(kind, id)
+        tinkle_sdk_schema::sync::target_from_parts(kind, id)
             .ok()
             .map(|t| match t.kind {
-                Some(tinkle_schema::proto::target::Kind::UserId(v)) => {
+                Some(tinkle_sdk_schema::proto::target::Kind::UserId(v)) => {
                     format!("target:user:{v}")
                 }
-                Some(tinkle_schema::proto::target::Kind::ChatId(v)) => {
+                Some(tinkle_sdk_schema::proto::target::Kind::ChatId(v)) => {
                     format!("target:room:{v}")
                 }
                 None => String::new(),
@@ -122,10 +122,10 @@ impl PushEnvelope {
 
     /// Typed target for authoritative fetches, or `None` when routing is
     /// missing/unknown.
-    pub fn target(&self) -> Option<tinkle_schema::proto::Target> {
+    pub fn target(&self) -> Option<tinkle_sdk_schema::proto::Target> {
         let kind = self.target_kind.as_deref()?;
         let id = self.target_id.filter(|v| *v > 0)?;
-        tinkle_schema::sync::target_from_parts(kind, id).ok()
+        tinkle_sdk_schema::sync::target_from_parts(kind, id).ok()
     }
 }
 
@@ -591,7 +591,7 @@ impl PushManager {
         let enqueued = {
             let st = storage.clone();
             let wanted_c = wanted.clone();
-            let job = tinkle_storage::BackgroundSyncJob {
+            let job = tinkle_sdk_storage::BackgroundSyncJob {
                 job_id: job_id.clone(),
                 kind: PUSH_JOB_KIND.to_string(),
                 target_key: target_key.clone(),
@@ -700,7 +700,7 @@ impl PushManager {
         // From here we hold the claim; every early return must release —
         // but only our own claim (never steal another owner, never reopen
         // completed work).
-        let release = |storage: &std::sync::Arc<tinkle_storage::Storage>,
+        let release = |storage: &std::sync::Arc<tinkle_sdk_storage::Storage>,
                        wanted: &str,
                        job_id: &str,
                        owner: &str| {
@@ -727,7 +727,7 @@ impl PushManager {
                 .await;
             }
         };
-        let complete = |storage: &std::sync::Arc<tinkle_storage::Storage>,
+        let complete = |storage: &std::sync::Arc<tinkle_sdk_storage::Storage>,
                         wanted: &str,
                         job_id: &str,
                         state: &str| {
@@ -997,7 +997,7 @@ impl PushManager {
             "event_id": envelope.event_id,
         }))
         .unwrap_or_default();
-        let job = tinkle_storage::BackgroundSyncJob {
+        let job = tinkle_sdk_storage::BackgroundSyncJob {
             job_id,
             kind: kind.to_string(),
             target_key,
@@ -1035,7 +1035,7 @@ impl PushManager {
             "event_id": envelope.event_id,
         }))
         .unwrap_or_default();
-        let job = tinkle_storage::BackgroundSyncJob {
+        let job = tinkle_sdk_storage::BackgroundSyncJob {
             job_id: push_job_id(envelope),
             kind: PUSH_JOB_KIND.to_string(),
             target_key: target_key.to_string(),
@@ -1118,14 +1118,14 @@ impl Client {
         if token.trim().is_empty() {
             return Err(TinkleError::Codec("push token must not be blank".into()));
         }
-        let req = tinkle_schema::proto::RegisterPushRequest {
+        let req = tinkle_sdk_schema::proto::RegisterPushRequest {
             token,
             r#type: token_type.proto_value(),
             lang_code,
         };
-        let _resp: tinkle_schema::proto::RegisterPushResponse = crate::services::call_typed(
+        let _resp: tinkle_sdk_schema::proto::RegisterPushResponse = crate::services::call_typed(
             self,
-            tinkle_schema::methods::accountservice::REGISTER_PUSH,
+            tinkle_sdk_schema::methods::accountservice::REGISTER_PUSH,
             &req,
             30_000,
         )
@@ -1140,10 +1140,10 @@ impl Client {
         if token.trim().is_empty() {
             return Err(TinkleError::Codec("push token must not be blank".into()));
         }
-        let req = tinkle_schema::proto::UnregisterPushRequest { token };
-        let resp: tinkle_schema::proto::UnregisterPushResponse = crate::services::call_typed(
+        let req = tinkle_sdk_schema::proto::UnregisterPushRequest { token };
+        let resp: tinkle_sdk_schema::proto::UnregisterPushResponse = crate::services::call_typed(
             self,
-            tinkle_schema::methods::accountservice::UNREGISTER_PUSH,
+            tinkle_sdk_schema::methods::accountservice::UNREGISTER_PUSH,
             &req,
             30_000,
         )

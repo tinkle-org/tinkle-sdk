@@ -1,13 +1,13 @@
 //! Durable domain-key recovery, cancellation races and independent accepted identities.
 #![cfg(tinkle_async_actions)]
 mod support;
-use libtinkle::{Client, OutgoingRequest, OutgoingState as S, SendError, SendRetry, Storage};
 use prost::Message;
 use std::sync::{
     atomic::{AtomicI32, Ordering},
     Arc, Mutex,
 };
-use tinkle_schema::proto as p;
+use tinkle_sdk::{Client, OutgoingRequest, OutgoingState as S, SendError, SendRetry, Storage};
+use tinkle_sdk_schema::proto as p;
 
 const UUID: &str = "11111111-1111-4111-8111-111111111111";
 fn target() -> Option<p::Target> {
@@ -839,7 +839,7 @@ async fn accepted_identity_is_immutable_across_withholding_and_restart() {
     phase.store(2, Ordering::SeqCst);
     assert!(matches!(
         c.sending().get_send_status("send".into(), None).await,
-        Err(libtinkle::SendError::Conflict)
+        Err(tinkle_sdk::SendError::Conflict)
     ));
     assert_eq!(
         c.sending()
@@ -966,7 +966,7 @@ async fn alternating_album_disclosures_validate_merged_evidence_before_commit() 
             assert_eq!(current.accepted[0].reference_withheld, Some(true));
         } else {
             assert!(
-                matches!(result, Err(libtinkle::SendError::InvalidRequest)),
+                matches!(result, Err(tinkle_sdk::SendError::InvalidRequest)),
                 "{conflict}: {result:?}"
             );
             let retained = c.sending().get("album".into()).await.unwrap();
@@ -1184,7 +1184,7 @@ async fn recovery_retains_success_without_hydrating_across_original_history_boun
     assert_ne!(generation, pending.cache_generation);
     assert!(matches!(
         c.sending().get_send_status("send".into(), None).await,
-        Err(libtinkle::SendError::ScopeChanged)
+        Err(tinkle_sdk::SendError::ScopeChanged)
     ));
     let accepted = c.sending().get("send".into()).await.unwrap();
     assert_eq!(accepted.state, S::ActionSucceeded);
@@ -1667,9 +1667,9 @@ async fn status_pushes_redemand_inflight_reads_and_restart_skips_settled_actions
             nanos: 0,
         }),
     };
-    let source = || libtinkle::TrustSource::Returning {
+    let source = || tinkle_sdk::TrustSource::Returning {
         trust: support::trust(),
-        enrollment: libtinkle::Enrollment::from_active_status([9; 32], &enrollment).unwrap(),
+        enrollment: tinkle_sdk::Enrollment::from_active_status([9; 32], &enrollment).unwrap(),
     };
     let storage = Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
     let client = Client::new_sqlite(config.clone(), source(), storage.clone());
@@ -1734,7 +1734,7 @@ async fn status_pushes_redemand_inflight_reads_and_restart_skips_settled_actions
             loop {
                 let event = client.next_event().await.unwrap();
                 // Local send receipt notices can be queued ahead of the server hint.
-                if !matches!(&event, libtinkle::SyncEvent::SendStatusChanged(v) if v.notification.revision != 999)
+                if !matches!(&event, tinkle_sdk::SyncEvent::SendStatusChanged(v) if v.notification.revision != 999)
                 {
                     break event;
                 }
@@ -1744,11 +1744,11 @@ async fn status_pushes_redemand_inflight_reads_and_restart_skips_settled_actions
         .unwrap();
         assert!(matches!(
             event,
-            libtinkle::SyncEvent::SendStatusChanged(_)
-                | libtinkle::SyncEvent::ChatPhotoUpdateChanged(_)
-                | libtinkle::SyncEvent::ChannelPhotoUpdateChanged(_)
-                | libtinkle::SyncEvent::ProfilePhotoUpdateChanged(_)
-                | libtinkle::SyncEvent::AssetChangeChanged(_)
+            tinkle_sdk::SyncEvent::SendStatusChanged(_)
+                | tinkle_sdk::SyncEvent::ChatPhotoUpdateChanged(_)
+                | tinkle_sdk::SyncEvent::ChannelPhotoUpdateChanged(_)
+                | tinkle_sdk::SyncEvent::ProfilePhotoUpdateChanged(_)
+                | tinkle_sdk::SyncEvent::AssetChangeChanged(_)
         ));
         assert_eq!(
             client.sending().get(id.clone()).await.unwrap().state,

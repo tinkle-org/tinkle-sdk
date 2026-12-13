@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 use syntra_core::proto::{
     frame::Body, rpc_result::Outcome, Frame, RpcError as ProtoRpcError, RpcRequest, RpcResult,
 };
-use tinkle_schema::proto::{
+use tinkle_sdk_schema::proto::{
     target, ConnectivityChanged, GetHistoryRequest, GetHistoryResponse, GetMessagesRequest,
     GetMessagesResponse, ListMessageChangesRequest, ListMessageChangesResponse,
     Message as TinkleMessage, ObserveConnectivityRequest, ObserveConnectivityResponse,
@@ -374,7 +374,7 @@ async fn handle_mock_request(id: u64, req: RpcRequest, log: &MockLog) -> Frame {
             }
         }
         "/tinkle.v1.MessagesService/GetDialogs" => {
-            let r = tinkle_schema::proto::GetDialogsResponse {
+            let r = tinkle_sdk_schema::proto::GetDialogsResponse {
                 dialogs: vec![],
                 messages: vec![],
                 users: vec![],
@@ -1216,12 +1216,12 @@ async fn start_mock() -> SocketAddr {
 }
 
 /// Create a Bootstrap client pinned to the encrypted fixture's allocated listener.
-fn test_client(addr: SocketAddr) -> libtinkle::Client {
+fn test_client(addr: SocketAddr) -> tinkle_sdk::Client {
     let cfg = support::config(addr);
-    libtinkle::Client::new(
+    tinkle_sdk::Client::new(
         cfg,
         support::source(),
-        libtinkle::InMemoryCursorStore::new(),
+        tinkle_sdk::InMemoryCursorStore::new(),
     )
 }
 
@@ -1232,7 +1232,7 @@ fn room_target(id: i64) -> Target {
 }
 
 /// Hold the first unary response inside InitConnect while unrelated I/O still completes.
-async fn initialize_with_held_response(client: &libtinkle::Client, log: &MockLog) -> usize {
+async fn initialize_with_held_response(client: &tinkle_sdk::Client, log: &MockLog) -> usize {
     let before = log.observe.lock().unwrap().len();
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
@@ -1383,7 +1383,7 @@ async fn cancellation_reports_cancelled() {
         .unwrap_err();
     assert!(matches!(
         err,
-        libtinkle::TinkleError::Syntra(syntra_core::error::SyntraError::Cancelled(_))
+        tinkle_sdk::TinkleError::Syntra(syntra_core::error::SyntraError::Cancelled(_))
     ));
     c.close().await;
 }
@@ -1404,7 +1404,7 @@ async fn opaque_hint_does_not_complete_rpc_and_emits_connectivity() {
     let mut saw_connectivity = false;
     for _ in 0..10 {
         match tokio::time::timeout(std::time::Duration::from_millis(200), c.next_event()).await {
-            Ok(Some(libtinkle::SyncEvent::Connectivity(_))) => {
+            Ok(Some(tinkle_sdk::SyncEvent::Connectivity(_))) => {
                 saw_connectivity = true;
                 break;
             }
@@ -1433,9 +1433,9 @@ async fn unknown_method_maps_to_unimplemented() {
 /// Apply journal edits and removals to SQLite and emit the resulting conversation/body events.
 async fn subscribe_tracks_and_reconciles_journal() {
     let (addr, log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     c.subscribe(vec![room_target(7)]).await.unwrap();
@@ -1463,7 +1463,7 @@ async fn subscribe_tracks_and_reconciles_journal() {
     let mut saw_msgs = false;
     for _ in 0..10 {
         match tokio::time::timeout(std::time::Duration::from_millis(200), c.next_event()).await {
-            Ok(Some(libtinkle::SyncEvent::ConversationChanged {
+            Ok(Some(tinkle_sdk::SyncEvent::ConversationChanged {
                 target_key,
                 applied_accept_seq,
             })) => {
@@ -1471,7 +1471,7 @@ async fn subscribe_tracks_and_reconciles_journal() {
                     saw_conv = true;
                 }
             }
-            Ok(Some(libtinkle::SyncEvent::MessagesChanged { target_key, .. })) => {
+            Ok(Some(tinkle_sdk::SyncEvent::MessagesChanged { target_key, .. })) => {
                 if target_key == "target:room:7" {
                     saw_msgs = true;
                 }
@@ -1570,9 +1570,9 @@ async fn unknown_more_does_one_bounded_repage_then_stops() {
 /// Heal a retained-journal skip through history while applying the disclosed journal position.
 async fn journal_skip_heals_via_history_fallback() {
     let (addr, log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     // Journal starts at 10 while the cursor is 0: retention skip.
@@ -1632,7 +1632,7 @@ async fn list_message_changes_validates_pages() {
         .list_message_changes(room_target(7), 0, 500)
         .await
         .unwrap();
-    let page = tinkle_schema::sync::validate_changes_page(0, &resp).unwrap();
+    let page = tinkle_sdk_schema::sync::validate_changes_page(0, &resp).unwrap();
     assert_eq!(page.changes.len(), 5);
     assert_eq!(page.last_accept_seq, 5);
     c.close().await;
@@ -1677,7 +1677,7 @@ async fn reconcile_now_refreshes_tracked_targets() {
     assert_eq!(c.target_cursor("target:room:7").await, Some(5));
     assert_eq!(
         c.target_status("target:room:7").await,
-        Some(libtinkle::ReconcileStatus::Idle)
+        Some(tinkle_sdk::ReconcileStatus::Idle)
     );
     c.close().await;
 }
@@ -1695,7 +1695,7 @@ async fn storage_v3_journal_keys_and_fencing() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tinkle.db");
-    let s = tinkle_storage::Storage::open(path.to_str().unwrap()).unwrap();
+    let s = tinkle_sdk_storage::Storage::open(path.to_str().unwrap()).unwrap();
     // Old key grammar is rejected; journal keys work.
     assert!(s.load_journal("user:42", "room:7").is_err());
     s.save_journal("user:42", "target:room:7", 4).unwrap();
@@ -1730,9 +1730,9 @@ async fn supervisor_reconnects_after_pump_death() {
 /// Loading read-only snapshots must not manufacture durable mutation-journal positions.
 async fn load_history_and_dialogs_do_not_forge_journal_cursors() {
     let addr = start_mock().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     let history = c
@@ -1749,7 +1749,7 @@ async fn load_history_and_dialogs_do_not_forge_journal_cursors() {
         .unwrap();
     assert!(history.messages.is_empty());
     let dialogs = c
-        .load_dialogs(tinkle_schema::proto::GetDialogsRequest {
+        .load_dialogs(tinkle_sdk_schema::proto::GetDialogsRequest {
             space_id: None,
             offset_date: None,
             offset_peer_id: None,
@@ -1775,9 +1775,9 @@ async fn reconcile_new_message_catchup_persists_to_sqlite() {
     // history discloses two new messages. Reconcile must persist them via
     // the shared ingest path without moving the journal cursor.
     let (addr, _log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     let applied = c.reconcile_target("target:room:10").await.unwrap();
@@ -1808,9 +1808,9 @@ async fn delayed_fetch_does_not_resurrect_deleted() {
     // returns 50 and GetMessages (race) returns the body. Both gates —
     // same-run removal skip + pre-commit re-check — must prevent ingest.
     let (addr, _log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     let applied = c.reconcile_target("target:room:11").await.unwrap();
@@ -1833,9 +1833,9 @@ async fn catchup_omitted_ids_are_not_ingested() {
     // Room:12 history returns 60, but GetMessages omits it (deleted /
     // invisible). Omitted ids carry no information and must not be cached.
     let (addr, _log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     let applied = c.reconcile_target("target:room:12").await.unwrap();
@@ -1857,9 +1857,9 @@ async fn history_ingest_does_not_move_cursor() {
     // same-cursor commit: messages persist, the journal cursor does not
     // advance to message ids.
     let (addr, _log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     let resp = c
@@ -1888,13 +1888,13 @@ async fn history_ingest_does_not_move_cursor() {
 }
 
 fn seed_cached_messages(
-    storage: &Arc<tinkle_storage::Storage>,
+    storage: &Arc<tinkle_sdk_storage::Storage>,
     target_key: &str,
     room_id: i64,
     ids: impl IntoIterator<Item = i64>,
 ) {
     use prost::Message as _;
-    let mut ops = tinkle_storage::CacheOps::default();
+    let mut ops = tinkle_sdk_storage::CacheOps::default();
     for id in ids {
         let msg = TinkleMessage {
             message_id: id,
@@ -1908,7 +1908,7 @@ fn seed_cached_messages(
         };
         let mut proto = Vec::new();
         msg.encode(&mut proto).unwrap();
-        ops.messages.push(tinkle_storage::MessageRow {
+        ops.messages.push(tinkle_sdk_storage::MessageRow {
             conversation_key: target_key.to_string(),
             message_id: id,
             peer_kind: "room".to_string(),
@@ -1938,9 +1938,9 @@ async fn reconcile_multi_window_backlog_ingests_250_and_clears_demand() {
     // newest-100 (more=true) + next-100 (more=true) + oldest-50
     // (more=false boundary). Paging drives off `offset_id`.
     let (addr, log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     let applied = c.reconcile_target("target:room:13").await.unwrap();
@@ -1983,9 +1983,9 @@ async fn reconcile_boundary_only_clearing_no_premature_clear() {
     // Demand must stay until the boundary is reached and everything is
     // ingested (i.e. no premature clear after the fully-cached window).
     let (addr, log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     seed_cached_messages(&storage, "target:room:14", 14, 31..=130);
@@ -2036,9 +2036,9 @@ async fn reconcile_all_deleted_middle_window_continues() {
     // by GetMessages. An all-deleted window must not end the loop: paging
     // continues to the final window and clears demand.
     let (addr, log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     let applied = c.reconcile_target("target:room:15").await.unwrap();
@@ -2079,9 +2079,9 @@ async fn reconcile_absent_report_legacy_rule_pages_full_window() {
     // continues at the edge; the short final window stops (legacy rule,
     // mirroring load_history expectations).
     let (addr, log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     let applied = c.reconcile_target("target:room:16").await.unwrap();
@@ -2121,9 +2121,9 @@ async fn reconcile_mid_loop_failure_persists_demand() {
     // (best-effort) with window-1 count only, persists demand, then
     // completes and clears once the error arm is removed.
     let (addr, log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     log.history_fail_second
@@ -2204,9 +2204,9 @@ async fn reconcile_window_budget_persists_edge_and_resumes() {
     // with the resume edge in the job payload; run 2 resumes from the edge
     // (one quick newest pass, then the remaining windows) and clears.
     let (addr, log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     let first = c.reconcile_target("target:room:18").await.unwrap();
@@ -2288,12 +2288,12 @@ async fn set_principal_hydrates_resume_edge_from_durable_row() {
     // and resumes from the stored edge instead of re-paging covered
     // windows: only the missing 151 ingest.
     let (addr, log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     // Plant the durable resume row directly (as persist_catchup_demand would).
     storage
         .enqueue_background_sync_job(
             "user:42",
-            &tinkle_storage::BackgroundSyncJob {
+            &tinkle_sdk_storage::BackgroundSyncJob {
                 job_id: "catchup:target:room:20".into(),
                 kind: "new_messages".into(),
                 target_key: "target:room:20".into(),
@@ -2309,7 +2309,7 @@ async fn set_principal_hydrates_resume_edge_from_durable_row() {
     // Seed the cache as if the earlier run ingested down through 152, leaving the boundary message 151 uncached.
     seed_cached_messages(&storage, "target:room:20", 20, 152..=250);
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     let applied = c.reconcile_target("target:room:20").await.unwrap();
@@ -2365,11 +2365,11 @@ async fn legacy_resume_row_keeps_cover_top_empty() {
     // the run's top would assert contiguous coverage that was never proven
     // and let a later resume jump over uncached arrivals.
     let (addr, log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     storage
         .enqueue_background_sync_job(
             "user:42",
-            &tinkle_storage::BackgroundSyncJob {
+            &tinkle_sdk_storage::BackgroundSyncJob {
                 job_id: "catchup:target:room:20".into(),
                 kind: "new_messages".into(),
                 target_key: "target:room:20".into(),
@@ -2385,7 +2385,7 @@ async fn legacy_resume_row_keeps_cover_top_empty() {
     // Seed the cache as if the earlier run ingested down through 152, leaving the boundary message 151 uncached.
     seed_cached_messages(&storage, "target:room:20", 20, 152..=250);
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
     // Fail the second window: quick newest pass succeeds (all cached),
@@ -2451,11 +2451,11 @@ async fn covering_cursor_spans_budget_runs_and_fetches_tail() {
     // cover top (widening it), pages through the edge, and fetches the tail
     // below the edge (1..=200).
     let (addr, log) = start_mock_logged().await;
-    let storage = Arc::new(tinkle_storage::Storage::open_in_memory().unwrap());
+    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     storage
         .enqueue_background_sync_job(
             "user:42",
-            &tinkle_storage::BackgroundSyncJob {
+            &tinkle_sdk_storage::BackgroundSyncJob {
                 job_id: "catchup:target:room:21".into(),
                 kind: "new_messages".into(),
                 target_key: "target:room:21".into(),
@@ -2470,7 +2470,7 @@ async fn covering_cursor_spans_budget_runs_and_fetches_tail() {
         .unwrap();
     seed_cached_messages(&storage, "target:room:21", 21, 201..=250);
     let cfg = support::config(addr);
-    let c = libtinkle::Client::new_sqlite(cfg, support::source(), storage.clone());
+    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
     c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
 

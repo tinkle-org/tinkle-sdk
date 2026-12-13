@@ -1,13 +1,7 @@
-//! Actual libtinkle client against externally owned Chorus production handlers.
+//! Actual tinkle-sdk client against externally owned Chorus production handlers.
 //! No Rust transport/server stand-in and no direct authority key injection.
 #![cfg(all(unix, not(target_arch = "wasm32")))]
 use async_trait::async_trait;
-use libtinkle::{
-    Client, ClientConfig, ClientInfo, EnrollmentNamespaceSnapshot, EnrollmentObservation,
-    InMemoryCursorStore, SecretBlob, SecureEnrollmentStore, SecureStoreError, SecureWrite,
-    ServerTrust, SessionAuthorization, SessionCleanup, SessionSignOutReason, SessionState,
-    SessionStateSubscription, SignInDetails, TinkleError, TrustSource,
-};
 use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,7 +16,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use syntra_core::ErrorCode;
-use tinkle_schema::proto::*;
+use tinkle_sdk::{
+    Client, ClientConfig, ClientInfo, EnrollmentNamespaceSnapshot, EnrollmentObservation,
+    InMemoryCursorStore, SecretBlob, SecureEnrollmentStore, SecureStoreError, SecureWrite,
+    ServerTrust, SessionAuthorization, SessionCleanup, SessionSignOutReason, SessionState,
+    SessionStateSubscription, SignInDetails, TinkleError, TrustSource,
+};
+use tinkle_sdk_schema::proto::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
@@ -795,7 +795,7 @@ async fn observe_real_liveness(c: &Client, user: i64, session: &str) {
         }
     })
     .await
-    .expect("actual libtinkle KeepAlive must arrive every five seconds");
+    .expect("actual tinkle-sdk KeepAlive must arrive every five seconds");
     assert_eq!(
         current["online"], true,
         "online beyond original 15-second deadline"

@@ -1,9 +1,9 @@
 //! Exact caller-owned reaction retry identity and bounded private recents.
 mod support;
-use libtinkle::{Client, InMemoryCursorStore, TinkleError};
 use prost::Message as _;
 use std::sync::{Arc, Mutex};
-use tinkle_schema::proto as p;
+use tinkle_sdk::{Client, InMemoryCursorStore, TinkleError};
+use tinkle_sdk_schema::proto as p;
 
 /// Restriction validation follows the actual enum and exact set; effectful TTL/forwarding needs a key.
 #[tokio::test]

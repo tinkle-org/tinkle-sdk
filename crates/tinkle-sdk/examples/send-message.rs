@@ -2,7 +2,7 @@
 //! See `support::client` for required inputs.
 
 mod support;
-use tinkle_schema::proto::{target, SendMessageRequest, Target};
+use tinkle_sdk_schema::proto::{target, SendMessageRequest, Target};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -12,7 +12,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(7);
     let text = std::env::args()
         .nth(2)
-        .unwrap_or_else(|| "hello from libtinkle".into());
+        .unwrap_or_else(|| "hello from tinkle-sdk".into());
 
     let client = support::client().await?;
     client.connect().await?;

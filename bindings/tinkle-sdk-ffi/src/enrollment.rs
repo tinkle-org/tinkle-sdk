@@ -8,7 +8,7 @@ use std::sync::Arc;
 /// this handle after the platform transaction finishes. Never log these bytes.
 #[derive(uniffi::Object)]
 pub struct ProtectedEnrollmentRecord {
-    inner: libtinkle::SecretBlob,
+    inner: tinkle_sdk::SecretBlob,
 }
 #[uniffi::export]
 impl ProtectedEnrollmentRecord {
@@ -16,7 +16,7 @@ impl ProtectedEnrollmentRecord {
     #[uniffi::constructor]
     pub fn from_secure_storage(bytes: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
-            inner: libtinkle::SecretBlob::new(bytes),
+            inner: tinkle_sdk::SecretBlob::new(bytes),
         })
     }
     /// Copy for the host's protected transaction only. No persistence occurs here.
@@ -112,154 +112,154 @@ pub trait FfiSecureEnrollmentStore: Send + Sync {
 
 struct Adapter(Arc<dyn FfiSecureEnrollmentStore>);
 #[async_trait::async_trait]
-impl libtinkle::SecureEnrollmentStore for Adapter {
+impl tinkle_sdk::SecureEnrollmentStore for Adapter {
     /// Forward exact restore tokens and opaque active bytes, sanitizing host failures.
     async fn begin_restore(
         &self,
         incarnation: &str,
         revision: &str,
-        active: &libtinkle::SecretBlob,
+        active: &tinkle_sdk::SecretBlob,
         id: &str,
-    ) -> Result<bool, libtinkle::SecureStoreError> {
+    ) -> Result<bool, tinkle_sdk::SecureStoreError> {
         self.0
             .begin_restore(
                 incarnation.into(),
                 revision.into(),
                 Arc::new(ProtectedEnrollmentRecord {
-                    inner: libtinkle::SecretBlob::new(active.expose_secret().to_vec()),
+                    inner: tinkle_sdk::SecretBlob::new(active.expose_secret().to_vec()),
                 }),
                 id.into(),
             )
             .await
-            .map_err(|_| libtinkle::SecureStoreError)
+            .map_err(|_| tinkle_sdk::SecureStoreError)
     }
     /// Await host permit release while hiding foreign diagnostic text from the coordinator.
-    async fn end_restore(&self, id: &str) -> Result<(), libtinkle::SecureStoreError> {
+    async fn end_restore(&self, id: &str) -> Result<(), tinkle_sdk::SecureStoreError> {
         self.0
             .end_restore(id.into())
             .await
-            .map_err(|_| libtinkle::SecureStoreError)
+            .map_err(|_| tinkle_sdk::SecureStoreError)
     }
     /// Preserve atomic namespace metadata and copy active bytes into a zeroizing Rust owner.
     async fn namespace_snapshot(
         &self,
-    ) -> Result<Option<libtinkle::EnrollmentNamespaceSnapshot>, libtinkle::SecureStoreError> {
+    ) -> Result<Option<tinkle_sdk::EnrollmentNamespaceSnapshot>, tinkle_sdk::SecureStoreError> {
         self.0
             .namespace_snapshot()
             .await
             .map(|value| {
-                value.map(|value| libtinkle::EnrollmentNamespaceSnapshot {
+                value.map(|value| tinkle_sdk::EnrollmentNamespaceSnapshot {
                     incarnation: value.incarnation,
                     revision: value.revision,
                     cleanup_pending: value.cleanup_pending,
                     has_pending: value.has_pending,
                     active: value.active.map(|record| {
-                        libtinkle::SecretBlob::new(record.inner.expose_secret().to_vec())
+                        tinkle_sdk::SecretBlob::new(record.inner.expose_secret().to_vec())
                     }),
                 })
             })
-            .map_err(|_| libtinkle::SecureStoreError)
+            .map_err(|_| tinkle_sdk::SecureStoreError)
     }
     /// Forward conditional writes without replacing a superseded result with a legacy write.
     async fn commit_current(
         &self,
         expected: &str,
-        kind: libtinkle::SecureWrite,
+        kind: tinkle_sdk::SecureWrite,
         operation_id: &str,
-        record: &libtinkle::SecretBlob,
-    ) -> Result<Option<String>, libtinkle::SecureStoreError> {
+        record: &tinkle_sdk::SecretBlob,
+    ) -> Result<Option<String>, tinkle_sdk::SecureStoreError> {
         self.0
             .commit_current(
                 expected.into(),
                 write_kind(kind),
                 operation_id.into(),
                 Arc::new(ProtectedEnrollmentRecord {
-                    inner: libtinkle::SecretBlob::new(record.expose_secret().to_vec()),
+                    inner: tinkle_sdk::SecretBlob::new(record.expose_secret().to_vec()),
                 }),
             )
             .await
-            .map_err(|_| libtinkle::SecureStoreError)
+            .map_err(|_| tinkle_sdk::SecureStoreError)
     }
     /// Await the host's revision-checked cleanup-marker acknowledgement.
-    async fn begin_clear(&self, expected: &str) -> Result<bool, libtinkle::SecureStoreError> {
+    async fn begin_clear(&self, expected: &str) -> Result<bool, tinkle_sdk::SecureStoreError> {
         self.0
             .begin_clear(expected.into())
             .await
-            .map_err(|_| libtinkle::SecureStoreError)
+            .map_err(|_| tinkle_sdk::SecureStoreError)
     }
     /// Await conditional durable clearing, preserving rejection and sanitizing failures.
-    async fn finish_clear(&self, expected: &str) -> Result<bool, libtinkle::SecureStoreError> {
+    async fn finish_clear(&self, expected: &str) -> Result<bool, tinkle_sdk::SecureStoreError> {
         self.0
             .finish_clear(expected.into())
             .await
-            .map_err(|_| libtinkle::SecureStoreError)
+            .map_err(|_| tinkle_sdk::SecureStoreError)
     }
     /// Await legacy full-namespace clearing without exposing foreign error details.
-    async fn clear(&self) -> Result<(), libtinkle::SecureStoreError> {
+    async fn clear(&self) -> Result<(), tinkle_sdk::SecureStoreError> {
         self.0
             .clear()
             .await
-            .map_err(|_| libtinkle::SecureStoreError)
+            .map_err(|_| tinkle_sdk::SecureStoreError)
     }
     /// Transfer write intent and opaque bytes, returning only after host acknowledgement.
     async fn commit(
         &self,
-        kind: libtinkle::SecureWrite,
+        kind: tinkle_sdk::SecureWrite,
         operation_id: &str,
-        record: &libtinkle::SecretBlob,
-    ) -> Result<(), libtinkle::SecureStoreError> {
+        record: &tinkle_sdk::SecretBlob,
+    ) -> Result<(), tinkle_sdk::SecureStoreError> {
         let kind = write_kind(kind);
         self.0
             .commit(
                 kind,
                 operation_id.into(),
                 Arc::new(ProtectedEnrollmentRecord {
-                    inner: libtinkle::SecretBlob::new(record.expose_secret().to_vec()),
+                    inner: tinkle_sdk::SecretBlob::new(record.expose_secret().to_vec()),
                 }),
             )
             .await
-            .map_err(|_| libtinkle::SecureStoreError)
+            .map_err(|_| tinkle_sdk::SecureStoreError)
     }
     /// Adopt optional protected operation bytes and replace foreign errors with storage failure.
     async fn load_operation(
         &self,
         id: &str,
-    ) -> Result<Option<libtinkle::SecretBlob>, libtinkle::SecureStoreError> {
+    ) -> Result<Option<tinkle_sdk::SecretBlob>, tinkle_sdk::SecureStoreError> {
         self.0
             .load_operation(id.into())
             .await
             .map(|v| {
-                v.map(|record| libtinkle::SecretBlob::new(record.inner.expose_secret().to_vec()))
+                v.map(|record| tinkle_sdk::SecretBlob::new(record.inner.expose_secret().to_vec()))
             })
-            .map_err(|_| libtinkle::SecureStoreError)
+            .map_err(|_| tinkle_sdk::SecureStoreError)
     }
     /// Adopt optional protected active bytes into a zeroizing coordinator-owned record.
     async fn load_active(
         &self,
-    ) -> Result<Option<libtinkle::SecretBlob>, libtinkle::SecureStoreError> {
+    ) -> Result<Option<tinkle_sdk::SecretBlob>, tinkle_sdk::SecureStoreError> {
         self.0
             .load_active()
             .await
             .map(|v| {
-                v.map(|record| libtinkle::SecretBlob::new(record.inner.expose_secret().to_vec()))
+                v.map(|record| tinkle_sdk::SecretBlob::new(record.inner.expose_secret().to_vec()))
             })
-            .map_err(|_| libtinkle::SecureStoreError)
+            .map_err(|_| tinkle_sdk::SecureStoreError)
     }
 }
 
 /// Translate transaction intent without changing conditional-write semantics.
-fn write_kind(kind: libtinkle::SecureWrite) -> SecureEnrollmentWrite {
+fn write_kind(kind: tinkle_sdk::SecureWrite) -> SecureEnrollmentWrite {
     match kind {
-        libtinkle::SecureWrite::Operation => SecureEnrollmentWrite::Operation,
-        libtinkle::SecureWrite::Candidate => SecureEnrollmentWrite::Candidate,
-        libtinkle::SecureWrite::Active => SecureEnrollmentWrite::Active,
+        tinkle_sdk::SecureWrite::Operation => SecureEnrollmentWrite::Operation,
+        tinkle_sdk::SecureWrite::Candidate => SecureEnrollmentWrite::Candidate,
+        tinkle_sdk::SecureWrite::Active => SecureEnrollmentWrite::Active,
     }
 }
 
 /// Receipt for a durably retained operation/capability. No public constructor.
 #[derive(uniffi::Object)]
 pub struct EnrollmentOperation {
-    inner: libtinkle::DurableOperation,
+    inner: tinkle_sdk::DurableOperation,
 }
 #[uniffi::export]
 impl EnrollmentOperation {
@@ -272,7 +272,7 @@ impl EnrollmentOperation {
 /// Securely persisted candidate, never a Returning credential. No constructor.
 #[derive(uniffi::Object)]
 pub struct StoredEnrollment {
-    inner: libtinkle::PersistedEnrollment,
+    inner: tinkle_sdk::PersistedEnrollment,
 }
 #[uniffi::export]
 impl StoredEnrollment {
@@ -297,7 +297,7 @@ pub struct EnrollmentStatus {
     pub account_auth_epoch: u64,
 }
 /// Preserve enrollment metadata and split expiry into seconds and nanoseconds for native hosts.
-fn status(value: &tinkle_schema::proto::DeviceEnrollmentStatus) -> EnrollmentStatus {
+fn status(value: &tinkle_sdk_schema::proto::DeviceEnrollmentStatus) -> EnrollmentStatus {
     let expiry = value.expires_at.unwrap_or_default();
     EnrollmentStatus {
         operation_id: value.operation_id.clone(),
@@ -351,7 +351,7 @@ impl TinkleClient {
         let response = self
             .core_client()
             .auth()
-            .send_code(tinkle_schema::proto::SendCodeRequest {
+            .send_code(tinkle_sdk_schema::proto::SendCodeRequest {
                 phone_number,
                 lang_code,
             })
@@ -400,7 +400,7 @@ impl TinkleClient {
             .core_client()
             .auth()
             .sign_in(
-                libtinkle::SignInDetails::new(phone_number, code, verification_id)?,
+                tinkle_sdk::SignInDetails::new(phone_number, code, verification_id)?,
                 &operation.inner,
             )
             .await?;
@@ -471,7 +471,7 @@ impl TinkleClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libtinkle::SecureEnrollmentStore as _;
+    use tinkle_sdk::SecureEnrollmentStore as _;
 
     struct PendingHost {
         entered: tokio::sync::Notify,
@@ -590,7 +590,7 @@ mod tests {
             .begin_restore(
                 "fixture-incarnation",
                 "revision:7",
-                &libtinkle::SecretBlob::new(vec![1, 2, 3]),
+                &tinkle_sdk::SecretBlob::new(vec![1, 2, 3]),
                 "restore-permit"
             )
             .await
@@ -611,28 +611,28 @@ mod tests {
         assert!(adapter
             .commit_current(
                 "revision:7",
-                libtinkle::SecureWrite::Active,
+                tinkle_sdk::SecureWrite::Active,
                 "operation",
-                &libtinkle::SecretBlob::new(vec![1, 2, 3])
+                &tinkle_sdk::SecretBlob::new(vec![1, 2, 3])
             )
             .await
             .unwrap()
             .is_none());
         for (kind, id, bytes) in [
             (
-                libtinkle::SecureWrite::Operation,
+                tinkle_sdk::SecureWrite::Operation,
                 "operation-only",
                 vec![4, 5],
             ),
             (
-                libtinkle::SecureWrite::Candidate,
+                tinkle_sdk::SecureWrite::Candidate,
                 "candidate-operation",
                 vec![6, 7, 8],
             ),
         ] {
             assert_eq!(
                 adapter
-                    .commit_current("revision:7", kind, id, &libtinkle::SecretBlob::new(bytes))
+                    .commit_current("revision:7", kind, id, &tinkle_sdk::SecretBlob::new(bytes))
                     .await
                     .unwrap(),
                 Some("revision:8".into())
@@ -658,21 +658,21 @@ mod tests {
         });
         for (kind, id, bytes) in [
             (
-                libtinkle::SecureWrite::Operation,
+                tinkle_sdk::SecureWrite::Operation,
                 "operation-only",
                 vec![4, 5],
             ),
             (
-                libtinkle::SecureWrite::Candidate,
+                tinkle_sdk::SecureWrite::Candidate,
                 "candidate-operation",
                 vec![6, 7, 8],
             ),
-            (libtinkle::SecureWrite::Active, "operation", vec![1, 2, 3]),
+            (tinkle_sdk::SecureWrite::Active, "operation", vec![1, 2, 3]),
         ] {
             let adapter = Adapter(host.clone());
             let write = tokio::spawn(async move {
                 adapter
-                    .commit(kind, id, &libtinkle::SecretBlob::new(bytes))
+                    .commit(kind, id, &tinkle_sdk::SecretBlob::new(bytes))
                     .await
             });
             tokio::time::timeout(std::time::Duration::from_secs(2), host.entered.notified())

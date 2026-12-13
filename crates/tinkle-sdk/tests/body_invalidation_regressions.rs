@@ -1,12 +1,12 @@
 //! Source-authorized body invalidation traverses typed validation, reconciliation and SQLite.
 mod support;
-use libtinkle::Client;
 use prost::Message as _;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
-use tinkle_schema::proto as p;
+use tinkle_sdk::Client;
+use tinkle_sdk_schema::proto as p;
 
 /// An identity-only marker advances its cursor without fetching withheld bodies;
 /// older replies stay fenced while a later authorized same-revision body hydrates.
@@ -115,9 +115,9 @@ async fn body_invalidation_reconciles_without_becoming_viewer_deletion() {
         }
         handle.close().await;
     });
-    let storage = Arc::new(libtinkle::Storage::open_in_memory().unwrap());
-    let ops = tinkle_storage::CacheOps {
-        messages: vec![tinkle_storage::MessageRow {
+    let storage = Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap());
+    let ops = tinkle_sdk_storage::CacheOps {
+        messages: vec![tinkle_sdk_storage::MessageRow {
             conversation_key: "target:room:7".into(),
             message_id: 1,
             peer_kind: "room".into(),

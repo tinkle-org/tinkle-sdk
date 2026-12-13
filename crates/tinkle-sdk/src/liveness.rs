@@ -214,14 +214,14 @@ async fn run(client: Client, generation: Arc<LiveGeneration>) {
             return;
         };
         sequence = next;
-        let request = tinkle_schema::proto::KeepAliveRequest { sequence };
+        let request = tinkle_sdk_schema::proto::KeepAliveRequest { sequence };
         // FIFO initialization admission does not spend the heartbeat RPC budget.
         // A restoration barrier defers admission; it is not transport failure.
         let Some(result) = client.call_keep_alive(request.encode_to_vec()).await else {
             continue;
         };
         let result = match result {
-            Ok(bytes) => tinkle_schema::proto::KeepAliveResponse::decode(bytes.as_slice())
+            Ok(bytes) => tinkle_sdk_schema::proto::KeepAliveResponse::decode(bytes.as_slice())
                 .map_err(|_| TinkleError::Codec("invalid KeepAlive response".into()))
                 .and_then(|response| {
                     if response.sequence == sequence {

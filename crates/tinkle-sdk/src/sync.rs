@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, Mutex};
 
-use tinkle_schema::proto::{ConnectivityChanged, Target};
+use tinkle_sdk_schema::proto::{ConnectivityChanged, Target};
 
 /// Pre-authentication principal placeholder.
 pub(crate) const UNKNOWN_PRINCIPAL: &str = "unknown";
@@ -58,27 +58,27 @@ pub(crate) enum RecoverySignal {
 pub enum SyncEvent {
     /// Actor-private query demand, never an acceptance receipt or file grant.
     #[cfg(tinkle_async_actions)]
-    SendStatusChanged(MediaHintEvent<tinkle_schema::proto::SendStatusChanged>),
+    SendStatusChanged(MediaHintEvent<tinkle_sdk_schema::proto::SendStatusChanged>),
     /// Source/version-scoped fetch demand, never patched into cached memberships from the hint.
     #[cfg(tinkle_async_actions)]
-    ChatPhotoUpdateChanged(MediaHintEvent<tinkle_schema::proto::ChatPhotoUpdateChanged>),
+    ChatPhotoUpdateChanged(MediaHintEvent<tinkle_sdk_schema::proto::ChatPhotoUpdateChanged>),
     #[cfg(tinkle_async_actions)]
-    ChannelPhotoUpdateChanged(MediaHintEvent<tinkle_schema::proto::ChannelPhotoUpdateChanged>),
+    ChannelPhotoUpdateChanged(MediaHintEvent<tinkle_sdk_schema::proto::ChannelPhotoUpdateChanged>),
     #[cfg(tinkle_async_actions)]
-    ProfilePhotoUpdateChanged(MediaHintEvent<tinkle_schema::proto::ProfilePhotoUpdateChanged>),
+    ProfilePhotoUpdateChanged(MediaHintEvent<tinkle_sdk_schema::proto::ProfilePhotoUpdateChanged>),
     #[cfg(tinkle_async_actions)]
-    AssetChangeChanged(MediaHintEvent<tinkle_schema::proto::AssetChangeChanged>),
+    AssetChangeChanged(MediaHintEvent<tinkle_sdk_schema::proto::AssetChangeChanged>),
     #[cfg(tinkle_async_actions)]
     ProfilePhotoRepresentationChanged(
-        MediaHintEvent<tinkle_schema::proto::ProfilePhotoRepresentationChanged>,
+        MediaHintEvent<tinkle_sdk_schema::proto::ProfilePhotoRepresentationChanged>,
     ),
     #[cfg(tinkle_async_actions)]
     ChatPhotoRepresentationChanged(
-        MediaHintEvent<tinkle_schema::proto::ChatPhotoRepresentationChanged>,
+        MediaHintEvent<tinkle_sdk_schema::proto::ChatPhotoRepresentationChanged>,
     ),
     #[cfg(tinkle_async_actions)]
     StickerAssetRepresentationChanged(
-        MediaHintEvent<tinkle_schema::proto::StickerAssetRepresentationChanged>,
+        MediaHintEvent<tinkle_sdk_schema::proto::StickerAssetRepresentationChanged>,
     ),
     /// Ephemeral presentation only. Never hydrate a body or advance/replay a journal from this event.
     ReactionEffect(crate::ReactionEffectEvent),
@@ -145,7 +145,7 @@ struct PrincipalState {
 pub struct SyncManager {
     state: Mutex<PrincipalState>,
     #[cfg(not(target_arch = "wasm32"))]
-    sqlite: Mutex<Option<Arc<tinkle_storage::Storage>>>,
+    sqlite: Mutex<Option<Arc<tinkle_sdk_storage::Storage>>>,
     /// Serializes durable checkpoint writes so concurrent reconciles for
     /// different targets never interleave a commit. Held only across the
     /// in-memory commit + store save; store I/O stays outside `state` so the
@@ -192,12 +192,12 @@ impl SyncManager {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) async fn set_sqlite_storage(&self, storage: Arc<tinkle_storage::Storage>) {
+    pub(crate) async fn set_sqlite_storage(&self, storage: Arc<tinkle_sdk_storage::Storage>) {
         *self.sqlite.lock().await = Some(storage);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) async fn sqlite_clone(&self) -> Option<Arc<tinkle_storage::Storage>> {
+    pub(crate) async fn sqlite_clone(&self) -> Option<Arc<tinkle_sdk_storage::Storage>> {
         self.sqlite.lock().await.clone()
     }
 
@@ -264,7 +264,7 @@ impl SyncManager {
 
     /// Track conversations (idempotent). Unknown targets start `Idle`.
     pub(crate) async fn track_targets(&self, targets: Vec<Target>) {
-        use tinkle_schema::sync::target_key_for;
+        use tinkle_sdk_schema::sync::target_key_for;
         let mut tracked = self.tracked.lock().await;
         let mut status = self.status.lock().await;
         for t in targets {
@@ -473,7 +473,7 @@ impl SyncManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tinkle_schema::proto::{target, Target};
+    use tinkle_sdk_schema::proto::{target, Target};
 
     fn room_target(id: i64) -> Target {
         Target {

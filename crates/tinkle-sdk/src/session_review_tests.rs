@@ -11,7 +11,7 @@ use std::sync::{
 use std::time::Duration;
 use syntra_core::secure_channel::{self, Mode};
 use syntra_runtime::{FnHandler, HandlerOutcome};
-use tinkle_schema::proto::*;
+use tinkle_sdk_schema::proto::*;
 use tokio::{net::TcpListener, sync::Notify};
 
 const CURRENT: &str = "96007910-fd5b-4ef2-bf0c-2e4ae1d44b1b";
@@ -79,7 +79,7 @@ async fn accept(listener: TcpListener, state: Arc<State>) -> syntra_net::tcp::Ho
     let handler = Arc::new(FnHandler(move |method: String, bytes: Vec<u8>, _| {
         let state = state.clone();
         async move {
-            let wrapped = method == tinkle_schema::methods::connectionservice::INIT_CONNECT;
+            let wrapped = method == tinkle_sdk_schema::methods::connectionservice::INIT_CONNECT;
             let (method, bytes) = if wrapped {
                 let init = InitConnectRequest::decode(bytes.as_slice()).unwrap();
                 (init.method, init.payload.to_vec())
@@ -87,7 +87,7 @@ async fn accept(listener: TcpListener, state: Arc<State>) -> syntra_net::tcp::Ho
                 (method, bytes)
             };
             let payload = match method.as_str() {
-                tinkle_schema::methods::accountservice::GET_SESSIONS => {
+                tinkle_sdk_schema::methods::accountservice::GET_SESSIONS => {
                     let inflight = state.active_reads.fetch_add(1, Ordering::SeqCst) + 1;
                     state.max_reads.fetch_max(inflight, Ordering::SeqCst);
                     let _guard = ReadGuard(state.clone());
@@ -105,7 +105,7 @@ async fn accept(listener: TcpListener, state: Arc<State>) -> syntra_net::tcp::Ho
                     }
                     GetSessionsResponse { sessions: snapshot }.encode_to_vec()
                 }
-                tinkle_schema::methods::accountservice::CONFIRM_SESSION => {
+                tinkle_sdk_schema::methods::accountservice::CONFIRM_SESSION => {
                     let req = ConfirmSessionRequest::decode(bytes.as_slice()).unwrap();
                     assert_eq!(req.session_id, OTHER);
                     state.confirm_entered.notify_one();
@@ -119,7 +119,7 @@ async fn accept(listener: TcpListener, state: Arc<State>) -> syntra_net::tcp::Ho
                     }
                     .encode_to_vec()
                 }
-                tinkle_schema::methods::connectionservice::KEEP_ALIVE => {
+                tinkle_sdk_schema::methods::connectionservice::KEEP_ALIVE => {
                     let req = KeepAliveRequest::decode(bytes.as_slice()).unwrap();
                     KeepAliveResponse {
                         sequence: req.sequence,
@@ -162,7 +162,7 @@ async fn fixture(state: Arc<State>) -> (Client, syntra_net::tcp::HostHandle) {
         support::config(listener.local_addr().unwrap()),
         TrustSource::Returning {
             trust: support::trust(),
-            enrollment: libtinkle::Enrollment::new([9; 32], [8; 8], 1).unwrap(),
+            enrollment: tinkle_sdk::Enrollment::new([9; 32], [8; 8], 1).unwrap(),
         },
         InMemoryCursorStore::new(),
     );
@@ -176,7 +176,7 @@ async fn fixture(state: Arc<State>) -> (Client, syntra_net::tcp::HostHandle) {
 }
 
 /// Wait on notifications/snapshots with a finite fixture budget, not UI polling of GetSessions.
-async fn review(stream: &libtinkle::SessionStateSubscription) -> libtinkle::SessionState {
+async fn review(stream: &tinkle_sdk::SessionStateSubscription) -> tinkle_sdk::SessionState {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let state = stream.next().await.unwrap();
@@ -232,7 +232,7 @@ async fn startup_read_dirty_race_and_mixed_notification_dispatch() {
         .await
         .unwrap();
     assert!(
-        matches!(tokio::time::timeout(Duration::from_secs(1), client.next_event()).await.unwrap(), Some(libtinkle::SyncEvent::Connectivity(value)) if value.user_id == 42)
+        matches!(tokio::time::timeout(Duration::from_secs(1), client.next_event()).await.unwrap(), Some(tinkle_sdk::SyncEvent::Connectivity(value)) if value.user_id == 42)
     );
     state.read_release.notify_one();
     let stream = client.subscribe_session_state().await.unwrap();
