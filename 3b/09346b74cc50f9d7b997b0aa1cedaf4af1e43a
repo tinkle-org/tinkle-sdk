@@ -1,0 +1,411 @@
+Cargo.lock
+  s_780761542dc96b::t_80ebd8952ba7c7 13,15,17-18,27-32,35,37,39,48,50,54,61-70,75,77,79,82-83,116-127,145,147,149-162,230,232,235,240,242,270,272,276,281,283,293,295,297-298,308-313,326-340,383-398,415,417-427,432,434,437,455-464,484-497,506-526,570-579,582,584,618-623,626,628,712,714-726,758-759,761,763-765,769-770,772,774,788-790,794,796,798,817-834,841,843,888,890,892,929,931,1075-1076,1078-1084,1121-1130,1158,1160,1162,1175-1201,1213,1215,1223,1225,1270-1275,1284,1294,1306-1311,1335-1343,1346,1348,1356,1419-1432,1501-1510,1524,1526,1549-1557,1590,1592,1595,1598-1599,1602,1616-1635,1678,1680,1684,1698,1700,1703-1704,1715,1717,1726,1735,1745,1783,1785,1833,2007,2009,2021,2023,2047,2049,2060,2062,2073,2075,2090,2092,2102,2104,2115,2117,2127,2129,2131-2132,2348-2350,2358-2369
+bindings/tinkle-sdk-ffi/src/account.rs
+  s_ba7e0fd50e9d33::t_1f8e9c1fda7e9d 1,6-37,45-55,58-171,192,200-236,275-284,298-308,328,351-352,429-435,579-689,708
+crates/tinkle-sdk-schema/src/rpc_catalog.rs
+  s_6bb3da4447c4ab::t_cd1899bc7124ef 1-479
+crates/tinkle-sdk-schema/tests/rpc_catalog.rs
+  s_6bb3da4447c4ab::t_89896922eb7ffe 1-129
+crates/tinkle-sdk/src/client.rs
+  s_6bb3da4447c4ab::t_960a87f9314ca9 8,27-34,51,54-74,76,78,82,89,127-129,306-308,474-476,482-483,503,507-509,533-534,583-585,604-606,770-772,939-943,952-959,991-1005,1043,1053,1070-1072,1085,1089-1090,1097,1104-1105,1127-1128,1151-1152,1163,1165,1176,1197,1267-1270,1325-1335,1337-1339,1341-1342,1344-1366,1371-1379,1382,1384-1387,1391-1397,1399,1403,1517-1519,1573-1576,1585-1587,1633-1644,1661,1680,1701-1729,1770-1780,1809-1811,1813-1819,1854,1856,1860,1878-1887,2020-2054,2131-2139,2152-2164,2218-2227,2275-2279,2292-2300,2311-2314,2480,2514-2515,2722-2731,2761-2762,2765,2814-2816,2820-2822,2835,2921,2931,2934-2939,2952-2970,2975-2980,2983,3065-3067,3103,3170-3198,3208,3211,3236,3240,3258,3272,3683-3713,3715-3718,3720-3721,3724-3725,3797-3807,4524,4568-4576,4683-4685,4702-4703,5085-5091,5402-5413,5430-5436,5448-5450,5452-5459,5468-5483,5537-5538,5549,5551-5566,5571-5574,5581-5583,5587-5595,5668-5701,5715-5717,5724-5729,5735,5737,5782-5790,5795-5798,5802-5807,5814-5831,5835,5837-5844,6015,6119,6253,6322,6470-6506,6539,6541,6545-6550,6552-6556,6559,6561,6825
+crates/tinkle-sdk/src/cloud.rs
+  s_4501baecf9159b::t_56b904f5fcafab 1-503
+crates/tinkle-sdk/src/cloud_bootstrap.rs
+  s_4501baecf9159b::t_ef266b19e9be78 1-627
+crates/tinkle-sdk/src/contact_reads/writes.rs
+  s_b1c9f980042ac4::t_1ffce9af9c5670 1-294
+crates/tinkle-sdk/src/lib.rs
+  s_6bb3da4447c4ab::t_544da49d783ef2 15,17-19,27-28,34-39,41-42,44-45,49-50,53-54,58-65,68-69,73-74,78-79,83-84,87-88,92-93,99-100,102-109,111-113,141,144-146,152-154
+crates/tinkle-sdk/src/recent_reactions.rs
+  s_69af3238fb8b9a::t_b6335a9bd4c659 1-125
+crates/tinkle-sdk/src/sending/authored.rs
+  s_05b2030e13579b::t_5c9017cae0bfdf 1-341
+crates/tinkle-sdk/src/sending/authored/legacy.rs
+  s_05b2030e13579b::t_27051ae91e11a7 1-382
+crates/tinkle-sdk/src/thread_messages.rs
+  s_19fc7ddad28597::t_2703d1a28905c7 1-359
+crates/tinkle-sdk/src/thread_messages/tests.rs
+  s_6bb3da4447c4ab::t_21f9a3c4f3344d 1-472
+crates/tinkle-sdk/src/updates/reaction_tests.rs
+  s_69af3238fb8b9a::t_726c904d35bea4 1-375
+crates/tinkle-sdk/src/updates/settlement.rs
+  s_845c4c6546d655::t_3d552f1070fc43 1-90
+crates/tinkle-sdk/src/updates/thread_tests.rs
+  s_19fc7ddad28597::t_03201370f0c766 1-550
+crates/tinkle-sdk/src/updates/threads.rs
+  s_19fc7ddad28597::t_23edf3a9fe89b6 1-271
+crates/tinkle-sdk/src/views/chat.rs
+  s_6bb3da4447c4ab::t_e7ac58bcd0fe51 1-125
+crates/tinkle-sdk/src/views/snapshots.rs
+  s_591e1ab81caca5::t_54840e2bebf73f 1-450
+crates/tinkle-sdk/src/views/snapshots/tests.rs
+  s_6bb3da4447c4ab::t_692708de673e3e 1-502
+crates/tinkle-sdk/tests/authored_legacy.rs
+  s_05b2030e13579b::t_abe3524000d933 1-736
+crates/tinkle-sdk/tests/contact_reads.rs
+  s_b1c9f980042ac4::t_38ec96597b941d 1-1792
+crates/tinkle-sdk/tests/content_settings.rs
+  s_ba7e0fd50e9d33::t_c1700bab61627a 1-645
+crates/tinkle-sdk/tests/restricted.rs
+  s_ba7e0fd50e9d33::t_b9ee9ab9851b1d 1-534
+Cargo.toml
+  s_4501baecf9159b::t_98b52a7f53cf58 33,35-37,40,51
+PROTO_PINNING.md
+  s_6bb3da4447c4ab::t_6763601b244c67 11,16-21,26-31,40-42,54-55,71-74,78,88-94,103-105,110-112,121-123,127,164,176-178,190,199-201
+bindings/tinkle-sdk-ffi/src/client.rs
+  s_6bb3da4447c4ab::t_cb1c81ce41d893 61-70,180-184,263-272,286-287,297,307-315,412,436,447-466,929
+bindings/tinkle-sdk-ffi/src/transfers.rs
+  s_6bb3da4447c4ab::t_0121141ecd83d3 35,453-475,800-811
+crates/tinkle-sdk-schema/examples/generate_methods.rs
+  s_6bb3da4447c4ab::t_935142fb490f81 1-118
+crates/tinkle-sdk-schema/examples/rpc-routes.txt
+  s_6bb3da4447c4ab::t_c443fa05d102c1 1-33
+crates/tinkle-sdk-schema/src/lib.rs
+  s_6bb3da4447c4ab::t_bdb29221e3c4c8 6,15,22-24
+crates/tinkle-sdk-schema/src/methods.rs
+  s_4501baecf9159b::t_f395201a3bcce5 1-2,4-5,7-20,23-30,33-43,46-52,54-55,57-63,65-72,74,76-99
+crates/tinkle-sdk-schema/src/sync.rs
+  s_6bb3da4447c4ab::t_87527764e39588 3,5,29-30,43-50,76-81,98-108,110-142,248-252
+crates/tinkle-sdk-schema/tests/auth_contract.rs
+  s_6bb3da4447c4ab::t_593b7a179f94d4 61-64
+crates/tinkle-sdk-schema/tests/sync_conformance.rs
+  s_6bb3da4447c4ab::t_f1d3a649c4a2f4 1,3-4,12-13,17-18,179-190,217,223,225-226,228-230,234-238,620-640,642-711
+crates/tinkle-sdk-web/Cargo.toml
+  s_6bb3da4447c4ab::t_e79803de555ba7 16
+crates/tinkle-sdk/Cargo.toml
+  s_6bb3da4447c4ab::t_26eb0625c8718e 32,45
+crates/tinkle-sdk/examples/native-fixture.rs
+  s_dab5eb69ab3356::t_2fbf450a4fe6ff 250,281
+crates/tinkle-sdk/examples/subscribe.rs
+  s_6bb3da4447c4ab::t_a683b502803cba 20
+crates/tinkle-sdk/src/action_api.rs
+  s_6bb3da4447c4ab::t_899385efab57c9 11
+crates/tinkle-sdk/src/actions.rs
+  s_6bb3da4447c4ab::t_b09791e97020c5 268,493,502,512,521,530,1007-1020,1197-1199,1378
+crates/tinkle-sdk/src/billing.rs
+  s_6bb3da4447c4ab::t_449db4114374f2 1-306
+crates/tinkle-sdk/src/billing/checkout.rs
+  s_6bb3da4447c4ab::t_4e2e5e0bd63bdd 1-111
+crates/tinkle-sdk/src/billing/refund.rs
+  s_6bb3da4447c4ab::t_b1b1f3c5c55f93 1-154
+crates/tinkle-sdk/src/bot_sessions.rs
+  s_7f42292224eda0::t_95213c343fee85 1-228
+crates/tinkle-sdk/src/cache_projector.rs
+  s_6bb3da4447c4ab::t_86534c0e84eaa6 1054-1153
+crates/tinkle-sdk/src/call_updates.rs
+  s_6bb3da4447c4ab::t_17fca9f161037b 1-252
+crates/tinkle-sdk/src/cloud_config.rs
+  s_6bb3da4447c4ab::t_95d26d8609896d 1-292
+crates/tinkle-sdk/src/community.rs
+  s_6bb3da4447c4ab::t_ed6f226fe44abc 1-379
+crates/tinkle-sdk/src/config.rs
+  s_6bb3da4447c4ab::t_7a4950598aa359 23-32,48,76,84-86,102
+crates/tinkle-sdk/src/contact_reads.rs
+  s_b1c9f980042ac4::t_2e359ae18c3520 1-518
+crates/tinkle-sdk/src/contact_reads/users.rs
+  s_f766f162270243::t_0ef359b2629ff2 1-351
+crates/tinkle-sdk/src/contact_reads/writes/reply.rs
+  s_b1c9f980042ac4::t_84f55df2296770 1-169
+crates/tinkle-sdk/src/content_settings.rs
+  s_b1c9f980042ac4::t_0ade40191c0b09 1-258
+crates/tinkle-sdk/src/cursor.rs
+  s_6bb3da4447c4ab::t_dc4f8ae085f775 14,29-31,56-96,154-172
+crates/tinkle-sdk/src/delete_account.rs
+  s_6bb3da4447c4ab::t_fec4f67c85c6ea 1-104
+crates/tinkle-sdk/src/direct_calls.rs
+  s_6bb3da4447c4ab::t_8fe6902750ca7d 1-314
+crates/tinkle-sdk/src/direct_calls/control.rs
+  s_6bb3da4447c4ab::t_b0ae02810c1206 1-193
+crates/tinkle-sdk/src/direct_calls/signals.rs
+  s_6bb3da4447c4ab::t_a8803e8df87d7a 1-505
+crates/tinkle-sdk/src/enrollment.rs
+  s_6bb3da4447c4ab::t_1b21202cb90d1b 490,496-505
+crates/tinkle-sdk/src/files.rs
+  s_2747c88935c075::t_20f3fce01e5baf 13-14,884-889,891-893,917-918,931-982,2561-2562,2565,2570-2571,2573,2586,2589-2591,2600,2608,2670,2683,2699,2701,2708,3236-3237,3240,3243-3250,3252,3254,3261,3279-3287,3289,3291,3699
+crates/tinkle-sdk/src/group_membership.rs
+  s_6bb3da4447c4ab::t_d6a720cd772f52 1-586
+crates/tinkle-sdk/src/group_membership/management.rs
+  s_6bb3da4447c4ab::t_f3ae6ac77c6619 1-478
+crates/tinkle-sdk/src/lifecycle_review_tests.rs
+  s_fd0f3b98d15c20::t_99186a6bb3cbe7 555,591-592,597
+crates/tinkle-sdk/src/liveness.rs
+  s_6bb3da4447c4ab::t_922ded58a6f462 16,55-63,79-84,167-168
+crates/tinkle-sdk/src/local_reads.rs
+  s_6bb3da4447c4ab::t_2627b152bd8d2b 1-273
+crates/tinkle-sdk/src/logout.rs
+  s_6bb3da4447c4ab::t_14f8b1e0b674c8 26-28,34-35,52-77,120,190,195-196
+crates/tinkle-sdk/src/media_lane.rs
+  s_6bb3da4447c4ab::t_07477246232d23 1-189
+crates/tinkle-sdk/src/media_lane_tests.rs
+  s_6bb3da4447c4ab::t_036d0cd1326902 1-186
+crates/tinkle-sdk/src/mobile_push.rs
+  s_6bb3da4447c4ab::t_10e9e54630a9ab 1-342
+crates/tinkle-sdk/src/own_dialog.rs
+  s_6bb3da4447c4ab::t_b28c54a66a5478 1-303
+crates/tinkle-sdk/src/owner_photos.rs
+  s_6bb3da4447c4ab::t_2efb05d72f0d3d 1-197
+crates/tinkle-sdk/src/photo_replacement.rs
+  s_6bb3da4447c4ab::t_dfffb9d4bab6bd 1-272
+crates/tinkle-sdk/src/photo_replacement/tests.rs
+  s_6bb3da4447c4ab::t_d7a95393ce91dc 1-297
+crates/tinkle-sdk/src/publication_viewer.rs
+  s_5b8dbf42edb1a7::t_8125bbcd71560a 1-229
+crates/tinkle-sdk/src/publication_viewer_tests.rs
+  s_5b8dbf42edb1a7::t_72806afd58309a 1-490
+crates/tinkle-sdk/src/publications.rs
+  s_6bb3da4447c4ab::t_b1927ca8b9f1e2 1-506
+crates/tinkle-sdk/src/push.rs
+  s_6bb3da4447c4ab::t_062ae91d0a9db3 6-7,12-14,19,27-28,48,133,423,492-493,501-503,507-511,514-528,531,564-568,570-573,575,591,604,606,611,623,634-635,673,675-677,687,694,696,699,702,713-721,743,746,758-764,772,775,791,796,802,819,833,854,857,866,875,877-883,887-904,920,1003
+crates/tinkle-sdk/src/representation_refresh.rs
+  s_4fe0f36ebe3b81::t_a4eb85522b051b 23-24,43,48,89,107,114
+crates/tinkle-sdk/src/response_updates.rs
+  s_6bb3da4447c4ab::t_4f44febce83b1a 1-161
+crates/tinkle-sdk/src/restricted.rs
+  s_99aa8c5bf55072::t_9096a024638b88 1-363
+crates/tinkle-sdk/src/retirement.rs
+  s_fd0f3b98d15c20::t_b3f76a435f7065 59,66,71-77,171,245,263,274,280-288,344,356,382,398-422,634
+crates/tinkle-sdk/src/sending.rs
+  s_6bb3da4447c4ab::t_7407dc229be87b 13-18,28,189,208,238-239,427-428,433-447,464,487-488,529,718,811,814-825,861-869,913-925,930-937,1015-1018,1058-1061,1126,1128,1427,1429,1546,1621,1623,1694,1755,1849,2004-2016,2021-2037,2180,2205,2208,2217-2222
+crates/tinkle-sdk/src/sending/attachments.rs
+  s_6bb3da4447c4ab::t_f8f6f01a52d10f 1-467
+crates/tinkle-sdk/src/sending/text.rs
+  s_6bb3da4447c4ab::t_7afb567323dc0a 1-215
+crates/tinkle-sdk/src/service_catalog.rs
+  s_5b8dbf42edb1a7::t_f4146942dd6b8d 1-135
+crates/tinkle-sdk/src/services.rs
+  s_6bb3da4447c4ab::t_15315b6f48518a 4,10-11,82-87,101,222-231,241-257,409-413,427-431,443-446,678
+crates/tinkle-sdk/src/session.rs
+  s_6bb3da4447c4ab::t_e5c7f0791edcc6 8,67-68,84-142,232-233,235-236,245-249,260,267,269-275,284-295,360,364,374-396,544,577-580,605,610-615,630-667
+crates/tinkle-sdk/src/session_review_tests.rs
+  s_fd0f3b98d15c20::t_4b60109565810a 73-76,78,123,174,214-215
+crates/tinkle-sdk/src/sqlite_store.rs
+  s_6bb3da4447c4ab::t_8a9114b4498fa9 23-30,60,78,91,104
+crates/tinkle-sdk/src/sync.rs
+  s_6bb3da4447c4ab::t_162f8e7d8d70ae 5,16,30,57-58,123-136,158-163,190,192-198,201-206,276,291-293,297-309,452-458,460-473
+crates/tinkle-sdk/src/updates.rs
+  s_69af3238fb8b9a::t_44d8a45096caef 1-928
+crates/tinkle-sdk/src/updates/settlement_tests.rs
+  s_845c4c6546d655::t_41b21f3cb895a5 1-521
+crates/tinkle-sdk/src/views.rs
+  s_6bb3da4447c4ab::t_cc5cd3e16e9eb8 1-883
+crates/tinkle-sdk/src/views/revisions.rs
+  s_6bb3da4447c4ab::t_021d140cfbcda3 1-229
+crates/tinkle-sdk/src/views/snapshots/tests/revisions.rs
+  s_591e1ab81caca5::t_a14a35c0c0cad3 1-205
+crates/tinkle-sdk/tests/app_views.rs
+  s_6bb3da4447c4ab::t_f70e9d2bae64e2 1-478
+crates/tinkle-sdk/tests/authored_sends.rs
+  s_6bb3da4447c4ab::t_6ee5e4d5d7af7c 1-577
+crates/tinkle-sdk/tests/cache_safety_regressions.rs
+  s_4501baecf9159b::t_7b3cf9e72c5949 51,70,130-141
+crates/tinkle-sdk/tests/client_integration.rs
+  s_6bb3da4447c4ab::t_9de254dcaeacf1 11,19-20,167,197,254,1184,1215-1224,1287-1288,1292-1294,1321
+crates/tinkle-sdk/tests/enrollment_integration.rs
+  s_6bb3da4447c4ab::t_71ab843ad352a8 353-356,358-361
+crates/tinkle-sdk/tests/messages_service_regressions.rs
+  s_6bb3da4447c4ab::t_b92ea6e6ee8c2d 11-120,572-573,963-965
+crates/tinkle-sdk/tests/mobile_fixture.rs
+  s_6bb3da4447c4ab::t_a3f17dae929e50 33-54
+crates/tinkle-sdk/tests/native_liveness.rs
+  s_6bb3da4447c4ab::t_f504f9bea39908 505-506,508
+crates/tinkle-sdk/tests/native_tcp.rs
+  s_6bb3da4447c4ab::t_35ea17beda94d4 408,455
+crates/tinkle-sdk/tests/push_integration.rs
+  s_6bb3da4447c4ab::t_75fcaa699a316c 6,11-13,17-20,24,151-159,174-191,197-198,200-209,214-217,225,228-236,245-261,280-291,306-318,340-342,375-377,399,401-404,414,420-425,441-443,481,506-678,708,710,774
+crates/tinkle-sdk/tests/service_catalog.rs
+  s_6bb3da4447c4ab::t_9d98f7d7660d37 1-633
+crates/tinkle-sdk/tests/service_review_regressions.rs
+  s_6bb3da4447c4ab::t_e719946a78b62d 291-294
+crates/tinkle-sdk/tests/session_state.rs
+  s_6bb3da4447c4ab::t_1bf7bdb5403b54 87-107
+crates/tinkle-sdk/tests/support/attachment_composer.rs
+  s_6bb3da4447c4ab::t_a6fc75dda49eac 1-534
+crates/tinkle-sdk/tests/support/cloud_config.rs
+  s_6bb3da4447c4ab::t_edfc8fcc27e936 1-181
+crates/tinkle-sdk/tests/support/community.rs
+  s_6bb3da4447c4ab::t_0818b0af524d3f 1-141
+crates/tinkle-sdk/tests/support/direct_calls.rs
+  s_6bb3da4447c4ab::t_2bac314b32eaf1 1-321
+crates/tinkle-sdk/tests/support/group_management.rs
+  s_6bb3da4447c4ab::t_51597463cfe214 1-286
+crates/tinkle-sdk/tests/support/group_management_end.rs
+  s_6bb3da4447c4ab::t_28badf01554bca 1-679
+crates/tinkle-sdk/tests/support/group_membership.rs
+  s_6bb3da4447c4ab::t_e6c169c621caac 1-263
+crates/tinkle-sdk/tests/support/live_dialog_list.rs
+  s_6bb3da4447c4ab::t_4344d49efd73aa 1-400
+crates/tinkle-sdk/tests/support/local_reads.rs
+  s_6bb3da4447c4ab::t_82d836d51e229b 1-348
+crates/tinkle-sdk/tests/support/mobile_push.rs
+  s_6bb3da4447c4ab::t_3ad61f4097a454 1-226
+crates/tinkle-sdk/tests/support/mod.rs
+  s_6bb3da4447c4ab::t_475a3426f0ac84 102-113,187
+crates/tinkle-sdk/tests/support/own_dialog.rs
+  s_6bb3da4447c4ab::t_ad4a0c9737373f 1-211
+crates/tinkle-sdk/tests/support/owner_photos.rs
+  s_19fc7ddad28597::t_90ddf37071c32a 1-498
+crates/tinkle-sdk/tests/support/publications.rs
+  s_19fc7ddad28597::t_da9d16ae7a447a 1-279
+crates/tinkle-sdk/tests/support/push_enrollment.rs
+  s_6bb3da4447c4ab::t_5327f79e330111 1-75
+crates/tinkle-sdk/tests/viewer_deletion_recovery.rs
+  s_6bb3da4447c4ab::t_fcd5c6501dfb72 83-87
+scripts/schema-candidate.py
+  s_6bb3da4447c4ab::t_502d5dbac00221 21-23,33,89,93-94,122-123,126-127
+scripts/schema-cfg.rs
+  s_6bb3da4447c4ab::t_db51a5342cfa9a 3-4,44
+tests/test_schema_candidate.py
+  s_6bb3da4447c4ab::t_911a537c30c5ec 13,28-29,37-38,44-45,66-67,69,90,100,203-227,235-241,244,273,276-277,282,290-294,302-303
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3b09346b74cc50f9d7b997b0aa1cedaf4af1e43a",
+  "prompts": {},
+  "sessions": {
+    "s_05b2030e13579b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d97922138ffelImi5J1iSistyc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_19fc7ddad28597": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d940c6924ffeGN6V7F5lhqzuoE",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_2747c88935c075": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d97922132ffe3PgjVoG95EJKyr",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_4501baecf9159b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d981b3108ffe8jVY1s03y12y1w",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_4fe0f36ebe3b81": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d93f47900ffefsyqO5JYEd9XL2",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_591e1ab81caca5": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9449d597ffeQKVgaZoKwnKXHt",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_5b8dbf42edb1a7": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d92e6a2ddffeNmHQ6p7WJqiaJG",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_69af3238fb8b9a": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9319d747ffe0s5LEk5eW5cohK",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_6bb3da4447c4ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9a076423ffeOMvJ2HIaiS9Q7F",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_780761542dc96b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d981b3125ffeqIrkaRM9jMc8ft",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_7f42292224eda0": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9319d740ffduJZktUtPWBM2Bj",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_845c4c6546d655": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9449d5c2ffeMOmsmhDqZ8lj6S",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_99aa8c5bf55072": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d932d61a4ffezmSP6vR2CiQGlf",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_b1c9f980042ac4": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d92fc0f3bffe76cfaURrvzyoL5",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_ba7e0fd50e9d33": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d932d619fffetmrewj39kyxwtv",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_dab5eb69ab3356": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d932d61d1ffe4muocg1ZUI7L82",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_f766f162270243": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d92e6a2e3ffeAeMJb3c7ww2NAg",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_fd0f3b98d15c20": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d93b8a6bbffeQIzSdGD8HmHu59",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
