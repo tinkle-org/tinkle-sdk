@@ -1,0 +1,40 @@
+bindings/tinkle-sdk-ffi/src/services.rs
+  s_d194f369e55496::t_f620ff27eeaeca 95
+bindings/tinkle-sdk-ffi/src/client.rs
+  s_d194f369e55496::t_f620ff27eeaeca 601
+crates/tinkle-sdk/src/cloud.rs
+  s_86514f685390e1::t_e06e01ad4ea718 423-424
+crates/tinkle-sdk/src/client.rs
+  s_86514f685390e1::t_d4d34250ffe5b3 2966-2967,2970-2973,6400-6405,7452-7484,7486-7487
+  s_86514f685390e1::t_e06e01ad4ea718 42,325-351,2760,2968,3306,4162,4214
+  s_86514f685390e1::t_4b4b9c28dec99b 6397-6399,7485
+  s_d194f369e55496::t_f620ff27eeaeca 5711-5719,5735-5746,5767-5768,5779,5790,5859,7490
+  s_d194f369e55496::t_c9ecd93eb745eb 7491
+crates/tinkle-sdk/tests/dialog_snapshot_regressions.rs
+  s_d194f369e55496::t_f620ff27eeaeca 109,144-147
+  s_d194f369e55496::t_19d90e11b90eb0 12,20-30,105-108,110-113,123-131,137-143,148-157
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0e3cfdd628d1ad139ec66c399490bfe9931835eb",
+  "prompts": {},
+  "sessions": {
+    "s_86514f685390e1": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8f4a8c51ffelbBogRvZQMMmdR",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_d194f369e55496": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8ef7e76dffeORqOGVptliZO6e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
