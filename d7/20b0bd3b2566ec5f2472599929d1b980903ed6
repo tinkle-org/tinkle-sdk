@@ -1,0 +1,150 @@
+bindings/tinkle-sdk-ffi/src/group_membership.rs
+  s_86514f685390e1::t_1c9cf76db51152 33-38,80-81,87-92,108-131
+  s_86514f685390e1::t_86b30f986302b1 132-133
+crates/tinkle-sdk/src/errors.rs
+  s_86514f685390e1::t_a2394ba41a8b03 110,124
+crates/tinkle-sdk/src/push.rs
+  s_86514f685390e1::t_425667e5f94cf2 877-880,1059,1064,1066-1067
+  s_c9137b76655ae4::t_f1959f4b5775db 1052-1056,1060-1063,1065,1068-1072
+  s_c9137b76655ae4::t_379077134e9e1f 1057-1058
+README.md
+  s_86514f685390e1::t_1c9cf76db51152 417-425
+  s_86514f685390e1::t_a2394ba41a8b03 435
+crates/tinkle-sdk/src/client.rs
+  s_86514f685390e1::t_b14e2595864d2a 2728-2729,2736-2737
+  s_c1bfddaab8e9e4::t_8219e80ec79a47 2760,2763,2765-2771
+  s_86514f685390e1::t_425667e5f94cf2 2708-2715,2727,2730-2735,2738-2747,2749
+bindings/tinkle-sdk-ffi/src/push.rs
+  s_c9137b76655ae4::t_f1959f4b5775db 22-23,122-123,197-198,203-206
+.gitignore
+  s_981b28e4df22b5::t_0fbe4a8b3b6963 15
+bindings/tinkle-sdk-ffi/src/billing/decisions.rs
+  s_86514f685390e1::t_1c9cf76db51152 120,134-163,172,178-182
+  s_86514f685390e1::t_b8e108e9bbdb55 164-171,173-177
+  s_86514f685390e1::t_296ef305fa6acc 183
+crates/tinkle-sdk/src/publications.rs
+  s_86514f685390e1::t_6b2c0425c343cf 7-10,184-193,255,265,450-468,477
+  s_86514f685390e1::t_9de62ced0093a8 469-476
+  s_86514f685390e1::t_9ef4e1460b43e5 478
+crates/tinkle-sdk-storage/src/publications.rs
+  s_ef57f667932224::t_5c190906d776b6 15,33,54-66
+  s_ef57f667932224::t_cbd4ec177f2e99 67
+crates/tinkle-sdk/src/cloud.rs
+  s_c1bfddaab8e9e4::t_eb5b605741b9a0 525-549,553-565
+  s_c1bfddaab8e9e4::t_f40af4b7494bfa 550-552
+  s_c1bfddaab8e9e4::t_8219e80ec79a47 398-411,425-432,456
+crates/tinkle-sdk-storage/src/attachment_outbox.rs
+  s_86514f685390e1::t_1c9cf76db51152 87-89
+  s_ef57f667932224::t_77a6bb1728b68e 75-76,78,82,191-202,204-215,217-219,221-222
+  s_ef57f667932224::t_fac65fc8820e7f 185-190,203,216,220,223
+  s_ef57f667932224::t_a359a2bd8cf2bd 6,39-52,72-73,79-81,86,90,142,224
+  s_ef57f667932224::t_e6847cff8248b8 74,77,83-85,96
+crates/tinkle-sdk-storage/src/lib.rs
+  s_fb15c2e08dd315::t_251e038975c9e6 3635,3637-3640,3642-3649
+bindings/apple/README.md
+  s_981b28e4df22b5::t_f525843aa97837 30
+crates/tinkle-sdk/src/cursor.rs
+  s_86514f685390e1::t_a2394ba41a8b03 29,56,60,63,158
+crates/tinkle-sdk/src/direct_calls/signals.rs
+  s_c9137b76655ae4::t_8b62792acfb391 352-354
+crates/tinkle-sdk-storage/src/views.rs
+  s_fb15c2e08dd315::t_0340428e3e2ed3 89-106,117-146,152,156-162,166,168-170
+  s_fb15c2e08dd315::t_c312b6278cf2ae 107-116,147-151,153-155,467-470
+  s_fb15c2e08dd315::t_251e038975c9e6 46-47,52,63,465,471-473
+  s_fb15c2e08dd315::t_767056cc15af12 163-165,167
+.github/workflows/ci.yml
+  s_86514f685390e1::t_a2394ba41a8b03 102
+tests/test_apple_artifact.py
+  s_981b28e4df22b5::t_2ff4a3607520ae 87-96,105,107-108,110-119
+  s_981b28e4df22b5::t_f525843aa97837 97-104,106,109
+bindings/tinkle-sdk-ffi/src/publications/tests.rs
+  s_ef57f667932224::t_20dc90449821db 27-70
+  s_ef57f667932224::t_504d392f54017b 26
+bindings/tinkle-sdk-ffi/src/services.rs
+  s_86514f685390e1::t_1c9cf76db51152 91,95-96
+crates/tinkle-sdk-storage/src/cloud.rs
+  s_c1bfddaab8e9e4::t_87c5a1f9760767 68-70,212-219,226-228
+  s_c1bfddaab8e9e4::t_ad4cb59c4adc6f 59-60,67,98-114,185-211,220-225,229-230
+  s_c1bfddaab8e9e4::t_f77b11d9062899 231
+bindings/tinkle-sdk-ffi/src/lib.rs
+  s_86514f685390e1::t_1c9cf76db51152 66,92-93
+crates/tinkle-sdk/tests/push_integration.rs
+  s_86514f685390e1::t_b14e2595864d2a 445-449,452-455,458-461
+  s_86514f685390e1::t_0080ccc89ad401 52-54,430-444,450-451,456-457
+  s_c9137b76655ae4::t_5a67eb6c442641 58-60,404-429,462-490,699
+  s_c9137b76655ae4::t_05b541e04723ee 689,691,755,757,765
+crates/tinkle-sdk/tests/support/direct_calls.rs
+  s_c9137b76655ae4::t_8b62792acfb391 259,269
+  s_c9137b76655ae4::t_a4cb9a9fa465fc 129-130,132,134,136-139,141-142,147-148,265-268,276-279,281-282
+  s_c9137b76655ae4::t_379077134e9e1f 5
+  s_c9137b76655ae4::t_2ccccd04db4b59 12,131,133,260-264,270-275
+crates/tinkle-sdk/Cargo.toml
+  s_86514f685390e1::t_a2394ba41a8b03 19-23,44
+crates/tinkle-sdk/src/lib.rs
+  s_86514f685390e1::t_a2394ba41a8b03 4-5,26,34,36,44,51,54,58,84,94,104,108,122-123,125,128,134,154,164,166,170,172
+bindings/apple/build-apple.sh
+  s_981b28e4df22b5::t_0fbe4a8b3b6963 8-10,12-15,21-22
+  s_981b28e4df22b5::t_6a211bd1f7643d 11
+  s_981b28e4df22b5::t_455be3ea120c2c 23-24
+bindings/tinkle-sdk-ffi/src/publications.rs
+  s_ef57f667932224::t_e6847cff8248b8 164-165,171,174,177,186,208
+  s_ef57f667932224::t_5c190906d776b6 10,136,170,172-173,175-176,178-181
+crates/tinkle-sdk-schema/examples/generate_methods.rs
+  s_86514f685390e1::t_1c9cf76db51152 22
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d720b0bd3b2566ec5f2472599929d1b980903ed6",
+  "prompts": {},
+  "sessions": {
+    "s_86514f685390e1": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8f4a8c51ffelbBogRvZQMMmdR",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_981b28e4df22b5": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8f405298ffet34ix3sj1PVC9W",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_c1bfddaab8e9e4": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8f4052c8ffeEsv3QbAzDa05TC",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_c9137b76655ae4": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8f4052a8ffe6Gy2iQYHWoIUoh",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_ef57f667932224": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8f40529fffeoeaO4icij47ult",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_fb15c2e08dd315": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8f4052b0ffeAQSCWpgJ4qpKNQ",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
