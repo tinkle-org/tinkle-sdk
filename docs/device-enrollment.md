@@ -2,9 +2,8 @@
 
 The Rust `Auth` facade implements the published public `AuthService` contract.
 The network binding is pinned Syntra TCP. The SDK initializes every new
-connection before metadata-dependent application work. The published schema's
-`compact-wire-reset-v1` break includes enrollment and `InitConnect`; use matching
-peers and follow the [clean cutover gate](../PROTO_PINNING.md#clean-media-cutover-gate).
+connection before metadata-dependent application work. Use matching peers for
+`compact-wire-reset-v2` and follow the [clean cutover gate](../PROTO_PINNING.md#clean-media-cutover-gate).
 Cutover does not clear protected enrollment records.
 
 ## Initialization
@@ -45,6 +44,20 @@ let signed_in = client.auth().sign_in(
 let status = client.auth().activate_enrollment(&signed_in.enrollment).await?;
 // ACTIVE was verified and durably installed; a fresh Returning connection exists.
 ```
+
+**iOS debug regression check.** Use a Cargo **dev** `tinkle-sdk-ffi` simulator
+staticlib, not a release slice linked into an Xcode Debug test. Run the flow
+above through the async Swift bindings with a fresh fixture enrollment and
+require a successful Returning-only RPC after activation. A host Tokio test
+alone does not exercise the Swift cooperative executor's stack.
+
+The direct-call lab's `DirectLab-2026-11-28-041920.ips` recorded a stack guard
+fault in `ClientHandshake::start_with_resolver` while UniFFI polled `sign_in`.
+The client now boxes the connection-generation future inside the existing
+revocation race; it does not move the handshake to a detached task. On the
+arm64 iPhone 12 mini simulator (iOS 27.2), the source-built debug slice passed
+the flow through `ListActiveCalls` on Returning. This checks enrollment, not
+media or the packaged XCFramework.
 
 `SignInDetails`, `DurableOperation`, `PersistedEnrollment` and `SecretBlob` are
 non-Clone, Debug-redacted secret owners. Generated secret-bearing protobufs stay
@@ -252,7 +265,7 @@ The subscription does not keep the Client alive or wait for host UI callbacks.
 ends waiting. A later subscription receives the retained current state.
 
 ```rust,no_run
-use libtinkle::{Client, SessionState, TinkleError};
+use tinkle_sdk::{Client, SessionState, TinkleError};
 
 async fn observe_account(
     client: &Client,
@@ -307,11 +320,10 @@ confirmed eligible target is idempotent, but the SDK never automatically replays
 confirmation or revocation after an unknown outcome. Refresh authoritatively;
 neither a denial nor a lost response proves retirement or rollback.
 
-Account state is separate from contact connectivity and message synchronization.
+Account state is separate from user presence and message synchronization.
 `crates/tinkle-sdk-schema/src/sync.rs` recognizes exact typed `Any` notifications:
-`type.googleapis.com/tinkle.v1.SessionChanged` only demands a session read, and
-`type.googleapis.com/tinkle.v1.ConnectivityChanged` only updates ephemeral
-presence. A hint cannot grant access, populate a session row,
+`type.googleapis.com/tinkle.v1.SessionChanged` only demands a session read.
+A hint cannot grant access, populate a session row,
 erase credentials, or advance a durable message checkpoint.
 
 ## Enrollment recovery
@@ -431,7 +443,7 @@ or production authority acceptance.
 
 ## Published schema checks
 
-Run from the original libtinkle workspace with the pinned Rust toolchain and
+Run from the original tinkle-sdk workspace with the pinned Rust toolchain and
 [published Cargo dependency](../PROTO_PINNING.md#current-published-schema-pin).
 Required CI uses ordinary `--locked` checks without extra environment variables,
 Buf, or schema-candidate generation:
@@ -451,7 +463,7 @@ qualify the registry build.
 To exercise the shared mobile fixture in the original workspace:
 
 ```sh
-python3 scripts/with-native-fixture.py --port 0 cargo test --locked -p libtinkle \
+python3 scripts/with-native-fixture.py --port 0 cargo test --locked -p tinkle-sdk \
   --test mobile_fixture -- --ignored
 ```
 

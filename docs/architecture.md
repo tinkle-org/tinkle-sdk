@@ -3,30 +3,62 @@
 ```text
 Consumer-owned bindings     native configuration, platform secret/cursor stores
         ↓
-tinkle-ffi                  UniFFI C ABI, owned records, handles and callbacks
+tinkle-sdk-ffi              UniFFI C ABI, owned records, handles and callbacks
         ↓
-libtinkle                   typed/raw application requests, one supervisor,
+tinkle-sdk                  typed/raw application requests, one supervisor,
                             paged history, journals, cache projection, file/push sync
         ↓
 syntra-runtime              RPC correlation, deadlines, cancellation, notifications
         ↓
-syntra-net (tcp only)        single-attempt encrypted native TCP, owned pumps
+syntra-net (tcp, media)     encrypted native TCP, owned pumps
         ↓
 syntra-core                 framing, secure channel, pinned server + Returning proof
 ```
 
-`tinkle-schema` owns application payloads and validation. It is independent of
+`tinkle-sdk-schema` owns application payloads and validation. It is independent of
 transport selection. The [published schema pin](../PROTO_PINNING.md#current-published-schema-pin)
-uses `compact-wire-reset-v1` and async actions in ordinary registry builds.
-`tinkle-storage` owns application SQLite rows, journals, transfer state and
+uses `compact-wire-reset-v2` and async actions in ordinary registry builds.
+`tinkle-sdk-storage` owns application SQLite rows, journals, transfer state and
 background jobs; authorization keys never enter that database.
 
-All three Syntra crates use exact crates.io rc.5 dependencies without local
+All three Syntra crates use exact crates.io rc.12 dependencies without local
 patches. Installed versions, crate-specific release tags, upstream budget APIs,
 and qualification requirements are in [dependency pinning](../PROTO_PINNING.md#sdk-pins-and-qualification).
 The application/runtime boundary is
 opaque protobuf payload bytes. Device enrollment maps the public schema's exact
 messages into zeroizing native owners and secret-free status projections.
+
+## Call update binding
+
+On a proven Returning connection whose ACTIVE enrollment owns the cache principal,
+the SDK accepts a Syntra Notification payload of `google.protobuf.Any` with the
+**exact** URL `type.tinkle.org/syntra/call-updates/v2/tinkle.v1.Update`. Its value is
+one binary `tinkle.v1.Update` (pin `95f17503ad84`, call cases 57–66, at most 16 KiB).
+This URL is the SDK's application binding, not a Syntra feature or a schema-defined
+subscription RPC. A producer must opt in; v1 and unversioned envelopes are ignored
+before payload decoding. Typed mutation replies select `updates` by field and
+require the matching server contract.
+
+Chorus `c01683d4`'s `presentation/client-api/internal/native/delivery.go`
+uses `anypb.New(m)`, which normally emits `type.googleapis.com/<full message name>`.
+Packing `CallChanged` that way carries a **leaf**, while packing `Update` uses
+the ambiguous replay-era name. Neither is this live binding. No call push producer
+was found in that checkout. For interoperation the backend must explicitly set
+the URL above, wrap the leaf in the corresponding current `Update.change`, and
+deliver only to freshly authorized recipient sockets (selected endpoint for private
+signals/connection hints). The Rust direct-call lab does this; it is not evidence
+of deployment support. There is no fallback alias or byte-sniffing decoder.
+
+Both inputs reduce to one pending reread per connection. Only bounded identity,
+revision/generation and terminal markers survive decoding; no call snapshot, room
+title, signaling, credential or private membership crosses the event boundary. A new
+signal can wake the same negotiation generation again after delivery. Neither path
+writes a conversation cursor. Devices recover missed wakes and reauthorize via reads.
+Installing a replacement active Returning connection for the same call owner marks
+the fresh inbox dirty once, even if the backend sends nothing. The consumer reads
+current visibility; no snapshot, revision floor or queued wake from the old inbox is replayed.
+`next_event` lowers the wake as `MessagesChanged("calls:v1", [])` (not a `target:`
+key); on iOS the session reader posts `TinkleCallUpdate` with no object or userInfo.
 
 ## Establishment
 
@@ -35,7 +67,7 @@ the exact source. One 15-second budget covers TCP dial selection, channel proof
 and Core readiness. The primary port defaults to 443; the optional dial-failure
 fallback defaults to 80.
 After socket selection, no establishment error selects another port.
-The selected port remains fixed through reconnects because the TCP-only SDK
+The selected port remains fixed through reconnects because the TCP handle
 does not publicly expose its private post-ready failure classification. A
 successful explicit same-deployment trust replacement authorizes fresh route selection.
 
@@ -43,7 +75,7 @@ successful explicit same-deployment trust replacement authorizes fresh route sel
 handle8 and epoch. The key is copied only into a fresh SDK `Secret32` for each
 attempt. The host owns protected enrollment storage; the typed enrollment
 coordinator installs verified material and its principal. Raw
-`libtinkle::Client::replace_trust_source` requires identical server trust and clears
+`tinkle_sdk::Client::replace_trust_source` requires identical server trust and clears
 the principal and retained application interests; it is not verified enrollment
 installation or a deployment switch. See [trust replacement](security.md#secret-ownership).
 No rejected Returning proof grants Bootstrap authority or persists a key.
@@ -67,8 +99,8 @@ child close cannot release a newer child's slot. These boundaries are owned by
 `crates/tinkle-sdk/src/client.rs` and `crates/tinkle-sdk/src/retirement.rs`.
 
 The existing application supervisor schedules reconnect attempts. The SDK's
-reconnecting client is not enabled. Manual `reconnect` makes one attempt and
-restores retained application interests/watch sets. Requests are never replayed
+reconnecting client is not used for ordinary connections. Manual `reconnect` makes one attempt and
+restores retained conversation interests. Requests are never replayed
 by transport reconnection.
 
 Each ACTIVE Returning generation owns one bounded five-second application
@@ -172,9 +204,10 @@ or establish a global suspension or `logout()` wall-clock guarantee.
 Typed request → application protobuf → Syntra RPC → encrypted TCP → response
 correlation → application decode. `crates/tinkle-sdk-schema/src/sync.rs` dispatches
 recognized runtime notifications by exact `google.protobuf.Any` type URL:
-`SessionChanged` demands an authoritative session refresh, while
-`ConnectivityChanged` is ephemeral contact presence. Neither changes authorization
-or advances a message checkpoint. Malformed recognized payloads are discarded;
+`SessionChanged` demands an authoritative session refresh; it cannot change
+authorization or advance a message checkpoint. Retired connectivity notifications
+are ignored. Current user profiles expose viewer-filtered presence where disclosed;
+omission or explicit unknown is not offline. Malformed recognized payloads are discarded;
 other payloads remain conversation reconciliation hints. Per-target `ListMessageChanges`
 pages hydrate with `GetMessages`, then cache rows and accept positions commit
 atomically. Paged history repair retains continuation, window budgets and scope
@@ -419,7 +452,7 @@ ID and is not part of the durable sending queue.
 UniFFI wraps the native client over one process-wide Tokio runtime. The C ABI
 uses one-use trust objects for secret inputs. Consumer repositories own language
 bindings, platform callback implementations, and application runtime qualification.
-`libtinkle-web` exports portable schema checks and explicit unsupported network
+`tinkle-sdk-web` exports portable schema checks and explicit unsupported network
 status, with no native client dependency.
 
 Rust tests and the host-only mobile fixture use published `syntra-net::tcp`

@@ -33,7 +33,7 @@ stop/suspend return is not a join acknowledgement. Admission and retirement
 observation leave an active provisioning caller's slot intact; abandoned or
 explicitly closing children must join before replacement.
 
-- **Foreground**: supervised `start(targets, watch)` (or manual `connect()`
+- **Foreground**: supervised `start(targets)` (or manual `connect()`
   → ACTIVE) — RPCs, subscriptions, presence live; the supervisor owns
   re-reconciliation/reconnect from here on. Hosts consume `next_event()`,
   polling `target_cursor()`/`target_status()`/`tracked_targets()` for
@@ -107,29 +107,26 @@ titles, OneSignal headings) is untrusted for storage: bodies are always
 fetched authoritatively via `GetMessages`/`GetHistory` and committed
 through the shared `ingest_messages` helper. On wake the host parses the
 provider payload into a versioned [`PushEnvelope`][push] and drives
-[`PushManager::process_push`][push] on a bounded executor independent of
-the foreground supervisor/socket:
+[`PushManager::process_push`][push] on the already enrolled foreground client:
 
 ```rust
-use libtinkle::{Client, PushManager, PushOutcome};
+use tinkle_sdk::{Client, PushManager, PushOutcome};
 
 // `payload`: raw provider bytes — full APNs `userInfo` on iOS (incl.
 // OneSignal `custom.a`), the `additionalData` JSON string on Android,
 // or the backend handoff object directly.
 async fn on_push_wake(client: &Client, payload: &[u8]) {
-    let envelope = match libtinkle::parse_push_payload(payload) {
+    let envelope = match tinkle_sdk::parse_push_payload(payload) {
         Ok(e) => e,
-        Err(e) => { tracing::debug!(%e, "ignoring malformed push"); return; }
+        Err(_) => return,
     };
-    // 25s default budget (NSE ≈ 30s); pass an explicit deadline to bound tighter.
+    // 25s default budget; pass an explicit deadline to bound it more tightly.
     match PushManager::new(client.clone()).process_push(envelope).await {
         PushOutcome::Committed { target_key, message_ids } => {
             // Refresh UI for `target_key` / `message_ids` from SQLite.
         }
         PushOutcome::Deferred { reason } => {
-            // Durable job requeued (`already_claimed`, `deadline`,
-            // `account_mismatch`, `missing_routing`, ...); foreground
-            // `reconcile_now()` will pick it up.
+            // No completed fetch. Fall back to ordinary foreground sync.
         }
         PushOutcome::Failed { reason } => {
             // Terminal for this wake (`auth`, `invalid`, `no_storage`).
@@ -138,19 +135,19 @@ async fn on_push_wake(client: &Client, payload: &[u8]) {
 }
 ```
 
-Pipeline per wake: validate envelope (unknown/missing routing →
-deferred account-level catch-up, never guess a target) → persist pending
-work to `background_sync_jobs` (process-safe claim via `claimed_by` +
-`attempts`; survives process death) → resolve the matching authenticated
-account (epoch/generation fence vs logout/switch) → fetch authoritative
-bodies → commit via shared `ingest_messages` (same-cursor, never moves
-the journal) → reconcile mutations + bounded catch-up → exactly-once
-completion (`done` only after commit; deferred releases back to `pending`
-for retry). Cancellation-safe (dropping the wake leaves the job
-`claimed`; the next wake requeues stale claims) and deadline-aware
-(expiry persists the job and defers).
+An envelope cannot select or restore an enrollment. A routed wake requires the
+matching, unexpired ACTIVE installation and a successful file-backed SQLite job
+enqueue and claim. Before issuing a message RPC, the wake binds to a proven
+Returning connection for that installation; a disconnected foreground client
+can reconnect. Authoritative body ingest preserves the journal cursor; journal
+reconcile runs separately. Unknown routing or unavailable authority/durability
+falls back without fetching. Any fallback job persistence is best-effort.
 
-Foreign hosts use the same pipeline through `tinkle-ffi::push`. Pass the raw
+Do not use this path for an NSE or parallel background worker. The job claim
+is not a cross-process retirement fence, and cache ingest and job completion
+are separate transactions.
+
+Foreign hosts use the same pipeline through `tinkle_sdk_ffi::push`. Pass the raw
 provider payload to `parse_push_payload`, then call `handle_push_wake` with the
 decoded envelope and a bounded wake budget. `Committed` permits refreshing the
 conversation; `Deferred` needs a later retry; `Failed` carries a sanitized
@@ -161,11 +158,9 @@ bindings own language names and async dispatch.
 Push-token lifecycle: `register_push(token,
 "apns"|"apns_voip"|"fcm", lang_code)` after sign-in and on every rotation,
 `unregister_push(token)` BEFORE `logout()` so a signed-out device stops
-receiving wakes; `logout()` then wipes the principal's SQLite rows and
-fences in-flight work. Cold start calls `tinkle_ffi_init()` once, opens
-the shared database (iOS: App Group container path shared by the app and
-the NSE; Android: app-private file shared with the worker), then
-`push_recover_stale_jobs` to requeue leases left by a killed extension.
+receiving wakes; `logout()` fences in-flight work and clears the principal's
+SQLite rows. A foreground host can requeue stale claims; reopening a queue
+does not grant authority to fetch.
 
 ### Backend handoff envelope spec
 
@@ -186,12 +181,8 @@ missing routing is valid (the client defers to account-level catch-up).
 Large ids SHOULD be decimal strings (`"4815162342"`, not `4815162342`):
 platform JSON bridges (JavaScript, `NSJSONSerialization`, OneSignal
 `additionalData`) lose precision past 2^53, and the parser accepts both.
-iOS requires `mutable-content: 1` in the APNs payload so the
-Notification Service Extension runs; the extension must call the
-completion handler within ~30s (use the 25s wake budget). Android FCM
-data messages use a `WorkManager` worker (not a foreground socket) to
-respect Doze; keep the payload under FCM's 4KB limit (ids only, never
-bodies).
+Keep the payload within the platform's delivery limits. A receipt processed
+outside the enrolled foreground client should use generic notification content.
 
 Example (Additional Data value):
 

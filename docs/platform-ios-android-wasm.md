@@ -2,17 +2,18 @@
 
 ## UniFFI C ABI
 
-`bindings/tinkle-sdk-ffi` adapts the Rust client to UniFFI `0.31.2`.
-The repository provides source; consumers build libraries exposing UniFFI
-functions and metadata.
+`bindings/tinkle-sdk-ffi` (`tinkle-sdk-ffi`) adapts the Rust client to UniFFI `0.32.2`.
+The [Apple package and artifact producer](../bindings/apple/README.md) supply
+the iOS Swift bindings and static XCFramework as a matched set. The Rust source
+also exposes UniFFI functions and metadata for other platform builds.
 Objects cross as opaque reference-counted handles; records and errors use
 UniFFI serialization. Async calls return future
 handles with poll, completion, cancellation, and release functions. Foreign
 traits use registered callback tables. Consumer generators supply their own
 declarations and language runtime.
 
-Consumers own language binding generation, initialization, handle/buffer release,
-callback thread dispatch, and cancellation integration. Pin the exact source
+Consumers own initialization, handle/buffer release, callback thread dispatch,
+and cancellation integration. When generating bindings, pin the exact source
 revision and a compatible UniFFI generator/runtime. Generate from an unstripped
 library built at that revision before packaging or stripping it. Consumer
 builds select the library type, targets, linker settings, and native dependencies.
@@ -23,7 +24,7 @@ calling conventions agree.
 Rust-side adapter tests run with:
 
 ```sh
-cargo test --locked -p tinkle-ffi
+cargo test --locked -p tinkle-sdk-ffi
 ```
 
 These tests call the Rust adapters directly. Consumers verify their generated
@@ -32,7 +33,8 @@ callbacks through the actual language boundary.
 
 ## Host contracts
 
-Call the exported `tinkle_ffi_init` at process startup. It is idempotent and
+Kotlin must call `com.tinkle.sdk.uniffiEnsureInitialized()` first to run the
+contract and checksum checks. Call the exported `tinkle_sdk_ffi_init` at process startup. It is idempotent and
 creates the process-wide Tokio runtime. `TinkleClient` wraps the same Rust core
 for application RPCs, history, journal reconciliation, transfers, and push wakes.
 
@@ -73,7 +75,7 @@ consumer command exits. Use an OS-assigned control port for host tests:
 
 ```sh
 python3 scripts/with-native-fixture.py --port 0 cargo test --locked \
-  -p libtinkle --test mobile_fixture -- --ignored
+  -p tinkle-sdk --test mobile_fixture -- --ignored
 ```
 
 The wrapper passes the allocated port in `TINKLE_NATIVE_FIXTURE_CONTROL_PORT`.
@@ -83,10 +85,10 @@ RPC framing use the published SDK. Fixture replies are test authority only.
 
 ## Browser
 
-Browser networking is unsupported. `libtinkle-web` provides portable schema
+Browser networking is unsupported. `tinkle-sdk-web` provides portable schema
 checks without a native runtime dependency. `network_supported()` returns false
 and `tinkle_connect()` returns an explicit unsupported error.
 
 ```sh
-cargo check --locked -p libtinkle-web -p tinkle-schema --target wasm32-unknown-unknown
+cargo check --locked -p tinkle-sdk-web -p tinkle-sdk-schema --target wasm32-unknown-unknown
 ```

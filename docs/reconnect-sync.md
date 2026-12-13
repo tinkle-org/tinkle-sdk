@@ -13,7 +13,7 @@ immediate file-backed sends, query the original send instead of
 retrying the mutation. The reconnect policy defaults to a 500 ms base, ×2
 backoff, a 30 s cap, and 10 attempts, with jitter.
 
-Supervised apps call `start(targets, watch)` once: the SDK establishes the
+Supervised apps call `start(targets)` once: the SDK establishes the
 session and owns reconnection from there on (hint-driven plus a
 5 s watchdog tick and bounded jittered backoff). Manual apps use
 `connect` / `subscribe` / `reconnect` directly; manual `reconnect` makes one attempt.
@@ -51,11 +51,36 @@ retained projection and use targeted confirmation/revocation under
 [the session-review contract](device-enrollment.md#session-review-and-state).
 
 `crates/tinkle-sdk-schema/src/sync.rs` dispatches runtime notifications by exact typed
-`Any` URL: `SessionChanged` demands review refresh, and `ConnectivityChanged`
-updates ephemeral contact presence. Neither is a durable journal event or
-authorization proof; malformed recognized payloads are discarded.
+`Any` URL: `SessionChanged` demands review refresh. It is not a durable journal
+event or authorization proof; malformed recognized payloads are discarded.
 
 ## Synchronization (reconciliation contract)
+
+Native SQLite clients can call `start_foreground_sync()` to opt into account-wide
+reads on the existing supervisor. iOS calls it after activation or restoration
+binds the account cache, not when a conversation is first opened. Ordinary
+`connect` and target-only `start` do not opt in. The same mode enables the
+independent foreground configuration reader; configuration freshness is not
+conversation coverage.
+
+Each ACTIVE Returning generation scans unfiltered `GetDialogs` with `hash=0`,
+following opaque continuations even across empty pages. Exhaustion ends a live
+scan; it does not authorize deleting any local dialog. Discovery interleaves
+with due per-target journal and history pages. Each turn admits one discovery
+page and at most one target page, with a five-second read budget per page.
+Journal positions and history offsets are separate: SQLite commits history
+rows, file references and the server continuation together, applying the same
+tombstones and revision floors as other snapshots. No attachment download or
+message submission is part of the scan. After interruption, rediscovery resumes
+the unfinished tail, then revisits the head for arrivals during the interruption.
+
+`cloud_sync_status()` (`cloudSyncStatus()` on iOS) reports `CaughtUp` only for
+an exhausted discovery pass whose disclosed targets all have explicit journal
+and history boundaries on the current connection. It is not a server snapshot
+or proof that no later changes exist. A missing boundary with no usable next
+offset remains `Unknown`; failed reads/commits retry without discarding other
+targets' work. Offline, suspended, manual and pre-admission clients report
+`Unknown`, irrespective of local row count.
 
 Conversations are addressed by `Target` (`target::Kind::UserId` for
 direct messages, `target::Kind::ChatId` for groups; kind names `"user"`
@@ -64,7 +89,7 @@ and `"room"`/`"chat"` on text surfaces). The canonical per-target key is
 no global replay cursor: each carries its own mutation journal, and sync reconciles
 journals per target. [Send status recovery](architecture.md#app-event-consumption-and-update-application)
 is separate and never advances conversation journals. Reconnect resumes only
-within a compatible wire epoch. When switching to `compact-wire-reset-v1`, follow
+within a compatible wire epoch. When switching to `compact-wire-reset-v2`, follow
 the [clean cutover gate](../PROTO_PINNING.md#clean-media-cutover-gate): old host
 cursor checkpoints and uncertain mutations must not be carried into fresh state.
 
@@ -73,9 +98,8 @@ cursor checkpoints and uncertain mutations must not be carried into fresh state.
    delivery alone does not establish it. Per-target accept positions are
    isolated by principal and never reused across accounts.
 2. Subscribe to conversation targets (`subscribe(Vec<Target>)`; absent
-   means untracked, never start-live). Connectivity observations
-   (`ObserveConnectivity`) are orthogonal: they observe presence, never
-   sync state.
+   means untracked, never start-live). User presence reads and room online
+   counts are separate from the conversation journal.
 3. Reconcile one target with `ListMessageChanges{target, after_accept_seq,
    limit}` pages over Syntra unary RPC on the encrypted native TCP connection. The journal
    keeps mutations at acceptance order; `after_accept_seq` is the
@@ -134,9 +158,7 @@ cursor checkpoints and uncertain mutations must not be carried into fresh state.
    snapshots are returned without caching, while `HydrateCache` snapshots
    commit authoritative bodies into message rows via the same-cursor path
    (the journal cursor itself never moves on either policy).
-10. Connectivity observations are ephemeral, never checkpointed, cleared
-    on disconnect.
-11. Sends persist `{request, idempotency_key≠0}` before transmitting. Supervised
+10. Sends persist `{request, idempotency_key≠0}` before transmitting. Supervised
      immediate-media and album sends recover lost replies with
      `GetSendStatus` using the original target and key, never by submitting again.
      For albums, status recovery queries with the first original key. Manual
