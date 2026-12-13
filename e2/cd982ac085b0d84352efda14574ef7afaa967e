@@ -1,0 +1,69 @@
+crates/tinkle-sdk/examples/direct-call-lab.rs
+  s_6bb3da4447c4ab::t_063faeda06a2ac 1-406
+crates/tinkle-sdk/examples/multipart-chat-lab.rs
+  s_6bb3da4447c4ab::t_28900998bde4ae 1-349
+crates/tinkle-sdk/examples/native-fixture.rs
+  s_dab5eb69ab3356::t_070deb7e769e48 4-25,53-56,141-142,146-152,195-234,240-265,267,271-275,288-311,314-315,320-333,335,344-348,354-358,361-363,365-372,380-382,387-390,402-463,541,556-562,599-602,612-653,709-742,781,784-1068,1070,1319-1322
+crates/tinkle-sdk/examples/original-media-lab.rs
+  s_6bb3da4447c4ab::t_bb3fb11b699575 1-481
+crates/tinkle-sdk/examples/support/cloud_bootstrap.rs
+  s_ecfa7a9081fa54::t_a0a097413d05f2 1-278
+crates/tinkle-sdk/examples/support/cloud_probe.rs
+  s_99aa8c5bf55072::t_1b4d91a604904b 1-344
+crates/tinkle-sdk/examples/support/messages_display.rs
+  s_6bb3da4447c4ab::t_af6c88db345bd2 1-170
+crates/tinkle-sdk/examples/support/mobile_acceptance.rs
+  s_dab5eb69ab3356::t_e51ea538a5e82d 1-1164
+crates/tinkle-sdk/examples/support/paired_owner.rs
+  s_6bb3da4447c4ab::t_71351bc84be690 1-94
+crates/tinkle-sdk/examples/support/paired_room_probe.rs
+  s_99aa8c5bf55072::t_4d45e09f9bc703 1-102
+crates/tinkle-sdk/examples/support/received_chat.rs
+  s_6bb3da4447c4ab::t_863b2058e597f3 1-352
+crates/tinkle-sdk/examples/support/room_call.rs
+  s_99aa8c5bf55072::t_25edb263d4014c 1-762
+crates/tinkle-sdk/examples/support/send_ownership.rs
+  s_6bb3da4447c4ab::t_d34f267d548226 1-888
+crates/tinkle-sdk/examples/support/visible_list.rs
+  s_6bb3da4447c4ab::t_b55dba0730929b 1-186
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e2cd982ac085b0d84352efda14574ef7afaa967e",
+  "prompts": {},
+  "sessions": {
+    "s_6bb3da4447c4ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d9a076423ffeOMvJ2HIaiS9Q7F",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_99aa8c5bf55072": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d932d61a4ffezmSP6vR2CiQGlf",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_dab5eb69ab3356": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d932d61d1ffe4muocg1ZUI7L82",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    },
+    "s_ecfa7a9081fa54": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d932d61abffeDo8d073AGreAXO",
+        "model": "unknown"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
