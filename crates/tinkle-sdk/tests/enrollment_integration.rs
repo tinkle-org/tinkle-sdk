@@ -19,6 +19,7 @@ use syntra_core::{
 use syntra_runtime::{ConnectionConfig, FnHandler, HandlerOutcome};
 use tinkle_sdk::{
     Client, SecretBlob, SecureEnrollmentStore, SecureStoreError, SecureWrite, SignInDetails,
+    SignInError,
 };
 use tinkle_sdk_schema::proto::*;
 use tokio::net::TcpListener;
@@ -148,6 +149,7 @@ struct State {
     events: Arc<Mutex<Vec<&'static str>>>,
     initializations: Vec<(Mode, String, ClientInfo)>,
     lost_sign_in: bool,
+    sign_in_denial: Option<ErrorCode>,
     corrupt: Option<&'static str>,
     activations: usize,
     rotations: usize,
@@ -401,6 +403,9 @@ fn application(state: &mut State, mode: Mode, method: &str, bytes: &[u8]) -> Han
             assert_eq!(req.verification_id, "verification");
             assert!(state.events.lock().unwrap().contains(&"operation-durable"));
             state.events.lock().unwrap().push("sign-in");
+            if let Some(code) = state.sign_in_denial.take() {
+                return HandlerOutcome::error(code, "private verification diagnostic");
+            }
             let mut enrollment = staged(req.operation_id.clone(), 1);
             if let Some((enrollment_epoch, account_auth_epoch)) = state.sign_in_epochs {
                 enrollment.enrollment_epoch = enrollment_epoch;
@@ -729,6 +734,7 @@ struct FencedStore {
     incarnation: std::sync::atomic::AtomicU64,
     state: tokio::sync::Mutex<(u64, bool, std::collections::HashSet<String>)>,
     fail_finish: AtomicBool,
+    refuse_discard: AtomicBool,
     fail_restore_release: AtomicBool,
     snapshot_gate: AtomicBool,
     snapshot_entered: tokio::sync::Notify,
@@ -751,6 +757,7 @@ impl FencedStore {
             incarnation: std::sync::atomic::AtomicU64::new(0),
             state: Default::default(),
             fail_finish: AtomicBool::new(false),
+            refuse_discard: AtomicBool::new(false),
             fail_restore_release: AtomicBool::new(false),
             snapshot_gate: AtomicBool::new(false),
             snapshot_entered: Default::default(),
@@ -892,6 +899,24 @@ impl SecureEnrollmentStore for FencedStore {
         } else {
             state.2.insert(id.into());
         }
+        state.0 += 1;
+        Ok(Some(self.revision(state.0)))
+    }
+    async fn discard_rejected_operation(
+        &self,
+        expected: &str,
+        id: &str,
+    ) -> Result<Option<String>, SecureStoreError> {
+        let _install = self.restore_gate.lock().await;
+        let mut state = self.state.lock().await;
+        if state.1
+            || self.refuse_discard.load(Ordering::SeqCst)
+            || expected != self.revision(state.0)
+            || !state.2.remove(id)
+        {
+            return Ok(None);
+        }
+        assert!(self.inner.rows.lock().unwrap().0.remove(id).is_some());
         state.0 += 1;
         Ok(Some(self.revision(state.0)))
     }
@@ -2780,6 +2805,8 @@ async fn secure_persistence_precedes_bootstrap_activation_and_fresh_returning() 
         .await
         .unwrap();
     let outcome = client.auth().sign_in(details(), &operation).await.unwrap();
+    assert!(outcome.is_new_user);
+    assert_eq!(format!("{outcome:?}"), "SignInOutcome([redacted])");
     assert_ne!(client.principal().await, "user:42");
     assert_eq!(
         outcome.enrollment.status().state,
@@ -2825,6 +2852,233 @@ async fn secure_persistence_precedes_bootstrap_activation_and_fresh_returning() 
     assert_eq!(initializations[0].1, "/tinkle.v1.AuthService/SendCode");
     assert_eq!(initializations.last().unwrap().0, Mode::Returning);
     client.close().await;
+}
+
+#[tokio::test]
+async fn verification_rejection_allows_correction_only_after_conditional_discard() {
+    for code in [
+        ErrorCode::InvalidArgument,
+        ErrorCode::PermissionDenied,
+        ErrorCode::Unauthenticated,
+    ] {
+        let fixture = Fixture::new().await;
+        let store = FencedStore::new(fixture.store.clone());
+        let client = fixture.client();
+        fixture.state.lock().unwrap().sign_in_denial = Some(code);
+        let wrong = SignInDetails::new(
+            "+14155550123".into(),
+            "000000".into(),
+            "verification".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            client
+                .verify_sign_in(wrong, store.clone())
+                .await
+                .unwrap_err(),
+            SignInError::Rejected
+        );
+        assert!(
+            !store
+                .namespace_snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .has_pending
+        );
+        assert!(fixture.store.rows.lock().unwrap().0.is_empty());
+        assert_eq!(fixture.state.lock().unwrap().activations, 0);
+        let admission = client
+            .verify_sign_in(details(), store.clone())
+            .await
+            .unwrap();
+        assert_eq!(admission.user_id, 42);
+        assert!(fixture
+            .state
+            .lock()
+            .unwrap()
+            .records
+            .contains_key(&admission.operation_id));
+        assert_eq!(
+            client.session_status().await.authorization,
+            tinkle_sdk::SessionAuthorization::Active
+        );
+        assert_eq!(
+            client
+                .verify_sign_in(details(), store.clone())
+                .await
+                .unwrap_err(),
+            SignInError::Unavailable
+        );
+        assert_eq!(
+            *fixture.store.events.lock().unwrap(),
+            [
+                "operation-durable",
+                "sign-in",
+                "operation-durable",
+                "sign-in",
+                "candidate-durable",
+                "activation-bootstrap",
+                "active-durable"
+            ]
+        );
+        assert_eq!(fixture.state.lock().unwrap().returning_admissions, 1);
+        client.close().await;
+    }
+}
+
+#[tokio::test]
+async fn verification_uncertainty_never_discards_or_replays() {
+    for case in [
+        "lost",
+        "malformed",
+        "unavailable",
+        "discard",
+        "active-write",
+    ] {
+        let fixture = Fixture::new().await;
+        let store = FencedStore::new(fixture.store.clone());
+        let client = fixture.client();
+        match case {
+            "lost" => fixture.state.lock().unwrap().lost_sign_in = true,
+            "malformed" => fixture.state.lock().unwrap().corrupt = Some("handle"),
+            "unavailable" => {
+                fixture.state.lock().unwrap().sign_in_denial = Some(ErrorCode::Unavailable)
+            }
+            "discard" => {
+                store.refuse_discard.store(true, Ordering::SeqCst);
+                fixture.state.lock().unwrap().sign_in_denial = Some(ErrorCode::PermissionDenied);
+            }
+            _ => *fixture.store.fail.lock().unwrap() = Some(SecureWrite::Active),
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                client
+                    .verify_sign_in(details(), store.clone())
+                    .await
+                    .unwrap_err(),
+                SignInError::Pending,
+                "{case}"
+            );
+        }
+        assert_eq!(fixture.state.lock().unwrap().returning_admissions, 0);
+        assert!(
+            store
+                .namespace_snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .has_pending
+        );
+        client.close().await;
+        if matches!(case, "lost" | "active-write") {
+            *fixture.store.fail.lock().unwrap() = None;
+            let id = store.state.lock().await.2.iter().next().unwrap().clone();
+            let reopened = fixture.client();
+            let op = reopened
+                .load_enrollment_operation(store, &id)
+                .await
+                .unwrap();
+            let candidate = reopened.auth().resume_enrollment(&op).await.unwrap();
+            let active = reopened
+                .auth()
+                .activate_enrollment(&candidate)
+                .await
+                .unwrap();
+            assert_eq!(active.operation_id, id);
+            assert_eq!(reopened.principal().await, "user:42");
+            reopened.close().await;
+        }
+        assert_eq!(
+            fixture
+                .store
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| **e == "sign-in")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn verification_replacement_during_staging_blocks_activation() {
+    let fixture = Fixture::new().await;
+    let store = FencedStore::new(fixture.store.clone());
+    let client = fixture.client();
+    fixture.store.gate.store(true, Ordering::SeqCst);
+    let worker = client.clone();
+    let host = store.clone();
+    let attempt = tokio::spawn(async move { worker.verify_sign_in(details(), host).await });
+    tokio::time::timeout(Duration::from_secs(3), fixture.store.entered.notified())
+        .await
+        .unwrap();
+    client
+        .replace_trust_source(support::source())
+        .await
+        .unwrap();
+    fixture.store.released.notify_one();
+    assert_eq!(attempt.await.unwrap().unwrap_err(), SignInError::Pending);
+    assert!(
+        store
+            .namespace_snapshot()
+            .await
+            .unwrap()
+            .unwrap()
+            .has_pending
+    );
+    assert_eq!(fixture.state.lock().unwrap().activations, 0);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn verification_dropped_waiter_excludes_overlap_and_logout_fences_install() {
+    let fixture = Fixture::new().await;
+    let store = FencedStore::new(fixture.store.clone());
+    let client = fixture.client();
+    fixture.store.gate.store(true, Ordering::SeqCst);
+    let worker = client.clone();
+    let host = store.clone();
+    let waiter = tokio::spawn(async move { worker.verify_sign_in(details(), host).await });
+    tokio::time::timeout(Duration::from_secs(3), fixture.store.entered.notified())
+        .await
+        .unwrap();
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        client
+            .verify_sign_in(details(), store.clone())
+            .await
+            .unwrap_err(),
+        SignInError::Unavailable
+    );
+    let exiting = client.clone();
+    let logout = tokio::spawn(async move { exiting.logout().await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !client.is_signed_out() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.store.released.notify_one();
+    logout.await.unwrap().unwrap();
+    assert_eq!(fixture.state.lock().unwrap().activations, 0);
+    assert!(fixture.store.rows.lock().unwrap().0.is_empty());
+    assert_eq!(
+        fixture
+            .client()
+            .verify_sign_in(details(), store)
+            .await
+            .unwrap_err(),
+        SignInError::Storage
+    );
+    assert_eq!(
+        *fixture.store.events.lock().unwrap(),
+        ["operation-durable", "sign-in", "candidate-durable"]
+    );
 }
 
 #[tokio::test]

@@ -326,6 +326,9 @@ impl TinkleClient {
 mod tests {
     use super::*;
 
+    #[cfg(tinkle_async_actions)]
+    mod visual;
+
     fn client() -> Arc<TinkleClient> {
         TinkleClient::new_sqlite(
             crate::ClientConfigFfi {

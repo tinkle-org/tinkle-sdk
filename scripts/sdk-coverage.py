@@ -174,10 +174,6 @@ TYPED = [
     ("Messages/SendAlbum", "sending/attachments::chat_attachment",
      ATTACH + "reopen_and_explicit_retry_send_the_frozen_album_only_once",
      "::SEND_ALBUM", "Command::Retry", "req.payload.as_slice(), payload", "Some(S::ActionSucceeded)"),
-    ("Messages/SendMedia", "sending/attachments::send_chat_sticker", STICKER,
-     "::SEND_MEDIA", "req.idempotency_key, 0", "Some(S::ActionDispatching)"),
-    ("Stickers/GetStickerAssets", "sending/attachments::send_chat_sticker", STICKER,
-     "::GET_STICKER_ASSETS", "q.references,", "source.asset_version"),
 ]
 
 # Page::project, not live notifications or mutation-response hints.
@@ -347,7 +343,7 @@ DIRECT = {
     "Account/DeleteAccount": ("delete_account::delete_account", ".call_initialized_with_budget(DELETE_ACCOUNT,"),
     "Connection/InitConnect": ("client::call_initialized_inner", 'call_cancellable("/tinkle.v1.ConnectionService/InitConnect",'),
     "Connection/KeepAlive": ("client::call_keep_alive", ".call_initialized_with_budget(crate::liveness::KEEP_ALIVE_METHOD,"),
-    "Auth/SignIn": ("services::sign_in", "secret_call(&provisioning,tinkle_sdk_schema::methods::authservice::SIGN_IN,"),
+    "Auth/SignIn": ("services::stage_sign_in", "secret_call(&provisioning,tinkle_sdk_schema::methods::authservice::SIGN_IN,"),
     "Auth/ResumeEnrollment": ("services::resume_enrollment", 'secret_call(&provisioning,"/tinkle.v1.AuthService/ResumeEnrollment",'),
     "Auth/ActivateEnrollment": ("enrollment::activate_persisted", 'secret_call(&client,"/tinkle.v1.AuthService/ActivateEnrollment",'),
     "Auth/RotateEnrollment": ("services::rotate_enrollment", 'secret_call(self.client,"/tinkle.v1.AuthService/RotateEnrollment",'),
@@ -366,11 +362,16 @@ def direct_owner(sdk, key):
     elif method in ("GetRoomMembers", "GetRoomOnlineCount"):
         marker = f".call_room_query({constant},"
     elif method in ("GetMessages", "ListMessageChanges"):
+        if method == "GetMessages":
+            owner_operation(sdk, owner, "validate_target(req.target.as_ref())", "self.client.fetch_message_batches(req)")
+            owner = "services::get_messages_batch"
         marker = f"call_typed(self.client,tinkle_sdk_schema::sync::{constant}_METHOD,"
         sync = (sdk.parent / "tinkle-sdk-schema/src/sync.rs").read_text()
         require(f'{constant}_METHOD: &str = "/tinkle.v1.MessagesService/{method}"' in sync, key)
     else:
         receiver = "self" if module == "push" else "&caller" if method == "ConfirmSession" else "self.client"
+        if key in ('Messages/GetHistory', 'Messages/GetDialogs'):
+            receiver = '&scope.caller'
         marker = f"call_typed({receiver},tinkle_sdk_schema::methods::{service.lower()}service::{constant},"
     owner_operation(sdk, owner, marker)
     return owner
@@ -511,6 +512,48 @@ def supporting(sdk, prefix, cases, *calls):
 
 def reader_evidence(sdk, rows):
     # These readers share an existing RPC or cache entry. Never replace its primary claim.
+    owner_operation(sdk, "client::get_messages", "self.fetch_message_batches(")
+    owner_operation(sdk, "client::fetch_message_batches", "self.message_read_scope(GET_MESSAGES_METHOD)",
+                    ".read(api.get_messages_batch(req))", "message_ids.chunks(MAX_MESSAGE_IDS_PER_REQUEST)")
+    owner_operation(sdk, "client::message_read_scope", "self.transfer_application_fence()?",
+                    "caller.call_generation=Some(generation.clone())")
+    scope = compact((sdk / 'src/client.rs').read_text().partition('impl MessageReadScope {')[2].partition('\n}')[0])
+    require('self.caller.session_state.active_on(generation)' in scope and 'self.check(result.is_ok())?' in scope,
+            'review message read scope')
+    owner_operation(sdk, 'client::load_history_pages', 'cur.offset_date=None;', 'visited.insert(id)',
+                    'continuation=(next,resp.more_available)', 'db.history_hydration(')
+    owner_operation(sdk, 'client::fetch_dialogs', 'scan.advance(&resp)?', '.dialog_hydration(')
+    rows['Messages/ListMessageChanges']['supporting_tests'] = supporting(sdk, 'src/sync.rs::', [
+        ('dropping_pending_journal_read_allows_explicit_retry_on_same_manager', 'drop(run)', 'ReconcileStatus::Failed', 'Some(1)'),
+        ('cancelled_run_keeps_claim_until_admitted_writer_exits', 'drop(run)', 'mgr.begin_reconcile(key).is_none()'),
+        ('stale_drop_cannot_release_retracked_target_or_consume_its_hint', 'drop(stale)', 'RecoverySignal::Demand'),
+    ])
+    rows['Messages/ListMessageChanges']['supporting_tests'].append(test_anchor(
+        sdk, 'tests/client_integration.rs::reconcile_now_cannot_continue_on_a_replacement_account',
+        'TinkleError::Sync', 'target_changes.lock().unwrap().len(), 1', calls=('.reconcile_now(',)))
+    rows['Messages/GetHistory']['supporting_tests'] = supporting(sdk, 'tests/client_integration.rs::', [
+        ('history_date_switches_to_exact_id_and_reports_the_page_cap', 'Some(201)', 'requests.len(), 12'),
+        ('history_cache_budget_stops_at_a_whole_page_with_continuation', 'Some(701)', 'first.messages.len(), 500'),
+        ('history_unknown_uses_directional_acceptance_edge_not_message_id', 'page.more_available, None'),
+        ('history_invalid_continuations_never_commit_partial_results', 'TinkleError::Codec', '.is_empty()'),
+    ], '.load_history(')
+    rows['Messages/GetDialogs']['supporting_tests'] = supporting(sdk, 'tests/support/live_dialog_list.rs::', [
+        ('refresh_and_older_cross_empty_and_moved_rows_without_losing_target_kind', '.load_older()'),
+        ('shared_head_keeps_cycle_history_until_explicit_refresh', 'TinkleError::Codec', 'd.peer_id == 2'),
+        ('cyclic_page_cannot_supply_push_route_or_draft_basis', '.mobile_open('),
+    ])
+    owner_operation(sdk, "services::get_messages_batch", "id==body.message_id&&body.target==req.target",
+                    "req.message_ids.swap_remove(slot)")
+    lookup = rows["Messages/GetMessages"]
+    lookup["supporting_tests"] = supporting(sdk, "tests/client_integration.rs::", [
+        ("lookup_rejects_foreign_bodies_before_dispatching_another_batch", "TinkleError::Codec", "Some(room), 101"),
+        ("lookup_accepts_omissions_reordering_and_requested_duplicates", "assert_eq!(result.unwrap(), reply)"),
+        ("lookup_second_batch_denial_discards_first_and_stops", "ErrorCode::PermissionDenied", "unwrap().len(), 2"),
+        ("lookup_discards_held_replies_on_replacement_or_cancellation", '"aba"', "task.abort()", "client.reconnect()", "TinkleError::Sync"),
+    ], ".get_messages(")
+    lookup["supporting_tests"].append(test_anchor(
+        sdk, "src/thread_messages/tests.rs::thread_denial_fences_a_concurrent_message_lookup",
+        "ErrorCode::PermissionDenied", "TinkleError::Sync", "calls.is_empty()", calls=(".get_messages(",)))
     local = "src/views/snapshots/tests.rs::chat_references_are_local_and_cannot_follow_readmission"
     thread = "src/thread_messages/tests.rs::scoped_thread_requests_only_its_own_chat_and_root"
     profile = CONTACT_TESTS + "complete_profile_uses_only_current_disclosures"
@@ -587,6 +630,85 @@ def contact_write_evidence(sdk, rows, record):
         calls=("c.clear_saved_contacts(42), rpc::RESET_SAVED, p::ResetSavedRequest",)))
 
 
+def remote_read_evidence(sdk, rows):
+    tests = 'src/views/remote/tests.rs::'
+    history = 'history_and_lookup_use_visible_winners_and_survive_reopen'
+    for method, operation, test, markers in [
+        ('GetDialogs', 'load_chats', 'list_follows_filtered_pages_and_projects_committed_heads',
+         ('first.older', 'item.unread_reaction_count, None', 'first.snapshot.revision')),
+        ('GetHistory', 'load_messages', history, ('page.older', 'page.more_available, None', 'page.snapshot.outbox')),
+        ('GetMessages', 'lookup_messages', history, ('result.missing_ids, [2, 8]', 'result.snapshot.revision')),
+    ]:
+        row = rows['Messages/' + method]
+        owner = 'views/remote::' + operation
+        rpc = 'rpc::' + snake(method).upper()
+        owner_operation(sdk, owner, rpc, 'read.run(')
+        if row['application'] == 'cache-only':
+            row['local_snapshot'] = dict(owner=row['application_owner'], test=row['application_test'])
+        row.update(application='focused', application_owner=owner, application_scope='active-remote-chat',
+                   application_test=test_anchor(sdk, tests + test, rpc, *markers, calls=(f'.{operation}(',)))
+        row['supporting_tests'].extend(supporting(sdk, tests, [
+            ('invalid_requests_and_malformed_pages_do_not_hydrate', rpc),
+            ('hidden_updates_evict_older_bodies_across_all_readers', rpc),
+        ], f'.{operation}('))
+
+
+def scoped_command_evidence(sdk, rows, record):
+    ack = 'tests/support/own_dialog.rs::owner_acknowledgments_keep_thread_mentions_and_reactions_separate'
+    for method in ('ReadThread', 'ReadMentions', 'ReadReactions'):
+        owner = 'own_dialog::own_dialog_command'
+        owner_operation(sdk, owner, f'.{snake(method)}(p::{method}Request')
+        record('Messages/' + method, owner, ack, 'm::' + snake(method).upper(), f'p::{method}Request',
+               'assert_eq!(req.payload, expected)', 'Outcome::Confirmed', 'Outcome::Rejected',
+               'Outcome::Unconfirmed', 'receipt.snapshot.is_none()', 'row.read_inbox_max_id, 8', app=True)
+
+    fixture = (sdk / 'tests/support/community.rs').read_text()
+    check_function(fixture, 'exercise', 'command(&client,71)', 'assert_eq!(req.method,method)',
+                   'req.payload==request.encode_to_vec()', 'ErrorCode::PermissionDenied',
+                   'req.payload==original.1', 'Err(SendError::Busy)', 'assert_eq!(count(),0,')
+    for key, operation, test in [
+        ('Messages/CreateChat', 'create_owned_group', 'create_group_checks_owner_and_missing_members'),
+        ('Messages/StartBot', 'start_private_bot', 'start_bot_requires_private_message'),
+        ('Messages/SendReaction', 'set_message_reaction', 'reaction_set_and_remove_require_matching_message'),
+        ('Boosts/ApplyBoosts', 'change_boost_assignment', 'boost_release_and_assignment_check_both_revisions'),
+        ('Social/EditDaily', 'edit_owned_publication', 'edit_daily_and_post_preserve_caption_and_audience'),
+        ('Social/EditPost', 'edit_owned_publication', 'edit_daily_and_post_preserve_caption_and_audience'),
+        ('Social/DeleteDaily', 'delete_owned_publication', 'delete_daily_and_post_require_decoded_success'),
+        ('Social/DeletePost', 'delete_owned_publication', 'delete_daily_and_post_require_decoded_success'),
+        ('Social/SaveDailyAsPost', 'save_owned_daily', 'save_daily_as_post_requires_positive_receipt'),
+        ('Social/MarkDailySeen', 'mark_viewed_daily', 'mark_daily_seen_requires_decoded_success'),
+    ]:
+        method = key.split('/')[1]
+        owner = 'community::' + operation
+        owner_operation(sdk, owner, f'.{snake(method)}(r)')
+        record(key, owner, 'tests/support/community.rs::community_' + test,
+               'exercise(', '::' + snake(method).upper(), f'p::{method}Request', 'SendError::InvalidRequest', app=True)
+
+    direct = 'tests/support/direct_calls.rs::'
+    record('Calls/CancelCall', 'direct_calls/control::finish',
+           direct + 'cancel_call_releases_selected_caller_after_ended_readback',
+           'm::CANCEL_CALL', 'State::Ended', 'cmd.selected().await.unwrap(), None')
+    for method, denied in [('AcknowledgeIncomingCall', 'acknowledgement_never_selects_or_accepts'),
+                           ('AcceptCall', 'accept_releases_selection_after_ringing_readback')]:
+        key = 'Calls/' + method
+        owner_operation(sdk, 'direct_calls::answer', f'.{snake(method)}(')
+        record(key, 'direct_calls::answer', direct + 'answer_acknowledges_before_accept_and_opens_fresh_callee_lane',
+               'm::ACKNOWLEDGE_INCOMING_CALL, m::ACCEPT_CALL', 'assert!(!lane.caller())',
+               'cmd.selected().await.unwrap(), Some(84)', app=method == 'AcceptCall')
+        rows[key]['supporting_tests'] = [test_anchor(sdk, direct + 'answer_denied_' + denied,
+            'm::' + snake(method).upper(), 'ErrorCode::PermissionDenied', 'cmd.selected().await.unwrap(), None',
+            calls=('.answer(',))]
+    group = 'tests/support/group_management.rs::'
+    for method in ('StartScheduledGroupCall', 'CancelScheduledGroupCall'):
+        owner_operation(sdk, 'group_membership/management::resolve', f'.{snake(method)}(*r)')
+        record('Calls/' + method, 'group_membership/management::confirm',
+               group + 'scheduled_start_and_cancel_require_exact_revision_and_read_back_once',
+               'm::' + snake(method).upper(), 'confirm(command(2))', 'assert_eq!(outcome, expected)',
+               'm::GET_GROUP_CALL, method, m::GET_GROUP_CALL', app=True)
+    rows['Calls/StartScheduledGroupCall']['supporting_tests'] = [test_anchor(sdk,
+        group + 'scheduled_start_denial_reads_back_scheduled_without_retry', 'Outcome::Scheduled', calls=('.confirm(',))]
+
+
 def workflow_evidence(sdk, rows):
     def record(key, owner, anchor, *markers, app=False, trigger=None):
         require(key in rows and rows[key]["execution"] in ("open", "dispatch-only"),
@@ -601,11 +723,43 @@ def workflow_evidence(sdk, rows):
             require(row["application"] == "open", f"duplicate application: {key}")
             row.update(application="focused", application_owner=owner, application_test=anchor)
 
+    scoped_command_evidence(sdk, rows, record)
     for claim in EXECUTION:
         record(*claim)
     for key, owner, anchor, *checks in TYPED:
         trigger = ".start_foreground_sync(" if anchor == CONFIG else None
         record(key, owner, anchor, *checks, app=True, trigger=trigger)
+    check_function((sdk / 'tests/support/attachment_composer.rs').read_text(), 'exercise_sticker',
+                   '.send_chat_sticker(42,t,asset,version)', 'req.idempotency_key,0', 'q.references,',
+                   'source.asset_version', 'StickerCase::LostReply=>S::ActionDispatching',
+                   'p::SaveRecentStickerRequest{sticker_id:asset', 'sequence.push(SAVE_RECENT_STICKER)',
+                   'assert_eq!(*calls.lock().unwrap(),sequence)')
+    for key in ('Messages/SendMedia', 'Stickers/GetStickerAssets'):
+        record(key, 'sending/attachments::send_chat_sticker', STICKER, 'StickerCase::LostReply',
+               app=True, trigger='exercise_sticker(')
+    record('Stickers/SaveRecentSticker', 'sending/attachments::send_chat_sticker',
+           ATTACH + 'save_recent_sticker_follows_committed_send_once', 'StickerCase::Saved', trigger='exercise_sticker(')
+    rows['Stickers/SaveRecentSticker']['supporting_tests'] = supporting(sdk, ATTACH, [
+        ('save_recent_sticker_denial_preserves_send_success', 'StickerCase::SaveDenied'),
+        ('failed_sticker_send_skips_save_recent_sticker', 'StickerCase::SendFailed'),
+    ], 'exercise_sticker(')
+    decline = 'tests/support/direct_calls.rs::'
+    rows['Calls/ListActiveCalls']['supporting_tests'] = [test_anchor(
+        sdk, decline + 'incoming_call_cannot_hide_a_malformed_or_duplicate_row',
+        'm::LIST_ACTIVE_CALLS', 'p::Call::default()', calls=('.discover(',))]
+    rows['Calls/CancelCall']['supporting_tests'] = [test_anchor(
+        sdk, decline + 'intervening_decline_does_not_rearm_an_uncertain_cancel',
+        'Terminal::Cancel', 'Terminal::Decline', 'cancels, 1', calls=('.finish(',))]
+    for key in ('Social/PublishDaily', 'Social/PublishPost'):
+        rows[key]['supporting_tests'] = [test_anchor(
+            sdk, 'src/publications.rs::retry_rejects_ambiguous_retained_wire_before_save_and_redacts_rpc_errors',
+            'Command::Retry', 'E::InvalidRequest', 'publication request failed', calls=('.publication(',))]
+    record('Calls/DeclineCall', 'direct_calls/control::finish',
+           decline + 'decline_call_releases_selection_only_after_ended_readback',
+           'm::DECLINE_CALL', 'State::Ended', 'cmd.selected().await.unwrap(), None')
+    rows['Calls/DeclineCall']['supporting_tests'] = [test_anchor(
+        sdk, decline + 'decline_call_rejects_caller_and_preserves_ringing_selection_on_denial',
+        'ErrorCode::PermissionDenied', 'Some(84)', calls=('.finish(',))]
     owner_operation(sdk, "cloud_config::refresh_cloud", "help.get_config(", "help.get_app_config(")
     contact_write_evidence(sdk, rows, record)
     for method, assertion in FILE_ASSERTIONS.items():
@@ -643,6 +797,28 @@ def workflow_evidence(sdk, rows):
         owner_operation(sdk, "sending/attachments::query_selector", f".{snake(method)}(")
         require(f'status_query!(Messages,{snake(method)},"MessagesService","{method}",p::{method}Request,p::{method}Response,'
                 in selectors, f"review selector: {method}")
+    owner_operation(sdk, "services::sign_in", "self.stage_sign_in(details,operation)")
+    owner_operation(sdk, "enrollment::verify_sign_in", ".for_endpoint(self)", ".verify_locked(epoch,details,store)")
+    owner_operation(sdk, "enrollment::verify_locked", "SecureWrite::Operation", ".stage_sign_in(details,&operation)",
+                    ".activate_persisted(&signed.enrollment)", "crate::SessionAuthorization::Active")
+    owner_operation(sdk, "enrollment::persist", ".discard_rejected_operation(previous,&operation_id)",
+                    ".update_store_revision(")
+    rows["Auth/SignIn"].update(
+        application="focused", application_owner="enrollment::verify_sign_in", application_scope="human-conditional-store",
+        application_test=test_anchor(sdk, ENROLL + "verification_rejection_allows_correction_only_after_conditional_discard",
+                                     "SignInError::Rejected", "admission.user_id, 42", '"candidate-durable"',
+                                     '"active-durable"', "returning_admissions, 1", calls=(".verify_sign_in(",)),
+        supporting_tests=[
+            test_anchor(sdk, ENROLL + "verification_uncertainty_never_discards_or_replays",
+                        '"lost"', '"malformed"', '"discard"', "SignInError::Pending", "active.operation_id, id",
+                        calls=(".verify_sign_in(", ".resume_enrollment(")),
+            test_anchor(sdk, ENROLL + "verification_dropped_waiter_excludes_overlap_and_logout_fences_install",
+                        "activations, 0", calls=("waiter.abort()", ".logout(", ".verify_sign_in(")),
+            test_anchor(sdk, ENROLL + "verification_replacement_during_staging_blocks_activation",
+                        "SignInError::Pending", "activations, 0", calls=(".replace_trust_source(", ".verify_sign_in(")),
+            test_anchor(sdk, "tests/service_review_regressions.rs::sign_in_checks_projection_before_candidate_commit_and_keeps_recovery",
+                        "enrollment user mismatch", "assert!(!is_new_user)", calls=(".sign_in(", ".resume_enrollment(")),
+        ])
     owner_operation(sdk, "services::activate_enrollment", ".activate_persisted(")
     owner_operation(sdk, "services::search", "cache_search::search(self.client,req)")
     owner_operation(sdk, "liveness::run", ".call_keep_alive(")
@@ -652,7 +828,7 @@ def workflow_evidence(sdk, rows):
     owner_operation(sdk, "own_dialog::own_dialog_command", ".set_draft(", ".mark_history_read(")
     owner_operation(sdk, "community::set_publication_like", ".set_post_like(")
     owner_operation(sdk, "community::delete_own_history", ".delete_history(")
-    owner_operation(sdk, "sending/attachments::send_chat_sticker", ".get_sticker_assets(")
+    owner_operation(sdk, "sending/attachments::send_chat_sticker", ".get_sticker_assets(", '.save_recent_sticker(')
     owner_operation(sdk, "sending/attachments::chat_attachment", "query_selector(&c,job,&keys,cancel)")
 
     gallery = "tests/support/owner_photos.rs"
@@ -940,6 +1116,7 @@ def rpc_rows(sdk, rows):
         rows["Messages/" + method].update(application="cache-only", application_owner=owner, application_test=SNAPSHOT)
     workflow_evidence(sdk, rows)
     reader_evidence(sdk, rows)
+    remote_read_evidence(sdk, rows)
     bot_evidence(sdk, rows)
     recent_read_evidence(sdk, rows["Messages/GetRecentReactions"])
     desktop_evidence(sdk, rows)

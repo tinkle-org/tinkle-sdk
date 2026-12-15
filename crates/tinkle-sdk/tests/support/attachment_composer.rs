@@ -412,8 +412,43 @@ async fn adoption_is_atomic_and_selector_only_never_becomes_a_request() {
     );
 }
 
+#[derive(Clone, Copy)]
+enum StickerCase {
+    LostReply,
+    SendFailed,
+    Saved,
+    SaveDenied,
+}
+
 #[tokio::test]
 async fn sticker_lost_reply_reopens_without_lookup_or_resend() {
+    let state = exercise_sticker(StickerCase::LostReply).await;
+    assert_eq!(state, S::ActionDispatching);
+}
+
+#[tokio::test]
+async fn save_recent_sticker_follows_committed_send_once() {
+    let state = exercise_sticker(StickerCase::Saved).await;
+    assert_eq!(state, S::ActionSucceeded);
+}
+
+#[tokio::test]
+async fn save_recent_sticker_denial_preserves_send_success() {
+    let state = exercise_sticker(StickerCase::SaveDenied).await;
+    assert_eq!(state, S::ActionSucceeded);
+}
+
+#[tokio::test]
+async fn failed_sticker_send_skips_save_recent_sticker() {
+    let state = exercise_sticker(StickerCase::SendFailed).await;
+    assert_eq!(state, S::ActionFailed);
+}
+
+async fn exercise_sticker(case: StickerCase) -> S {
+    use methods::{
+        messagesservice::SEND_MEDIA,
+        stickersservice::{GET_STICKER_ASSETS, SAVE_RECENT_STICKER},
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = support::config(listener.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
@@ -430,6 +465,8 @@ async fn sticker_lost_reply_reopens_without_lookup_or_resend() {
     let version = u64::MAX;
     let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let wire = sent.clone();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = calls.clone();
     let arrived = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let gates = (arrived.clone(), release.clone());
@@ -440,10 +477,15 @@ async fn sticker_lost_reply_reopens_without_lookup_or_resend() {
         support::accept_with_security(listener.accept().await.unwrap().0, sec, move |r, _| {
             let wire = wire.clone();
             let gates = gates.clone();
+            if r.method != methods::accountservice::GET_SESSIONS {
+                recorded.lock().unwrap().push(r.method.clone());
+            }
             async move {
-                let bytes = match r.method.as_str() {
-                    methods::stickersservice::GET_STICKER_ASSETS => {
+                use rpc_result::Outcome::{Error, Payload};
+                let outcome = match r.method.as_str() {
+                    GET_STICKER_ASSETS => {
                         let q = p::GetStickerAssetsRequest::decode(r.payload.as_slice()).unwrap();
+                        assert_eq!(q.kind, 1);
                         assert_eq!(
                             q.references,
                             vec![p::AssetReference {
@@ -452,7 +494,7 @@ async fn sticker_lost_reply_reopens_without_lookup_or_resend() {
                             }]
                         );
                         assert!(q.asset_ids.is_empty());
-                        p::GetStickerAssetsResponse {
+                        let response = p::GetStickerAssetsResponse {
                             assets: vec![p::StickerView {
                                 id: asset,
                                 asset_version: version,
@@ -470,10 +512,10 @@ async fn sticker_lost_reply_reopens_without_lookup_or_resend() {
                                 }),
                                 ..Default::default()
                             }],
-                        }
-                        .encode_to_vec()
+                        };
+                        Payload(response.encode_to_vec())
                     }
-                    methods::messagesservice::SEND_MEDIA => {
+                    SEND_MEDIA => {
                         let req = p::SendMediaRequest::decode(r.payload.as_slice()).unwrap();
                         assert_eq!(req.target, Some(t));
                         assert_ne!(req.idempotency_key, 0);
@@ -487,18 +529,43 @@ async fn sticker_lost_reply_reopens_without_lookup_or_resend() {
                             (51, Some(asset), Some(version))
                         );
                         wire.lock().unwrap().push(r.payload.to_vec());
-                        gates.0.notify_one();
-                        gates.1.notified().await;
-                        vec![255]
+                        if matches!(case, StickerCase::LostReply) {
+                            gates.0.notify_one();
+                            gates.1.notified().await;
+                            Payload(vec![255])
+                        } else {
+                            Payload(sticker_receipt(t, req.idempotency_key, case).encode_to_vec())
+                        }
                     }
-                    methods::accountservice::GET_SESSIONS => vec![],
+                    SAVE_RECENT_STICKER => {
+                        assert_eq!(
+                            p::SaveRecentStickerRequest::decode(r.payload.as_slice()).unwrap(),
+                            p::SaveRecentStickerRequest {
+                                sticker_id: asset,
+                                ..Default::default()
+                            }
+                        );
+                        if matches!(case, StickerCase::Saved | StickerCase::SaveDenied) {
+                            gates.0.notify_one();
+                            gates.1.notified().await;
+                        }
+                        if matches!(case, StickerCase::SaveDenied) {
+                            Error(syntra_core::proto::RpcError {
+                                code: syntra_core::ErrorCode::PermissionDenied as i32,
+                                message: String::new(),
+                            })
+                        } else {
+                            Payload(p::SaveRecentStickerResponse::default().encode_to_vec())
+                        }
+                    }
+                    methods::accountservice::GET_SESSIONS => Payload(vec![]),
                     _ => panic!("unexpected sticker operation"),
                 };
                 Frame {
                     version: 1,
                     request_id: 1,
                     body: Some(frame::Body::Result(RpcResult {
-                        outcome: Some(rpc_result::Outcome::Payload(bytes)),
+                        outcome: Some(outcome),
                     })),
                 }
             }
@@ -509,11 +576,44 @@ async fn sticker_lost_reply_reopens_without_lookup_or_resend() {
     let a = open();
     a.set_principal_user_id(42).await;
     a.connect().await.unwrap();
-    let _host = server.await.unwrap();
-    let s = a.sending();
-    tokio::select! {_ = arrived.notified()=>(), r=s.send_chat_sticker(42,t,asset,version)=>panic!("ended before dispatch: {r:?}"), _=tokio::time::sleep(std::time::Duration::from_secs(5))=>panic!("no dispatch")};
-    release.notify_one();
+    let host = server.await.unwrap();
+    let expected = match case {
+        StickerCase::LostReply => S::ActionDispatching,
+        StickerCase::SendFailed => S::ActionFailed,
+        StickerCase::Saved | StickerCase::SaveDenied => S::ActionSucceeded,
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let s = a.sending();
+        let send = s.send_chat_sticker(42, t, asset, version);
+        tokio::pin!(send);
+        if !matches!(case, StickerCase::SendFailed) {
+            tokio::select! {
+                _ = arrived.notified() => (),
+                r = &mut send => panic!("ended before dispatch: {r:?}"),
+            }
+            // Inspect while SendMedia (lost reply) or SaveRecentSticker is still in flight.
+            assert_eq!(
+                s.chat_attachment(42, t, Lane::Sticker, Command::Inspect)
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+            release.notify_one();
+        }
+        if !matches!(case, StickerCase::LostReply) {
+            assert_eq!(send.await.unwrap(), expected);
+            assert_eq!(
+                s.chat_attachment(42, t, Lane::Sticker, Command::Retry)
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+    })
+    .await
+    .unwrap();
     a.close().await;
+    host.close().await;
     drop(a);
     let b = open();
     b.set_principal_user_id(42).await;
@@ -522,13 +622,53 @@ async fn sticker_lost_reply_reopens_without_lookup_or_resend() {
         s.chat_attachment(42, t, Lane::Sticker, Command::Inspect)
             .await
             .unwrap(),
-        Some(S::ActionDispatching)
+        Some(expected)
     );
-    assert!(s
-        .chat_attachment(42, t, Lane::Sticker, Command::Retry)
-        .await
-        .is_err());
-    let id = s.jobs().await.unwrap().remove(0).job_id;
-    let job = s.get(id).await.unwrap();
-    assert_eq!(*sent.lock().unwrap(), vec![job.payload]);
+    if matches!(case, StickerCase::LostReply) {
+        assert!(matches!(
+            s.chat_attachment(42, t, Lane::Sticker, Command::Retry)
+                .await,
+            Err(tinkle_sdk::SendError::Conflict)
+        ));
+    }
+    let mut jobs = s.jobs().await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = s.get(jobs.remove(0).job_id).await.unwrap();
+    assert!(
+        *sent.lock().unwrap() == [job.payload],
+        "unexpected send bytes or count"
+    );
+    let mut sequence = vec![GET_STICKER_ASSETS, SEND_MEDIA];
+    if matches!(case, StickerCase::Saved | StickerCase::SaveDenied) {
+        sequence.push(SAVE_RECENT_STICKER);
+    }
+    assert_eq!(*calls.lock().unwrap(), sequence);
+    job.state
+}
+
+fn sticker_receipt(t: p::Target, key: i64, case: StickerCase) -> p::SendMediaResponse {
+    let failed = matches!(case, StickerCase::SendFailed);
+    p::SendMediaResponse {
+        send_status: Some(p::SendStatus {
+            target: Some(t),
+            idempotency_key: key,
+            state: if failed { 4 } else { 3 },
+            failure: i32::from(failed),
+            revision: 1,
+            retain_until: Some(prost_types::Timestamp {
+                seconds: 4_000_000_000,
+                nanos: 0,
+            }),
+            accepted: if failed {
+                vec![]
+            } else {
+                vec![p::SendReceipt {
+                    idempotency_key: key,
+                    reference_withheld: Some(true),
+                    ..Default::default()
+                }]
+            },
+        }),
+        ..Default::default()
+    }
 }

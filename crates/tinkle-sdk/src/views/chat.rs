@@ -28,9 +28,9 @@ impl ChatId {
 
 /// A chat does not start a connection, subscribe, or acknowledge messages.
 pub struct Chat {
-    client: Client,
-    scope: ChatScope,
-    key: String,
+    pub(super) client: Client,
+    pub(super) scope: ChatScope,
+    pub(super) key: String,
 }
 
 /// A reply stream identified by a root within one chat.

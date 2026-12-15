@@ -35,11 +35,19 @@ impl ChatScope {
     }
 
     pub(super) fn check(&self, client: &Client) -> Result<String, TinkleError> {
+        if client.retirement.has_pending_loss() {
+            return Err(closed());
+        }
+        self.check_identity(client)
+    }
+
+    // A denial can itself queue loss observation. This check never grants read admission.
+    pub(super) fn check_identity(&self, client: &Client) -> Result<String, TinkleError> {
         let _install = client
             .enrollment_lock
             .try_lock()
             .map_err(|_| TinkleError::SecureStore)?;
-        if client.is_locally_suspended() || client.retirement.has_pending_loss() {
+        if client.is_locally_suspended() {
             return Err(closed());
         }
         client.cache_read_admission(self.method, &self.principal)?;

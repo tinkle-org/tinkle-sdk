@@ -150,6 +150,74 @@ struct PrincipalState {
     /// `stream_state.generation` in SQLite; the two meet in
     /// `apply_journal_page_fenced`.
     generation: u64,
+    status: HashMap<String, ReconcileStatus>,
+    in_flight: HashSet<Arc<str>>,
+    /// Mid-run hints and demands that could not enter the bounded supervisor queue.
+    dirty: HashSet<String>,
+    signals: Option<mpsc::Sender<RecoverySignal>>,
+}
+
+impl PrincipalState {
+    fn try_signal(&self, signal: RecoverySignal) -> bool {
+        self.signals
+            .as_ref()
+            .is_none_or(|tx| tx.try_send(signal).is_ok())
+    }
+}
+
+/// The waiter and any admitted checkpoint writer share one single-flight claim.
+pub(crate) struct ReconcileClaim {
+    mgr: Arc<SyncManager>,
+    key: Arc<str>,
+    pub(crate) generation: u64,
+    outcome: std::sync::OnceLock<ReconcileStatus>,
+}
+
+impl ReconcileClaim {
+    /// Record a normal completion; dropping an unfinished claim means cancellation.
+    pub(crate) fn finish(self: Arc<Self>, failed: bool) {
+        let _ = self.outcome.set(if failed {
+            ReconcileStatus::Failed
+        } else {
+            ReconcileStatus::Idle
+        });
+    }
+}
+
+impl Drop for ReconcileClaim {
+    fn drop(&mut self) {
+        let mut state = self.mgr.state();
+        let key = self.key.as_ref();
+        // Untrack/re-track can replace a claim even within the same generation.
+        if state.generation != self.generation
+            || !state
+                .in_flight
+                .get(key)
+                .is_some_and(|k| Arc::ptr_eq(k, &self.key))
+        {
+            return;
+        }
+        state.in_flight.remove(key);
+        let outcome = self.outcome.get().copied();
+        state
+            .status
+            .insert(key.into(), outcome.unwrap_or(ReconcileStatus::Failed));
+        // Keep dirty demand for the tick sweep if the supervisor queue is full.
+        if state.dirty.contains(key)
+            && state.try_signal(RecoverySignal::Demand {
+                target_key: key.into(),
+            })
+        {
+            state.dirty.remove(key);
+        }
+        drop(state);
+        if outcome.is_none() {
+            let _ = self.mgr.event_tx.try_send(SyncEvent::ReconcileFailed {
+                target_key: key.into(),
+                error: "reconcile cancelled".into(),
+            });
+        }
+    }
 }
 
 /// Manages one principal's tracked conversations + reconcile states
@@ -161,7 +229,8 @@ pub struct SyncManager {
     pub(crate) cloud_hints: std::sync::atomic::AtomicU64,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) calls: Option<crate::call_updates::CallInbox>,
-    state: Mutex<PrincipalState>,
+    // Claim transitions must be atomic even in Drop. Never hold across await or I/O.
+    state: std::sync::Mutex<PrincipalState>,
     #[cfg(not(target_arch = "wasm32"))]
     sqlite: Mutex<Option<Arc<tinkle_sdk_storage::Storage>>>,
     /// Serializes durable checkpoint writes so concurrent reconciles for
@@ -172,15 +241,6 @@ pub struct SyncManager {
     event_tx: mpsc::Sender<SyncEvent>,
     event_rx: Mutex<mpsc::Receiver<SyncEvent>>,
     tracked: Mutex<HashMap<String, Target>>,
-    status: Mutex<HashMap<String, ReconcileStatus>>,
-    in_flight: Mutex<HashSet<String>>,
-    /// Hints that arrived while a run was in flight for the target. The
-    /// in-flight run may have fetched its last page before the change
-    /// landed, so `end_reconcile` consumes this and re-demands instead of
-    /// dropping the hint. Cleared on scope reset; kept across disconnects
-    /// (reconnect re-demands tracked targets anyway).
-    dirty: Mutex<HashSet<String>>,
-    signals: Mutex<Option<mpsc::Sender<RecoverySignal>>>,
     /// Coalesced read demand survives a full app event queue; it carries no outcome or object data.
     #[cfg(tinkle_async_actions)]
     action_hint_revision: std::sync::atomic::AtomicU64,
@@ -204,9 +264,9 @@ impl SyncManager {
             cloud_hints: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             calls,
-            state: Mutex::new(PrincipalState {
+            state: std::sync::Mutex::new(PrincipalState {
                 principal: principal.into(),
-                generation: 0,
+                ..Default::default()
             }),
             #[cfg(not(target_arch = "wasm32"))]
             sqlite: Mutex::new(None),
@@ -214,10 +274,6 @@ impl SyncManager {
             event_tx: tx,
             event_rx: Mutex::new(rx),
             tracked: Mutex::new(HashMap::new()),
-            status: Mutex::new(HashMap::new()),
-            in_flight: Mutex::new(HashSet::new()),
-            dirty: Mutex::new(HashSet::new()),
-            signals: Mutex::new(None),
             #[cfg(tinkle_async_actions)]
             action_hint_revision: std::sync::atomic::AtomicU64::new(0),
         })
@@ -237,8 +293,12 @@ impl SyncManager {
         self.checkpoint_save.lock().await
     }
 
+    fn state(&self) -> std::sync::MutexGuard<'_, PrincipalState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) async fn set_signal_tx(&self, tx: mpsc::Sender<RecoverySignal>) {
-        *self.signals.lock().await = Some(tx);
+        self.state().signals = Some(tx);
     }
 
     /// Best-effort signal enqueue. Returns true when the signal was queued
@@ -247,11 +307,7 @@ impl SyncManager {
     /// closed; callers must retain their demand marker so the supervisor
     /// tick sweep can retry.
     pub(crate) async fn emit_signal(&self, signal: RecoverySignal) -> bool {
-        if let Some(tx) = self.signals.lock().await.clone() {
-            tx.try_send(signal).is_ok()
-        } else {
-            true
-        }
+        self.state().try_signal(signal)
     }
 
     pub(crate) async fn emit_event(&self, event: SyncEvent) {
@@ -275,14 +331,14 @@ impl SyncManager {
     /// Current fencing generation.
     #[cfg(test)]
     pub(crate) async fn generation(&self) -> u64 {
-        self.state.lock().await.generation
+        self.state().generation
     }
 
     /// Generation fence: true while `principal` and `generation` still match
     /// the live scope. Pages failing this check are stale and must be
     /// dropped without effects.
     pub(crate) async fn check_fence(&self, principal: &str, generation: u64) -> bool {
-        let state = self.state.lock().await;
+        let state = self.state();
         state.principal == principal && state.generation == generation
     }
 
@@ -313,7 +369,7 @@ impl SyncManager {
     pub(crate) async fn track_targets(&self, targets: Vec<Target>) {
         use tinkle_sdk_schema::sync::target_key_for;
         let mut tracked = self.tracked.lock().await;
-        let mut status = self.status.lock().await;
+        let mut state = self.state();
         for t in targets {
             let kind = match &t.kind {
                 Some(k) => k,
@@ -321,7 +377,7 @@ impl SyncManager {
             };
             let key = target_key_for(kind);
             tracked.insert(key.clone(), t);
-            status.entry(key).or_insert(ReconcileStatus::Idle);
+            state.status.entry(key).or_insert(ReconcileStatus::Idle);
         }
     }
 
@@ -331,100 +387,52 @@ impl SyncManager {
 
     /// Per-target reconcile status. Unknown targets report `None`.
     pub async fn target_status(&self, target_key: &str) -> Option<ReconcileStatus> {
-        self.status.lock().await.get(target_key).copied()
+        self.state().status.get(target_key).copied()
     }
 
-    /// Single-flight guard: `Some(generation)` when this call started the
-    /// run, `None` when a run is already in flight for the target. The
-    /// returned generation fences the run; pass it to `end_reconcile`.
-    pub(crate) async fn begin_reconcile(&self, target_key: &str) -> Option<u64> {
-        let mut flight = self.in_flight.lock().await;
-        if !flight.insert(target_key.to_string()) {
+    /// Publish a claim and its generation without a cancellation point in between.
+    pub(crate) fn begin_reconcile(
+        self: &Arc<Self>,
+        target_key: &str,
+    ) -> Option<Arc<ReconcileClaim>> {
+        let mut state = self.state();
+        let key: Arc<str> = target_key.into();
+        if !state.in_flight.insert(key.clone()) {
             return None;
         }
-        let generation = self.state.lock().await.generation;
-        self.status
-            .lock()
-            .await
-            .insert(target_key.to_string(), ReconcileStatus::Reconciling);
-        Some(generation)
-    }
-
-    /// Close a run started by `begin_reconcile`. No-op when `generation`
-    /// no longer matches the live scope: a stale run must not clear the
-    /// fresh run's in-flight marker nor overwrite its status.
-    ///
-    /// Holds the in-flight guard across removal + dirty consume so a
-    /// concurrent `handle_hint` check+insert cannot interleave and lose a
-    /// hint. The dirty marker is retained until the follow-up demand
-    /// actually enqueues (best-effort `try_send` can drop under pressure;
-    /// the supervisor tick sweep retries retained markers).
-    pub(crate) async fn end_reconcile(&self, target_key: &str, generation: u64, failed: bool) {
-        // Hold the guard for the whole transition (see above). The emit
-        // below only does a `try_send`, so holding across it is bounded.
-        let mut flight = self.in_flight.lock().await;
-        {
-            let state = self.state.lock().await;
-            if state.generation != generation {
-                return;
-            }
-        }
-        flight.remove(target_key);
-        // Terminal `Failed` persists until the next run starts; `Idle`
-        // means caught up. Only a new run clears `Failed`.
-        self.status.lock().await.insert(
-            target_key.to_string(),
-            if failed {
-                ReconcileStatus::Failed
-            } else {
-                ReconcileStatus::Idle
-            },
-        );
-        // A hint that arrived mid-run may describe a change the run never
-        // fetched; re-demand instead of dropping it. Retain the marker
-        // when the enqueue fails so the tick sweep retries.
-        let was_dirty = self.dirty.lock().await.contains(target_key);
-        if was_dirty {
-            let enqueued = self
-                .emit_signal(RecoverySignal::Demand {
-                    target_key: target_key.to_string(),
-                })
-                .await;
-            if enqueued {
-                self.dirty.lock().await.remove(target_key);
-            }
-        }
+        state
+            .status
+            .insert(target_key.into(), ReconcileStatus::Reconciling);
+        Some(Arc::new(ReconcileClaim {
+            mgr: self.clone(),
+            key,
+            generation: state.generation,
+            outcome: Default::default(),
+        }))
     }
 
     pub(crate) async fn is_reconciling(&self, target_key: &str) -> bool {
-        self.in_flight.lock().await.contains(target_key)
+        self.state().in_flight.contains(target_key)
     }
 
     /// Snapshot of dirty (hint-during-run) markers. The supervisor tick
     /// uses it to retry demands whose `try_send` was dropped.
     pub(crate) async fn dirty_keys(&self) -> Vec<String> {
-        self.dirty.lock().await.iter().cloned().collect()
+        self.state().dirty.iter().cloned().collect()
     }
 
     /// Untrack conversations and notify hosts so they can drop cached
     /// rows. Emits one `ConversationRemoved` per key (best-effort via the
     /// bounded event channel, like all `SyncEvent`s).
-    ///
-    /// Acquires `in_flight` first (then tracked, status, dirty), matching
-    /// `begin_reconcile`/`end_reconcile`: taking it later while holding
-    /// tracked/status could deadlock against a concurrent `end_reconcile`
-    /// holding `in_flight` and waiting on `status`.
     pub(crate) async fn untrack_targets(&self, target_keys: &[String]) {
         {
-            let mut flight = self.in_flight.lock().await;
             let mut tracked = self.tracked.lock().await;
-            let mut status = self.status.lock().await;
-            let mut dirty = self.dirty.lock().await;
+            let mut state = self.state();
             for key in target_keys {
                 tracked.remove(key);
-                status.remove(key);
-                flight.remove(key);
-                dirty.remove(key);
+                state.status.remove(key);
+                state.in_flight.remove(key.as_str());
+                state.dirty.remove(key);
             }
         }
         for key in target_keys {
@@ -438,16 +446,12 @@ impl SyncManager {
     /// Opaque notification hint: decode nothing. Each frame marks reconcile
     /// demand for every tracked target (single-flight: a hint for an
     /// already-reconciling target is recorded dirty instead of emitting a
-    /// duplicate demand; `end_reconcile` consumes it and re-demands).
+    /// duplicate demand; claim release consumes it and re-demands).
     ///
     /// Best-effort: `Demand` signals use a bounded `try_send` and can drop
     /// under pressure. Dropped demands are retried by the supervisor tick
     /// sweep over tracked + dirty keys, so a change landing mid-run is
     /// eventually re-demanded rather than lost on the floor.
-    ///
-    /// Holds the in-flight guard across the check + dirty insert so a
-    /// concurrent `end_reconcile` cannot slip between the two and lose the
-    /// hint.
     pub(crate) async fn handle_hint(&self, _payload: &[u8]) {
         #[cfg(not(target_arch = "wasm32"))]
         self.cloud_hints
@@ -457,7 +461,7 @@ impl SyncManager {
 
     pub(crate) async fn demand_tracked(&self) {
         let keys = self.tracked_keys().await;
-        self.demand_keys(keys).await;
+        self.demand_keys(keys);
     }
 
     pub(crate) async fn demand_named(&self, keys: impl IntoIterator<Item = String>) {
@@ -467,65 +471,40 @@ impl SyncManager {
             .filter(|k| tracked.contains_key(k))
             .collect();
         drop(tracked);
-        self.demand_keys(keys).await;
+        self.demand_keys(keys);
     }
 
-    async fn demand_keys(&self, keys: Vec<String>) {
-        // Decide while holding the guard; emit after releasing it so a
-        // slow supervisor channel never blocks reconciliation.
-        let mut to_dirty = Vec::new();
-        let mut to_demand = Vec::new();
-        {
-            let flight = self.in_flight.lock().await;
-            for key in keys {
-                if flight.contains(&key) {
-                    to_dirty.push(key);
-                } else {
-                    to_demand.push(key);
-                }
-            }
-            if !to_dirty.is_empty() {
-                let mut dirty = self.dirty.lock().await;
-                for key in &to_dirty {
-                    dirty.insert(key.clone());
-                }
-            }
-        }
-        for key in to_demand {
-            let enqueued = self
-                .emit_signal(RecoverySignal::Demand {
+    fn demand_keys(&self, keys: Vec<String>) {
+        for key in keys {
+            let mut state = self.state();
+            if state.in_flight.contains(key.as_str())
+                || !state.try_signal(RecoverySignal::Demand {
                     target_key: key.clone(),
                 })
-                .await;
-            if !enqueued {
-                // Dropped under pressure: mark dirty so the supervisor tick
-                // sweep retries it. A clean idle target would otherwise
-                // stall until the next hint (the sweep only requeues
-                // failed/dirty/catch-up keys).
-                self.dirty.lock().await.insert(key);
+            {
+                state.dirty.insert(key);
             }
         }
     }
 
     pub(crate) async fn set_principal(&self, principal: String) {
-        let mut state = self.state.lock().await;
+        let mut tracked = self.tracked.lock().await;
+        let mut state = self.state();
         if state.principal == principal {
             return;
         }
         state.principal = principal;
         state.generation = state.generation.wrapping_add(1);
-        drop(state);
-        self.tracked.lock().await.clear();
-        self.status.lock().await.clear();
-        self.in_flight.lock().await.clear();
-        self.dirty.lock().await.clear();
+        tracked.clear();
+        state.status.clear();
+        state.in_flight.clear();
+        state.dirty.clear();
     }
 
     pub(crate) async fn on_disconnect(&self) {
-        let mut state = self.state.lock().await;
+        let mut state = self.state();
         state.generation = state.generation.wrapping_add(1);
-        drop(state);
-        self.in_flight.lock().await.clear();
+        state.in_flight.clear();
         // Keep tracked targets + last statuses so reconnect re-demands;
         // in-flight runs are fenced by the generation bump.
     }
@@ -540,6 +519,120 @@ mod tests {
         Target {
             kind: Some(target::Kind::ChatId(id)),
         }
+    }
+
+    /// Hold journal replies until the test cancels the waiter or admits a commit.
+    async fn journal_peer(
+        sqlite: bool,
+    ) -> (
+        crate::Client,
+        syntra_net::tcp::HostHandle,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        use crate::session_review_tests::support;
+        use prost::Message;
+        use syntra_core::proto::{frame::Body, rpc_result::Outcome, Frame, RpcResult};
+        use tokio::sync::Notify;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = support::config(listener.local_addr().unwrap());
+        let client = if sqlite {
+            crate::Client::new_sqlite(
+                config,
+                support::source(),
+                Arc::new(crate::Storage::open_in_memory().unwrap()),
+            )
+        } else {
+            crate::Client::new(config, support::source(), crate::InMemoryCursorStore::new())
+        };
+        client.set_principal_user_id(42).await;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let gates = (entered.clone(), release.clone());
+        let accept = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            support::accept(stream, move |request, _| {
+                let (entered, release) = gates.clone();
+                async move {
+                    assert_eq!(
+                        request.method,
+                        tinkle_sdk_schema::methods::messagesservice::LIST_MESSAGE_CHANGES
+                    );
+                    entered.notify_one();
+                    release.notified().await;
+                    let page = tinkle_sdk_schema::proto::ListMessageChangesResponse {
+                        last_accept_seq: 1,
+                        more_available: Some(false),
+                        changes: vec![],
+                    };
+                    Frame {
+                        body: Some(Body::Result(RpcResult {
+                            outcome: Some(Outcome::Payload(page.encode_to_vec())),
+                        })),
+                        ..Default::default()
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        };
+        let (connected, server) = tokio::join!(client.connect(), accept);
+        connected.unwrap();
+        (client, server, entered, release)
+    }
+
+    #[tokio::test]
+    async fn dropping_pending_journal_read_allows_explicit_retry_on_same_manager() {
+        use tokio::time::{timeout, Duration};
+
+        let (client, server, entered, release) = journal_peer(false).await;
+        let key = "target:room:7";
+        let mgr = client.live_mgr().await.unwrap();
+        let mut run = Box::pin(client.reconcile_target(key));
+        tokio::select! {
+            result = &mut run => panic!("journal returned early: {result:?}"),
+            ready = timeout(Duration::from_secs(5), entered.notified()) => ready.unwrap(),
+        }
+        assert!(mgr.is_reconciling(key).await);
+        drop(run);
+        release.notify_waiters();
+        assert_eq!(mgr.target_status(key).await, Some(ReconcileStatus::Failed));
+        assert!(matches!(mgr.try_next_event().await,
+            Some(SyncEvent::ReconcileFailed { target_key, .. }) if target_key == key));
+        assert_eq!(client.target_cursor(key).await, None);
+        release.notify_one();
+        client.reconcile_target(key).await.unwrap();
+        assert_eq!(client.target_cursor(key).await, Some(1));
+        assert_eq!(mgr.target_status(key).await, Some(ReconcileStatus::Idle));
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_run_keeps_claim_until_admitted_writer_exits() {
+        use tokio::time::{timeout, Duration};
+
+        let (client, server, _, reply) = journal_peer(true).await;
+        let key = "target:room:7";
+        let mgr = client.live_mgr().await.unwrap();
+        let (entered, release) = client.pause_cache_write();
+        reply.notify_one();
+        let mut run = Box::pin(client.reconcile_target(key));
+        let budget = Duration::from_secs(5);
+        tokio::select! {
+            result = &mut run => panic!("writer never started: {result:?}"),
+            started = timeout(budget, entered) => started.unwrap().unwrap(),
+        }
+        drop(run);
+        assert!(mgr.begin_reconcile(key).is_none());
+        release.send(()).unwrap();
+        assert!(matches!(timeout(budget, mgr.next_event()).await.unwrap(),
+            Some(SyncEvent::ReconcileFailed { target_key, .. }) if target_key == key));
+        assert_eq!(client.target_cursor(key).await, Some(1));
+        assert!(!mgr.is_reconciling(key).await);
+        client.close().await;
+        server.close().await;
     }
 
     #[tokio::test]
@@ -561,7 +654,7 @@ mod tests {
             RecoverySignal::Demand { target_key } if target_key == "target:room:8"
         ));
         // Single-flight: reconciling targets are skipped.
-        assert!(mgr.begin_reconcile("target:room:7").await.is_some());
+        let _claim = mgr.begin_reconcile("target:room:7").unwrap();
         mgr.handle_hint(b"opaque").await;
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -576,20 +669,19 @@ mod tests {
         mgr.track_targets(vec![room_target(7)]).await;
         let (tx, mut rx) = mpsc::channel(16);
         mgr.set_signal_tx(tx).await;
-        let gen = mgr.begin_reconcile("target:room:7").await.unwrap();
+        let run = mgr.begin_reconcile("target:room:7").unwrap();
         // Hint during the run emits nothing yet, but is recorded.
         mgr.handle_hint(b"opaque").await;
         assert!(rx.try_recv().is_err());
         // Completion consumes the dirty flag and re-demands.
-        mgr.end_reconcile("target:room:7", gen, false).await;
+        run.finish(false);
         assert!(matches!(
             rx.try_recv().unwrap(),
             RecoverySignal::Demand { target_key } if target_key == "target:room:7"
         ));
         assert!(rx.try_recv().is_err());
         // A clean run emits no follow-up demand.
-        let gen2 = mgr.begin_reconcile("target:room:7").await.unwrap();
-        mgr.end_reconcile("target:room:7", gen2, false).await;
+        mgr.begin_reconcile("target:room:7").unwrap().finish(false);
         assert!(rx.try_recv().is_err());
     }
 
@@ -602,19 +694,18 @@ mod tests {
             Some(ReconcileStatus::Idle)
         );
         assert_eq!(mgr.target_status("target:room:9").await, None);
-        let gen = mgr.begin_reconcile("target:room:7").await.unwrap();
-        assert!(mgr.begin_reconcile("target:room:7").await.is_none());
+        let run = mgr.begin_reconcile("target:room:7").unwrap();
+        assert!(mgr.begin_reconcile("target:room:7").is_none());
         assert_eq!(
             mgr.target_status("target:room:7").await,
             Some(ReconcileStatus::Reconciling)
         );
-        mgr.end_reconcile("target:room:7", gen, false).await;
+        run.finish(false);
         assert_eq!(
             mgr.target_status("target:room:7").await,
             Some(ReconcileStatus::Idle)
         );
-        let gen2 = mgr.begin_reconcile("target:room:7").await.unwrap();
-        mgr.end_reconcile("target:room:7", gen2, true).await;
+        mgr.begin_reconcile("target:room:7").unwrap().finish(true);
         assert_eq!(
             mgr.target_status("target:room:7").await,
             Some(ReconcileStatus::Failed)
@@ -625,20 +716,20 @@ mod tests {
     async fn stale_end_is_noop_on_generation_mismatch() {
         let mgr = SyncManager::new("user:1");
         mgr.track_targets(vec![room_target(7)]).await;
-        let stale = mgr.begin_reconcile("target:room:7").await.unwrap();
+        let stale = mgr.begin_reconcile("target:room:7").unwrap();
         // Scope reset clears in-flight and bumps generation.
         mgr.on_disconnect().await;
         // Fresh run starts after the reset.
-        let fresh = mgr.begin_reconcile("target:room:7").await.unwrap();
-        assert_ne!(stale, fresh);
+        let fresh = mgr.begin_reconcile("target:room:7").unwrap();
+        assert_ne!(stale.generation, fresh.generation);
         // Stale completion must not clear the fresh run nor set Failed.
-        mgr.end_reconcile("target:room:7", stale, true).await;
+        stale.finish(true);
         assert!(mgr.is_reconciling("target:room:7").await);
         assert_eq!(
             mgr.target_status("target:room:7").await,
             Some(ReconcileStatus::Reconciling)
         );
-        mgr.end_reconcile("target:room:7", fresh, false).await;
+        fresh.finish(false);
         assert_eq!(
             mgr.target_status("target:room:7").await,
             Some(ReconcileStatus::Idle)
@@ -655,16 +746,38 @@ mod tests {
         // Fill it so the next try_send fails.
         tx.try_send(RecoverySignal::PumpDead).unwrap();
         mgr.set_signal_tx(tx).await;
-        let gen = mgr.begin_reconcile("target:room:7").await.unwrap();
+        let run = mgr.begin_reconcile("target:room:7").unwrap();
         mgr.handle_hint(b"opaque").await;
         assert_eq!(mgr.dirty_keys().await, vec!["target:room:7".to_string()]);
-        mgr.end_reconcile("target:room:7", gen, false).await;
+        run.finish(false);
         // Enqueue failed, so the marker must be retained for the tick sweep.
         assert_eq!(mgr.dirty_keys().await, vec!["target:room:7".to_string()]);
         // Drain to make room, then the next run's completion retries.
         let _ = rx.try_recv().unwrap();
-        let gen2 = mgr.begin_reconcile("target:room:7").await.unwrap();
-        mgr.end_reconcile("target:room:7", gen2, false).await;
+        mgr.begin_reconcile("target:room:7").unwrap().finish(false);
+        assert!(mgr.dirty_keys().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_drop_cannot_release_retracked_target_or_consume_its_hint() {
+        let mgr = SyncManager::new("user:1");
+        let key = "target:room:7";
+        let (tx, mut rx) = mpsc::channel(1);
+        mgr.set_signal_tx(tx).await;
+        mgr.track_targets(vec![room_target(7)]).await;
+        let stale = mgr.begin_reconcile(key).unwrap();
+        mgr.untrack_targets(&[key.into()]).await;
+        mgr.track_targets(vec![room_target(7)]).await;
+        let run = mgr.begin_reconcile(key).unwrap();
+        mgr.handle_hint(b"opaque").await;
+        drop(stale);
+        assert!(mgr.begin_reconcile(key).is_none());
+        assert!(rx.try_recv().is_err());
+        drop(run);
+        assert_eq!(mgr.target_status(key).await, Some(ReconcileStatus::Failed));
+        assert!(
+            matches!(rx.try_recv(), Ok(RecoverySignal::Demand { target_key }) if target_key == key)
+        );
         assert!(mgr.dirty_keys().await.is_empty());
     }
 

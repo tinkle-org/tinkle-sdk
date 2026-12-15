@@ -1,6 +1,7 @@
 //! One read-only account scan inside the existing native supervisor. Discovery and
 //! target pages take turns; no foreground view, subscription or notification is required.
 use super::*;
+use crate::views::DialogScan;
 use crate::CloudSyncStatus as Status;
 use std::time::Duration;
 use tinkle_sdk_schema::{proto as p, sync::PageMore};
@@ -214,10 +215,8 @@ impl Client {
         let mut burst = 0;
         let start = Instant::now();
         let now = || start.elapsed().as_millis() as i64;
-        let mut discovery = Some(None);
+        let mut discovery = Some(DialogScan::default());
         let mut retry = Instant::now();
-        let mut anchor = None;
-        let (mut steps, mut span) = (0u64, 1u64);
         loop {
             self.check_cloud_generation()?;
             if !committed && self.committed_sync_enabled() {
@@ -236,34 +235,30 @@ impl Client {
                     retry = Instant::now() + RETRY;
                 }
             }
-            if let Some(cursor) = &discovery {
+            if let Some(scan) = &discovery {
+                if generation.dialogs.revision() != dialogs {
+                    publish(mgr, Status::CatchingUp, hint);
+                    return Ok(());
+                }
                 if Instant::now() >= retry {
-                    let page =
-                        timeout(PAGE_TIME, self.cloud_discover(&pass, cursor.clone(), now())).await;
+                    let page = timeout(
+                        PAGE_TIME,
+                        self.cloud_discover(&pass, scan.clone(), dialogs, now()),
+                    )
+                    .await;
                     match page {
-                        Ok(Ok(None)) => discovery = None,
+                        Ok(Ok(next)) => discovery = next,
                         Err(_) => retry = Instant::now() + RETRY,
                         Ok(Err(ref e))
                             if matches!(e.recovery_decision(), RecoveryDecision::Retry) =>
                         {
                             retry = Instant::now() + RETRY
                         }
-                        Ok(Ok(Some(next)))
-                            if Some(&next) != cursor.as_ref() && Some(&next) != anchor.as_ref() =>
-                        {
-                            steps += 1;
-                            if steps == span {
-                                anchor = Some(next.clone());
-                                span = span.saturating_mul(2);
-                                steps = 0;
-                            }
-                            discovery = Some(Some(next));
+                        Ok(Err(e)) if e.recovery_decision() == RecoveryDecision::Auth => {
+                            return Err(e);
                         }
-                        _ => {
-                            discovery = Some(None);
-                            anchor = None;
-                            steps = 0;
-                            span = 1;
+                        Ok(Err(_)) => {
+                            discovery = Some(DialogScan::default());
                             retry = Instant::now() + RETRY;
                         }
                     }
@@ -328,7 +323,7 @@ impl Client {
             if discovery.is_none()
                 && !busy
                 && (mgr.cloud_hints.load(Ordering::SeqCst) != hint
-                    || committed && generation.dialogs.revision() != dialogs)
+                    || generation.dialogs.revision() != dialogs)
             {
                 publish(mgr, Status::CatchingUp, hint);
                 return Ok(());
@@ -352,20 +347,14 @@ impl Client {
     async fn cloud_discover(
         &self,
         pass: &Pass,
-        cursor: Option<String>,
+        mut scan: DialogScan,
+        revision: u64,
         now: i64,
-    ) -> Result<Option<String>, TinkleError> {
+    ) -> Result<Option<DialogScan>, TinkleError> {
         let page = self
-            .load_dialogs_scoped(
-                p::GetDialogsRequest {
-                    cursor,
-                    limit: Some(100),
-                    hash: 0,
-                    ..Default::default()
-                },
-                Some(pass.incarnation),
-            )
+            .load_dialogs_at_revision(&mut scan, 100, Some(pass.incarnation), revision)
             .await?;
+        let more = scan.more();
         let keys = page
             .dialogs
             .iter()
@@ -379,7 +368,7 @@ impl Client {
         let pass = pass.clone();
         self.cloud_db(move |db| pass.discover(db, &keys, now))
             .await?;
-        Ok(page.next_cursor.filter(|s| !s.is_empty()))
+        Ok(more.then_some(scan))
     }
 
     async fn cloud_advance(
@@ -417,23 +406,23 @@ impl Client {
         now: i64,
     ) -> Result<(), TinkleError> {
         let target = parse_target_key(&w.target)?;
-        let Some(g) = mgr.begin_reconcile(&w.target).await else {
+        let Some(claim) = mgr.begin_reconcile(&w.target) else {
             return self.cloud_advance(q, w, Progress::More, now).await;
         };
-        let read = reconcile_with_deadline(
-            Instant::now() + PAGE_TIME,
+        let read = reconcile_with_claim(
+            &claim,
+            Some(Instant::now() + PAGE_TIME),
             self.reconcile_target_inner(
                 mgr,
                 &q.principal,
-                g,
+                claim.generation,
                 &w.target,
                 target,
                 Some(q.incarnation),
             ),
         )
         .await;
-        mgr.end_reconcile(&w.target, g, !matches!(read, Ok(Ok(_))))
-            .await;
+        claim.finish(!matches!(read, Ok(Ok(_))));
         let (count, more) =
             read.map_err(|_| TinkleError::Sync("journal page timed out".into()))??;
         self.cloud_advance(

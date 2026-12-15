@@ -1,5 +1,6 @@
 //! Two foreground composer lanes per target. Status projection and legacy adoption do not dial.
 use super::*;
+use crate::liveness::LiveGeneration;
 use actions::Status;
 use std::collections::HashSet;
 use tinkle_sdk_storage::attachment_outbox::{Import, SELECTOR_ONLY};
@@ -100,6 +101,22 @@ pub(super) async fn enrollment_prefix(scope: &Scope) -> Option<String> {
     Some(format!("{:x}:", hash.finalize()))
 }
 impl Context {
+    // An offline album may be prepared locally, but never dispatched on a
+    // connection installed during a store wait. Pin online attempts before capture.
+    async fn capture_album(
+        client: &Client,
+        owner: i64,
+        target: p::Target,
+    ) -> Result<Self, SendError> {
+        let Some(generation) = album_generation(client)? else {
+            return Self::capture(client, owner, target, Lane::Media).await;
+        };
+        let caller = client.for_session_generation(generation);
+        let c = Self::capture(&caller, owner, target, Lane::Media).await?;
+        check_album_authority(client, c.scope.generation.as_ref())?;
+        Ok(c)
+    }
+
     async fn capture(
         client: &Client,
         owner: i64,
@@ -154,6 +171,31 @@ impl Context {
     }
 }
 
+fn album_generation(client: &Client) -> Result<Option<Arc<LiveGeneration>>, SendError> {
+    let generation = client.bound_send_generation().or_else(|| {
+        client
+            .session_state
+            .generation()
+            .filter(|g| g.open.load(Ordering::SeqCst))
+    });
+    check_album_authority(client, generation.as_ref())?;
+    Ok(generation)
+}
+
+fn check_album_authority(
+    client: &Client,
+    generation: Option<&Arc<LiveGeneration>>,
+) -> Result<(), SendError> {
+    if generation.is_some_and(|g| {
+        !client.session_state.active_on(g)
+            || client.is_locally_suspended()
+            || client.retirement.has_pending_loss()
+    }) {
+        return Err(SendError::ScopeChanged);
+    }
+    Ok(())
+}
+
 impl Sending<'_> {
     /// A successful return acknowledges durable ownership, even if an earlier import already settled.
     pub async fn adopt_chat_selector(
@@ -204,7 +246,11 @@ impl Sending<'_> {
         {
             return Err(SendError::InvalidRequest);
         }
-        let c = Context::capture(self.client, owner, target, Lane::Media).await?;
+        let c = if sources.len() > 1 {
+            Context::capture_album(self.client, owner, target).await?
+        } else {
+            Context::capture(self.client, owner, target, Lane::Media).await?
+        };
         self.submit_chat_sources(c, sources).await
     }
 
@@ -280,7 +326,11 @@ impl Sending<'_> {
         c: Context,
         mut sources: Vec<p::MediaSource>,
     ) -> Result<OutgoingState, SendError> {
-        if let Some((job, _)) = c.current().await? {
+        let current = c.current().await?;
+        if sources.len() > 1 {
+            check_album_authority(self.client, c.scope.generation.as_ref())?;
+        }
+        if let Some((job, _)) = current {
             if !terminal(job.state) {
                 return Ok(job.state);
             }
@@ -320,6 +370,13 @@ impl Sending<'_> {
         lane: Lane,
         command: Command,
     ) -> Result<Option<OutgoingState>, SendError> {
+        // The durable lane can also hold a single send. Only a prepared album
+        // consumes this proof, captured before looking up the job.
+        let original = if lane == Lane::Media && matches!(command, Command::Retry) {
+            album_generation(self.client)
+        } else {
+            Ok(None)
+        };
         let c = Context::capture(self.client, owner, target, lane).await?;
         let Some((job, keys)) = c.current().await? else {
             return Ok(None);
@@ -331,7 +388,14 @@ impl Sending<'_> {
             Command::Retry
                 if job.state == OutgoingState::ActionPrepared && job.method != SELECTOR_ONLY =>
             {
-                attempt(self, &c.scope, job).await?
+                if job.method == ALBUM {
+                    match original? {
+                        Some(g) => attempt(self, &c.scope.with_generation(g), job).await?,
+                        None => job.state,
+                    }
+                } else {
+                    attempt(self, &c.scope, job).await?
+                }
             }
             Command::Retry | Command::Inspect => return Err(SendError::Conflict),
             Command::Query if job.state == OutgoingState::ActionPrepared => job.state,
@@ -371,6 +435,13 @@ async fn attempt(
     scope: &Arc<Scope>,
     job: OutgoingJob,
 ) -> Result<OutgoingState, SendError> {
+    let album = job.method == ALBUM;
+    if album {
+        if scope.generation.is_none() {
+            return Ok(job.state);
+        }
+        check_album_authority(sending.client, scope.generation.as_ref())?;
+    }
     let id = job.job_id;
     match sending
         .resume_scoped(
@@ -382,7 +453,12 @@ async fn attempt(
         )
         .await
     {
-        Ok(job) => Ok(job.state),
+        Ok(job) => {
+            if album {
+                check_album_authority(sending.client, scope.generation.as_ref())?;
+            }
+            Ok(job.state)
+        }
         Err(SendError::Rpc(_)) => scope
             .store(move |db, p, s| db.outgoing(p, s, &id))
             .await?

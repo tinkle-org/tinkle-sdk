@@ -4,6 +4,7 @@ use crate::{
     FfiError, FfiOutgoingJobSummary, FfiOutgoingState, TinkleClient,
 };
 use std::sync::Arc;
+pub use tinkle_sdk::views::ChatDraft;
 use tinkle_sdk::views::{
     self as core, ChatKind, ChatListItem, ChatMessage, ChatMessageKind, ChatOperation, ChatRevision,
 };
@@ -141,6 +142,54 @@ pub struct ChatHistorySnapshot {
     pub outbox: Vec<ChatOutboxSummary>,
 }
 
+#[uniffi::remote(Record)]
+struct ChatDraft {
+    target_key: String,
+    plain_text: Option<String>,
+    reply_to_message_id: i64,
+    date_seconds: Option<i64>,
+    date_nanos: i32,
+}
+
+/// Opaque, scoped list continuation. Release when no longer paging.
+#[derive(uniffi::Object)]
+pub struct OlderChats {
+    inner: Arc<core::OlderChats>,
+}
+
+/// Opaque, scoped history continuation. Release when no longer paging.
+#[derive(uniffi::Object)]
+pub struct OlderMessages {
+    inner: Arc<core::OlderMessages>,
+}
+
+/// Newly disclosed chats and draft previews at one committed revision.
+#[derive(uniffi::Record)]
+pub struct ChatListPage {
+    pub owner: i64,
+    pub snapshot: ChatListSnapshot,
+    pub drafts: Vec<ChatDraft>,
+    pub older: Option<Arc<OlderChats>>,
+}
+
+/// A single acceptance-ordered window. Missing more_available means unknown.
+#[derive(uniffi::Record)]
+pub struct ChatHistoryPage {
+    pub owner: i64,
+    pub snapshot: ChatHistorySnapshot,
+    pub total_count: i32,
+    pub more_available: Option<bool>,
+    pub older: Option<Arc<OlderMessages>>,
+}
+
+/// Matches and missing IDs in request order. Missing is not proof of deletion.
+#[derive(uniffi::Record)]
+pub struct ChatMessageLookup {
+    pub owner: i64,
+    pub snapshot: ChatHistorySnapshot,
+    pub missing_ids: Vec<i64>,
+}
+
 impl From<core::ChatListSnapshot> for ChatListSnapshot {
     fn from(snapshot: core::ChatListSnapshot) -> Self {
         Self {
@@ -180,6 +229,38 @@ pub struct MessageThread {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl Chat {
+    /// Request 1–100 messages, starting with no continuation. Does not mark read.
+    pub async fn load_messages(
+        &self,
+        before: Option<Arc<OlderMessages>>,
+        limit: u32,
+    ) -> Result<ChatHistoryPage, FfiError> {
+        let page = self
+            .inner
+            .load_messages(before.map(|v| v.inner.clone()), limit)
+            .await?;
+        Ok(ChatHistoryPage {
+            owner: page.owner,
+            snapshot: page.snapshot.into(),
+            total_count: page.total_count,
+            more_available: page.more_available,
+            older: page.older.map(|inner| Arc::new(OlderMessages { inner })),
+        })
+    }
+
+    /// Request 1–100 distinct positive IDs in this chat, without acknowledging them.
+    pub async fn lookup_messages(
+        &self,
+        message_ids: Vec<i64>,
+    ) -> Result<ChatMessageLookup, FfiError> {
+        let result = self.inner.lookup_messages(message_ids).await?;
+        Ok(ChatMessageLookup {
+            owner: result.owner,
+            snapshot: result.snapshot.into(),
+            missing_ids: result.missing_ids,
+        })
+    }
+
     pub async fn local_messages(&self, limit: u32) -> Result<ChatHistorySnapshot, FfiError> {
         Ok(self.inner.local_messages(limit).await?.into())
     }
@@ -323,6 +404,25 @@ impl AppViewSubscription {
 }
 #[uniffi::export(async_runtime = "tokio")]
 impl TinkleClient {
+    /// Fetch 1–100 chats for this owner. Follow older even after an empty window.
+    pub async fn load_chats(
+        &self,
+        owner: i64,
+        before: Option<Arc<OlderChats>>,
+        limit: u32,
+    ) -> Result<ChatListPage, FfiError> {
+        let page = self
+            .core_client()
+            .load_chats(owner, before.map(|v| v.inner.clone()), limit)
+            .await?;
+        Ok(ChatListPage {
+            owner: page.owner,
+            snapshot: page.snapshot.into(),
+            drafts: page.drafts,
+            older: page.older.map(|inner| Arc::new(OlderChats { inner })),
+        })
+    }
+
     pub fn chat(&self, id: ChatId) -> Result<Arc<Chat>, FfiError> {
         Ok(Arc::new(Chat {
             inner: self.core_client().chat(id)?,
@@ -411,6 +511,65 @@ mod tests {
             let event = <ChatRevision as uniffi::Lift<crate::UniFfiTag>>::try_lift(bytes).unwrap();
             assert_eq!(event.revision, revision);
         }
+    }
+
+    #[tokio::test]
+    async fn typed_chat_reads_reject_invalid_or_unadmitted_requests() {
+        let client = crate::client::disconnected_test_client();
+        assert!(matches!(
+            client.load_chats(42, None, 101).await,
+            Err(FfiError::Codec(_))
+        ));
+        assert!(client.load_chats(42, None, 1).await.is_err());
+    }
+
+    #[test]
+    fn typed_chat_pages_round_trip_absence_and_wide_ids() {
+        use uniffi::{Lift, Lower};
+        type Tag = crate::UniFfiTag;
+        let snapshot = || ChatHistorySnapshot {
+            revision: i64::MAX,
+            target_key: "target:room:7".into(),
+            messages: vec![],
+            outbox: vec![],
+        };
+        let bytes = <ChatHistoryPage as Lower<Tag>>::lower(ChatHistoryPage {
+            owner: 42,
+            snapshot: snapshot(),
+            total_count: 7,
+            more_available: None,
+            older: None,
+        });
+        let page = <ChatHistoryPage as Lift<Tag>>::try_lift(bytes).unwrap();
+        assert_eq!(page.snapshot.revision, i64::MAX);
+        assert_eq!(page.more_available, None);
+        assert!(page.older.is_none());
+        let bytes = <ChatMessageLookup as Lower<Tag>>::lower(ChatMessageLookup {
+            owner: 42,
+            snapshot: snapshot(),
+            missing_ids: vec![i64::MAX],
+        });
+        let lookup = <ChatMessageLookup as Lift<Tag>>::try_lift(bytes).unwrap();
+        assert_eq!(lookup.missing_ids, [i64::MAX]);
+        let bytes = <ChatListPage as Lower<Tag>>::lower(ChatListPage {
+            owner: 42,
+            snapshot: ChatListSnapshot {
+                revision: 7,
+                chats: vec![],
+                outbox: vec![],
+            },
+            drafts: vec![ChatDraft {
+                target_key: "target:user:7".into(),
+                plain_text: None,
+                reply_to_message_id: i64::MAX,
+                date_seconds: Some(0),
+                date_nanos: 3,
+            }],
+            older: None,
+        });
+        let list = <ChatListPage as Lift<Tag>>::try_lift(bytes).unwrap();
+        assert_eq!(list.drafts[0].reply_to_message_id, i64::MAX);
+        assert_eq!(list.drafts[0].date_seconds, Some(0));
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use prost::Message;
 use std::sync::Arc;
 use tinkle_sdk::direct_calls::signals::{Effect, Lane};
 use tinkle_sdk::direct_calls::{
-    control::Terminal,
+    control::{timestamp_ms, Terminal},
     signals::{MediaChange, Report},
 };
 use tinkle_sdk_schema::proto as p;
@@ -61,6 +61,142 @@ pub enum DirectFinish {
     Decline,
     End,
 }
+impl From<DirectFinish> for Terminal {
+    fn from(intent: DirectFinish) -> Self {
+        match intent {
+            DirectFinish::Cancel => Self::Cancel,
+            DirectFinish::Decline => Self::Decline,
+            DirectFinish::End => Self::End,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DirectCallMedia {
+    Voice,
+    Video,
+}
+
+#[derive(Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DirectCallMediaState {
+    pub microphone_enabled: bool,
+    pub camera_enabled: bool,
+}
+
+impl From<p::CallMediaState> for DirectCallMediaState {
+    fn from(media: p::CallMediaState) -> Self {
+        Self {
+            microphone_enabled: media.microphone_enabled,
+            camera_enabled: media.camera_enabled,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DirectCallEndReason {
+    Undisclosed,
+    Completed,
+    Declined,
+    Cancelled,
+    NoAnswer,
+    Busy,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DirectCallState {
+    Ringing {
+        expires_at_ms: i64,
+        received_at_ms: Option<i64>,
+    },
+    Connecting {
+        expires_at_ms: i64,
+        accepted_at_ms: Option<i64>,
+    },
+    Active {
+        started_at_ms: Option<i64>,
+    },
+    Ended {
+        reason: DirectCallEndReason,
+        ended_at_ms: Option<i64>,
+        duration_seconds: Option<u32>,
+    },
+}
+
+#[derive(PartialEq, Eq, uniffi::Record)]
+pub struct DirectCallSummary {
+    pub call_id: i64,
+    pub revision: u64,
+    pub caller_id: i64,
+    pub callee_id: i64,
+    pub requested_media: DirectCallMedia,
+    pub created_at_ms: Option<i64>,
+    pub caller_media: Option<DirectCallMediaState>,
+    pub callee_media: Option<DirectCallMediaState>,
+    pub state: DirectCallState,
+}
+
+fn invalid_call() -> FfiError {
+    FfiError::Codec("invalid direct call".into())
+}
+
+impl DirectCallSummary {
+    fn project(row: p::Call) -> Result<Self, FfiError> {
+        use p::{call::State, CallEndReason as Reason, CallMediaKind};
+        let requested_media = match CallMediaKind::try_from(row.requested_media) {
+            Ok(CallMediaKind::Voice) => DirectCallMedia::Voice,
+            Ok(CallMediaKind::Video) => DirectCallMedia::Video,
+            _ => return Err(invalid_call()),
+        };
+        let state = match row.state.ok_or_else(invalid_call)? {
+            State::Ringing(r) => {
+                let expiry = r.expires_at.ok_or_else(invalid_call)?;
+                DirectCallState::Ringing {
+                    expires_at_ms: timestamp_ms(expiry)?,
+                    received_at_ms: r.received_at.map(timestamp_ms).transpose()?,
+                }
+            }
+            State::Connecting(c) => {
+                let expiry = c.expires_at.ok_or_else(invalid_call)?;
+                DirectCallState::Connecting {
+                    expires_at_ms: timestamp_ms(expiry)?,
+                    accepted_at_ms: c.accepted_at.map(timestamp_ms).transpose()?,
+                }
+            }
+            State::Active(a) => DirectCallState::Active {
+                started_at_ms: a.started_at.map(timestamp_ms).transpose()?,
+            },
+            State::Ended(e) => DirectCallState::Ended {
+                reason: match Reason::try_from(e.reason) {
+                    Ok(Reason::Unspecified) => DirectCallEndReason::Undisclosed,
+                    Ok(Reason::Completed) => DirectCallEndReason::Completed,
+                    Ok(Reason::Declined) => DirectCallEndReason::Declined,
+                    Ok(Reason::Cancelled) => DirectCallEndReason::Cancelled,
+                    Ok(Reason::NoAnswer) => DirectCallEndReason::NoAnswer,
+                    Ok(Reason::Busy) => DirectCallEndReason::Busy,
+                    Ok(Reason::Failed) => DirectCallEndReason::Failed,
+                    Err(_) => DirectCallEndReason::Unknown,
+                },
+                ended_at_ms: e.ended_at.map(timestamp_ms).transpose()?,
+                duration_seconds: e.duration_seconds,
+            },
+        };
+        let ended = matches!(state, DirectCallState::Ended { .. });
+        Ok(Self {
+            call_id: row.call_id,
+            revision: row.revision,
+            caller_id: row.caller_id,
+            callee_id: row.callee_id,
+            requested_media,
+            created_at_ms: row.created_at.map(timestamp_ms).transpose()?,
+            caller_media: row.caller_media.filter(|_| !ended).map(Into::into),
+            callee_media: row.callee_media.filter(|_| !ended).map(Into::into),
+            state,
+        })
+    }
+}
+
 #[derive(uniffi::Enum)]
 pub enum DirectObservation {
     Microphone,
@@ -92,6 +228,40 @@ fn malformed() -> FfiError {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl TinkleClient {
+    pub async fn discover_direct_call_summary(
+        &self,
+        owner: i64,
+        exact: Option<i64>,
+        known: Option<i64>,
+    ) -> Result<Option<DirectCallSummary>, FfiError> {
+        if owner <= 0 || exact.is_some_and(|id| id <= 0) || known.is_some_and(|id| id <= 0) {
+            return Err(invalid_call());
+        }
+        let cmd = self.core_client().direct_commands(owner).await?;
+        cmd.while_active(cmd.discover(exact, known))
+            .await?
+            .map(DirectCallSummary::project)
+            .transpose()
+    }
+
+    pub async fn finish_direct_call(
+        &self,
+        owner: i64,
+        call: i64,
+        intent: DirectFinish,
+        lane: Option<Arc<DirectSignalLane>>,
+    ) -> Result<DirectCallSummary, FfiError> {
+        if owner <= 0 || call <= 0 || (!matches!(intent, DirectFinish::End) && lane.is_some()) {
+            return Err(invalid_call());
+        }
+        let cmd = self.core_client().direct_commands(owner).await?;
+        let lane = lane.as_deref().map(|l| &l.0);
+        let row = cmd
+            .while_active(cmd.finish(call, intent.into(), lane))
+            .await?;
+        DirectCallSummary::project(row)
+    }
+
     pub async fn discover_direct_call(
         &self,
         owner: i64,
@@ -114,13 +284,8 @@ impl TinkleClient {
         lane: Option<Arc<DirectSignalLane>>,
     ) -> Result<Vec<u8>, FfiError> {
         let cmd = self.core_client().direct_commands(owner).await?;
-        let intent = match intent {
-            DirectFinish::Cancel => Terminal::Cancel,
-            DirectFinish::Decline => Terminal::Decline,
-            DirectFinish::End => Terminal::End,
-        };
         Ok(cmd
-            .finish(call, intent, lane.as_ref().map(|v| &v.0))
+            .finish(call, intent.into(), lane.as_ref().map(|v| &v.0))
             .await?
             .encode_to_vec())
     }
@@ -254,3 +419,6 @@ impl DirectSignalLane {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

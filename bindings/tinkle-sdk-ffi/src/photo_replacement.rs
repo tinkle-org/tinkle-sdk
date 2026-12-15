@@ -4,6 +4,9 @@ use crate::FfiSendError;
 use std::sync::Arc;
 use tinkle_sdk::photo_replacement::{PhotoTarget, PreparedPhotoReplacement};
 
+mod visual;
+pub use visual::*;
+
 /// Target of the existing native journal and photo RPC routes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
 pub enum FfiPhotoReplacementTarget {

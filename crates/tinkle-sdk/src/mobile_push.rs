@@ -2,7 +2,6 @@
 //! never evidence of identity, transport authority or access to a conversation.
 use crate::{Client, PushEnvelope, PushManager, PushOutcome, PushTokenKind, TinkleError};
 use std::{
-    collections::HashSet,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -208,41 +207,35 @@ impl Client {
                 .push_account_scope(owner)
                 .await?
                 .bind_push_connection()?;
-            let mut seen = HashSet::new();
-            let mut cursor = None;
+            let generation = client
+                .bound_transfer_generation()
+                .ok_or(TinkleError::SignedOut)?;
+            let revision = generation.dialogs.revision();
+            let check = || {
+                client.check_push_connection()?;
+                generation.dialogs.with_revision(revision, || Ok(()))
+            };
+            let mut scan = crate::views::DialogScan::default();
             for _ in 0..50 {
                 if !hint.eligible(self, owner, platform).await? {
                     return Ok(None);
                 }
-                client.check_push_connection()?;
-                let page = client
-                    .messages()
-                    .get_dialogs(p::GetDialogsRequest {
-                        limit: Some(100),
-                        cursor,
-                        ..Default::default()
-                    })
-                    .await?;
-                client.check_push_connection()?;
+                check()?;
+                let page = client.load_dialogs_network_only(scan.request(100)).await?;
+                check()?;
+                let more = scan.advance(&page)?;
                 if let Some(route) = route(hint, &page) {
                     if !hint.eligible(self, owner, platform).await? {
                         return Ok(None);
                     }
-                    client.check_push_connection()?;
+                    check()?;
                     return Ok(Some(route));
                 }
-                let Some(next) = page
-                    .next_cursor
-                    .filter(|s| !s.is_empty() && s.len() <= 4096)
-                else {
-                    break;
-                };
-                if !seen.insert(next.clone()) {
-                    break;
+                if !more {
+                    return Ok(None);
                 }
-                cursor = Some(next);
             }
-            Ok(None)
+            Err(TinkleError::Sync("push dialog scan incomplete".into()))
         })
         .await
         .unwrap_or(Ok(None))

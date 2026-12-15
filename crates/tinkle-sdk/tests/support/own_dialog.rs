@@ -2,6 +2,159 @@ use super::*;
 use methods::messagesservice as m;
 use tinkle_sdk::own_dialog::{Command, Outcome};
 
+#[tokio::test]
+async fn owner_acknowledgments_keep_thread_mentions_and_reactions_separate() {
+    use tokio::sync::{mpsc, oneshot};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new_sqlite(
+        support::config(listener.local_addr().unwrap()),
+        returning(),
+        Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap()),
+    );
+    client.set_principal_user_id(42).await;
+    let (tx, mut calls) = mpsc::channel(2);
+    let server = async {
+        let mut security = support::server_security();
+        security.mode = Mode::Returning;
+        security.store = Some(Arc::new(Keys));
+        let stream = listener.accept().await.unwrap().0;
+        support::accept_with_security(stream, security, move |req, _| {
+            let tx = tx.clone();
+            async move {
+                let bytes = if req.method == methods::accountservice::GET_SESSIONS {
+                    vec![]
+                } else {
+                    let (reply, rx) = oneshot::channel();
+                    tx.send((req, reply)).await.unwrap();
+                    rx.await.unwrap()
+                };
+                Frame {
+                    body: Some(frame::Body::Result(RpcResult {
+                        outcome: Some(rpc_result::Outcome::Payload(bytes)),
+                    })),
+                    ..Default::default()
+                }
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let (connected, host) = tokio::join!(client.connect(), server);
+    connected.unwrap();
+    let peer = target().unwrap();
+    let thread = || Command::Thread {
+        root: 17,
+        message_id: i64::MAX,
+    };
+    for command in [thread(), Command::Mentions, Command::Reactions] {
+        assert!(client.own_dialog_command(71, peer, command).await.is_err());
+    }
+    for (root, message_id) in [(0, 9), (1, 0)] {
+        assert!(client
+            .own_dialog_command(42, peer, Command::Thread { root, message_id })
+            .await
+            .is_err());
+    }
+    assert!(calls.is_empty());
+    let target = Some(peer);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for method in [m::READ_THREAD, m::READ_MENTIONS, m::READ_REACTIONS] {
+            for case in ["confirmed", "rejected", "lost", "readback"] {
+                let success = case != "rejected";
+                let (command, expected, response) = match method {
+                    m::READ_THREAD => (
+                        thread(),
+                        p::ReadThreadRequest {
+                            target,
+                            thread_root_id: 17,
+                            read_max_id: i64::MAX,
+                        }
+                        .encode_to_vec(),
+                        p::ReadThreadResponse {
+                            success,
+                            updates: vec![],
+                        }
+                        .encode_to_vec(),
+                    ),
+                    m::READ_MENTIONS => (
+                        Command::Mentions,
+                        p::ReadMentionsRequest {
+                            target,
+                            thread_root_id: None,
+                        }
+                        .encode_to_vec(),
+                        p::ReadMentionsResponse {
+                            success,
+                            updates: vec![],
+                        }
+                        .encode_to_vec(),
+                    ),
+                    _ => (
+                        Command::Reactions,
+                        p::ReadReactionsRequest {
+                            target,
+                            thread_root_id: None,
+                        }
+                        .encode_to_vec(),
+                        p::ReadReactionsResponse {
+                            success,
+                            updates: vec![],
+                        }
+                        .encode_to_vec(),
+                    ),
+                };
+                let run = client.own_dialog_command(42, peer, command);
+                let (result, ()) = tokio::join!(run, async {
+                    let (req, reply) = calls.recv().await.unwrap();
+                    assert_eq!(req.method, method);
+                    assert_eq!(req.payload, expected);
+                    reply
+                        .send(if case == "lost" { vec![255] } else { response })
+                        .unwrap();
+                    let (req, reply) = calls.recv().await.unwrap();
+                    assert_eq!(req.method, m::GET_DIALOGS);
+                    let page = p::GetDialogsResponse {
+                        dialogs: vec![p::Dialog {
+                            target,
+                            read_inbox_max_id: 8,
+                            unread_mention_count: Some(0),
+                            unread_reaction_count: None,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    };
+                    reply
+                        .send(if case == "readback" {
+                            vec![255]
+                        } else {
+                            page.encode_to_vec()
+                        })
+                        .unwrap();
+                });
+                let receipt = result.unwrap();
+                match case {
+                    "lost" => assert!(matches!(receipt.outcome, Outcome::Unconfirmed)),
+                    "rejected" => assert!(matches!(receipt.outcome, Outcome::Rejected)),
+                    _ => assert!(matches!(receipt.outcome, Outcome::Confirmed)),
+                }
+                if case == "readback" {
+                    assert!(receipt.snapshot.is_none());
+                } else {
+                    let row = receipt.snapshot.unwrap().dialog;
+                    assert_eq!(row.read_inbox_max_id, 8);
+                    assert_eq!(row.unread_mention_count, Some(0));
+                    assert_eq!(row.unread_reaction_count, None);
+                }
+                assert!(calls.is_empty());
+            }
+        }
+    })
+    .await
+    .unwrap();
+    client.close().await;
+    host.close().await;
+}
+
 /// Two fresh SQLite clients, one source. Empty pages and empty mutation replies are intentional.
 #[tokio::test]
 async fn own_dialog_uses_original_revision_and_never_replays_an_orphan() {

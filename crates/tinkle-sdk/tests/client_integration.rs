@@ -27,8 +27,14 @@ use tinkle_sdk_schema::proto::{
 struct MockLogInner {
     target_changes: Mutex<Vec<(String, i64, i32)>>,
     messages: Mutex<Vec<(String, Vec<i64>)>>,
+    lookup_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    lookup_reply: Mutex<Option<GetMessagesResponse>>,
+    deny_lookup_from: Mutex<Option<i64>>,
     history: Mutex<Vec<(String, i32)>>,
+    history_requests: Mutex<Vec<GetHistoryRequest>>,
+    history_pages: Mutex<std::collections::VecDeque<GetHistoryResponse>>,
     init_response_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    journal_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     kill: Mutex<Vec<oneshot::Sender<()>>>,
     /// When a target key is present, `GetHistory` with a non-None
     /// `offset_id` (i.e. the 2nd+ window) fails with an injected error.
@@ -155,6 +161,8 @@ async fn mock_gateway(listener: TcpListener, log: MockLog) {
                 async move {
                     let gate = if req.method == "/tinkle.v1.MessagesService/SendMessage" {
                         log.init_response_gate.lock().unwrap().take()
+                    } else if req.method == tinkle_sdk_schema::sync::LIST_MESSAGE_CHANGES_METHOD {
+                        log.journal_gate.lock().unwrap().take()
                     } else {
                         None
                     };
@@ -293,7 +301,25 @@ async fn handle_mock_request(id: u64, req: RpcRequest, log: &MockLog) -> Frame {
                 .lock()
                 .unwrap()
                 .push((key.clone(), r.message_ids.clone()));
-            let resp = mock_get_messages(&key, &r.message_ids);
+            let gate = log.lookup_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            if log
+                .deny_lookup_from
+                .lock()
+                .unwrap()
+                .is_some_and(|first| r.message_ids.first() == Some(&first))
+            {
+                return rpc_error(id, tinkle_sdk::ErrorCode::PermissionDenied as i32, "denied");
+            }
+            let resp = log
+                .lookup_reply
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| mock_get_messages(&key, &r.message_ids));
             let mut b = Vec::new();
             resp.encode(&mut b).unwrap();
             RpcResult {
@@ -312,10 +338,16 @@ async fn handle_mock_request(id: u64, req: RpcRequest, log: &MockLog) -> Frame {
             });
             let key = target_key_of(&r.target);
             log.history.lock().unwrap().push((key.clone(), r.limit));
+            log.history_requests.lock().unwrap().push(r);
             if r.offset_id.is_some() && log.history_fail_second.lock().unwrap().contains(&key) {
                 return rpc_error(id, 14, "injected history failure");
             }
-            let resp = mock_history(&key, &r);
+            let resp = log
+                .history_pages
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| mock_history(&key, &r));
             let mut b = Vec::new();
             resp.encode(&mut b).unwrap();
             RpcResult {
@@ -1538,6 +1570,136 @@ async fn get_messages_chunks_to_100() {
 }
 
 #[tokio::test]
+async fn lookup_rejects_foreign_bodies_before_dispatching_another_batch() {
+    let (addr, log) = start_mock_logged().await;
+    let client = test_client(addr);
+    client.connect().await.unwrap();
+    let room = room_target(7);
+    let user = Target {
+        kind: Some(target::Kind::UserId(7)),
+    };
+    for (target, id) in [
+        (None, 2),
+        (Some(user), 2),
+        (Some(room_target(8)), 2),
+        (Some(room), 101),
+        (Some(room), 1),
+    ] {
+        *log.lookup_reply.lock().unwrap() = Some(GetMessagesResponse {
+            messages: vec![
+                journal_message(1, "valid", Some(1), None),
+                TinkleMessage {
+                    target,
+                    message_id: id,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let result = client.get_messages(room, (1..=101).collect()).await;
+        assert!(matches!(result, Err(tinkle_sdk::TinkleError::Codec(_))));
+        assert_eq!(log.messages.lock().unwrap().len(), 1);
+        log.messages.lock().unwrap().clear();
+    }
+    *log.lookup_reply.lock().unwrap() = Some(mock_get_messages("target:room:8", &[7]));
+    let result = client
+        .messages()
+        .get_messages(GetMessagesRequest {
+            target: Some(room),
+            message_ids: vec![7],
+        })
+        .await;
+    assert!(matches!(result, Err(tinkle_sdk::TinkleError::Codec(_))));
+    client.close().await;
+}
+
+#[tokio::test]
+async fn lookup_accepts_omissions_reordering_and_requested_duplicates() {
+    let (addr, log) = start_mock_logged().await;
+    let client = test_client(addr);
+    client.connect().await.unwrap();
+    let reply = mock_get_messages("target:room:7", &[8, 1, 8]);
+    *log.lookup_reply.lock().unwrap() = Some(reply.clone());
+    let request = vec![1, 8, 11, 8];
+    let result = client.get_messages(room_target(7), request.clone()).await;
+    assert_eq!(result.unwrap(), reply);
+    assert_eq!(log.messages.lock().unwrap()[0].1, request);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn lookup_second_batch_denial_discards_first_and_stops() {
+    let (addr, log) = start_mock_logged().await;
+    let client = test_client(addr);
+    client.connect().await.unwrap();
+    *log.deny_lookup_from.lock().unwrap() = Some(101);
+    let error = client
+        .get_messages(room_target(7), (1..=201).collect())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tinkle_sdk::ErrorCode::PermissionDenied);
+    assert_eq!(log.messages.lock().unwrap().len(), 2);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn lookup_discards_held_replies_on_replacement_or_cancellation() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    for mode in ["switch", "aba", "last", "reconnect", "cancel"] {
+        let (addr, log) = start_mock_logged().await;
+        let client = test_client(addr);
+        client.set_principal_user_id(42).await;
+        client.connect().await.unwrap();
+        let (entered, ready) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        *log.lookup_gate.lock().unwrap() = Some((entered, wait));
+        let caller = client.clone();
+        let count = if mode == "last" { 1 } else { 101 };
+        let task = tokio::spawn(async move {
+            caller
+                .get_messages(room_target(7), (1..=count).collect())
+                .await
+        });
+        let budget = Duration::from_secs(5);
+        timeout(budget, ready).await.unwrap().unwrap();
+        match mode {
+            "cancel" => task.abort(),
+            "reconnect" => timeout(budget, client.reconnect()).await.unwrap().unwrap(),
+            _ => {
+                client.set_principal_user_id(43).await;
+                if mode == "aba" {
+                    client.set_principal_user_id(42).await;
+                }
+            }
+        }
+        if mode == "cancel" {
+            assert!(timeout(budget, task)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is_cancelled());
+            let _ = release.send(());
+        } else {
+            let _ = release.send(());
+            let result = timeout(budget, task).await.unwrap().unwrap();
+            assert!(
+                matches!(result, Err(tinkle_sdk::TinkleError::Sync(_))),
+                "{mode}"
+            );
+        }
+        let fresh = client
+            .get_messages(room_target(7), vec![501])
+            .await
+            .unwrap();
+        assert_eq!(fresh.messages[0].message_id, 501);
+        assert_eq!(log.messages.lock().unwrap().len(), 2, "{mode}");
+        client.close().await;
+    }
+}
+
+#[tokio::test]
 async fn list_message_changes_validates_pages() {
     let addr = start_mock().await;
     let c = test_client(addr);
@@ -1549,6 +1711,140 @@ async fn list_message_changes_validates_pages() {
     let page = tinkle_sdk_schema::sync::validate_changes_page(0, &resp).unwrap();
     assert_eq!(page.changes.len(), 5);
     assert_eq!(page.last_accept_seq, 5);
+    c.close().await;
+}
+
+#[tokio::test]
+async fn history_date_switches_to_exact_id_and_reports_the_page_cap() {
+    let (addr, log) = start_mock_logged().await;
+    let c = test_client(addr);
+    c.connect().await.unwrap();
+    let request = GetHistoryRequest {
+        target: Some(room_target(18)),
+        offset_date: Some(123),
+        limit: 100,
+        ..Default::default()
+    };
+    let first = c.load_history(request).await.unwrap();
+    assert_eq!(first.messages.len(), 1000);
+    assert_eq!(first.count, 1200);
+    assert_eq!(first.more_available, Some(true));
+    assert_eq!(first.offset_id_offset, Some(201));
+    let second = c
+        .load_history(GetHistoryRequest {
+            offset_date: None,
+            offset_id: first.offset_id_offset,
+            ..request
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.messages.len(), 200);
+    assert_eq!(second.more_available, Some(false));
+    assert_eq!(second.offset_id_offset, None);
+    let requests = log.history_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 12);
+    assert_eq!(requests[0], request);
+    assert!(requests[1..].iter().all(|r| r.offset_date.is_none()));
+    c.close().await;
+}
+
+#[tokio::test]
+async fn history_cache_budget_stops_at_a_whole_page_with_continuation() {
+    let (addr, log) = start_mock_logged().await;
+    let db = Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap());
+    let c = tinkle_sdk::Client::new_sqlite(support::config(addr), support::source(), db.clone());
+    c.set_principal_user_id(42).await;
+    c.connect().await.unwrap();
+    let first = c
+        .load_history(GetHistoryRequest {
+            target: Some(room_target(18)),
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(log.history.lock().unwrap().len(), 5);
+    assert_eq!(first.messages.len(), 500);
+    assert_eq!(first.more_available, Some(true));
+    assert_eq!(first.offset_id_offset, Some(701));
+    let cursor = db.load_journal("user:42", "target:room:18").unwrap();
+    assert_eq!(cursor.unwrap_or_default(), 0);
+    c.close().await;
+}
+
+#[tokio::test]
+async fn history_unknown_uses_directional_acceptance_edge_not_message_id() {
+    let (addr, log) = start_mock_logged().await;
+    let c = test_client(addr);
+    c.connect().await.unwrap();
+    for (shift, expected) in [(0, 99), (-3, 2)] {
+        log.history_pages.lock().unwrap().extend([
+            GetHistoryResponse {
+                messages: vec![
+                    journal_message(2, "new", Some(10), None),
+                    journal_message(99, "old", Some(3), None),
+                ],
+                ..Default::default()
+            },
+            GetHistoryResponse::default(),
+        ]);
+        let page = c
+            .load_history(GetHistoryRequest {
+                target: Some(room_target(7)),
+                limit: 3,
+                add_offset: shift,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.more_available, None);
+        let requests = std::mem::take(&mut *log.history_requests.lock().unwrap());
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].offset_id, Some(expected));
+        assert_eq!(requests[1].add_offset, shift);
+    }
+    c.close().await;
+}
+
+#[tokio::test]
+async fn history_invalid_continuations_never_commit_partial_results() {
+    let (addr, log) = start_mock_logged().await;
+    let db = Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap());
+    let c = tinkle_sdk::Client::new_sqlite(support::config(addr), support::source(), db.clone());
+    c.set_principal_user_id(42).await;
+    c.connect().await.unwrap();
+    let request = GetHistoryRequest {
+        target: Some(room_target(7)),
+        limit: 1,
+        offset_id: Some(5),
+        ..Default::default()
+    };
+    for offset in [None, Some(0), Some(9), Some(5)] {
+        log.history_pages.lock().unwrap().extend([
+            GetHistoryResponse {
+                messages: vec![journal_message(4, "first", Some(10), None)],
+                offset_id_offset: Some(9),
+                more_available: None,
+                ..Default::default()
+            },
+            GetHistoryResponse {
+                offset_id_offset: offset,
+                more_available: Some(true),
+                ..Default::default()
+            },
+        ]);
+        assert!(matches!(
+            c.load_history(request).await,
+            Err(tinkle_sdk::TinkleError::Codec(_))
+        ));
+        let requests = std::mem::take(&mut *log.history_requests.lock().unwrap());
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].offset_id, Some(9));
+        assert!(db
+            .get_messages("user:42", "target:room:7", 10, None)
+            .unwrap()
+            .is_empty());
+    }
     c.close().await;
 }
 
@@ -1572,6 +1868,39 @@ async fn load_history_uses_more_available_tristate() {
         .unwrap();
     // Some(true) → more, Some(false) → done: both windows combined.
     assert_eq!(resp.messages.len(), 3);
+    c.close().await;
+}
+
+#[tokio::test]
+async fn reconcile_now_cannot_continue_on_a_replacement_account() {
+    let (addr, log) = start_mock_logged().await;
+    let c = test_client(addr);
+    c.set_principal_user_id(42).await;
+    c.connect().await.unwrap();
+    c.subscribe(vec![room_target(7), room_target(8)])
+        .await
+        .unwrap();
+    log.target_changes.lock().unwrap().clear();
+    let (entered, ready) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    *log.journal_gate.lock().unwrap() = Some((entered, wait));
+    let worker = c.clone();
+    let task = tokio::spawn(async move { worker.reconcile_now().await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    c.set_principal_user_id(43).await;
+    release.send(()).unwrap();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(tinkle_sdk::TinkleError::Sync(_))
+    ));
+    assert_eq!(log.target_changes.lock().unwrap().len(), 1);
+    assert!(c.tracked_targets().await.is_empty());
+    c.reconcile_now().await.unwrap();
+    assert_eq!(log.target_changes.lock().unwrap().len(), 1);
+    assert_eq!(c.target_cursor("target:room:8").await, None);
     c.close().await;
 }
 

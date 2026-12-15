@@ -357,6 +357,46 @@ async fn cancelled_and_dropped_reads_release_correlation_without_affecting_anoth
 }
 
 #[tokio::test]
+async fn thread_denial_fences_a_concurrent_message_lookup() {
+    let (c, host, mut calls) = connect(returning(Some(42)), 42, None).await;
+    let mut warm = Box::pin(read(&c));
+    held(&mut calls, &mut warm, KEY, None)
+        .await
+        .send(Outcome::Payload(vec![]))
+        .unwrap();
+    timeout(WAIT, warm).await.unwrap().unwrap();
+
+    let target = parse_target_key(KEY).unwrap();
+    let mut lookup = Box::pin(c.get_messages(target, (1..=101).collect()));
+    let (request, reply) = tokio::select! {
+        _ = &mut lookup => panic!("lookup ended before reply"),
+        result = timeout(WAIT, calls.recv()) => result.unwrap().unwrap(),
+    };
+    assert_eq!(request.method, tinkle_sdk_schema::sync::GET_MESSAGES_METHOD);
+    let mut denied = Box::pin(read(&c));
+    held(&mut calls, &mut denied, KEY, None)
+        .await
+        .send(Outcome::Error(RpcError {
+            code: ErrorCode::PermissionDenied as i32,
+            message: "denied".into(),
+        }))
+        .unwrap();
+    assert!(matches!(
+        timeout(WAIT, denied).await.unwrap(),
+        Err(E::Client(_))
+    ));
+    reply.send(Outcome::Payload(vec![])).unwrap();
+    assert!(matches!(
+        timeout(WAIT, lookup).await.unwrap(),
+        Err(crate::TinkleError::Sync(_))
+    ));
+    assert!(c.is_connected().await);
+    assert!(calls.is_empty());
+    c.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
 async fn denial_is_redacted_and_withdraws_a_concurrent_read_on_the_open_socket() {
     let (c, host, mut calls) = connect(returning(Some(42)), 42, None).await;
     let mut warm = Box::pin(read(&c));

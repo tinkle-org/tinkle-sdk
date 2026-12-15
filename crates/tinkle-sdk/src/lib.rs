@@ -128,7 +128,8 @@ pub use cursor::{CursorStore, InMemoryCursorStore};
 #[cfg(not(target_arch = "wasm32"))]
 pub use enrollment::{
     DurableOperation, EnrollmentNamespaceSnapshot, PersistedEnrollment, SecretBlob,
-    SecureEnrollmentStore, SecureStoreError, SecureWrite, SignInDetails, SignInOutcome,
+    SecureEnrollmentStore, SecureStoreError, SecureWrite, SignInAdmission, SignInDetails,
+    SignInError, SignInOutcome,
 };
 pub use errors::{RecoveryDecision, TinkleError};
 #[cfg(not(target_arch = "wasm32"))]

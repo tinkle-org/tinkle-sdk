@@ -55,8 +55,9 @@ pub(crate) struct LiveGeneration {
     /// An admission on this socket that has never handed a peer to the host. Never persisted.
     pub(crate) fresh_direct_call: std::sync::atomic::AtomicI64,
     pub(crate) direct_peer: std::sync::atomic::AtomicU64,
-    pub(crate) direct_terminal:
-        tokio::sync::Mutex<Option<(i64, crate::direct_calls::control::Terminal)>>,
+    pub(crate) direct_terminal: tokio::sync::Mutex<
+        std::collections::HashSet<(i64, crate::direct_calls::control::Terminal)>,
+    >,
     /// Journal version of the endpoint handed to the group media host on this socket.
     pub(crate) group_endpoint: std::sync::atomic::AtomicI64,
     pub(crate) dialogs: crate::views::DialogDemand,

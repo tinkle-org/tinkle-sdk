@@ -244,20 +244,41 @@ impl From<tinkle_sdk::SyncEvent> for FfiSyncEvent {
             tinkle_sdk::SyncEvent::ConversationRemoved { target_key } => {
                 Self::ConversationRemoved { target_key }
             }
-            tinkle_sdk::SyncEvent::ReconcileFailed { target_key, error } => {
-                Self::ReconcileFailed { target_key, error }
-            }
+            tinkle_sdk::SyncEvent::ReconcileFailed { target_key, .. } => Self::ReconcileFailed {
+                target_key,
+                error: "reconciliation failed".into(),
+            },
             tinkle_sdk::SyncEvent::CheckpointFailed {
                 target_key,
                 accept_seq,
-                error,
+                ..
             } => Self::CheckpointFailed {
                 target_key,
                 accept_seq,
-                error,
+                error: "checkpoint failed".into(),
             },
         }
     }
+}
+
+#[test]
+fn sync_failures_keep_identity_without_forwarding_diagnostics() {
+    let key = "target:room:7";
+    let failure = tinkle_sdk::SyncEvent::ReconcileFailed {
+        target_key: key.into(),
+        error: "private server diagnostic".into(),
+    };
+    assert!(matches!(FfiSyncEvent::from(failure),
+        FfiSyncEvent::ReconcileFailed { target_key, error }
+        if target_key == key && error == "reconciliation failed"));
+    let failure = tinkle_sdk::SyncEvent::CheckpointFailed {
+        target_key: key.into(),
+        accept_seq: 27,
+        error: "/private/cache/path".into(),
+    };
+    assert!(matches!(FfiSyncEvent::from(failure),
+        FfiSyncEvent::CheckpointFailed { target_key, accept_seq: 27, error }
+        if target_key == key && error == "checkpoint failed"));
 }
 
 #[test]
@@ -626,37 +647,17 @@ impl TinkleClient {
         message_ids: Vec<i64>,
     ) -> Result<Vec<u8>, FfiError> {
         use prost::Message as _;
-        use tinkle_sdk_schema::proto::GetMessagesResponse;
 
         let target = tinkle_sdk_schema::sync::target_from_parts(&target_kind, target_id)
             .map_err(|e| FfiError::Codec(e.to_string()))?;
         if message_ids.is_empty() {
             return Err(FfiError::Codec("message_ids must not be empty".to_string()));
         }
-        for id in &message_ids {
-            if *id <= 0 {
-                return Err(FfiError::Codec("message_ids must be positive".to_string()));
-            }
-        }
-        let mut messages = Vec::new();
-        let mut users = Vec::new();
-        let mut chats = Vec::new();
-        for chunk in tinkle_sdk_schema::sync::chunk_message_ids(&message_ids) {
-            let resp = self
-                .inner
-                .get_messages(target, chunk)
-                .await
-                .map_err(FfiError::from)?;
-            messages.extend(resp.messages);
-            users.extend(resp.users);
-            chats.extend(resp.chats);
-        }
-        let merged = GetMessagesResponse {
-            messages,
-            users,
-            chats,
-        };
-        Ok(merged.encode_to_vec())
+        Ok(self
+            .inner
+            .get_messages(target, message_ids)
+            .await?
+            .encode_to_vec())
     }
 
     /// List retained conversation mutations strictly after one accept
@@ -1021,4 +1022,84 @@ fn build_dialogs_request(
         hash: 0,
         cursor: req.cursor,
     })
+}
+
+#[cfg(test)]
+mod chat_read_tests {
+    use super::*;
+
+    #[test]
+    fn dialog_cursor_preserves_space_and_excludes_legacy_offsets() {
+        let mut input = FfiDialogsRequest {
+            limit: Some(100),
+            offset_date: None,
+            offset_peer_id: None,
+            cursor: Some("opaque+/=".into()),
+            space_id: None,
+        };
+        for space in [None, Some(0), Some(i64::MAX)] {
+            input.space_id = space;
+            let request = build_dialogs_request(input.clone()).unwrap();
+            assert_eq!(request.space_id, space);
+            assert_eq!(request.cursor, input.cursor);
+            assert_eq!(request.limit, Some(100));
+        }
+        for (date, peer) in [(Some(0), None), (None, Some(7))] {
+            input.offset_date = date;
+            input.offset_peer_id = peer;
+            assert!(matches!(
+                build_dialogs_request(input.clone()),
+                Err(FfiError::Codec(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn history_preserves_signed_shift_and_wide_anchor() {
+        let mut input = FfiHistoryRequest {
+            target_kind: "room".into(),
+            target_id: 7,
+            limit: 1,
+            offset_id: Some(i64::MAX),
+            add_offset: -1,
+            max_id: None,
+            min_id: Some(1),
+            offset_date: None,
+        };
+        let request = build_history_request(input.clone()).unwrap();
+        assert_eq!(request.offset_id, Some(i64::MAX));
+        assert_eq!(request.add_offset, -1);
+        assert_eq!(request.max_id, None);
+        assert_eq!(request.min_id, Some(1));
+        for limit in [0, 101] {
+            input.limit = limit;
+            assert!(matches!(
+                build_history_request(input.clone()),
+                Err(FfiError::Codec(_))
+            ));
+        }
+        input.limit = 100;
+        input.offset_id = Some(0);
+        assert!(matches!(
+            build_history_request(input),
+            Err(FfiError::Codec(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn lookup_rejects_invalid_later_chunk_before_first_dispatch() {
+        let client = disconnected_test_client();
+        let mut ids: Vec<_> = (1..=100).collect();
+        ids.push(0);
+        for invalid in [vec![], ids] {
+            assert!(matches!(
+                client.get_messages("user".into(), 7, invalid).await,
+                Err(FfiError::Codec(_))
+            ));
+        }
+        assert!(matches!(
+            client.get_messages("user".into(), 7, vec![i64::MAX]).await,
+            Err(FfiError::NotConnected)
+        ));
+    }
 }

@@ -472,6 +472,41 @@ where
     Resp::decode(&*out).map_err(|e| TinkleError::Codec(format!("decode {method}: {e}")))
 }
 
+/// An explicit server anchor takes precedence. With incomplete acceptance data,
+/// use the directional wire edge rather than comparing unrelated message IDs.
+pub(crate) fn history_anchor(
+    req: &p::GetHistoryRequest,
+    page: &p::GetHistoryResponse,
+) -> Result<Option<i64>, TinkleError> {
+    if page.more_available == Some(false) {
+        return Ok(None);
+    }
+    let next = page.offset_id_offset.or_else(|| {
+        let newer = req.add_offset < 0;
+        let rows = &page.messages;
+        let edge = if rows.iter().all(|m| m.accept_seq.is_some()) {
+            if newer {
+                rows.iter().max_by_key(|m| m.accept_seq)
+            } else {
+                rows.iter().min_by_key(|m| m.accept_seq)
+            }
+        } else if newer {
+            rows.first()
+        } else {
+            rows.last()
+        };
+        edge.map(|m| m.message_id)
+    });
+    require(
+        match next {
+            Some(id) => id > 0 && Some(id) != req.offset_id,
+            None => page.more_available.is_none(),
+        },
+        "invalid history continuation",
+    )?;
+    Ok(next)
+}
+
 /// Messages service (`/tinkle.v1.MessagesService/*`).
 pub struct Messages<'a> {
     pub(crate) client: &'a Client,
@@ -545,14 +580,35 @@ impl<'a> Messages<'a> {
         req: tinkle_sdk_schema::proto::GetMessagesRequest,
     ) -> Result<tinkle_sdk_schema::proto::GetMessagesResponse, TinkleError> {
         validate_target(req.target.as_ref())?;
-        ids(&req.message_ids, 100, true)?;
-        call_typed(
+        ids(
+            &req.message_ids,
+            tinkle_sdk_schema::sync::MAX_MESSAGE_IDS_PER_REQUEST,
+            true,
+        )?;
+        self.client.fetch_message_batches(req).await
+    }
+
+    pub(crate) async fn get_messages_batch(
+        &self,
+        mut req: p::GetMessagesRequest,
+    ) -> Result<p::GetMessagesResponse, TinkleError> {
+        let response: p::GetMessagesResponse = call_typed(
             self.client,
             tinkle_sdk_schema::sync::GET_MESSAGES_METHOD,
             &req,
             30_000,
         )
-        .await
+        .await?;
+        // A reply may omit or reorder IDs. Each body consumes one requested occurrence.
+        for body in &response.messages {
+            let slot = req
+                .message_ids
+                .iter()
+                .position(|&id| id == body.message_id && body.target == req.target)
+                .ok_or_else(|| TinkleError::Codec("unexpected message in lookup reply".into()))?;
+            req.message_ids.swap_remove(slot);
+        }
+        Ok(response)
     }
 
     /// List retained conversation mutations strictly after one accept
@@ -587,13 +643,29 @@ impl<'a> Messages<'a> {
             !(req.offset_id.is_some() && req.offset_date.is_some()),
             "conflicting history offsets",
         )?;
-        call_typed(
-            self.client,
-            tinkle_sdk_schema::methods::messagesservice::GET_HISTORY,
-            &req,
-            30_000,
-        )
-        .await
+        let scope = self
+            .client
+            .message_read_scope(tinkle_sdk_schema::methods::messagesservice::GET_HISTORY)
+            .await?;
+        let page: p::GetHistoryResponse = scope
+            .read(call_typed(
+                &scope.caller,
+                tinkle_sdk_schema::methods::messagesservice::GET_HISTORY,
+                &req,
+                30_000,
+            ))
+            .await?;
+        require(
+            page.messages.len() <= req.limit as usize
+                && page.messages.iter().all(|m| {
+                    m.target == req.target
+                        && m.message_id > 0
+                        && m.accept_seq.is_none_or(|seq| seq > 0)
+                }),
+            "invalid history window",
+        )?;
+        history_anchor(&req, &page)?;
+        Ok(page)
     }
 
     /// Read-only dialog snapshot. Never advances journal cursors.
@@ -610,13 +682,33 @@ impl<'a> Messages<'a> {
             }),
             "conflicting dialog offsets",
         )?;
-        call_typed(
-            self.client,
-            tinkle_sdk_schema::methods::messagesservice::GET_DIALOGS,
-            &req,
-            30_000,
-        )
-        .await
+        require(
+            req.cursor.as_ref().is_none_or(|c| c.len() <= 4096),
+            "invalid dialog cursor",
+        )?;
+        let scope = self
+            .client
+            .message_read_scope(tinkle_sdk_schema::methods::messagesservice::GET_DIALOGS)
+            .await?;
+        let page: p::GetDialogsResponse = scope
+            .read(call_typed(
+                &scope.caller,
+                tinkle_sdk_schema::methods::messagesservice::GET_DIALOGS,
+                &req,
+                30_000,
+            ))
+            .await?;
+        require(
+            page.dialogs.len() <= req.limit.unwrap_or(100) as usize
+                && page.next_cursor.as_ref().is_none_or(|next| {
+                    next.is_empty() || (next.len() <= 4096 && Some(next) != req.cursor.as_ref())
+                }),
+            "invalid dialog page",
+        )?;
+        for dialog in &page.dialogs {
+            validate_target(dialog.target.as_ref())?;
+        }
+        Ok(page)
     }
 
     /// Generic escape hatch for any other MessagesService method.
@@ -1025,10 +1117,8 @@ impl<'a> Auth<'a> {
         )
         .await
         .map_err(crate::enrollment::sanitize_auth_error)?;
-        if response.verification_id.trim().is_empty() {
-            return Err(TinkleError::Codec(
-                "server omitted verification identifier".into(),
-            ));
+        if response.verification_id.trim().is_empty() || response.verification_id.len() > 256 {
+            return Err(TinkleError::Codec("invalid verification identifier".into()));
         }
         Ok(response)
     }
@@ -1042,6 +1132,15 @@ impl<'a> Auth<'a> {
     ) -> Result<crate::SignInOutcome, TinkleError> {
         operation.epoch.check(self.client)?;
         let _flow = self.client.enrollment_lock.lock().await;
+        self.stage_sign_in(details, operation).await
+    }
+
+    /// The caller holds the enrollment lock across staging and any disposition.
+    pub(crate) async fn stage_sign_in(
+        &self,
+        details: crate::SignInDetails,
+        operation: &crate::DurableOperation,
+    ) -> Result<crate::SignInOutcome, TinkleError> {
         operation.epoch.check(self.client)?;
         let provisioning = self
             .client
@@ -1072,7 +1171,7 @@ impl<'a> Auth<'a> {
                 Some(tinkle_sdk_schema::proto::user::UserType::Empty(empty)) => empty.id,
                 None => 0,
             };
-            if id != delivery.user_id {
+            if id <= 0 || id != delivery.user_id {
                 return Err(TinkleError::Codec("enrollment user mismatch".into()));
             }
         }
@@ -1080,13 +1179,14 @@ impl<'a> Auth<'a> {
             .enrollment
             .take()
             .ok_or_else(|| TinkleError::Codec("missing enrollment".into()))?;
+        let is_new_user = response.is_new_user;
+        drop(response);
         let enrollment = self
             .client
             .persist_delivery(operation, delivery, false)
             .await?;
         Ok(crate::SignInOutcome {
-            user: response.user.take(),
-            is_new_user: response.is_new_user,
+            is_new_user,
             enrollment,
         })
     }

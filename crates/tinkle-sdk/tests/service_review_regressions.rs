@@ -348,7 +348,6 @@ async fn sign_in_checks_projection_before_candidate_commit_and_keeps_recovery() 
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = support::config(listener.local_addr().unwrap());
-        let expected_user = user.clone();
         let server = tokio::spawn(async move {
             let retained = Arc::new(Mutex::new(None::<SignInRequest>));
             for _ in 0..if accepted { 1 } else { 2 } {
@@ -411,9 +410,13 @@ async fn sign_in_checks_projection_before_candidate_commit_and_keeps_recovery() 
             )
             .await;
         if accepted {
-            let result = result.unwrap();
-            assert_eq!(result.user, expected_user);
-            assert_eq!(result.enrollment.status().user_id, 42);
+            let tinkle_sdk::SignInOutcome {
+                is_new_user,
+                enrollment,
+            } = result.unwrap();
+            assert!(!is_new_user);
+            assert_eq!(enrollment.status().user_id, 42);
+            assert_eq!(enrollment.status().operation_id, operation.operation_id());
         } else {
             assert!(
                 matches!(result, Err(TinkleError::Codec(message)) if message == "enrollment user mismatch")
