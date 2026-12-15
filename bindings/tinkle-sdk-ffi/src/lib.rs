@@ -27,6 +27,7 @@ pub mod contact_reads;
 mod direct_calls;
 pub mod group_membership;
 pub use direct_calls::{
+    DirectCallEndReason, DirectCallMedia, DirectCallMediaState, DirectCallState, DirectCallSummary,
     DirectFinish, DirectHostEffect, DirectIntentCommand, DirectMediaReport, DirectObservation,
     DirectSignalLane,
 };
@@ -41,11 +42,19 @@ pub use thumbnails::{
 };
 #[cfg(tinkle_async_actions)]
 mod attachments;
+#[cfg(tinkle_async_actions)]
+pub use attachments::{AlbumTarget, PreparedVisualMedia};
 mod authored_sends;
 pub mod own_dialog;
 #[cfg(tinkle_async_actions)]
 pub mod photo_replacement;
+#[cfg(tinkle_async_actions)]
+pub use photo_replacement::{
+    ChatPhotoInput, ProfilePhotoFormat, ProfilePhotoInput, StickerAssetFormat, StickerAssetInput,
+    StickerAssetKind, VisualActionCommand, VisualActionSummary,
+};
 pub mod publications;
+pub use publications::PublicationAudience;
 pub mod recent_reactions;
 mod sending;
 mod text;
@@ -77,7 +86,11 @@ pub use video::{
     FfiDecodedVideo, FfiDecodedVideoFrame, FfiPlatformVideoDecoder, FfiVideoDecodeLimits,
     FfiVideoEvidence, FfiVideoInput,
 };
-pub use views::{AppViewBody, AppViewDialog, AppViewReset, AppViewSubscription};
+pub use views::{
+    AppViewBody, AppViewDialog, AppViewReset, AppViewSubscription, Chat, ChatDraft,
+    ChatHistoryPage, ChatHistorySnapshot, ChatListPage, ChatListSnapshot, ChatMessageLookup,
+    ChatOutboxSummary, MessageThread, OlderChats, OlderMessages,
+};
 pub mod client;
 pub mod config;
 pub mod error;
@@ -99,7 +112,7 @@ mod enrollment;
 pub use enrollment::{
     CodeDelivery, EnrollmentOperation, EnrollmentSignInResult, EnrollmentStatus,
     FfiSecureEnrollmentStore, ProtectedEnrollmentNamespace, ProtectedEnrollmentRecord,
-    SecureEnrollmentWrite, StoredEnrollment,
+    SecureEnrollmentWrite, SignInAdmission, StoredEnrollment,
 };
 pub use error::FfiError;
 pub use push::{

@@ -7,7 +7,7 @@ use crate::{
 use prost::Message;
 use std::collections::HashMap;
 use tinkle_sdk_schema::{methods::messagesservice as rpc, proto as p};
-use tinkle_sdk_storage::{OutgoingState, StorageError};
+use tinkle_sdk_storage::{LocalDialogHead, OutgoingState, StorageError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatMessageKind {
@@ -163,7 +163,7 @@ impl Client {
         .await
     }
 
-    async fn chat_snapshot<T: Send + 'static>(
+    pub(super) async fn chat_snapshot<T: Send + 'static>(
         &self,
         owner: i64,
         method: &'static str,
@@ -211,7 +211,7 @@ impl Client {
     }
 }
 
-struct Cache<'a> {
+pub(super) struct Cache<'a> {
     db: &'a Storage,
     principal: &'a str,
     source: &'a str,
@@ -273,14 +273,7 @@ impl Cache<'_> {
         {
             return Err(corrupt());
         }
-        use p::MessageScheduledState::{NotScheduled, Sent, Unspecified};
-        if !matches!(seq, Some(1..))
-            || m.ttl_period != 0
-            || !matches!(
-                p::MessageScheduledState::try_from(m.scheduled_state),
-                Ok(Unspecified | NotScheduled | Sent)
-            )
-        {
+        if !displayable(&m) {
             return Ok(None);
         }
         let formatted = !m.entities.is_empty();
@@ -296,9 +289,35 @@ impl Cache<'_> {
         Ok(Some(body))
     }
 
+    // get_messages has an exclusive numeric ID bound. Never substitute a nearby row.
+    pub(super) fn exact_message(
+        &mut self,
+        key: &str,
+        target: p::Target,
+        id: i64,
+    ) -> Result<Option<ChatMessage>, StorageError> {
+        let Some(row) = self
+            .db
+            .get_messages(self.principal, key, 1, id.checked_add(1))?
+            .pop()
+            .filter(|row| row.message_id == id)
+        else {
+            return Ok(None);
+        };
+        self.message(key, target, id, row.from_id, row.accept_seq, &row.proto)
+    }
+
     fn chats(&mut self, limit: u32) -> Result<Vec<ChatListItem>, StorageError> {
+        self.display_heads(self.db.local_dialog_heads(self.principal, limit)?, |_| true)
+    }
+
+    pub(super) fn display_heads(
+        &mut self,
+        heads: Vec<LocalDialogHead>,
+        disclosed: impl Fn(&str) -> bool,
+    ) -> Result<Vec<ChatListItem>, StorageError> {
         let mut chats = Vec::new();
-        for head in self.db.local_dialog_heads(self.principal, limit)? {
+        for head in heads {
             let key = head.target_key;
             let d = self.decode::<p::Dialog>(&head.proto)?;
             let target = canonical(&key).map_err(|_| corrupt())?;
@@ -336,17 +355,8 @@ impl Cache<'_> {
                     }
                 };
             let top = head.top_message;
-            // get_messages has an exclusive numeric ID bound. Never substitute a nearby row.
-            let preview = if top > 0 {
-                self.db
-                    .get_messages(self.principal, &key, 1, top.checked_add(1))?
-                    .pop()
-                    .filter(|row| row.message_id == top)
-                    .map(|row| {
-                        self.message(&key, target, top, row.from_id, row.accept_seq, &row.proto)
-                    })
-                    .transpose()?
-                    .flatten()
+            let preview = if top > 0 && disclosed(&key) {
+                self.exact_message(&key, target, top)?
             } else {
                 None
             };
@@ -411,7 +421,7 @@ impl Cache<'_> {
         Ok(messages)
     }
 
-    fn outbox(
+    pub(super) fn outbox(
         &self,
         target: Option<&str>,
         limit: u32,
@@ -444,6 +454,16 @@ impl Cache<'_> {
         }
         Ok(result)
     }
+}
+
+pub(super) fn displayable(m: &p::Message) -> bool {
+    use p::MessageScheduledState::{NotScheduled, Sent, Unspecified};
+    matches!(m.accept_seq, Some(1..))
+        && m.ttl_period == 0
+        && matches!(
+            p::MessageScheduledState::try_from(m.scheduled_state),
+            Ok(Unspecified | NotScheduled | Sent)
+        )
 }
 
 #[cfg(test)]

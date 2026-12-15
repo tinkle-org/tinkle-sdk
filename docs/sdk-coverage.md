@@ -29,33 +29,90 @@ python3 -B -m unittest discover -s tests -p 'test_native_coverage.py'
 
 The comparison joins canonical paths with trigger and reference labels, preserving
 the Rust evidence fields. `scope` separates mobile triggers, managed workflows,
-internal sync, Rust-only bot and desktop operations, and policy gaps. The client
-and selected object method names must match in both generated interfaces. The
-audit checks the complete reviewed source digests, contract and checksum tables.
+internal sync, Rust-only bot and desktop operations, and policy gaps. The
+audit checks both source digests, the contract and checksum tables before parsing.
 On regeneration review the full changes before updating `REVIEW` or the mappings.
 Review hashes are not installed artifact approvals or proof of source freshness.
+
+The comparison maps **72 typed candidates**. Fifteen of those RPCs also have
+reviewed encoded alternatives, leaving 167 compatibility-only paths. `Auth/SendCode` and
+`Auth/SignIn` map to `sendCode` and `verifySignIn` with `native_scope` set to
+`protected-host`. The mapping does not authorize JS access to enrollment metadata.
 
 `native_path` identifies one reviewed typed entry point for a mobile trigger.
 A suffix after `:` selects one command case. `mixed_path` identifies a reviewed
 example still carrying encoded data. Null means not mapped in that category.
-`nested_bytes` flags Swift record or enum names containing `Data` in the mapped
-signature graph, not necessarily protocol bytes: user previews are JPEG and the
-direct-call import case is separate from Start and Answer. This is a source
-heuristic for the pinned generator, not a complete privacy or behavior review.
 `byte_adapter` can coexist with a typed path. `refused` applies only to that raw
 compatibility method, not its coordinator. None of these fields authorizes RN
 access or proves that a platform compiled or invoked the API.
+
+### Native graphs and workflow entry points
+
+[`native_graph.py`](../scripts/native_graph.py) pairs implementations by the
+UniFFI symbol they call. The 570 checksums cover 538 methods (including
+callbacks), 23 functions and nine constructors. It compares the two languages'
+parameter and field order, signedness, optionality, list nesting, enum payloads,
+async declarations and declared error converters. It also compares method
+interfaces against those implementations. This parser is specific to the pinned
+generator's unformatted output. It does not check serialization code, runtime
+exceptions, default arguments or the meaning of opaque data.
+
+In `--json`, start at `graph.operations["TinkleClient.loadChats"]`. Follow
+`inputs`, `result` and `error` into `graph.records` and `graph.enums` using Swift
+type names. There are 90 records and 78 enums, including nine errors. Object and
+callback references stop at a named handle; inspect their operations separately.
+The audit traces paths to bytes, strings and handles, not their values. `$result`
+and `$error` distinguish outputs from arguments; `[]` marks a list element.
+`nested_bytes` names the enclosing record or enum. Of 570 exports, 362 can
+carry bytes. A string in a declared error is possible on 498: 399 directly via
+`FfiError`, 84 through `FfiSendError.Rpc`, and 15 through `Client` variants.
+These overlapping counts measure native signatures, not actual disclosures.
+Never forward diagnostics, exception strings or protected handles to JS.
+
+An RPC's `surface` narrows only explicitly selected input cases. For example,
+`directIntent:Answer` excludes `importLegacy.dial` without hiding it from the
+full graph. `publicationCommand:Daily:Submit` still carries `action.submit.audience`.
+Only the two reviewed user JPEG preview paths may carry bytes in a typed example.
+The [three remote chat reads](native-chat-reads.md) return typed pages or lookup
+results. `mixed_surface` and `chat_read` retain the encoded path's field and
+fixture evidence separately from the typed `surface` and `application_test`.
+
+The 31 managed triggers have `managed_entry` examples, separate from typed
+mobile paths. `managed_owner` distinguishes 27 Rust workflows, three host
+workflows using byte adapters (group negotiation, presentation listing and store
+verification), and one adapter alone (`Files/AbortUpload`). Local cancellation
+does not prove remote abort. Rust workflow entries include conditional effects:
+
+- `sendCode` can carry initial connection setup on the first eligible request.
+  `connect` starts liveness for Returning sessions. `restoreActiveEnrollment`
+  can request disposition for eligible protected records.
+- `discoverDirectCallSummary` uses an exact ID for `GetCall`. Answer acknowledges the
+  invitation. `directSignalLane` can restart on repair. Group restart goes through
+  the membership endpoint; its raw adapter refuses dispatch.
+- `mediaRefreshRepresentation` checks the channel for a chat photo. Upload status,
+  missing parts and completion belong to `filesUploadPath`. `startForegroundSync`
+  enables configuration refresh, `reconcileNow` uses tracked conversations, and
+  successful sticker submission can update recents.
+
+The checker verifies entry points and scope, not that a given execution reaches
+the RPC. See [workflow evidence](native-workflows.md) and the [167 compatibility
+adapters](native-adapters.md) for policy, tests and remaining gaps. `retry_only`
+marks three typed retries for retained albums and publications. `preparation_surface`
+captures the local step before typed publication or visual dispatch. For the
+five encoded job alternatives, `dispatch_surface` records the separate resume
+step; enqueue is local. The audit rejects changes to
+the selected byte paths even when an operation still carries other bytes.
 
 ## RPC ownership and execution
 
 | Route | Paths | Direct `updates` field | Focused execution | Other execution evidence |
 |---|---:|---:|---:|---|
-| Unary | 164 | 87 | 18 | 146 dispatch-only |
-| Facade | 73 | 41 | 13 | 60 open |
+| Unary | 164 | 87 | 31 | 133 dispatch-only |
+| Facade | 73 | 41 | 20 | 53 open |
 | Managed | 27 | 4 | 27 | — |
 | Durable | 18 | 13 | 18 | — |
 | Unavailable | 3 | 0 | 0 | 1 unavailable, 2 test-only |
-| **Total** | **285** | **145** | **76** | **209** |
+| **Total** | **285** | **145** | **96** | **189** |
 
 Every `route_owner` identifies a Rust function or macro. Names are relative to
 `crates/tinkle-sdk/src` without `.rs`; test paths are relative to `crates/tinkle-sdk`.
@@ -66,7 +123,7 @@ routes use `sending::resume_scoped` or `actions::run_action` with the submitting
 type's method, lookup and cancellation bindings. `client::call_initialized` owns
 the three refusals. A refusal is not an implementation.
 
-The 76 focused rows share 39 primary `execution_test` functions. The
+The 96 focused rows share 53 primary `execution_test` functions. The
 `execution_owner` may be a trigger such as `connect` for the heartbeat fixture.
 Raw denial and dispatch tests alone do not qualify a row as focused.
 
@@ -83,7 +140,27 @@ Raw denial and dispatch tests alone do not qualify a row as focused.
   request with a dual receipt. `publications::publication` sends retained bytes
   through `call_raw`; this evidence does not verify the typed adapter's hints.
 
+### Human sign-in
+
+`Auth/SignIn` has separate evidence for `services::sign_in` (staging) and
+[`enrollment::verify_sign_in`](device-enrollment.md#human-sign-in) (application
+scope `human-conditional-store`). The `verification_` tests in
+[`enrollment_integration.rs`](../crates/tinkle-sdk/tests/enrollment_integration.rs)
+check correction after conditional discard, durable writes before Returning,
+recovery without replay, dropped waiters, overlap, logout, and trust replacement.
+[`service_review_regressions.rs`](../crates/tinkle-sdk/tests/service_review_regressions.rs)
+checks user mismatch before candidate storage and recovery with the same operation.
+
 ### User and chat readers
+
+`Messages/GetMessages` links the [Rust lookup checks](native-chat-reads.md) to
+the encrypted batching fixture and five supporting tests. Run `cargo test
+--offline --locked -p tinkle-sdk --lib --test client_integration -- lookup
+get_messages_chunks_to_100`. The tests cover exact chat and batch membership,
+omissions and duplicates, denial, cancellation, account switches and reconnect.
+`Chat.lookupMessages` and the two typed page readers have separate application
+fixtures. Run `cargo test --offline --locked -p tinkle-sdk --lib views::remote::`
+to check committed results, withdrawal, invalid pages and stale continuations.
 
 `Users/GetUsers` links `load_users` to the 104-slot fixture, which checks both
 request batches, duplicate IDs and presence. `secondary_reader` links additional
@@ -223,11 +300,11 @@ mobile acceptance or recipient replay.
   links the named unary loopback sweep, which checks routing, not domain semantics.
   `unavailable` is a refusal; `test-only` is restricted recipient recovery. Neither
   authorizes production dispatch.
-- **Application:** 34 focused, 246 open, three blocked and two cache-only.
+- **Application:** 54 focused, 228 open and three blocked.
   Bot sign-in and both Updates methods are blocked. Neither thread reads nor
   block confirmations establish `ThreadChanged` or `PeerBlockChanged` replay.
-- **Cache only:** chat list and history snapshots issue no RPC; the execution
-  tests use separate remote loaders. `chat_revisions` records committed snapshot
+- **Cache only:** `local_snapshot` retains the no-RPC list and history tests
+  separately from remote evidence. `chat_revisions` records committed snapshot
   revisions and the local observer separately, outside both inventories. It can
   coalesce commits and ends on owner loss or wipe. It is not a replay cursor.
 - **Recipient replay only:** `Page::project` can project bodies/removals, request
@@ -244,6 +321,17 @@ mobile acceptance or recipient replay.
   outside both inventories. It proves neither `GetDaily`/`GetPost` reads nor replay.
 
 ## Rechecking the evidence
+
+For scoped acknowledgments, community commands and call transitions:
+
+```sh
+cargo test --offline --locked -p tinkle-sdk --test service_catalog -- own_dialog community:: direct_calls:: group_management::
+```
+
+The [workflow review](native-workflows.md) separates the command receipt from
+readback, and durable explicit retry from automatic replay. Incoming-call
+acknowledgment is a managed step of Answer. Cancel and Decline read back call
+state but their native results still contain encoded bytes.
 
 For user and chat reads, contact writes and the paired-room host probe:
 

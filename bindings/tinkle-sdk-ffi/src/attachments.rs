@@ -1,8 +1,92 @@
 //! Native-only composer inputs. JS never gets retained bytes or the legacy operation keys.
-use crate::{FfiOutgoingState, FfiSendError, TargetSub, TinkleClient};
+use crate::{FfiOutgoingState, FfiSendError, FfiThumbnailSource, TargetSub, TinkleClient};
 use prost::Message;
 use tinkle_sdk::sending::attachments::{Command, Lane, LegacySelector};
 use tinkle_sdk_schema::proto as p;
+
+/// Completed native uploads only. Ownership and actual content remain server checks.
+#[derive(Clone, Copy, uniffi::Enum)]
+pub enum PreparedVisualMedia {
+    Photo {
+        file_id: i64,
+        thumbnail: Option<FfiThumbnailSource>,
+    },
+    Video {
+        file_id: i64,
+        thumbnail: Option<FfiThumbnailSource>,
+    },
+}
+
+impl TryFrom<PreparedVisualMedia> for p::MediaSource {
+    type Error = FfiSendError;
+
+    fn try_from(value: PreparedVisualMedia) -> Result<Self, Self::Error> {
+        use p::media_source::Media;
+        let (file_id, thumbnail) = match value {
+            PreparedVisualMedia::Photo { file_id, thumbnail }
+            | PreparedVisualMedia::Video { file_id, thumbnail } => (file_id, thumbnail),
+        };
+        if file_id <= 0
+            || thumbnail.is_some_and(|t| {
+                t.file_id <= 0
+                    || t.file_id == file_id
+                    || !(1..=320).contains(&t.width)
+                    || !(1..=320).contains(&t.height)
+            })
+        {
+            return Err(FfiSendError::InvalidRequest);
+        }
+        let thumbnail = thumbnail.map(|t| p::ThumbnailSource {
+            file_id: t.file_id,
+            width: t.width,
+            height: t.height,
+        });
+        let media = match value {
+            PreparedVisualMedia::Photo { .. } => Media::Photo(p::PhotoSource {
+                file_id,
+                thumbnail,
+                ..Default::default()
+            }),
+            PreparedVisualMedia::Video { .. } => Media::Video(p::VideoSource {
+                file_id,
+                thumbnail,
+                ..Default::default()
+            }),
+        };
+        Ok(Self { media: Some(media) })
+    }
+}
+
+/// Check cardinality before allocating the ordered protobuf sources.
+pub(crate) fn prepared_sources(
+    items: Vec<PreparedVisualMedia>,
+    count: std::ops::RangeInclusive<usize>,
+) -> Result<Vec<p::MediaSource>, FfiSendError> {
+    if !count.contains(&items.len()) {
+        return Err(FfiSendError::InvalidRequest);
+    }
+    items.into_iter().map(TryInto::try_into).collect()
+}
+
+/// Destination of an immediate album in the displayed owner's media lane.
+#[derive(uniffi::Enum)]
+pub enum AlbumTarget {
+    User { user_id: i64 },
+    Room { chat_id: i64 },
+}
+
+impl TryFrom<AlbumTarget> for p::Target {
+    type Error = FfiSendError;
+
+    fn try_from(value: AlbumTarget) -> Result<Self, Self::Error> {
+        let kind = match value {
+            AlbumTarget::User { user_id } if user_id > 0 => p::target::Kind::UserId(user_id),
+            AlbumTarget::Room { chat_id } if chat_id > 0 => p::target::Kind::ChatId(chat_id),
+            _ => return Err(FfiSendError::InvalidRequest),
+        };
+        Ok(Self { kind: Some(kind) })
+    }
+}
 
 #[derive(uniffi::Enum)]
 pub enum ChatAttachmentLane {
@@ -105,6 +189,21 @@ impl TinkleClient {
             .await?
             .into())
     }
+    /// Submit 2–10 ordered uploads. An occupied lane returns its retained state;
+    /// use composer_retry_attachment only for prepared work, never to replace it.
+    pub async fn composer_send_album(
+        &self,
+        owner: i64,
+        target: AlbumTarget,
+        items: Vec<PreparedVisualMedia>,
+    ) -> Result<FfiOutgoingState, FfiSendError> {
+        Ok(self
+            .core_client()
+            .sending()
+            .send_chat_media(owner, target.try_into()?, prepared_sources(items, 2..=10)?)
+            .await?
+            .into())
+    }
     /// Resolve an exact authored asset version in the authenticated scope.
     pub async fn composer_send_sticker(
         &self,
@@ -161,3 +260,6 @@ impl TinkleClient {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests;

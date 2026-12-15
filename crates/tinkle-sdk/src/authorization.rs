@@ -139,6 +139,7 @@ impl Authorization {
         Ok(EnrollmentEpoch {
             owner: self.clone(),
             generation: state.generation,
+            endpoint: None,
         })
     }
     /// Run a synchronous action under the state lock only for the still-live generation.
@@ -325,15 +326,25 @@ impl Authorization {
 pub(crate) struct EnrollmentEpoch {
     owner: Arc<Authorization>,
     pub(crate) generation: u64,
+    endpoint: Option<u64>,
 }
 impl EnrollmentEpoch {
+    /// A verification attempt cannot move to a replacement trust source, even on the same deployment.
+    pub(crate) fn for_endpoint(mut self, client: &Client) -> Self {
+        self.endpoint = Some(client.retirement.endpoint_revision());
+        self
+    }
     /// Reject authority invalidated by local sign-out or generation replacement.
     pub(crate) fn valid(&self) -> Result<(), TinkleError> {
         self.owner.with_generation(self.generation, || ())
     }
     /// Require both the originating client coordinator and its current live generation.
     pub(crate) fn check(&self, client: &Client) -> Result<(), TinkleError> {
-        if !Arc::ptr_eq(&self.owner, &client.authorization) {
+        if !Arc::ptr_eq(&self.owner, &client.authorization)
+            || self
+                .endpoint
+                .is_some_and(|expected| expected != client.retirement.endpoint_revision())
+        {
             return Err(TinkleError::SignedOut);
         }
         self.owner.with_generation(self.generation, || ())
@@ -343,6 +354,7 @@ impl EnrollmentEpoch {
         Self {
             owner: self.owner.clone(),
             generation: self.generation,
+            endpoint: self.endpoint,
         }
     }
     /// Share the coordinator's irreversible sign-out cancellation signal.

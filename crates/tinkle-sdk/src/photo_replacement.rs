@@ -1,5 +1,6 @@
 //! Preparation and retained selectors for the native photo replacement writer.
 
+pub use crate::sending::actions::VisualAction;
 use crate::SendError;
 use prost::encoding::{decode_key, decode_varint, WireType};
 use prost::Message as _;

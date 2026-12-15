@@ -1,5 +1,6 @@
 use super::*;
 use methods::callsservice as m;
+use p::group_call::State;
 use tinkle_sdk::group_membership::management::{Command, LegacyCheck, Outcome};
 
 #[path = "group_management_end.rs"]
@@ -11,22 +12,36 @@ struct Peer {
     invites: Vec<p::InviteGroupCallParticipantsRequest>,
     cancels: usize,
     miss_lookup: bool,
+    start_wins_race: bool,
+    deny_start: bool,
+    transition: Option<State>,
+    methods: Vec<String>,
 }
 impl Peer {
     fn response(&mut self, method: &str, body: &[u8]) -> Vec<u8> {
+        if method != methods::accountservice::GET_SESSIONS {
+            self.methods.push(method.into());
+        }
         match method {
-            methods::messagesservice::GET_CHATS => p::GetChatsResponse {
-                chats: vec![p::Chat {
-                    chat_id: 19,
-                    owner_id: 42,
-                    chat_type: 1,
-                    ..Default::default()
-                }],
+            methods::messagesservice::GET_CHATS => {
+                assert_eq!(p::GetChatsRequest::decode(body).unwrap().chat_ids, [19]);
+                p::GetChatsResponse {
+                    chats: vec![p::Chat {
+                        chat_id: 19,
+                        owner_id: 42,
+                        chat_type: 1,
+                        ..Default::default()
+                    }],
+                }
+                .encode_to_vec()
             }
-            .encode_to_vec(),
             m::CREATE_GROUP_CALL => {
-                self.creates
-                    .push(p::CreateGroupCallRequest::decode(body).unwrap());
+                let r = p::CreateGroupCallRequest::decode(body).unwrap();
+                assert_eq!(
+                    r.target.unwrap().room,
+                    Some(p::room_query_target::Room::ChatId(19))
+                );
+                self.creates.push(r);
                 self.miss_lookup = true;
                 p::CreateGroupCallResponse {
                     group_call_id: 17,
@@ -42,15 +57,16 @@ impl Peer {
                 if std::mem::take(&mut self.miss_lookup) {
                     return vec![];
                 }
-                let (state, revision) = if self.cancels > 0 {
-                    (p::group_call::State::StartedAt(Default::default()), 2)
-                } else {
-                    (p::group_call::State::ScheduledFor(Default::default()), 1)
+                let (state, revision) = match self.transition {
+                    Some(state) => (state, 2),
+                    None => (State::ScheduledFor(Default::default()), 1),
                 };
                 p::GetGroupCallResponse {
                     group_call: Some(p::GroupCall {
                         group_call_id: 17,
-                        target: self.creates[0].target,
+                        target: Some(p::RoomQueryTarget {
+                            room: Some(p::room_query_target::Room::ChatId(19)),
+                        }),
                         revision,
                         state: Some(state),
                         ..Default::default()
@@ -72,6 +88,14 @@ impl Peer {
                     .encode_to_vec()
                 }
             }
+            m::START_SCHEDULED_GROUP_CALL => {
+                let r = p::StartScheduledGroupCallRequest::decode(body).unwrap();
+                assert_eq!(r.group_call_id, 17);
+                if !self.deny_start {
+                    self.transition = Some(State::StartedAt(Default::default()));
+                }
+                p::StartScheduledGroupCallResponse::default().encode_to_vec()
+            }
             m::CANCEL_SCHEDULED_GROUP_CALL => {
                 assert_eq!(
                     p::CancelScheduledGroupCallRequest::decode(body)
@@ -80,8 +104,13 @@ impl Peer {
                     17
                 );
                 self.cancels += 1;
-                self.miss_lookup = true;
-                vec![]
+                self.transition = Some(if self.start_wins_race {
+                    self.miss_lookup = true;
+                    State::StartedAt(Default::default())
+                } else {
+                    State::CancelledAt(Default::default())
+                });
+                p::CancelScheduledGroupCallResponse::default().encode_to_vec()
             }
             methods::accountservice::GET_SESSIONS => vec![],
             path => panic!("unexpected RPC {path}"),
@@ -89,53 +118,172 @@ impl Peer {
     }
 }
 
+async fn accept(
+    listener: &tokio::net::TcpListener,
+    peer: Arc<Mutex<Peer>>,
+    other_scope: bool,
+    hold_create: Option<Arc<tokio::sync::Notify>>,
+) -> syntra_net::tcp::HostHandle {
+    let mut security = support::server_security();
+    if other_scope {
+        security.scope.push(b'2');
+    }
+    security.mode = Mode::Returning;
+    security.store = Some(Arc::new(Keys));
+    support::accept_with_security(
+        listener.accept().await.unwrap().0,
+        security,
+        move |req, _| {
+            let peer = peer.clone();
+            let barrier = hold_create.clone();
+            async move {
+                let outcome = {
+                    let mut peer = peer.lock().unwrap();
+                    let reply = peer.response(&req.method, &req.payload);
+                    if req.method == m::START_SCHEDULED_GROUP_CALL && peer.deny_start {
+                        rpc_result::Outcome::Error(syntra_core::proto::RpcError {
+                            code: syntra_core::ErrorCode::PermissionDenied as i32,
+                            message: String::new(),
+                        })
+                    } else {
+                        rpc_result::Outcome::Payload(reply)
+                    }
+                };
+                if let Some(barrier) = barrier.filter(|_| req.method == m::CREATE_GROUP_CALL) {
+                    barrier.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Frame {
+                    version: 1,
+                    request_id: 1,
+                    body: Some(frame::Body::Result(RpcResult {
+                        outcome: Some(outcome),
+                    })),
+                }
+            }
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn scheduled(
+    peer: Arc<Mutex<Peer>>,
+) -> (Client, syntra_net::tcp::HostHandle, tempfile::TempDir) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calls.sqlite");
+    let c = Client::new_sqlite(
+        support::config(listener.local_addr().unwrap()),
+        returning(),
+        Arc::new(tinkle_sdk::Storage::open(path.to_str().unwrap()).unwrap()),
+    );
+    c.set_principal_user_id(42).await;
+    let (host, connected) = tokio::join!(accept(&listener, peer, false, None), c.connect());
+    connected.unwrap();
+    (c, host, dir)
+}
+
+#[tokio::test]
+async fn scheduled_start_and_cancel_require_exact_revision_and_read_back_once() {
+    use methods::messagesservice::GET_CHATS;
+    for (method, expected) in [
+        (m::START_SCHEDULED_GROUP_CALL, Outcome::Live),
+        (m::CANCEL_SCHEDULED_GROUP_CALL, Outcome::Cancelled),
+    ] {
+        let peer = Arc::new(Mutex::new(Peer::default()));
+        let (c, host, _dir) = scheduled(peer.clone()).await;
+        assert!(c.group_membership(71).await.is_err());
+        let group = c.group_membership(42).await.unwrap();
+        let view = || group.management(19, false, LegacyCheck::RoomSlotEmpty);
+        let command = |revision| match method {
+            m::START_SCHEDULED_GROUP_CALL => Command::Start { call: 17, revision },
+            _ => Command::Cancel { call: 17, revision },
+        };
+        assert!(matches!(
+            view().await.unwrap().confirm(command(2)).await,
+            Err(tinkle_sdk::TinkleError::Sync(_))
+        ));
+        assert!(!view().await.unwrap().pending());
+        assert_eq!(peer.lock().unwrap().methods, [GET_CHATS, m::GET_GROUP_CALL]);
+        let outcome = view().await.unwrap().confirm(command(1)).await.unwrap();
+        assert_eq!(outcome, expected);
+        assert!(!view().await.unwrap().pending());
+        assert!(group.selected().await.unwrap().is_none());
+        assert_eq!(
+            &peer.lock().unwrap().methods[2..],
+            [GET_CHATS, m::GET_GROUP_CALL, method, m::GET_GROUP_CALL]
+        );
+        // A fresh view of the winning revision cannot reverse the transition.
+        let opposite = match expected {
+            Outcome::Live => Command::Cancel {
+                call: 17,
+                revision: 2,
+            },
+            _ => Command::Start {
+                call: 17,
+                revision: 2,
+            },
+        };
+        assert_eq!(
+            view().await.unwrap().confirm(opposite).await.unwrap(),
+            expected
+        );
+        assert_eq!(
+            &peer.lock().unwrap().methods[6..],
+            [GET_CHATS, m::GET_GROUP_CALL]
+        );
+        c.close().await;
+        host.close().await;
+    }
+}
+
+#[tokio::test]
+async fn scheduled_start_denial_reads_back_scheduled_without_retry() {
+    let peer = Arc::new(Mutex::new(Peer {
+        deny_start: true,
+        ..Peer::default()
+    }));
+    let (c, host, _dir) = scheduled(peer.clone()).await;
+    let group = c.group_membership(42).await.unwrap();
+    let view = || group.management(19, false, LegacyCheck::RoomSlotEmpty);
+    let start = Command::Start {
+        call: 17,
+        revision: 1,
+    };
+    let result = view().await.unwrap().confirm(start).await;
+    assert_eq!(result.unwrap(), Outcome::Scheduled);
+    assert!(!view().await.unwrap().pending());
+    assert_eq!(
+        peer.lock().unwrap().methods,
+        [
+            methods::messagesservice::GET_CHATS,
+            m::GET_GROUP_CALL,
+            m::START_SCHEDULED_GROUP_CALL,
+            m::GET_GROUP_CALL,
+        ]
+    );
+    c.close().await;
+    host.close().await;
+}
+
 #[tokio::test]
 async fn group_management_confirm_restart_race_and_stale_views() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cfg = support::config(listener.local_addr().unwrap());
-    let peer = Arc::new(Mutex::new(Peer::default()));
+    let peer = Arc::new(Mutex::new(Peer {
+        start_wins_race: true,
+        ..Peer::default()
+    }));
     let remote = peer.clone();
     let received = Arc::new(tokio::sync::Notify::new());
     let barrier = received.clone();
     let server = tokio::spawn(async move {
-        let mut hosts = vec![];
-        for connection in 0..3 {
-            let mut security = support::server_security();
-            if connection == 1 {
-                security.scope.push(b'2');
-            }
-            security.mode = Mode::Returning;
-            security.store = Some(Arc::new(Keys));
-            let peer = remote.clone();
-            let barrier = barrier.clone();
-            hosts.push(
-                support::accept_with_security(
-                    listener.accept().await.unwrap().0,
-                    security,
-                    move |req, _| {
-                        let peer = peer.clone();
-                        let barrier = barrier.clone();
-                        async move {
-                            let reply = peer.lock().unwrap().response(&req.method, &req.payload);
-                            if connection == 0 && req.method == m::CREATE_GROUP_CALL {
-                                barrier.notify_one();
-                                std::future::pending::<()>().await;
-                            }
-                            Frame {
-                                version: 1,
-                                request_id: 1,
-                                body: Some(frame::Body::Result(RpcResult {
-                                    outcome: Some(rpc_result::Outcome::Payload(reply)),
-                                })),
-                            }
-                        }
-                    },
-                )
-                .await
-                .unwrap(),
-            );
-        }
-        hosts
+        [
+            accept(&listener, remote.clone(), false, Some(barrier)).await,
+            accept(&listener, remote.clone(), true, None).await,
+            accept(&listener, remote, false, None).await,
+        ]
     });
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("calls.sqlite");

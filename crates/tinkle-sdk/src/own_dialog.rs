@@ -1,7 +1,6 @@
 //! Owner-only projection and single-attempt commands. A readback is not a mutation receipt.
 use crate::{Client, TinkleError};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use tinkle_sdk_schema::proto as p;
 
 pub struct Snapshot {
@@ -80,16 +79,32 @@ impl Client {
         crate::services::validate_target(Some(&target))?;
         let key = crate::client::target_key_of(&target)?;
         let namespace = self.enrollment_trust().await.outbox_namespace();
-        let mut seen = HashSet::new();
-        let mut cursor = None;
-        for _ in 0..256 {
+        let generation = self
+            .bound_transfer_generation()
+            .ok_or(TinkleError::SignedOut)?;
+        let revision = generation.dialogs.revision();
+        let incarnation = if let Some(db) = self.sqlite_storage() {
+            let principal = format!("user:{owner}");
+            Some(crate::views::read_db(move || db.cache_principal_incarnation(&principal)).await?)
+        } else {
+            None
+        };
+        let check = || {
+            self.transfer_application_fence()?;
+            if !self.session_state.active_on(generation)
+                || generation.dialogs.revision() != revision
+            {
+                return Err(TinkleError::Sync("owner dialog scope changed".into()));
+            }
+            Ok(())
+        };
+        let mut scan = crate::views::DialogScan::default();
+        loop {
+            check()?;
             let page = self
-                .load_dialogs(p::GetDialogsRequest {
-                    cursor,
-                    limit: Some(100),
-                    ..Default::default()
-                })
+                .load_dialogs_at_revision(&mut scan, 100, incarnation, revision)
                 .await?;
+            check()?;
             if let Some(dialog) = page.dialogs.into_iter().find(|d| d.target == Some(target)) {
                 let bot = page.users.iter().any(|u| matches!(&u.user_type,Some(p::user::UserType::Data(d)) if target.kind == Some(p::target::Kind::UserId(d.id)) && d.bot == Some(true)));
                 let basis = basis(
@@ -101,13 +116,9 @@ impl Client {
                 );
                 return Ok(Snapshot { dialog, bot, basis });
             }
-            let Some(next) = page.next_cursor.filter(|c| !c.is_empty()) else {
+            if !scan.more() {
                 break;
-            };
-            if next.len() > 4096 || !seen.insert(next.clone()) {
-                return Err(TinkleError::Sync("invalid dialog continuation".into()));
             }
-            cursor = Some(next);
         }
         Err(TinkleError::Sync("owner dialog unavailable".into()))
     }

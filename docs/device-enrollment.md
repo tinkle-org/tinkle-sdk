@@ -26,6 +26,40 @@ bounded task after initialization, without delaying the confirmed target result.
 
 ## Durable enrollment flow
 
+### Human sign-in
+
+Start on Bootstrap with an empty, conditional secure store. After `auth().send_code`,
+construct `SignInDetails` from the phone, code, and verification ID, then call
+[`Client::verify_sign_in`](../crates/tinkle-sdk/src/enrollment.rs) with those
+details and the store.
+
+Rust persists the operation before one SignIn attempt, stores the validated
+STAGED candidate, activates it, and persists ACTIVE before authenticating a
+fresh Returning connection. Only `SessionAuthorization::Active` yields
+`SignInAdmission { user_id, operation_id }`. Use these identifiers to bind the
+native cache and read the self profile separately.
+
+`send_code` and enrollment RPCs strip server diagnostic text while preserving
+error codes. `SignInError` carries no server or store diagnostics:
+
+| Error | Host action |
+|---|---|
+| `InvalidInput` | Correct the inputs. UniFFI maps failed `SignInDetails` construction to this error before dispatch. |
+| `Rejected` | Allow code correction. A definite SignIn `InvalidArgument`, `PermissionDenied`, or `Unauthenticated` requires an acknowledged conditional discard first. |
+| `Pending` | Check protected state and [recover](#enrollment-recovery) without resubmitting the code. This includes pending work, lost or malformed replies, unconfirmed discard, and activation or admission failure. |
+| `Storage` | Resolve namespace or initial operation persistence failure before submission. Check the store before retrying. |
+| `Unavailable` | Check client state. Verification excludes overlapping enrollment, signed-out clients, and existing ACTIVE sessions. |
+
+Dropping the waiter does not cancel an admitted attempt or release its lock.
+Logout or trust replacement prevents stale installation. Never infer rejection
+from cancellation. See [sign-in fixtures](sdk-coverage.md#human-sign-in).
+
+### Explicit staging
+
+Use this alternative when the host controls activation. `Auth::sign_in` checks
+any returned user ID against the enrollment before storing the candidate.
+`SignInOutcome` contains only `is_new_user` and the receipt, not a profile.
+
 ```rust,ignore
 // secure_store: Arc<dyn SecureEnrollmentStore>, implemented by the host.
 client.connect().await?;
@@ -101,6 +135,10 @@ namespace. UniFFI uses the same callbacks with `ProtectedEnrollmentNamespace`.
   revision authority.
 - `commit_current` returns the next revision, or None with no mutation if stale.
   Conditional hosts never fall back to unconditional `commit`.
+- `discard_rejected_operation(expected_revision, operation_id)` atomically removes
+  only the matching operation-only record and returns a fresh durable revision.
+  On conflict return None without mutation. Never discard a candidate or ACTIVE
+  record, or clear the namespace to retry a code.
 - `begin_clear(expected_revision)` atomically persists a durable cleanup marker
   only for that revision. It is idempotent. A marker rejects every old write and
   restoration, including after restart. False means superseded, with no change.
@@ -141,7 +179,7 @@ app/extension/process access must use serialized or conditional transactions so
 stale writes cannot replace newer active generations. Application SQLite and
 journal/cursor stores are separate and must never receive these bytes.
 
-The API is deliberately staged. `StoredEnrollment`/`PersistedEnrollment` has no
+The staging receipt `StoredEnrollment`/`PersistedEnrollment` has no
 public constructor and cannot produce a Returning key. `activate_enrollment`
 requires that receipt. Activation uses a separate, single-attempt pinned
 Bootstrap client with the original operation capability. The parent transport is
@@ -328,7 +366,8 @@ erase credentials, or advance a durable message checkpoint.
 
 ## Enrollment recovery
 
-After a lost SignIn result or process restart:
+After `Pending`, a lost result, or restart, check protected storage first. For
+an operation or candidate, use the operation ID saved with the original write:
 
 ```rust,ignore
 let operation = client.load_enrollment_operation(secure_store.clone(), &operation_id).await?;
@@ -350,13 +389,18 @@ Bootstrap. The prior secure active slot is preserved through staging.
 ## UniFFI surface
 
 `ClientConfigFfi` requires `ClientInfoFfi`, with all five labels and a complete
-`ClientOptionsFfi`. `TinkleClient` exports `send_code`, `prepare_enrollment`,
-`load_enrollment_operation`, `sign_in`, `resume_enrollment`, `rotate_enrollment`,
-`activate_enrollment` and `restore_active_enrollment`. `EnrollmentOperation` and
-`StoredEnrollment` are opaque object handles. SignIn returns a user protobuf
-projection, `is_new_user`, and the stored receipt; no key/capability is returned
-in a diagnostic-printable record. The public FFI trust constructor is Bootstrap;
-Returning is installed through validated secure-store restoration or activation.
+`ClientOptionsFfi`. [`TinkleClient`](../bindings/tinkle-sdk-ffi/src/enrollment.rs)
+exposes `send_code` and `verify_sign_in(phone_number, code, verification_id, store)`
+for [human sign-in](#human-sign-in). Keep `CodeDelivery` (verification ID, code
+type, and optional expiry), the operation ID, protected records, and store
+callbacks native-only.
+
+For explicit staging, `prepare_enrollment` returns an opaque `EnrollmentOperation`.
+`sign_in` returns `EnrollmentSignInResult` with `is_new_user` and an opaque
+`StoredEnrollment` for `activate_enrollment`. Recovery and rotation use
+`load_enrollment_operation`, `resume_enrollment`, `restore_active_enrollment`,
+and `rotate_enrollment`. The public FFI trust constructor is Bootstrap;
+Returning requires validated restoration or activation.
 
 This package supplies the asynchronous persistence contract, not an automatic
 Keychain/Keystore implementation. Hosts must implement that contract before

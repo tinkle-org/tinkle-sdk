@@ -1,9 +1,9 @@
 //! Original publications have no server status or cancellation method. Inspection is local;
 //! only Submit and explicit Retry may dispatch the exact durable command.
-use crate::{sending::Scope, Client, SendError as E};
+use crate::{sending::Scope, Client, SendError as E, TinkleError};
 use prost::Message;
 use rand::RngCore;
-use std::collections::HashSet;
+use std::{collections::HashSet, future::Future};
 use tinkle_sdk_schema::{
     methods::{socialservice, UNARY_REQUEST_LIMIT},
     proto as p,
@@ -31,17 +31,20 @@ pub struct Item {
     #[prost(message, optional, tag = "2")]
     pub source: Option<p::SocialMediaSource>,
 }
+fn social_source(source: p::MediaSource) -> Result<p::SocialMediaSource, E> {
+    use p::{media_source::Media as Input, social_media_source::Media as Output};
+    let media = match source.media {
+        Some(Input::Photo(photo)) => Output::Photo(photo),
+        Some(Input::Video(video)) => Output::Video(video),
+        _ => return Err(E::InvalidRequest),
+    };
+    Ok(p::SocialMediaSource { media: Some(media) })
+}
 impl Item {
     pub fn prepared(handle: String, source: p::MediaSource) -> Result<Self, E> {
-        use p::{media_source::Media as Input, social_media_source::Media as Output};
-        let media = match source.media {
-            Some(Input::Photo(photo)) => Output::Photo(photo),
-            Some(Input::Video(video)) => Output::Video(video),
-            _ => return Err(E::InvalidRequest),
-        };
         Ok(Self {
             handle,
-            source: Some(p::SocialMediaSource { media: Some(media) }),
+            source: Some(social_source(source)?),
         })
     }
     pub fn video(&self) -> Result<bool, E> {
@@ -128,13 +131,14 @@ impl Slot {
     // The old Swift encoder emitted a header followed by media. Permit that exact form
     // and canonical protobuf, not unknown fields or duplicate/ambiguous oneof selectors.
     fn verify_legacy_wire(kind: Kind, bytes: &[u8]) -> Result<(), E> {
-        let (canonical, header, tail) = match kind {
+        let (header, tail) = match kind {
             Kind::Daily => {
                 let mut r = p::PublishDailyRequest::decode(bytes).map_err(|_| E::InvalidRequest)?;
-                let canonical = r.encode_to_vec();
+                if r.encode_to_vec() == bytes {
+                    return Ok(());
+                }
                 let media = r.media.take();
                 (
-                    canonical,
                     r.encode_to_vec(),
                     p::PublishDailyRequest {
                         media,
@@ -145,10 +149,11 @@ impl Slot {
             }
             Kind::Post => {
                 let mut r = p::PublishPostRequest::decode(bytes).map_err(|_| E::InvalidRequest)?;
-                let canonical = r.encode_to_vec();
+                if r.encode_to_vec() == bytes {
+                    return Ok(());
+                }
                 let media = std::mem::take(&mut r.media);
                 (
-                    canonical,
                     r.encode_to_vec(),
                     p::PublishPostRequest {
                         media,
@@ -158,7 +163,7 @@ impl Slot {
                 )
             }
         };
-        if canonical != bytes && bytes.strip_prefix(header.as_slice()) != Some(tail.as_slice()) {
+        if bytes.strip_prefix(header.as_slice()) != Some(tail.as_slice()) {
             return Err(E::InvalidRequest);
         }
         Ok(())
@@ -289,24 +294,31 @@ impl Slot {
             || !policy.as_ref().is_some_and(|a| valid_policy(owner, a))
             || media.is_empty()
             || media.len() > kind.limit()
-            || self.items.len() != media.len()
             || caption.is_some_and(|c| !c.entities.is_empty() || c.text.len() >= 65536)
         {
             return Err(E::InvalidRequest);
         }
-        let mut sources = self
-            .items
-            .iter()
-            .map(|i| i.source.as_ref())
-            .collect::<Vec<_>>();
-        for m in &media {
-            let idx = sources
-                .iter()
-                .position(|s| *s == Some(m))
-                .ok_or(E::InvalidRequest)?;
-            sources.swap_remove(idx);
-        }
+        self.media_order(&media)?;
+        Self::verify_legacy_wire(kind, bytes)?;
         Ok((key, dual))
+    }
+
+    // Match every occurrence once, including repeated uploads in reordered Posts.
+    fn media_order(&self, media: &[p::SocialMediaSource]) -> Result<Vec<String>, E> {
+        if media.len() != self.items.len() {
+            return Err(E::InvalidRequest);
+        }
+        let mut remaining: Vec<_> = self.items.iter().collect();
+        media
+            .iter()
+            .map(|source| {
+                let pos = remaining
+                    .iter()
+                    .position(|item| item.source.as_ref() == Some(source))
+                    .ok_or(E::InvalidRequest)?;
+                Ok(remaining.swap_remove(pos).handle.clone())
+            })
+            .collect()
     }
     fn confirm(
         &mut self,
@@ -346,43 +358,87 @@ impl Slot {
     }
 }
 
-impl Client {
-    pub async fn publication(
-        &self,
+fn prepared_media(
+    kind: Kind,
+    sources: Vec<p::MediaSource>,
+) -> Result<Vec<p::SocialMediaSource>, E> {
+    if !(1..=kind.limit()).contains(&sources.len()) {
+        return Err(E::InvalidRequest);
+    }
+    sources
+        .into_iter()
+        .map(|source| {
+            crate::services::validate_media(Some(&source)).map_err(|_| E::InvalidRequest)?;
+            social_source(source)
+        })
+        .collect()
+}
+
+fn publication_active(client: &Client) -> bool {
+    client
+        .bound_transfer_generation()
+        .is_some_and(|g| client.session_state.active_on(g))
+        && !client.is_locally_suspended()
+        && !client.retirement.has_pending_loss()
+}
+
+impl Slot {
+    // Resolve both handle-based and prepared selections within one scope and CAS revision.
+    async fn publication(
+        client: &Client,
         owner: i64,
         kind: Kind,
-        command: Command,
+        require_active: bool,
+        resolve: impl FnOnce(&Slot) -> Result<Command, E>,
     ) -> Result<Snapshot, E> {
-        let client = self.own_dialog_scope(owner).await?;
+        let client = client.own_dialog_scope(owner).await?;
+        let active = || {
+            if require_active && !publication_active(&client) {
+                return Err(E::ScopeChanged);
+            }
+            Ok(())
+        };
+        active()?;
         let scope = Scope::capture(&client).await?;
         // Capture may have suspended across an account switch. The durable slot must
         // have the same authority as the fenced client that will dispatch the RPC.
         client.transfer_application_fence()?;
+        active()?;
         let row = scope
             .store(move |db, p, s| db.publication_slot(p, s, kind as i32))
             .await?;
+        active()?;
         let (mut rev, mut slot) = match row {
             Some((v, b)) => (v, Slot::decode(&*b).map_err(|_| E::Storage)?),
             None => (0, Slot::default()),
         };
-        let save = |rev, slot: &Slot| {
+        let save = |rev, slot: &Slot, admission: bool| {
             let bytes = slot.encode_to_vec();
-            scope.store(move |db, p, s| db.write_publication_slot(p, s, kind as i32, rev, &bytes))
+            let caller = client.background_clone();
+            scope.store(move |db, p, s| {
+                // A queued write may acquire the store gates after a denial. Settlement
+                // of an already dispatched request still belongs to this scoped slot.
+                if admission && require_active && !publication_active(&caller) {
+                    return Err(tinkle_sdk_storage::StorageError::CacheScopeChanged);
+                }
+                db.write_publication_slot(p, s, kind as i32, rev, &bytes)
+            })
         };
+        let command = resolve(&slot)?;
         let first = matches!(command, Command::Submit { .. });
         let dispatch = matches!(command, Command::Retry | Command::Submit { .. });
         match command {
             Command::Inspect => (),
             Command::Stage(items) => {
                 slot.stage(kind, items)?;
-                save(rev, &slot).await?
+                save(rev, &slot, true).await?
             }
             Command::Remove(handle) => {
                 if slot.original.is_some() {
                     return Err(E::Conflict);
                 }
                 slot.items.retain(|i| i.handle != handle);
-                save(rev, &slot).await?
+                save(rev, &slot, true).await?
             }
             Command::Import { items, original } => {
                 let mut imported = Slot::default();
@@ -390,12 +446,11 @@ impl Client {
                     imported.stage(kind, items)?
                 }
                 imported.original = original;
-                if let Some(bytes) = &imported.original {
+                if imported.original.is_some() {
                     imported.binding(owner, kind)?;
-                    Slot::verify_legacy_wire(kind, bytes)?;
                 }
                 if rev == 0 {
-                    save(rev, &imported).await?;
+                    save(rev, &imported, true).await?;
                     slot = imported
                 } else if slot != imported {
                     return Err(E::Conflict);
@@ -411,35 +466,139 @@ impl Client {
         }
         if dispatch && slot.receipt.is_none() {
             let (id, dual) = slot.binding(owner, kind)?;
-            save(rev, &slot).await?;
+            save(rev, &slot, true).await?;
             rev += 1;
             let method = match kind {
                 Kind::Daily => socialservice::PUBLISH_DAILY,
                 Kind::Post => socialservice::PUBLISH_POST,
             };
-            let response = client
-                .call_raw(method, slot.original.clone().ok_or(E::NotFound)?, 30_000)
-                .await;
+            // Guard every poll, including a wake after waiting for InitConnect. A
+            // denial produced by this call itself must retain its sanitized code.
+            let response = {
+                let mut call = std::pin::pin!(client.call_raw(
+                    method,
+                    slot.original.clone().ok_or(E::NotFound)?,
+                    30_000,
+                ));
+                std::future::poll_fn(|cx| {
+                    active()?;
+                    call.as_mut().poll(cx).map(Ok::<_, E>)
+                })
+                .await?
+            };
             match response {
-                Ok(bytes) => slot.confirm(kind, id, dual, &bytes)?,
-                Err(e) => {
+                Ok(bytes) => {
+                    active()?;
+                    slot.confirm(kind, id, dual, &bytes)?;
+                }
+                Err(mut e) => {
+                    if let TinkleError::Syntra(syntra_core::SyntraError::Rpc { message, .. }) =
+                        &mut e
+                    {
+                        *message = "publication request failed".into();
+                    }
                     if first
-                        && matches!(&e, crate::TinkleError::Syntra(rpc) if !rpc.is_unknown_outcome() && matches!(rpc.code(), syntra_core::ErrorCode::InvalidArgument | syntra_core::ErrorCode::PermissionDenied))
+                        && matches!(&e, TinkleError::Syntra(rpc) if !rpc.is_unknown_outcome() && matches!(rpc.code(), syntra_core::ErrorCode::InvalidArgument | syntra_core::ErrorCode::PermissionDenied))
                     {
                         slot.original = None;
-                        save(rev, &slot).await?;
+                        save(rev, &slot, false).await?;
                     }
                     return Err(e.into());
                 }
             }
-            save(rev, &slot).await?;
+            save(rev, &slot, false).await?;
         }
         scope.check()?;
+        active()?;
         Ok(Snapshot {
             items: slot.items,
             pending: slot.original.is_some(),
             receipt: slot.receipt,
         })
+    }
+}
+
+impl Client {
+    /// Inspect, edit or dispatch the current owner's durable publication slot.
+    pub async fn publication(
+        &self,
+        owner: i64,
+        kind: Kind,
+        command: Command,
+    ) -> Result<Snapshot, E> {
+        let dispatch = matches!(command, Command::Submit { .. } | Command::Retry);
+        Slot::publication(self, owner, kind, dispatch, |_| Ok(command)).await
+    }
+
+    /// Stage one complete native selection locally. Never append to a different draft.
+    pub async fn stage_prepared_publication(
+        &self,
+        owner: i64,
+        kind: Kind,
+        sources: Vec<p::MediaSource>,
+    ) -> Result<(), E> {
+        let media = prepared_media(kind, sources)?;
+        Slot::publication(self, owner, kind, true, move |slot| {
+            if slot.original.is_some() {
+                return Err(E::Conflict);
+            }
+            if !slot.items.is_empty() {
+                return if slot
+                    .items
+                    .iter()
+                    .map(|i| i.source.as_ref())
+                    .eq(media.iter().map(Some))
+                {
+                    Ok(Command::Inspect)
+                } else {
+                    Err(E::Conflict)
+                };
+            }
+            let items = media
+                .into_iter()
+                .map(|source| {
+                    Ok(Item {
+                        handle: key()?,
+                        source: Some(source),
+                    })
+                })
+                .collect::<Result<_, E>>()?;
+            Ok(Command::Stage(items))
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Submit exactly the staged media, in display order. A pending slot requires Retry.
+    pub async fn submit_prepared_publication(
+        &self,
+        owner: i64,
+        kind: Kind,
+        sources: Vec<p::MediaSource>,
+        caption: Option<String>,
+        audience: p::SocialAudience,
+        also_post: bool,
+    ) -> Result<Receipt, E> {
+        let media = prepared_media(kind, sources)?;
+        if (kind == Kind::Post && also_post)
+            || caption.as_ref().is_some_and(|s| s.len() >= 65536)
+            || audience.user_ids.len() > UNARY_REQUEST_LIMIT
+            || audience.encoded_len() > UNARY_REQUEST_LIMIT
+            || !valid_policy(owner, &audience)
+        {
+            return Err(E::InvalidRequest);
+        }
+        Slot::publication(self, owner, kind, true, move |slot| {
+            Ok(Command::Submit {
+                order: slot.media_order(&media).map_err(|_| E::Conflict)?,
+                caption,
+                audience,
+                also_post,
+            })
+        })
+        .await?
+        .receipt
+        .ok_or(E::InvalidRequest)
     }
 }
 
@@ -540,8 +699,437 @@ mod tests {
         assert!(slot.confirm(Kind::Daily, key, true, &partial).is_err());
         assert_eq!(slot.original.as_ref(), Some(&original));
         assert!(slot.receipt.is_none());
-        let mut extra = original;
-        extra.extend_from_slice(&[0x38, 1]);
-        assert!(Slot::verify_legacy_wire(Kind::Daily, &extra).is_err());
+        for extra in [&[0x38, 1][..], &[0x22, 2, 8, 2], &[0x12, 2, 18, 0]] {
+            slot.original = Some([original.as_slice(), extra].concat());
+            assert!(matches!(
+                slot.binding(42, Kind::Daily),
+                Err(E::InvalidRequest)
+            ));
+        }
+    }
+
+    async fn fixture(listener: &tokio::net::TcpListener) -> (Client, tempfile::TempDir) {
+        use crate::session_review_tests::support;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::Storage::open(dir.path().join("db").to_str().unwrap()).unwrap());
+        let mut enrollment = crate::Enrollment::new([9; 32], [8; 8], 1).unwrap();
+        enrollment.active_user_id = Some(42);
+        let client = Client::new_sqlite(
+            support::config(listener.local_addr().unwrap()),
+            crate::TrustSource::Returning {
+                trust: support::trust(),
+                enrollment,
+            },
+            db,
+        );
+        client.set_principal_user_id(42).await;
+        (client, dir)
+    }
+
+    async fn connected() -> (Client, syntra_net::tcp::HostHandle, tempfile::TempDir) {
+        use crate::session_review_tests::accept_returning;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, dir) = fixture(&listener).await;
+        let (connected, host) = tokio::join!(client.connect(), accept_returning(&listener));
+        connected.unwrap();
+        (client, host, dir)
+    }
+
+    fn uploads() -> Vec<p::MediaSource> {
+        vec![p::MediaSource {
+            media: Some(p::media_source::Media::Photo(p::PhotoSource {
+                file_id: 17,
+                ..Default::default()
+            })),
+        }]
+    }
+
+    #[tokio::test]
+    async fn withdrawal_during_capture_blocks_album_and_publication_before_write() {
+        use crate::sending::attachments::{Command as Attachment, Lane};
+        let (client, host, _dir) = connected().await;
+        let sending = client.sending();
+        let target = p::Target {
+            kind: Some(p::target::Kind::UserId(7)),
+        };
+        let gate = client.checkpoint_save.lock().await;
+        let mut stage = Box::pin(client.stage_prepared_publication(42, Kind::Daily, uploads()));
+        let album = || sending.send_chat_media(42, target, [uploads(), uploads()].concat());
+        let mut send = Box::pin(album());
+        assert!(futures_util::poll!(&mut stage).is_pending());
+        assert!(futures_util::poll!(&mut send).is_pending());
+        client
+            .session_state
+            .denial(client.session_generation().unwrap());
+        drop(gate);
+        assert!(client.is_connected().await);
+        assert!(matches!(stage.await, Err(E::ScopeChanged)));
+        assert!(matches!(send.await, Err(E::ScopeChanged)));
+        assert!(matches!(album().await, Err(E::ScopeChanged)));
+        assert!(sending.jobs().await.unwrap().is_empty());
+        assert!(sending
+            .chat_attachment(42, target, Lane::Media, Attachment::Inspect)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(client
+            .publication(42, Kind::Daily, Command::Inspect)
+            .await
+            .unwrap()
+            .items
+            .is_empty());
+        client.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn offline_album_cannot_borrow_a_later_socket_or_retry_after_denial() {
+        use crate::sending::attachments::{Command as Attachment, Lane};
+        use crate::session_review_tests::accept_returning;
+        use crate::OutgoingState::ActionPrepared;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, _dir) = fixture(&listener).await;
+        let sending = client.sending();
+        let target = p::Target {
+            kind: Some(p::target::Kind::UserId(7)),
+        };
+        // Poll once offline and do not advance the composer until Returning is live.
+        let mut send =
+            Box::pin(sending.send_chat_media(42, target, [uploads(), uploads()].concat()));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        let (connected, host) = tokio::join!(client.connect(), accept_returning(&listener));
+        connected.unwrap();
+        assert_eq!(send.await.unwrap(), ActionPrepared);
+        client
+            .session_state
+            .denial(client.session_generation().unwrap());
+        let command = |action| sending.chat_attachment(42, target, Lane::Media, action);
+        assert!(matches!(
+            command(Attachment::Retry).await,
+            Err(E::ScopeChanged)
+        ));
+        assert_eq!(
+            command(Attachment::Inspect).await.unwrap(),
+            Some(ActionPrepared)
+        );
+        client.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn publication_denial_preserves_code_and_fences_an_inflight_post_and_retry() {
+        use crate::session_review_tests::support;
+        use std::{sync::Arc, time::Duration};
+        use syntra_core::{
+            proto::{frame, rpc_result::Outcome, Frame, RpcError, RpcResult},
+            secure_channel::{self, Mode, Secret32},
+        };
+        use tokio::{sync::Notify, time::timeout};
+
+        struct Keys;
+        impl secure_channel::KeyStore for Keys {
+            fn lookup(
+                &self,
+                _: &secure_channel::Context,
+            ) -> Result<Secret32, secure_channel::Error> {
+                Ok(Secret32::new([9; 32]))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, _dir) = fixture(&listener).await;
+        let mut security = support::server_security();
+        security.mode = Mode::Returning;
+        security.store = Some(Arc::new(Keys));
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let signals = (arrived.clone(), release.clone());
+        let code = crate::ErrorCode::PermissionDenied;
+        let accept = async move {
+            support::accept_with_security(
+                listener.accept().await.unwrap().0,
+                security,
+                move |r, _| {
+                    let signals = signals.clone();
+                    async move {
+                        let outcome = match r.method.as_str() {
+                            tinkle_sdk_schema::methods::accountservice::GET_SESSIONS => {
+                                Outcome::Payload(vec![])
+                            }
+                            socialservice::PUBLISH_DAILY => Outcome::Error(RpcError {
+                                code: code as i32,
+                                message: "private denial".into(),
+                            }),
+                            socialservice::PUBLISH_POST => {
+                                signals.0.notify_one();
+                                signals.1.notified().await;
+                                Outcome::Payload(
+                                    p::PublishPostResponse {
+                                        post_id: 7,
+                                        ..Default::default()
+                                    }
+                                    .encode_to_vec(),
+                                )
+                            }
+                            _ => panic!("unexpected RPC"),
+                        };
+                        Frame {
+                            version: 1,
+                            request_id: 1,
+                            body: Some(frame::Body::Result(RpcResult {
+                                outcome: Some(outcome),
+                            })),
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap()
+        };
+        let (connected, host) = tokio::join!(client.connect(), accept);
+        connected.unwrap();
+        for kind in [Kind::Daily, Kind::Post] {
+            client
+                .stage_prepared_publication(42, kind, uploads())
+                .await
+                .unwrap();
+        }
+        let submit = |kind| {
+            client.submit_prepared_publication(
+                42,
+                kind,
+                uploads(),
+                None,
+                p::SocialAudience {
+                    mode: 1,
+                    user_ids: vec![],
+                },
+                false,
+            )
+        };
+        let mut post = Box::pin(submit(Kind::Post));
+        let wait = Duration::from_secs(5);
+        tokio::select! {
+            _ = arrived.notified() => (),
+            _ = &mut post => panic!("premature completion"),
+            _ = tokio::time::sleep(wait) => panic!("no post"),
+        }
+        let db = client.sqlite_storage().unwrap();
+        let read_post = || {
+            db.publication_slot(
+                "user:42",
+                &support::trust().outbox_namespace(),
+                Kind::Post as i32,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let frozen = read_post();
+        let denied = timeout(wait, submit(Kind::Daily))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(denied, E::Rpc(TinkleError::Syntra(syntra_core::SyntraError::Rpc {
+                code: crate::ErrorCode::PermissionDenied, message, ..
+            })) if message == "publication request failed")
+        );
+        assert!(client.is_connected().await);
+        release.notify_one();
+        assert!(matches!(
+            timeout(wait, post).await,
+            Ok(Err(E::ScopeChanged))
+        ));
+        assert!(matches!(submit(Kind::Daily).await, Err(E::ScopeChanged)));
+        assert!(matches!(
+            timeout(wait, client.publication(42, Kind::Post, Command::Retry)).await,
+            Ok(Err(E::ScopeChanged))
+        ));
+        assert_eq!(read_post(), frozen);
+        for kind in [Kind::Daily, Kind::Post] {
+            let slot = client
+                .publication(42, kind, Command::Inspect)
+                .await
+                .unwrap();
+            assert_eq!(slot.pending, kind == Kind::Post);
+            assert!(slot.receipt.is_none());
+        }
+        client.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn prepared_publications_bind_owner_order_and_retry_only_frozen_media() {
+        use crate::session_review_tests::support;
+        use p::media_source::Media;
+        let (client, host, _dir) = connected().await;
+        let db = client.sqlite_storage().unwrap();
+        let namespace = support::trust().outbox_namespace();
+        let photo = p::MediaSource {
+            media: Some(Media::Photo(p::PhotoSource {
+                file_id: i64::MAX,
+                ..Default::default()
+            })),
+        };
+        let video = p::MediaSource {
+            media: Some(Media::Video(p::VideoSource {
+                file_id: 7,
+                thumbnail: Some(p::ThumbnailSource {
+                    file_id: 8,
+                    width: 320,
+                    height: 90,
+                }),
+                ..Default::default()
+            })),
+        };
+        let policy = p::SocialAudience {
+            mode: 2,
+            user_ids: vec![i64::MAX, 9],
+        };
+        let refused = |error| {
+            assert!(
+                matches!(error, E::Rpc(TinkleError::Syntra(syntra_core::SyntraError::Rpc {
+                    code: crate::ErrorCode::Unimplemented, message, ..
+                })) if message == "publication request failed")
+            );
+        };
+        for kind in [Kind::Daily, Kind::Post] {
+            let mut sources = vec![video.clone()];
+            if kind == Kind::Post {
+                sources.extend([photo.clone(), photo.clone()]);
+            }
+            let read = || {
+                db.publication_slot("user:42", &namespace, kind as i32)
+                    .unwrap()
+            };
+            let stage = |owner| client.stage_prepared_publication(owner, kind, sources.clone());
+            let submit = |owner, items| {
+                client.submit_prepared_publication(
+                    owner,
+                    kind,
+                    items,
+                    Some(String::new()),
+                    policy.clone(),
+                    kind == Kind::Daily,
+                )
+            };
+            let mut order = sources.clone();
+            order.reverse();
+            assert!(matches!(
+                stage(43).await,
+                Err(E::Rpc(TinkleError::SignedOut))
+            ));
+            assert!(matches!(submit(42, order.clone()).await, Err(E::Conflict)));
+            assert!(read().is_none());
+            stage(42).await.unwrap();
+            let staged = read();
+            stage(42).await.unwrap();
+            assert!(matches!(
+                submit(43, order.clone()).await,
+                Err(E::Rpc(TinkleError::SignedOut))
+            ));
+            let changed = vec![photo.clone(); order.len()];
+            assert!(matches!(submit(42, changed).await, Err(E::Conflict)));
+            assert_eq!(read(), staged);
+
+            refused(submit(42, order.clone()).await.unwrap_err());
+            let (rev, body) = read().unwrap();
+            let slot = Slot::decode(body.as_slice()).unwrap();
+            let bytes = slot.original.as_deref().unwrap();
+            let (media, audience, caption) = match kind {
+                Kind::Daily => {
+                    let r = p::PublishDailyRequest::decode(bytes).unwrap();
+                    assert!(r.also_publish_post && r.post_audience.is_none());
+                    (vec![r.media.unwrap()], r.audience, r.caption)
+                }
+                Kind::Post => {
+                    let r = p::PublishPostRequest::decode(bytes).unwrap();
+                    (r.media, r.audience, r.caption)
+                }
+            };
+            let expected = order
+                .iter()
+                .map(|source| match source.media.clone().unwrap() {
+                    Media::Photo(p) => p::social_media_source::Media::Photo(p),
+                    Media::Video(v) => p::social_media_source::Media::Video(v),
+                    _ => panic!("unexpected media"),
+                })
+                .map(|media| p::SocialMediaSource { media: Some(media) })
+                .collect::<Vec<_>>();
+            assert_eq!(media, expected);
+            assert_eq!(audience.as_ref(), Some(&policy));
+            assert_eq!(caption.unwrap().text, "");
+            assert!(matches!(stage(42).await, Err(E::Conflict)));
+            assert!(matches!(submit(42, order).await, Err(E::Conflict)));
+            let inspect = client
+                .publication(42, kind, Command::Inspect)
+                .await
+                .unwrap();
+            assert!(inspect.pending);
+            let retry = client.publication(42, kind, Command::Retry).await;
+            refused(retry.err().unwrap());
+            assert_eq!(read(), Some((rev + 1, body)));
+        }
+        client.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn retry_rejects_ambiguous_retained_wire_before_save_and_redacts_rpc_errors() {
+        use crate::session_review_tests::support;
+        let (client, host, _dir) = connected().await;
+        let db = client.sqlite_storage().unwrap();
+
+        let item = |handle: &str, file_id| Item {
+            handle: handle.into(),
+            source: Some(p::SocialMediaSource::decode(&[10, 2, 8, file_id][..]).unwrap()),
+        };
+        let mut original = p::PublishPostRequest {
+            request_id: key().unwrap(),
+            audience: Some(p::SocialAudience {
+                mode: 3,
+                user_ids: vec![],
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        // Swift header first, then two photos in reverse picker order.
+        original.extend([18, 4, 10, 2, 8, 2, 18, 4, 10, 2, 8, 1]);
+        let mut slot = Slot {
+            items: vec![item("a", 1), item("b", 2)],
+            original: Some(original),
+            receipt: None,
+        };
+        let clean = slot.encode_to_vec();
+        // A second audience merges to the same policy under ordinary prost decoding.
+        slot.original.as_mut().unwrap().extend([34, 2, 8, 3]);
+        let corrupted = slot.encode_to_vec();
+        let namespace = support::trust().outbox_namespace();
+        let write = |rev, body: &[u8]| {
+            db.write_publication_slot("user:42", &namespace, Kind::Post as i32, rev, body)
+                .unwrap()
+        };
+        let read = || {
+            db.publication_slot("user:42", &namespace, Kind::Post as i32)
+                .unwrap()
+                .unwrap()
+        };
+        write(0, &corrupted);
+        let retry = || client.publication(42, Kind::Post, Command::Retry);
+        assert!(matches!(retry().await, Err(E::InvalidRequest)));
+        assert!(read() == (1, corrupted));
+
+        // The fixture refuses valid dispatches. Keep the code, not the peer's text.
+        write(1, &clean);
+        assert!(matches!(retry().await,
+            Err(E::Rpc(TinkleError::Syntra(syntra_core::SyntraError::Rpc {
+                code: crate::ErrorCode::Unimplemented, message, ..
+            }))) if message == "publication request failed"
+        ));
+        assert!(read() == (3, clean));
+        client.close().await;
+        host.close().await;
     }
 }

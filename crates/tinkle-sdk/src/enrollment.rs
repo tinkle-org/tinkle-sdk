@@ -130,6 +130,15 @@ pub trait SecureEnrollmentStore: Send + Sync {
     ) -> Result<Option<String>, SecureStoreError> {
         Err(SecureStoreError)
     }
+    /// Remove only this rejected, operation-only record at the expected revision.
+    /// Return the new durable revision, or None without writing on any conflict.
+    async fn discard_rejected_operation(
+        &self,
+        _expected_revision: &str,
+        _operation_id: &str,
+    ) -> Result<Option<String>, SecureStoreError> {
+        Err(SecureStoreError)
+    }
     /// Persist a cleanup tombstone only if the full revision still matches.
     /// Idempotent for that revision; reject writes/loads until explicit host reset
     /// creates a new incarnation. False means superseded and changes nothing.
@@ -331,7 +340,7 @@ impl SignInDetails {
             || details.phone_number.len() > 32
             || details.code.is_empty()
             || details.code.len() > 32
-            || details.verification_id.is_empty()
+            || details.verification_id.trim().is_empty()
             || details.verification_id.len() > 256
         {
             return Err(TinkleError::Codec(
@@ -360,6 +369,33 @@ impl fmt::Debug for SignInDetails {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SignInDetails([redacted])")
     }
+}
+
+/// Cache binding for the admitted account. Neither identifier is a credential.
+pub struct SignInAdmission {
+    pub user_id: i64,
+    pub operation_id: String,
+}
+
+impl fmt::Debug for SignInAdmission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SignInAdmission([redacted])")
+    }
+}
+
+/// Code submission failures have no server or storage diagnostics.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SignInError {
+    #[error("invalid verification input")]
+    InvalidInput,
+    #[error("verification rejected")]
+    Rejected,
+    #[error("resume enrollment from protected storage")]
+    Pending,
+    #[error("protected storage unavailable")]
+    Storage,
+    #[error("account unavailable")]
+    Unavailable,
 }
 
 /// Receipt minted only after operation persistence is acknowledged (or loaded).
@@ -402,14 +438,13 @@ impl fmt::Debug for PersistedEnrollment {
     }
 }
 
-/// SignIn's user projection and durable candidate. Does not promote Bootstrap.
+/// Account creation and durable staging. Read the self profile only after admission.
 pub struct SignInOutcome {
-    pub user: Option<proto::User>,
     pub is_new_user: bool,
     pub enrollment: PersistedEnrollment,
 }
 impl fmt::Debug for SignInOutcome {
-    /// Redact the sign-in projection and enrollment from diagnostics.
+    /// Keep candidate metadata out of diagnostics.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SignInOutcome([redacted])")
     }
@@ -720,6 +755,25 @@ async fn commit(
     // A pending operation or ambiguous activation must fence predecessor evidence.
     client.invalidate_retirement_binding().await;
     let encoded = record.encode()?;
+    persist(
+        client,
+        epoch,
+        store,
+        &record.operation_id,
+        Some((kind, encoded)),
+    )
+    .await
+}
+
+// A rejected operation is removed under the same revision fence as a write.
+async fn persist(
+    client: &Client,
+    epoch: &EnrollmentEpoch,
+    store: &Arc<dyn SecureEnrollmentStore>,
+    operation_id: &str,
+    write: Option<(SecureWrite, SecretBlob)>,
+) -> Result<(), TinkleError> {
+    epoch.check(client)?;
     let revision = client.authorization.store_revision(store.as_ref());
     // Only conditional writes need an exact revision receipt before cleanup.
     // Legacy clear must dominate old writes even when their callbacks stall.
@@ -729,17 +783,26 @@ async fn commit(
         .transpose()?;
     let store = store.clone();
     let owner = client.background_clone();
-    let operation_id = record.operation_id.clone();
+    let operation_id = operation_id.to_owned();
     // Do not drop the host future on waiter timeout/cancellation: only its exact
     // receipt can attribute the resulting revision. Snapshot freshness cannot.
     let task = tokio::spawn(async move {
         let _writing = writing;
         if let Some(previous) = revision.as_deref() {
-            let next = store
-                .commit_current(previous, kind, &operation_id, &encoded)
-                .await
-                .map_err(|_| storage_error())?
-                .ok_or_else(storage_error)?;
+            let next = match write {
+                Some((kind, encoded)) => {
+                    store
+                        .commit_current(previous, kind, &operation_id, &encoded)
+                        .await
+                }
+                None => {
+                    store
+                        .discard_rejected_operation(previous, &operation_id)
+                        .await
+                }
+            }
+            .map_err(|_| storage_error())?
+            .ok_or_else(storage_error)?;
             if next.is_empty() || next.len() > 256 || next == previous {
                 return Err(storage_error());
             }
@@ -751,6 +814,7 @@ async fn commit(
                 Some(next),
             )?;
         } else {
+            let (kind, encoded) = write.ok_or_else(storage_error)?;
             store
                 .commit(kind, &operation_id, &encoded)
                 .await
@@ -766,6 +830,105 @@ async fn commit(
 }
 
 impl Client {
+    /// Submit a new human challenge once. After admission, dropping the waiter does
+    /// not strand an operation between its durable write and submission.
+    pub async fn verify_sign_in(
+        &self,
+        details: SignInDetails,
+        store: Arc<dyn SecureEnrollmentStore>,
+    ) -> Result<SignInAdmission, SignInError> {
+        let epoch = self
+            .authorization
+            .generation()
+            .map_err(|_| SignInError::Unavailable)?;
+        let flow = self
+            .enrollment_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| SignInError::Unavailable)?;
+        let epoch = epoch.for_endpoint(self);
+        let client = self.clone();
+        tokio::spawn(async move {
+            let _flow = flow;
+            client.verify_locked(epoch, details, store).await
+        })
+        .await
+        .map_err(|_| SignInError::Pending)?
+    }
+
+    async fn verify_locked(
+        &self,
+        epoch: EnrollmentEpoch,
+        details: SignInDetails,
+        store: Arc<dyn SecureEnrollmentStore>,
+    ) -> Result<SignInAdmission, SignInError> {
+        use syntra_core::{error::SyntraError, ErrorCode};
+        use SignInError::{Pending, Rejected, Storage, Unavailable};
+
+        if !matches!(&*self.trust_source.read().await, TrustSource::Bootstrap(_)) {
+            return Err(Unavailable);
+        }
+        let snapshot = self
+            .bind_namespace(&epoch, store.clone())
+            .await
+            .map_err(|_| Storage)?
+            .ok_or(Storage)?;
+        if snapshot.has_pending {
+            return Err(Pending);
+        }
+        if snapshot.active.is_some() {
+            return Err(Unavailable);
+        }
+        let record =
+            fresh_operation(self.enrollment_trust().await, &epoch).map_err(|_| Unavailable)?;
+        commit(self, &epoch, &store, SecureWrite::Operation, &record)
+            .await
+            .map_err(|_| Storage)?;
+        let operation = DurableOperation {
+            epoch,
+            record,
+            store,
+        };
+        let staged = self.auth().stage_sign_in(details, &operation).await;
+        operation.epoch.check(self).map_err(|_| Pending)?;
+        let signed = match staged {
+            Ok(signed) => signed,
+            Err(
+                ref error @ TinkleError::Syntra(SyntraError::Rpc {
+                    code:
+                        ErrorCode::InvalidArgument
+                        | ErrorCode::PermissionDenied
+                        | ErrorCode::Unauthenticated,
+                    ..
+                }),
+            ) if !error.is_unknown_outcome() => {
+                persist(
+                    self,
+                    &operation.epoch,
+                    &operation.store,
+                    operation.operation_id(),
+                    None,
+                )
+                .await
+                .map_err(|_| Pending)?;
+                return Err(Rejected);
+            }
+            Err(_) => return Err(Pending),
+        };
+        let status = self
+            .activate_persisted(&signed.enrollment)
+            .await
+            .map_err(|_| Pending)?;
+        operation.epoch.check(self).map_err(|_| Pending)?;
+        if self.session_status().await.authorization != crate::SessionAuthorization::Active {
+            return Err(Pending);
+        }
+        Ok(SignInAdmission {
+            user_id: status.user_id,
+            operation_id: status.operation_id,
+        })
+    }
+
     /// Bind one atomic host view without adopting another coordinator's later revision.
     async fn bind_namespace(
         &self,

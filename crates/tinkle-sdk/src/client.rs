@@ -286,6 +286,56 @@ pub(crate) struct IngestBatch<'a> {
     pub exclude: &'a HashSet<i64>,
 }
 
+/// Network reads share the original principal and connection, including during initialization.
+pub(crate) struct MessageReadScope {
+    pub(crate) caller: Client,
+    method: &'static str,
+    authority: crate::authorization::EnrollmentEpoch,
+    principal: String,
+    generation: Arc<LiveGeneration>,
+    close: tokio::sync::watch::Receiver<()>,
+}
+
+impl MessageReadScope {
+    fn check(&self, require_active: bool) -> Result<(), TinkleError> {
+        self.authority.check(&self.caller)?;
+        self.caller.check_call_admission(self.method)?;
+        let generation = &self.generation;
+        if generation.retiring.load(Ordering::SeqCst)
+            || self.close.has_changed().unwrap_or(true)
+            || self.caller.is_locally_suspended()
+            || (require_active
+                && (!generation.open.load(Ordering::SeqCst)
+                    || (generation.returning && !self.caller.session_state.active_on(generation))))
+            || !self
+                .caller
+                .principal
+                .try_read()
+                .is_ok_and(|p| *p == self.principal)
+        {
+            return Err(TinkleError::Sync("message read scope changed".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn read<T>(
+        &self,
+        call: impl std::future::Future<Output = Result<T, TinkleError>>,
+    ) -> Result<T, TinkleError> {
+        let mut call = std::pin::pin!(call);
+        let result = std::future::poll_fn(|cx| {
+            // A peer can close immediately after a terminal RPC denial. Poll the
+            // original call for that error, but never deliver a success after loss.
+            self.check(self.generation.open.load(Ordering::SeqCst))?;
+            call.as_mut().poll(cx)
+        })
+        .await;
+        // Preserve a current RPC denial even though it withdraws authorization.
+        self.check(result.is_ok())?;
+        result
+    }
+}
+
 /// Original application and durable cache scope of a read. Never recapture after receiving data.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct MessageIngestFence {
@@ -323,18 +373,22 @@ struct CatchupCommitCtx<'a> {
 }
 
 tokio::task_local! {
-    static RECONCILE_WRITERS: TaskTracker;
+    static RECONCILE_WRITERS: (TaskTracker, Arc<crate::sync::ReconcileClaim>);
 }
 
 /// A deadline cancels future pages, but SQLite may already be committing this one.
 /// Drain only this run's writers before releasing its single-flight slot.
-async fn reconcile_with_deadline<T>(
-    deadline: tokio::time::Instant,
+async fn reconcile_with_claim<T>(
+    claim: &Arc<crate::sync::ReconcileClaim>,
+    deadline: Option<tokio::time::Instant>,
     work: impl std::future::Future<Output = T>,
 ) -> Result<T, tokio::time::error::Elapsed> {
     let writers = TaskTracker::new();
-    let work = RECONCILE_WRITERS.scope(writers.clone(), work);
-    let result = tokio::time::timeout_at(deadline, work).await;
+    let work = RECONCILE_WRITERS.scope((writers.clone(), claim.clone()), work);
+    let result = match deadline {
+        Some(end) => tokio::time::timeout_at(end, work).await,
+        None => Ok(work.await),
+    };
     writers.close();
     writers.wait().await;
     result
@@ -344,7 +398,12 @@ fn spawn_checkpoint<T: Send + 'static>(
     write: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
     match RECONCILE_WRITERS.try_with(Clone::clone) {
-        Ok(writers) => writers.spawn_blocking(write),
+        // External cancellation can also drop the deadline drain. The admitted
+        // writer retains its share of the claim until the commit gate is released.
+        Ok((writers, claim)) => writers.spawn_blocking(move || {
+            let _claim = claim;
+            write()
+        }),
         Err(_) => tokio::task::spawn_blocking(write),
     }
 }
@@ -1336,6 +1395,7 @@ impl Client {
         #[cfg(not(target_arch = "wasm32"))]
         if changed {
             self.reconcile_epoch.fetch_add(1, Ordering::SeqCst);
+            *self.interests.lock().await = Interests::default();
             self.catchup_pending.lock().await.clear();
         }
         *self.principal.write().await = p.clone();
@@ -2574,55 +2634,87 @@ impl Client {
             .await
     }
 
-    /// Fetch specific messages, chunking to `MAX_MESSAGE_IDS_PER_REQUEST`
-    /// internally, using the active Syntra connection for every chunk.
+    /// Fetch specific messages in one conversation. A scope change or invalid
+    /// batch discards the entire result, including previously retrieved bodies.
     pub async fn get_messages(
         &self,
         target: tinkle_sdk_schema::proto::Target,
         message_ids: Vec<i64>,
     ) -> Result<tinkle_sdk_schema::proto::GetMessagesResponse, TinkleError> {
-        if target.kind.is_none() {
-            return Err(TinkleError::Codec("target kind missing".into()));
-        }
+        crate::services::validate_target(Some(&target))?;
         for id in &message_ids {
             if *id <= 0 {
                 return Err(TinkleError::Codec("message_ids must be positive".into()));
             }
         }
         if message_ids.is_empty() {
-            return Ok(tinkle_sdk_schema::proto::GetMessagesResponse {
-                messages: vec![],
-                users: vec![],
-                chats: vec![],
-            });
+            return Ok(Default::default());
         }
-        let chunks = tinkle_sdk_schema::sync::chunk_message_ids(&message_ids);
-        let mut messages = Vec::new();
-        let mut users = Vec::new();
-        let mut chats = Vec::new();
-        for chunk in chunks {
-            let req = tinkle_sdk_schema::proto::GetMessagesRequest {
-                target: Some(target),
-                message_ids: chunk,
-            };
-            let resp = self.get_messages_single(req).await?;
-            messages.extend(resp.messages);
-            users.extend(resp.users);
-            chats.extend(resp.chats);
-        }
-        Ok(tinkle_sdk_schema::proto::GetMessagesResponse {
-            messages,
-            users,
-            chats,
+        self.fetch_message_batches(tinkle_sdk_schema::proto::GetMessagesRequest {
+            target: Some(target),
+            message_ids,
         })
+        .await
     }
 
-    /// Dispatch one already-chunked body fetch through the typed validation boundary.
-    async fn get_messages_single(
+    /// Both lookup entry points validate the full request before this first admission.
+    pub(crate) async fn fetch_message_batches(
         &self,
         req: tinkle_sdk_schema::proto::GetMessagesRequest,
     ) -> Result<tinkle_sdk_schema::proto::GetMessagesResponse, TinkleError> {
-        self.messages().get_messages(req).await
+        use tinkle_sdk_schema::proto::{GetMessagesRequest, GetMessagesResponse};
+        use tinkle_sdk_schema::sync::{GET_MESSAGES_METHOD, MAX_MESSAGE_IDS_PER_REQUEST};
+
+        let scope = self.message_read_scope(GET_MESSAGES_METHOD).await?;
+        let api = scope.caller.messages();
+        if req.message_ids.len() <= MAX_MESSAGE_IDS_PER_REQUEST {
+            return scope.read(api.get_messages_batch(req)).await;
+        }
+        let mut merged = GetMessagesResponse::default();
+        for chunk in req.message_ids.chunks(MAX_MESSAGE_IDS_PER_REQUEST) {
+            let response = scope
+                .read(api.get_messages_batch(GetMessagesRequest {
+                    target: req.target,
+                    message_ids: chunk.to_vec(),
+                }))
+                .await?;
+            merged.messages.extend(response.messages);
+            merged.users.extend(response.users);
+            merged.chats.extend(response.chats);
+        }
+        scope.check(true)?;
+        Ok(merged)
+    }
+
+    pub(crate) async fn message_read_scope(
+        &self,
+        method: &'static str,
+    ) -> Result<MessageReadScope, TinkleError> {
+        self.check_call_admission(method)?;
+        let authority = self.authorization.generation()?;
+        let (epoch, revision) = self.transfer_application_fence()?;
+        let generation = self
+            .call_generation
+            .clone()
+            .or_else(|| self.session_state.generation())
+            .filter(|g| g.open.load(Ordering::SeqCst))
+            .ok_or_else(|| {
+                TinkleError::NotConnected("message read requires a connection".into())
+            })?;
+        let mut caller = self.for_application_scope(epoch, revision);
+        caller.call_generation = Some(generation.clone());
+        let close = caller.view_close.subscribe();
+        let principal = self.principal().await;
+        let scope = MessageReadScope {
+            caller,
+            method,
+            authority,
+            principal,
+            generation,
+            close,
+        };
+        scope.check(true)?;
+        Ok(scope)
     }
 
     /// List retained mutations strictly after one accept position.
@@ -2749,20 +2841,22 @@ impl Client {
                 "authenticated principal unknown; call set_principal_user_id after sign_in".into(),
             ));
         }
-        let Some(run_generation) = mgr.begin_reconcile(target_key).await else {
+        let Some(claim) = mgr.begin_reconcile(target_key) else {
             return Ok(0);
         };
         // Time out the work, not the cleanup that releases this target for the next tap.
-        let work =
-            self.reconcile_target_inner(&mgr, &principal, run_generation, target_key, target, None);
-        let result = match deadline {
-            None => work.await,
-            Some(end) => reconcile_with_deadline(end, work)
-                .await
-                .unwrap_or_else(|_| Err(TinkleError::Sync("push reconcile timed out".into()))),
-        };
-        mgr.end_reconcile(target_key, run_generation, result.is_err())
-            .await;
+        let work = self.reconcile_target_inner(
+            &mgr,
+            &principal,
+            claim.generation,
+            target_key,
+            target,
+            None,
+        );
+        let result = reconcile_with_claim(&claim, deadline, work)
+            .await
+            .unwrap_or_else(|_| Err(TinkleError::Sync("push reconcile timed out".into())));
+        claim.finish(result.is_err());
         if let Err(e) = &result {
             mgr.emit_event(SyncEvent::ReconcileFailed {
                 target_key: target_key.to_string(),
@@ -4410,11 +4504,20 @@ impl Client {
     /// per-target failures surface as `ReconcileFailed` events, not as an
     /// early return.
     pub async fn reconcile_now(&self) -> Result<(), TinkleError> {
+        let (epoch, revision) = self.transfer_application_fence()?;
         let keys = self.tracked_targets().await;
-        for key in keys {
-            let _ = self.reconcile_target(&key).await;
+        if keys.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let scope = self
+            .for_application_scope(epoch, revision)
+            .message_read_scope(tinkle_sdk_schema::sync::LIST_MESSAGE_CHANGES_METHOD)
+            .await?;
+        for key in keys {
+            scope.check(true)?;
+            let _ = scope.caller.reconcile_target(&key).await;
+        }
+        scope.check(true)
     }
 
     /// Durable journal cursor for one target (`None` when never reconciled).
@@ -4502,7 +4605,7 @@ impl Client {
         let keys = self.tracked_targets().await;
         for key in keys {
             if let Err(e) = self.reconcile_target(&key).await {
-                tracing::debug!(target_key = %key, error = %e, "initial reconcile failed");
+                tracing::debug!(code = ?e.code(), "initial reconcile failed");
             }
         }
         Ok(())
@@ -5234,7 +5337,7 @@ impl Client {
     }
 
     /// Periodic safety net for best-effort `Demand` signals: the pump and
-    /// `end_reconcile` use a bounded 64-slot `try_send` that drops under
+    /// claim release use a bounded 64-slot `try_send` that drops under
     /// pressure without entering `demand`. Sweep tracked + dirty +
     /// catch-up markers and (re)queue anything that looks unreconciled so
     /// a dropped signal is retried on the next tick instead of stalling.
@@ -5426,11 +5529,9 @@ impl Client {
 
     /// Fetch message history AND hydrate the offline cache (native only).
     ///
-    /// History paging follows `more_available`: `Some(true)` means more,
-    /// `Some(false)` means done, `None` falls back to the legacy
-    /// window-edge heuristic (continue while the window came back full,
-    /// advancing `offset_id` to the window edge; `count` stays
-    /// informational). Ingestion inserts unversioned users/chats conservatively plus
+    /// Only `Some(false)` confirms exhaustion. At the page or cache budget,
+    /// return the last report and advancing anchor; `count` stays informational.
+    /// Ingestion inserts unversioned users/chats conservatively plus
     /// history message bodies (same-cursor journal commit, never advancing
     /// the journal cursor). Scope changes reject stale responses; known removals mask
     /// their IDs. Storage failure fails closed: an unfiltered page could expose removed IDs.
@@ -5439,7 +5540,8 @@ impl Client {
         &self,
         req: tinkle_sdk_schema::proto::GetHistoryRequest,
     ) -> Result<tinkle_sdk_schema::proto::GetHistoryResponse, TinkleError> {
-        self.load_history_pages(req, 10, None).await
+        self.load_history_pages(req, 10, None, &mut HashSet::new())
+            .await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -5448,20 +5550,19 @@ impl Client {
         req: tinkle_sdk_schema::proto::GetHistoryRequest,
         pages: u8,
         incarnation: Option<u64>,
+        visited: &mut HashSet<i64>,
     ) -> Result<tinkle_sdk_schema::proto::GetHistoryResponse, TinkleError> {
-        let close = self.view_close.subscribe();
-        let (run_epoch, source_revision) = self.transfer_application_fence()?;
-        if req.target.is_none() {
-            return Err(TinkleError::Codec(
-                "GetHistoryRequest.target missing".into(),
-            ));
-        }
         let target_key = target_key_of(
             req.target
                 .as_ref()
                 .ok_or_else(|| TinkleError::Codec("history target required".into()))?,
         )?;
-        let principal = self.principal().await;
+        let scope = self
+            .message_read_scope(tinkle_sdk_schema::methods::messagesservice::GET_HISTORY)
+            .await?;
+        let caller = &scope.caller;
+        let (run_epoch, _) = caller.transfer_application_fence()?;
+        let principal = scope.principal.clone();
         let cache_fence = if self.sqlite.is_some() && principal != UNKNOWN_PRINCIPAL {
             Some(self.capture_message_scope(&principal, &target_key).await?)
         } else {
@@ -5474,7 +5575,6 @@ impl Client {
         }) {
             return Err(TinkleError::Sync("view cache changed".into()));
         }
-        let caller = self.for_application_scope(run_epoch, source_revision);
         let limit = if req.limit <= 0 {
             20
         } else {
@@ -5485,66 +5585,32 @@ impl Client {
         let mut all_messages = Vec::new();
         let mut all_users = Vec::new();
         let mut all_chats = Vec::new();
-        let mut continuation = (None, Some(false));
+        let mut continuation = (None, None);
         let mut page_count = 0;
+        visited.extend(cur.offset_id);
         for _ in 0..pages {
+            scope.check(true)?;
             let resp = caller.messages().get_history(cur).await?;
-            if resp.messages.len() > limit as usize
-                || resp
-                    .messages
-                    .iter()
-                    .any(|m| m.target.is_some() && m.target != cur.target)
-            {
-                return Err(TinkleError::Codec("invalid history window".into()));
+            scope.check(true)?;
+            let next = crate::services::history_anchor(&cur, &resp)?;
+            if next.is_some_and(|id| !visited.insert(id)) || visited.len() > 4096 {
+                return Err(TinkleError::Codec(
+                    "invalid history continuation; refresh".into(),
+                ));
             }
-            let more = resp.more_available;
-            let offset = resp.offset_id_offset;
+            page_count = resp.count;
+            continuation = (next, resp.more_available);
             all_users.extend(resp.users);
             all_chats.extend(resp.chats);
-            let empty = resp.messages.is_empty();
-            let full = resp.messages.len() as i32 >= limit;
-            // Edge for the legacy fallback: smallest id in this window.
-            let min_id = resp.messages.iter().map(|m| m.message_id).min();
-            if pages == 1 {
-                page_count = resp.count;
-                let next = if incarnation.is_some() {
-                    offset
-                        .or_else(|| {
-                            resp.messages
-                                .iter()
-                                .min_by_key(|m| (m.accept_seq.unwrap_or(0), m.message_id))
-                                .map(|m| m.message_id)
-                        })
-                        .filter(|id| *id > 0 && Some(*id) != cur.offset_id)
-                } else {
-                    offset
-                };
-                continuation = (next, more);
-            }
             all_messages.extend(resp.messages);
-            match more {
-                Some(true) => {
-                    if let Some(off) = offset {
-                        cur.offset_id = Some(off);
-                    } else if let Some(min) = min_id {
-                        cur.offset_id = Some(min);
-                    } else {
-                        break;
-                    }
-                    continue;
-                }
-                Some(false) => break,
-                None => {
-                    if empty || !full {
-                        break;
-                    }
-                    if let Some(min) = min_id {
-                        cur.offset_id = Some(min);
-                        continue;
-                    }
-                    break;
-                }
+            // Reserve room for a whole next page in the single hydration transaction.
+            if next.is_none()
+                || (cache_fence.is_some() && all_messages.len() + limit as usize > 512)
+            {
+                break;
             }
+            cur.offset_date = None;
+            cur.offset_id = next;
         }
         // Dedupe users/chats by id for the combined response.
         {
@@ -5573,8 +5639,10 @@ impl Client {
         // never moves the journal cursor). Single call covers messages +
         // entities, replacing the old split ingest paths.
         if let Some(fence) = cache_fence.as_ref() {
+            scope.check(true)?;
             let empty = HashSet::new();
-            let stored = self
+            let socket = scope.generation.clone();
+            let stored = caller
                 .ingest_with(
                     &principal,
                     &target_key,
@@ -5586,7 +5654,14 @@ impl Client {
                     },
                     run_epoch,
                     fence,
-                    tinkle_sdk_storage::Storage::history_hydration,
+                    move |db, owner, target, ops, proof| {
+                        if !socket.open.load(Ordering::SeqCst)
+                            || socket.retiring.load(Ordering::SeqCst)
+                        {
+                            return Err(tinkle_sdk_storage::StorageError::CacheScopeChanged);
+                        }
+                        db.history_hydration(owner, target, ops, proof)
+                    },
                 )
                 .await?;
             all_messages = crate::views::decode_rows(stored.messages)?;
@@ -5607,13 +5682,7 @@ impl Client {
                 }
             }
         }
-        self.authorization.generation()?;
-        if close.has_changed().unwrap_or(true)
-            || self.reconcile_epoch() != run_epoch
-            || self.retirement.revision() != source_revision
-        {
-            return Err(TinkleError::Sync("history request scope changed".into()));
-        }
+        scope.check(true)?;
         Ok(tinkle_sdk_schema::proto::GetHistoryResponse {
             messages: all_messages,
             users: all_users,
@@ -5630,7 +5699,8 @@ impl Client {
         &self,
         req: tinkle_sdk_schema::proto::GetHistoryRequest,
     ) -> Result<tinkle_sdk_schema::proto::GetHistoryResponse, TinkleError> {
-        self.load_history_pages(req, 1, None).await
+        self.load_history_pages(req, 1, None, &mut HashSet::new())
+            .await
     }
 
     /// Aggregate bounded history pages on the non-SQLite path without advancing journal positions.
@@ -5705,7 +5775,7 @@ impl Client {
         &self,
         req: tinkle_sdk_schema::proto::GetDialogsRequest,
     ) -> Result<tinkle_sdk_schema::proto::GetDialogsResponse, TinkleError> {
-        self.load_dialogs_scoped(req, None).await
+        self.fetch_dialogs(req, None, None, true, None).await
     }
 
     /// Fetch one server page under the original account and socket without accessing SQLite.
@@ -5714,26 +5784,25 @@ impl Client {
         &self,
         req: tinkle_sdk_schema::proto::GetDialogsRequest,
     ) -> Result<tinkle_sdk_schema::proto::GetDialogsResponse, TinkleError> {
-        self.fetch_dialogs(req, None, None, false).await
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) async fn load_dialogs_scoped(
-        &self,
-        req: tinkle_sdk_schema::proto::GetDialogsRequest,
-        incarnation: Option<u64>,
-    ) -> Result<tinkle_sdk_schema::proto::GetDialogsResponse, TinkleError> {
-        self.load_dialogs_at_revision(req, incarnation, None).await
+        self.fetch_dialogs(req, None, None, false, None).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn load_dialogs_at_revision(
         &self,
-        req: tinkle_sdk_schema::proto::GetDialogsRequest,
+        scan: &mut crate::views::DialogScan,
+        limit: i32,
         incarnation: Option<u64>,
-        expected: Option<u64>,
+        expected: u64,
     ) -> Result<tinkle_sdk_schema::proto::GetDialogsResponse, TinkleError> {
-        self.fetch_dialogs(req, incarnation, expected, true).await
+        self.fetch_dialogs(
+            scan.request(limit),
+            incarnation,
+            Some(expected),
+            true,
+            Some(scan),
+        )
+        .await
     }
 
     /// Both policies fence the RPC and publication; only hydration needs a cache proof.
@@ -5744,6 +5813,7 @@ impl Client {
         incarnation: Option<u64>,
         expected: Option<u64>,
         hydrate: bool,
+        scan: Option<&mut crate::views::DialogScan>,
     ) -> Result<tinkle_sdk_schema::proto::GetDialogsResponse, TinkleError> {
         let close = self.view_close.subscribe();
         let (epoch, source_revision) = self.transfer_application_fence()?;
@@ -5783,6 +5853,7 @@ impl Client {
         let check = || -> Result<(), TinkleError> {
             authority.check(self)?;
             if !generation.open.load(Ordering::SeqCst)
+                || (generation.returning && !self.session_state.active_on(&generation))
                 || version != generation.dialogs.revision()
                 || close.has_changed().unwrap_or(true)
                 || epoch != self.reconcile_epoch()
@@ -5801,6 +5872,10 @@ impl Client {
             .get_dialogs(req)
             .await?;
         check()?;
+        // Scan state is local to this attempt. Reject cycles before any page can hydrate.
+        if let Some(scan) = scan {
+            scan.advance(&resp)?;
+        }
         if let Some((storage, proof)) = cache {
             use prost::Message as _;
             if resp.dialogs.len() > 256 || resp.messages.len() > 512 {
@@ -5875,7 +5950,9 @@ impl Client {
                     return Err(TinkleError::Sync("dialog request scope changed".into()));
                 }
                 original.dialogs.with_revision(version, || {
-                    if !original.open.load(Ordering::SeqCst) {
+                    if !original.open.load(Ordering::SeqCst)
+                        || (original.returning && !client.session_state.active_on(&original))
+                    {
                         return Err(TinkleError::Sync("dialog socket retired".into()));
                     }
                     storage

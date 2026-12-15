@@ -1,7 +1,17 @@
 //! Explicit acknowledged platform secure-store bridge and staged enrollment API.
 use crate::{FfiError, TinkleClient};
-use prost::Message;
 use std::sync::Arc;
+pub use tinkle_sdk::SignInAdmission;
+use tinkle_sdk::SignInError;
+
+#[uniffi::remote(Error)]
+enum SignInError {
+    InvalidInput,
+    Rejected,
+    Pending,
+    Storage,
+    Unavailable,
+}
 
 /// Opaque zeroizing Rust owner of a protected enrollment record. Foreign code
 /// may copy bytes only to encrypt/store them, must erase its copies, and release
@@ -108,6 +118,12 @@ pub trait FfiSecureEnrollmentStore: Send + Sync {
     ) -> Result<Option<Arc<ProtectedEnrollmentRecord>>, FfiError>;
     /// Load the acknowledged active slot, returning None when no active enrollment exists.
     async fn load_active(&self) -> Result<Option<Arc<ProtectedEnrollmentRecord>>, FfiError>;
+    /// Remove only the matching operation before staging, returning a fresh revision.
+    async fn discard_rejected_operation(
+        &self,
+        expected_revision: String,
+        operation_id: String,
+    ) -> Result<Option<String>, FfiError>;
 }
 
 struct Adapter(Arc<dyn FfiSecureEnrollmentStore>);
@@ -177,6 +193,16 @@ impl tinkle_sdk::SecureEnrollmentStore for Adapter {
                     inner: tinkle_sdk::SecretBlob::new(record.expose_secret().to_vec()),
                 }),
             )
+            .await
+            .map_err(|_| tinkle_sdk::SecureStoreError)
+    }
+    async fn discard_rejected_operation(
+        &self,
+        expected: &str,
+        id: &str,
+    ) -> Result<Option<String>, tinkle_sdk::SecureStoreError> {
+        self.0
+            .discard_rejected_operation(expected.into(), id.into())
             .await
             .map_err(|_| tinkle_sdk::SecureStoreError)
     }
@@ -313,12 +339,18 @@ fn status(value: &tinkle_sdk_schema::proto::DeviceEnrollmentStatus) -> Enrollmen
     }
 }
 
-/// SignIn's account projection plus a persisted staged receipt; no AK/capability.
+/// Native staging receipt. Neither field establishes an authenticated session.
 #[derive(uniffi::Record)]
 pub struct EnrollmentSignInResult {
-    pub user_proto: Option<Vec<u8>>,
     pub is_new_user: bool,
     pub enrollment: Arc<StoredEnrollment>,
+}
+
+/// Native-only receipt for binding the protected cache after Returning proof.
+#[uniffi::remote(Record)]
+struct SignInAdmission {
+    user_id: i64,
+    operation_id: String,
 }
 
 /// Verification flow metadata. Treat the identifier as private flow state.
@@ -363,6 +395,21 @@ impl TinkleClient {
         })
     }
 
+    /// Native host only. A pending attempt requires protected recovery without a code.
+    pub async fn verify_sign_in(
+        &self,
+        phone_number: String,
+        code: String,
+        verification_id: String,
+        store: Arc<dyn FfiSecureEnrollmentStore>,
+    ) -> Result<SignInAdmission, SignInError> {
+        let details = tinkle_sdk::SignInDetails::new(phone_number, code, verification_id)
+            .map_err(|_| SignInError::InvalidInput)?;
+        self.core_client()
+            .verify_sign_in(details, Arc::new(Adapter(store)))
+            .await
+    }
+
     /// Persist the operation UUID/capability before SignIn or rotation can run.
     pub async fn prepare_enrollment(
         &self,
@@ -405,7 +452,6 @@ impl TinkleClient {
             )
             .await?;
         Ok(EnrollmentSignInResult {
-            user_proto: result.user.map(|user| user.encode_to_vec()),
             is_new_user: result.is_new_user,
             enrollment: Arc::new(StoredEnrollment {
                 inner: result.enrollment,
@@ -491,6 +537,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FfiSecureEnrollmentStore for PendingHost {
+        async fn discard_rejected_operation(
+            &self,
+            expected: String,
+            id: String,
+        ) -> Result<Option<String>, FfiError> {
+            assert_eq!(expected, "revision:7");
+            assert_eq!(id, "operation-only");
+            Ok(Some("revision:8".into()))
+        }
         /// Validate the complete restore request and simulate a denied install permit.
         async fn begin_restore(
             &self,
@@ -586,6 +641,14 @@ mod tests {
             release: Default::default(),
         }));
         let snapshot = adapter.namespace_snapshot().await.unwrap().unwrap();
+        assert_eq!(
+            adapter
+                .discard_rejected_operation("revision:7", "operation-only")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("revision:8")
+        );
         assert!(!adapter
             .begin_restore(
                 "fixture-incarnation",

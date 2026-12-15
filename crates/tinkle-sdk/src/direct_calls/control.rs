@@ -1,21 +1,24 @@
 use super::{conflict, invalid, millis, signals::Lane, Commands};
 use crate::TinkleError;
 use p::call::State;
-use tinkle_sdk_schema::proto as p;
+use std::future::{poll_fn, Future};
+use tinkle_sdk_schema::{methods::callsservice, proto as p};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Terminal {
     Cancel,
     Decline,
     End,
 }
 
-fn expired(t: Option<prost_types::Timestamp>) -> Result<bool, TinkleError> {
-    let t = t.ok_or_else(invalid)?;
-    if t.seconds <= 0 || !(0..1_000_000_000).contains(&t.nanos) {
+pub fn timestamp_ms(t: prost_types::Timestamp) -> Result<i64, TinkleError> {
+    if !(1..=253_402_300_799).contains(&t.seconds) || !(0..1_000_000_000).contains(&t.nanos) {
         return Err(invalid());
     }
-    Ok(i128::from(t.seconds) * 1000 + i128::from(t.nanos) / 1_000_000 <= i128::from(millis()?))
+    Ok(t.seconds * 1000 + i64::from(t.nanos / 1_000_000))
+}
+fn expired(t: Option<prost_types::Timestamp>) -> Result<bool, TinkleError> {
+    Ok(i128::from(timestamp_ms(t.ok_or_else(invalid)?)?) <= i128::from(millis()?))
 }
 pub(super) fn live_invitation(row: &p::Call) -> Result<bool, TinkleError> {
     match row.state {
@@ -25,6 +28,64 @@ pub(super) fn live_invitation(row: &p::Call) -> Result<bool, TinkleError> {
 }
 
 impl Commands {
+    fn check_active(&self) -> Result<(), TinkleError> {
+        let _install = self
+            .client
+            .enrollment_lock
+            .try_lock()
+            .map_err(|_| TinkleError::SecureStore)?;
+        self.store.check().map_err(|_| conflict())?;
+        self.client
+            .cache_read_admission(callsservice::GET_CALL, &format!("user:{}", self.owner))?;
+        let source = self
+            .client
+            .trust_source
+            .try_read()
+            .map_err(|_| conflict())?;
+        if !matches!(&*source, crate::TrustSource::Returning { enrollment, .. }
+            if enrollment.active_user_id == Some(self.owner))
+        {
+            return Err(TinkleError::SignedOut);
+        }
+        let (_, revision) = self.client.transfer_application_fence()?;
+        let generation = self
+            .client
+            .bound_transfer_generation()
+            .ok_or_else(conflict)?;
+        if generation.source_revision != revision
+            || self.client.is_locally_suspended()
+            || self.client.retirement.has_pending_loss()
+            || !self.client.session_state.active_on(generation)
+        {
+            return Err(TinkleError::NotConnected(
+                "direct call session retired".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // A denial can leave this socket open. Fence queued work as well as late successes,
+    // without translating a returned RPC error into an empty discovery or confirmation.
+    pub async fn while_active<T>(
+        &self,
+        operation: impl Future<Output = Result<T, TinkleError>>,
+    ) -> Result<T, TinkleError> {
+        let mut operation = std::pin::pin!(operation);
+        let value = poll_fn(|cx| {
+            self.check_active()?;
+            operation.as_mut().poll(cx)
+        })
+        .await
+        .map_err(|mut error| {
+            if let TinkleError::Syntra(syntra_core::SyntraError::Rpc { message, .. }) = &mut error {
+                *message = "direct call request failed".into();
+            }
+            error
+        })?;
+        self.check_active()?;
+        Ok(value)
+    }
+
     pub(super) async fn check_mode(&self, mode: i32) -> Result<(), TinkleError> {
         let cfg = self
             .client
@@ -39,8 +100,9 @@ impl Commands {
         }
         Ok(())
     }
-    fn validate_row(&self, row: p::Call) -> Result<p::Call, TinkleError> {
+    fn validate_row(&self, row: p::Call, exact: Option<i64>) -> Result<p::Call, TinkleError> {
         if row.call_id <= 0
+            || exact.is_some_and(|id| row.call_id != id)
             || row.revision == 0
             || row.caller_id <= 0
             || row.callee_id <= 0
@@ -67,10 +129,7 @@ impl Commands {
             .await?
             .call
             .ok_or_else(invalid)?;
-        if r.call_id != id {
-            return Err(invalid());
-        }
-        self.validate_row(r)
+        self.validate_row(r, Some(id))
     }
     /// Never records a receipt, changes the durable selection, or opens an endpoint.
     pub async fn discover(
@@ -94,18 +153,26 @@ impl Commands {
             return Err(invalid());
         }
         let mut best = None;
+        let mut incoming = None;
+        let mut seen = std::collections::HashSet::new();
         for row in rows {
-            let row = self.validate_row(row)?;
+            let row = self.validate_row(row, None)?;
+            if !seen.insert(row.call_id) {
+                return Err(invalid());
+            }
             match row.state {
                 Some(State::Ringing(r)) if expired(r.expires_at)? => continue,
                 Some(State::Connecting(r)) if expired(r.expires_at)? => continue,
                 Some(State::Ended(_)) => continue,
-                Some(State::Ringing(_)) if row.callee_id == self.owner => return Ok(Some(row)),
+                Some(State::Ringing(_)) if row.callee_id == self.owner => {
+                    incoming.get_or_insert(row);
+                }
                 _ => {
                     best.get_or_insert(row);
                 }
             }
         }
+        let best = incoming.or(best);
         if best.is_none() {
             if let Some(id) = known {
                 return self.exact(id).await.map(Some);
@@ -124,19 +191,27 @@ impl Commands {
         let socket = self.client.bound_send_generation().ok_or_else(conflict)?;
         let mut dispatched = socket.direct_terminal.lock().await;
         let row = self.exact(id).await?;
+        self.check_active()?;
+        let retire_lane = || {
+            if let Some(lane) = lane.filter(|l| l.matches_call(self, &row)) {
+                lane.close();
+            }
+        };
         if matches!(row.state, Some(State::Ended(_))) {
+            dispatched.retain(|(call, _)| *call != id);
+            retire_lane();
             self.release(id).await?;
             return Ok(row);
         }
-        if *dispatched == Some((id, intent)) {
+        if dispatched.contains(&(id, intent)) || dispatched.len() >= 256 {
             return Err(conflict());
         }
         let api = self.client.calls();
         match intent {
             Terminal::Cancel
                 if row.caller_id == self.owner
-                    && live_invitation(&row)?
-                    && self.selected().await? == Some(id) => {}
+                    && self.selected().await? == Some(id)
+                    && live_invitation(&row)? => {}
             Terminal::Decline if row.callee_id == self.owner && live_invitation(&row)? => (),
             Terminal::End
                 if matches!(row.state, Some(State::Connecting(_) | State::Active(_)))
@@ -148,7 +223,7 @@ impl Commands {
                     .await?
                     .connection
                     .and_then(|c| c.session);
-                if !lane.on_socket(self)
+                if !lane.matches_call(self, &row)
                     || session.as_ref() != Some(&lane.previous(self.owner, id)?)
                 {
                     return Err(conflict());
@@ -156,7 +231,9 @@ impl Commands {
             }
             _ => return Err(conflict()),
         }
-        *dispatched = Some((id, intent));
+        self.check_active()?;
+        // A second call must not overwrite an unresolved terminal attempt.
+        dispatched.insert((id, intent));
         let result = match intent {
             Terminal::Cancel => api
                 .cancel_call(p::CancelCallRequest { call_id: id })
@@ -177,17 +254,158 @@ impl Commands {
                 TinkleError::Syntra(syntra_core::error::SyntraError::Rpc { .. })
             ) && !e.is_unknown_outcome()
             {
-                *dispatched = None
+                dispatched.remove(&(id, intent));
             }
         }
-        let current = self.exact(id).await?;
+        let readback = self.exact(id).await;
+        if let Err(stale) = self.check_active() {
+            return Err(result.err().unwrap_or(stale));
+        }
+        let current = match readback {
+            Ok(current) => current,
+            Err(error) => return Err(result.err().unwrap_or(error)),
+        };
         if matches!(current.state, Some(State::Ended(_))) {
-            if let Some(lane) = lane {
-                lane.close();
-            }
+            validate_terminal_readback(&row, &current)?;
+            dispatched.retain(|(call, _)| *call != id);
+            retire_lane();
             self.release(id).await?;
             return Ok(current);
         }
         Err(result.err().unwrap_or_else(conflict))
+    }
+}
+
+fn validate_terminal_readback(before: &p::Call, after: &p::Call) -> Result<(), TinkleError> {
+    if after.call_id != before.call_id
+        || after.revision <= before.revision
+        || after.caller_id != before.caller_id
+        || after.callee_id != before.callee_id
+        || after.requested_media != before.requested_media
+        || after.created_at != before.created_at
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "terminal_tests.rs"]
+mod terminal_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{liveness::LiveGeneration, session_review_tests::support, Client, Enrollment};
+    use std::sync::Arc;
+
+    async fn active() -> (Client, Commands) {
+        let mut enrollment = Enrollment::new([9; 32], [8; 8], 1).unwrap();
+        enrollment.active_user_id = Some(42);
+        let client = Client::new_sqlite(
+            support::config("127.0.0.1:1".parse().unwrap()),
+            crate::TrustSource::Returning {
+                trust: support::trust(),
+                enrollment,
+            },
+            Arc::new(crate::Storage::open_in_memory().unwrap()),
+        );
+        client.set_principal_user_id(42).await;
+        let socket = LiveGeneration::new(true, client.retirement.revision());
+        client.session_state.network(socket, true);
+        client.session_state.authentication(true);
+        let commands = client.direct_commands(42).await.unwrap();
+        commands.check_active().unwrap();
+        (client, commands)
+    }
+
+    #[tokio::test]
+    async fn late_success_requires_original_active_owner_and_socket() {
+        let (client, cmd) = active().await;
+        assert!(client.direct_commands(73).await.is_err());
+        let generation = client.session_generation().unwrap();
+        let late = cmd
+            .while_active(async {
+                client.session_state.denial(generation.clone());
+                Ok(None::<p::Call>)
+            })
+            .await;
+        assert!(matches!(late, Err(TinkleError::NotConnected(_))));
+        assert!(generation.open.load(std::sync::atomic::Ordering::SeqCst));
+        let next = LiveGeneration::new(true, generation.source_revision);
+        client.session_state.network(next, true);
+        client.session_state.authentication(true);
+        assert!(cmd.check_active().is_err());
+        let cmd = client.direct_commands(42).await.unwrap();
+        let held = cmd.while_active(async {
+            tokio::task::yield_now().await;
+            Ok(())
+        });
+        tokio::pin!(held);
+        assert!(futures_util::poll!(&mut held).is_pending());
+        client.set_principal_user_id(73).await;
+        client.set_principal_user_id(42).await;
+        assert!(held.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn denial_preserves_rpc_status_without_peer_text() {
+        let (client, cmd) = active().await;
+        let error = cmd
+            .while_active(async {
+                client.session_state.denial(client.session_generation()?);
+                Err::<(), _>(TinkleError::Syntra(syntra_core::SyntraError::Rpc {
+                    code: syntra_core::ErrorCode::PermissionDenied,
+                    raw_code: None,
+                    message: "private diagnostic".into(),
+                }))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), syntra_core::ErrorCode::PermissionDenied);
+        assert!(!error.to_string().contains("private diagnostic"));
+    }
+
+    #[tokio::test]
+    async fn exact_identity_and_terminal_revision_must_match() {
+        let (_client, cmd) = active().await;
+        let row = p::Call {
+            call_id: 7,
+            caller_id: 42,
+            callee_id: 73,
+            revision: 9,
+            profile: 1,
+            requested_media: 2,
+            state: Some(State::Active(Default::default())),
+            ..Default::default()
+        };
+        assert!(cmd.validate_row(row, Some(8)).is_err());
+        assert!(cmd.validate_row(row, Some(7)).is_ok());
+        let ended = p::Call {
+            revision: 10,
+            state: Some(State::Ended(Default::default())),
+            ..row
+        };
+        validate_terminal_readback(&row, &ended).unwrap();
+        for bad in [
+            p::Call {
+                revision: 9,
+                ..ended
+            },
+            p::Call {
+                caller_id: 74,
+                ..ended
+            },
+            p::Call {
+                callee_id: 74,
+                ..ended
+            },
+            p::Call {
+                requested_media: 1,
+                ..ended
+            },
+        ] {
+            assert!(validate_terminal_readback(&row, &bad).is_err());
+        }
     }
 }

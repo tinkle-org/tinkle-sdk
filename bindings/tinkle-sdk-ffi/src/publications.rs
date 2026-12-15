@@ -1,5 +1,11 @@
-use crate::{FfiError, FfiSendError, TinkleClient};
-use prost::Message;
+use crate::{
+    attachments::{prepared_sources, PreparedVisualMedia},
+    FfiError, FfiSendError, TinkleClient,
+};
+use prost::{
+    encoding::{decode_key, decode_varint, skip_field, WireType},
+    Message,
+};
 use std::{
     future::{poll_fn, Future},
     pin::Pin,
@@ -13,6 +19,29 @@ use tinkle_sdk_schema::{methods::UNARY_REQUEST_LIMIT, proto as p};
 pub enum PublicationKind {
     Daily,
     Post,
+}
+
+/// Required on initial submission. Only Selected accepts account IDs.
+#[derive(uniffi::Enum)]
+pub enum PublicationAudience {
+    Contacts,
+    Selected { user_ids: Vec<i64> },
+    Everyone,
+}
+
+impl From<PublicationAudience> for p::SocialAudience {
+    fn from(value: PublicationAudience) -> Self {
+        use p::SocialAudienceMode as Mode;
+        let (mode, user_ids) = match value {
+            PublicationAudience::Contacts => (Mode::Contacts, vec![]),
+            PublicationAudience::Selected { user_ids } => (Mode::Selected, user_ids),
+            PublicationAudience::Everyone => (Mode::Everyone, vec![]),
+        };
+        Self {
+            mode: mode.into(),
+            user_ids,
+        }
+    }
 }
 
 /// One viewer's live stop signal. The last reference drops the registration.
@@ -105,6 +134,15 @@ pub struct PublicationReceipt {
     pub daily_id: Option<i64>,
     pub post_id: Option<i64>,
 }
+impl From<tinkle_sdk::publications::Receipt> for PublicationReceipt {
+    fn from(r: tinkle_sdk::publications::Receipt) -> Self {
+        Self {
+            request_id: r.request_id,
+            daily_id: r.daily_id,
+            post_id: r.post_id,
+        }
+    }
+}
 #[derive(uniffi::Record)]
 pub struct PublicationSnapshot {
     pub items: Vec<PublicationItem>,
@@ -132,11 +170,52 @@ pub enum PublicationAction {
         original: Option<Vec<u8>>,
     },
 }
-fn decode<T: Message + Default>(bytes: &[u8]) -> Result<T, FfiSendError> {
-    if bytes.len() > UNARY_REQUEST_LIMIT {
-        return Err(tinkle_sdk::SendError::InvalidRequest.into());
+// A prepared MediaSource and a legacy SocialMediaSource use different video tags.
+// Check the single selector before prost can merge or replace it.
+fn decode_source<T: Message + Default>(bytes: &[u8], video_tag: u32) -> Result<T, FfiSendError> {
+    let mut wire = bytes;
+    let invalid = |_| FfiSendError::InvalidRequest;
+    let (tag, kind) = decode_key(&mut wire).map_err(invalid)?;
+    if (tag != 1 && tag != video_tag)
+        || kind != WireType::LengthDelimited
+        || prost::decode_length_delimiter(&mut wire).map_err(invalid)? != wire.len()
+    {
+        return Err(FfiSendError::InvalidRequest);
     }
-    T::decode(bytes).map_err(|_| tinkle_sdk::SendError::InvalidRequest.into())
+    let source = T::decode(bytes).map_err(invalid)?;
+    // Don't stage a normalized replacement for unknown or duplicate nested fields.
+    if source.encode_to_vec() != bytes {
+        return Err(FfiSendError::InvalidRequest);
+    }
+    Ok(source)
+}
+
+fn decode_audience(bytes: &[u8]) -> Result<p::SocialAudience, FfiSendError> {
+    if bytes.len() > UNARY_REQUEST_LIMIT {
+        return Err(FfiSendError::InvalidRequest);
+    }
+    let mut wire = bytes;
+    let mut seen_mode = false;
+    let invalid = |_| FfiSendError::InvalidRequest;
+    while !wire.is_empty() {
+        match decode_key(&mut wire).map_err(invalid)? {
+            (1, WireType::Varint) if !seen_mode => {
+                // Check the full varint before narrowing to the enum's i32.
+                if !matches!(decode_varint(&mut wire).map_err(invalid)?, 1..=3) {
+                    return Err(FfiSendError::InvalidRequest);
+                }
+                seen_mode = true;
+            }
+            (2, kind @ (WireType::Varint | WireType::LengthDelimited)) => {
+                skip_field(kind, 2, &mut wire, Default::default()).map_err(invalid)?;
+            }
+            _ => return Err(FfiSendError::InvalidRequest),
+        }
+    }
+    if !seen_mode {
+        return Err(FfiSendError::InvalidRequest);
+    }
+    p::SocialAudience::decode(bytes).map_err(invalid)
 }
 #[uniffi::export(async_runtime = "tokio")]
 impl TinkleClient {
@@ -153,6 +232,44 @@ impl TinkleClient {
             .core_client()
             .watch_publication_invalidation(owner, kind.into(), id)?;
         Ok(Arc::new(PublicationInvalidationWatch::new(signal)))
+    }
+
+    /// Retain the whole selection without sending. One upload for Daily, 1–10 for Post.
+    pub async fn stage_prepared_publication(
+        &self,
+        owner: i64,
+        kind: PublicationKind,
+        items: Vec<PreparedVisualMedia>,
+    ) -> Result<(), FfiSendError> {
+        Ok(self
+            .core_client()
+            .stage_prepared_publication(owner, kind.into(), prepared_sources(items, 1..=10)?)
+            .await?)
+    }
+
+    /// Submit the staged selection in the supplied order. Daily's optional Post
+    /// inherits its audience. Inspect after interruption; retry only the frozen intent.
+    pub async fn submit_prepared_publication(
+        &self,
+        owner: i64,
+        kind: PublicationKind,
+        items: Vec<PreparedVisualMedia>,
+        caption: Option<String>,
+        audience: PublicationAudience,
+        also_post: bool,
+    ) -> Result<PublicationReceipt, FfiSendError> {
+        Ok(self
+            .core_client()
+            .submit_prepared_publication(
+                owner,
+                kind.into(),
+                prepared_sources(items, 1..=10)?,
+                caption,
+                audience.into(),
+                also_post,
+            )
+            .await?
+            .into())
     }
 
     pub async fn publication_command(
@@ -189,7 +306,7 @@ impl TinkleClient {
                     .map(|i| {
                         Ok(Item::prepared(
                             i.handle,
-                            decode::<p::MediaSource>(&i.source)?,
+                            decode_source::<p::MediaSource>(&i.source, 6)?,
                         )?)
                     })
                     .collect::<Result<_, FfiSendError>>()?,
@@ -202,7 +319,7 @@ impl TinkleClient {
             } => Command::Submit {
                 order,
                 caption,
-                audience: decode(&audience)?,
+                audience: decode_audience(&audience)?,
                 also_post,
             },
             ImportLegacy { items, original } => Command::Import {
@@ -211,7 +328,7 @@ impl TinkleClient {
                     .map(|i| {
                         Ok(Item {
                             handle: i.handle,
-                            source: Some(decode(&i.source)?),
+                            source: Some(decode_source(&i.source, 2)?),
                         })
                     })
                     .collect::<Result<_, FfiSendError>>()?,
@@ -231,11 +348,7 @@ impl TinkleClient {
                 })
                 .collect::<Result<_, FfiSendError>>()?,
             pending: s.pending,
-            receipt: s.receipt.map(|r| PublicationReceipt {
-                request_id: r.request_id,
-                daily_id: r.daily_id,
-                post_id: r.post_id,
-            }),
+            receipt: s.receipt.map(Into::into),
         })
     }
 }

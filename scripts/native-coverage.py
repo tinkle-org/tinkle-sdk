@@ -9,29 +9,33 @@ import re
 import runpy
 
 SDK = runpy.run_path(str(Path(__file__).with_name('sdk-coverage.py')))
+GRAPH = runpy.run_path(str(Path(__file__).with_name('native_graph.py')))
 require = SDK['require']
 ROOT = SDK['ROOT']
 SWIFT = 'TinkleSDK.swift'
 KOTLIN = 'com/tinkle/sdk/tinkle_sdk_ffi.kt'
 # Review full generated sources, including callback, enum and record definitions.
 REVIEW = {
-    SWIFT: 'ecdf0cb3703ab9ee1bee2ef6f3d80c3da2898d18aaf5f1f77a8b5345fcf5483d',
-    KOTLIN: '2817b6231ee90117d4c5cd4ad0309f197bc4e2cbd8ce337f30f341dc9b0aa9b2',
+    SWIFT: '1e1536be3d101970a6af88713bf8a08797e645f14a02b39a8ab9a2e629947f7c',
+    KOTLIN: '76f3332288cf5c05cd0c1abe9f9ee804eb83c4a57f290120e55e554e7ca29ed9',
 }
 
 # One concrete example per path, not a claim about every input or delivery route.
 # Unqualified names are TinkleClient methods. A suffix identifies the selected action.
 CANDIDATES = {
     'Account': {
+        'SetProfilePhoto': 'sendingDispatchVisualAction:SetProfilePhoto',
         'GetContentSettings': 'loadSensitiveContent', 'SetContentSetting': 'setSensitiveContent',
         'GetProfilePhotos': 'ownerPhotoGallery', 'DeleteAccount': 'accountDeleteAccount',
         'GetSessions': 'getSessions', 'ConfirmSession': 'confirmSession',
         'RevokeSession': 'revokeSession', 'RevokeSessions': 'revokeOtherSessions',
         'RegisterPush': 'registerPush', 'UnregisterPush': 'unregisterPush', 'Logout': 'logout',
     },
-    'Auth': {'SendCode': 'sendCode'},
+    'Auth': {'SendCode': 'sendCode', 'SignIn': 'verifySignIn'},
     'Boosts': {'ApplyBoosts': 'changeBoostAssignment'},
     'Calls': {
+        'ListActiveCalls': 'discoverDirectCallSummary', 'CancelCall': 'finishDirectCall:Cancel',
+        'DeclineCall': 'finishDirectCall:Decline', 'EndCall': 'finishDirectCall:End',
         'StartCall': 'directIntent:Start', 'AcceptCall': 'directIntent:Answer',
         'SetCallMediaState': 'DirectSignalLane.reportMedia',
         'CreateGroupCall': 'GroupManagementView.confirm:Create',
@@ -40,6 +44,7 @@ CANDIDATES = {
         'CancelScheduledGroupCall': 'GroupManagementView.confirm:ConfirmCancel',
         'JoinGroupCall': 'GroupMembershipCoordinator.join', 'LeaveGroupCall': 'GroupMembershipEndpoint.leave',
     },
+    'Channels': {'EditPhoto': 'sendingDispatchVisualAction:EditChannelPhoto'},
     'Contacts': {
         'GetContacts': 'loadContacts', 'GetSaved': 'loadSavedContacts', 'GetBlocked': 'loadBlockedPeers',
         'Block': 'blockUser', 'Unblock': 'unblockUser', 'ImportContacts': 'importContacts',
@@ -47,6 +52,8 @@ CANDIDATES = {
         'DeleteByPhones': 'deleteSavedContacts', 'ResetSaved': 'clearSavedContacts',
     },
     'Messages': {
+        'GetDialogs': 'loadChats', 'GetHistory': 'Chat.loadMessages', 'GetMessages': 'Chat.lookupMessages',
+        'SendAlbum': 'composerSendAlbum', 'EditChatPhoto': 'sendingDispatchVisualAction:EditChatPhoto',
         'SetDraft': 'ownDialog:Save', 'MarkHistoryRead': 'ownDialog:History',
         'ReadThread': 'ownDialog:Thread', 'ReadMentions': 'ownDialog:Mentions',
         'ReadReactions': 'ownDialog:Reactions', 'DeleteHistory': 'deleteOwnHistory',
@@ -57,24 +64,67 @@ CANDIDATES = {
         'CancelSend': 'composerCancelAttachment',
     },
     'Social': {
+        'PublishDaily': 'submitPreparedPublication:Daily', 'PublishPost': 'submitPreparedPublication:Post',
         'EditDaily': 'editOwnedPublication:Daily', 'DeleteDaily': 'deleteOwnedPublication:Daily',
         'EditPost': 'editOwnedPublication:Post', 'DeletePost': 'deleteOwnedPublication:Post',
         'SaveDailyAsPost': 'saveOwnedDaily', 'SetPostLike': 'setPublicationLike',
         'MarkDailySeen': 'markViewedDaily',
     },
+    'Stickers': {'CreateStickerAsset': 'sendingDispatchVisualAction:CreateStickerAsset',
+                 'UpdateStickerAsset': 'sendingDispatchVisualAction:UpdateStickerAsset'},
     'Users': {'GetUsers': 'loadUsers', 'GetUserComplete': 'loadUserProfile'},
 }
 
 # These workflows still carry wire data. They are not additional typed candidates.
 MIXED = {
-    'Auth/SignIn': 'signIn', 'Messages/GetDialogs': 'loadDialogs', 'Messages/GetHistory': 'loadHistory',
+    'Messages/GetDialogs': 'loadDialogs', 'Messages/GetHistory': 'loadHistory',
     'Messages/GetMessages': 'getMessages', 'Messages/SendAlbum': 'composerSendMedia',
-    'Social/PublishDaily': 'publicationCommand', 'Social/PublishPost': 'publicationCommand',
+    'Social/PublishDaily': 'publicationCommand:Daily:Submit', 'Social/PublishPost': 'publicationCommand:Post:Submit',
     'Channels/EditPhoto': 'sendingEnqueueChannelPhoto', 'Account/SetProfilePhoto': 'sendingEnqueueProfilePhoto',
     'Messages/EditChatPhoto': 'sendingEnqueueChatPhoto', 'Stickers/CreateStickerAsset': 'sendingEnqueueCreateAsset',
     'Stickers/UpdateStickerAsset': 'sendingEnqueueUpdateAsset', 'Calls/ListActiveCalls': 'discoverDirectCall',
-    'Calls/CancelCall': 'finishDirect', 'Calls/EndCall': 'finishDirect', 'Calls/DeclineCall': 'finishDirect',
+    'Calls/CancelCall': 'finishDirect:Cancel', 'Calls/EndCall': 'finishDirect:End', 'Calls/DeclineCall': 'finishDirect:Decline',
 }
+
+RETRY_ONLY = {
+    'Messages/SendAlbum': 'composerRetryAttachment:Media',
+    'Social/PublishDaily': 'publicationCommand:Daily:Retry',
+    'Social/PublishPost': 'publicationCommand:Post:Retry',
+}
+
+# A workflow can dispatch several RPCs, or none if its preconditions fail.
+MANAGED = {
+    'Auth/ResumeEnrollment': 'resumeEnrollment',
+    'Auth/ActivateEnrollment': 'activateEnrollment',
+    'Auth/RotateEnrollment': 'rotateEnrollment',
+    'Auth/GetEnrollmentDisposition': 'restoreActiveEnrollment',
+    'Calls/GetCallConfiguration': 'directIntent:Start',
+    'Calls/AcknowledgeIncomingCall': 'directIntent:Answer',
+    'Calls/GetCall': 'discoverDirectCallSummary',
+    'Calls/GetCallConnection': 'directSignalLane',
+    'Calls/SendCallSignal': 'DirectSignalLane.sendSignal',
+    'Calls/ListCallSignals': 'DirectSignalLane.nextEffect',
+    'Calls/AcknowledgeCallSignals': 'DirectSignalLane.acceptEffect',
+    'Calls/RestartCallConnection': 'directSignalLane',
+    'Calls/ReportCallConnectionState': 'DirectSignalLane.observeConnection',
+    'Calls/ListGroupCallParticipants': 'GroupMembershipEndpoint.refresh',
+    'Calls/GetGroupCallConnection': 'GroupMembershipCoordinator.recover',
+    'Calls/RestartGroupCallConnection': 'GroupMembershipEndpoint.restart',
+    'Channels/GetChannels': 'mediaRefreshRepresentation',
+    'Connection/InitConnect': 'sendCode',
+    'Connection/KeepAlive': 'connect',
+    'Files/BeginUpload': 'filesUploadPath',
+    'Files/UploadPart': 'filesUploadPath',
+    'Files/GetUploadStatus': 'filesUploadPath',
+    'Files/CompleteUpload': 'filesUploadPath',
+    'Help/GetConfig': 'startForegroundSync',
+    'Help/GetAppConfig': 'startForegroundSync',
+    'Messages/ListMessageChanges': 'reconcileNow',
+    'Stickers/SaveRecentSticker': 'composerSendSticker',
+}
+HOST_MANAGED = {'Calls/NegotiateGroupCallConnection', 'Calls/ListCallPresentations',
+                'Payments/VerifyStorePurchase'}
+ADAPTER_ONLY = {'Files/AbortUpload'}
 
 PROTECTED = {
     'Auth/SignInBot': ('Unavailable', 'Bot host'), 'Bots/GetBotSessions': ('Managed', 'Bot host'),
@@ -88,10 +138,7 @@ GAPS = {'Channels/UpdateUsername', 'Channels/ToggleUsername', 'Help/SaveAppLog',
 
 
 def unique(pairs, label):
-    result = {}
-    for name, value in pairs:
-        require(name not in result, f'duplicate {label}: {name}')
-        result[name] = value
+    result = GRAPH['checked'](pairs, label)
     require(result, f'missing {label}')
     return result
 
@@ -123,15 +170,6 @@ def mobile_rows(rpcs, document):
     return rows
 
 
-def interface(source, owner, swift):
-    declaration = (f'public protocol {owner}Protocol: AnyObject, Sendable' if swift
-                   else f'public interface {owner}Interface')
-    blocks = re.findall(rf'^{declaration} \{{(.*?)^\}}', source, re.S | re.M)
-    require(len(blocks) == 1, f'missing or duplicate {owner} interface')
-    pattern = (r'^    func (\w+)(\(.*)$' if swift else r'^    (?:suspend )?fun `(\w+)`(\(.*)$')
-    return unique(re.findall(pattern, blocks[0], re.M), owner)
-
-
 def bindings(swift, kotlin):
     for source in (swift, kotlin):
         require(re.findall(r'bindings_contract_version = (\d+)', source) == ['30'], 'contract version drift')
@@ -139,37 +177,7 @@ def bindings(swift, kotlin):
     s = unique(re.findall(r'if \(' + symbol + r' != (\d+)\)', swift), 'Swift checksum')
     k = unique(re.findall(r'if \(\(lib\.' + symbol + r' and 0xFFFF\) != (\d+)\)', kotlin), 'Kotlin checksum')
     require(s == k, 'native checksum mismatch')
-    methods = {}
-    for owner in ('TinkleClient', 'Chat', 'MessageThread', 'GroupMembershipCoordinator',
-                  'GroupMembershipEndpoint', 'GroupManagementView', 'DirectSignalLane'):
-        left, right = interface(swift, owner, True), interface(kotlin, owner, False)
-        require(left.keys() == right.keys(), f'native method drift: {owner}')
-        for name, signature in left.items():
-            methods[name if owner == 'TinkleClient' else owner + '.' + name] = (signature, right[name])
-    return methods, len(s)
-
-
-def byte_fields(swift):
-    # Follow data fields, not the methods on referenced objects or converter helpers.
-    graph = {}
-    for name, body in re.findall(r'^public (?:struct|enum) (\w+)[^\n]*\{(.*?)^\}', swift, re.M | re.S):
-        fields = re.findall(r'^    (?:public var|case) (.*)$', body, re.M)
-        graph[name] = re.findall(r'\b[A-Z]\w*\b', ' '.join(fields))
-
-    def inspect(signature):
-        pending = re.findall(r'\b[A-Z]\w*\b', signature)
-        seen, carriers = set(), set()
-        while pending:
-            name = pending.pop()
-            if name in seen:
-                continue
-            seen.add(name)
-            fields = graph.get(name, [])
-            if 'Data' in fields:
-                carriers.add(name)
-            pending.extend(fields)
-        return sorted(carriers)
-    return inspect
+    return GRAPH['compare'](swift, kotlin, s)
 
 
 def wire_methods(methods):
@@ -184,20 +192,76 @@ def wire_methods(methods):
     return names
 
 
-def check_action(sources, signature, action):
-    types = re.findall(r'\b(DirectIntentCommand|OwnDialogAction|GroupManagementCommand|PublicationKind)\b', signature)
-    require(len(types) == 1, f'unknown selector type for {action}')
-    name = types[0]
-    swift = sources[SWIFT].partition(f'public enum {name}')[2].partition('\n}')[0]
-    variant = action[:1].lower() + action[1:]
-    require(re.search(rf'^    case {variant}\b', swift, re.M), f'missing Swift case: {name}.{action}')
-    if name == 'PublicationKind':
-        kotlin = sources[KOTLIN].partition(f'enum class {name} {{')[2].partition('\n}')[0]
-        pattern = rf'^    {action.upper()}[,;]'
+def review_path(graph, operation):
+    name, *actions = operation.split(':')
+    key = name if '.' in name else 'TinkleClient.' + name
+    return GRAPH['operation_paths'](graph, key, actions)
+
+
+def review_mixed(graph, key, row):
+    name = row['mixed_path'].partition(':')[0]
+    if name.startswith('sendingEnqueue'):
+        expected = ['request', '$result.request', '$result.response']
+        resume = review_path(graph, 'sendingResume')
+        require(resume['bytes'] == expected[1:], f'review dispatch result: {key}')
+        row['dispatch_surface'] = resume
+    elif name == 'composerSendMedia':
+        expected = ['sources[]']
+    elif name == 'publicationCommand':
+        expected = ['action.submit.audience']
     else:
-        kotlin = sources[KOTLIN].partition(f'sealed class {name} {{')[2].partition('\n}')[0]
-        pattern = rf'^    (?:data class|object) {action}\b'
-    require(re.search(pattern, kotlin, re.M), f'missing Kotlin case: {name}.{action}')
+        expected = ['$result']
+    require(row['mixed_surface']['bytes'] == expected, f'review mixed path: {key}')
+    if key in RETRY_ONLY:
+        retry = review_path(graph, RETRY_ONLY[key])
+        require(not retry['bytes'] and not retry['handles'], f'review retained retry: {key}')
+        row.update(retry_only=RETRY_ONLY[key], retry_surface=retry)
+
+
+def check_diagnostics(graph):
+    # Review every declared string carrier, including errors nested in other errors.
+    strings = {'$error.Rpc.diagnostic'} | {f'$error.{case}.v1' for case in
+               ('Network', 'Sync', 'Codec', 'Storage', 'Internal', 'Auth', 'Retryable')}
+    for error in graph['errors']:
+        paths = GRAPH['exposure']({'$error': error}, graph['records'], graph['enums'], graph['handles'])
+        expected = set()
+        if error == 'FfiError':
+            expected = strings
+        elif error in ('ContactBlockError', 'ContactReadError', 'ContactWriteError', 'ThreadReadError', 'UserReadError'):
+            expected = {s.replace('$error.', '$error.Client.error.') for s in strings}
+        elif error == 'FfiSendError':
+            expected = {s.replace('$error.', '$error.Rpc.error.') for s in strings}
+        require(set(paths['strings']) == expected and not paths['bytes'] and not paths['handles'],
+                f'review native error payload: {error}')
+
+
+def managed_paths(rows):
+    keys = {p.removeprefix('/tinkle.v1.').replace('Service/', '/')
+            for p, row in rows.items() if row['scope'] == 'Managed'}
+    require(keys == MANAGED.keys() | HOST_MANAGED | ADAPTER_ONLY and
+            len(keys) == len(MANAGED) + len(HOST_MANAGED) + len(ADAPTER_ONLY), 'managed scope drift')
+
+
+def chat_evidence(key, surface):
+    evidence = {
+        'Messages/GetDialogs': ('load_dialogs', '.load_dialogs_network_only(req)',
+            'dialog_cursor_preserves_space_and_excludes_legacy_offsets', SDK['CHAT']),
+        'Messages/GetHistory': ('load_history', '.load_history(req)',
+            'history_preserves_signed_shift_and_wide_anchor',
+            'tests/cache_safety_regressions.rs::delayed_history_is_fenced_before_fetch_and_cannot_resurrect_removed_bodies'),
+        'Messages/GetMessages': ('get_messages', '.get_messages(target,message_ids)',
+            'lookup_rejects_invalid_later_chunk_before_first_dispatch',
+            'tests/client_integration.rs::get_messages_chunks_to_100'),
+    }
+    operation, call, boundary, test = evidence[key]
+    require(surface['bytes'] == ['$result'] and '$error.Rpc.diagnostic' in surface['strings'],
+            f'review chat payload: {key}')
+    ffi = ROOT / 'bindings/tinkle-sdk-ffi'
+    source = (ffi / 'src/client.rs').read_text()
+    SDK['check_function'](source, operation, call, 'Result<Vec<u8>,FfiError>', '.encode_to_vec()')
+    SDK['test_anchor'](ffi, 'src/client.rs::' + boundary, 'Err(FfiError::Codec(')
+    return dict(review='docs/native-chat-reads.md', ffi_owner=f'client::{operation}',
+                boundary_test=boundary, fixture=SDK['test_anchor'](ROOT / 'crates/tinkle-sdk', test))
 
 
 def refused():
@@ -227,16 +291,32 @@ def reviewed_sources(directory):
     return sources
 
 
+def check_sign_in(swift, kotlin):
+    # These native receipts are not the public Profile. Check both layouts, not just checksum names.
+    for name, fields in {
+        'EnrollmentSignInResult': [('isNewUser', 'Bool', 'kotlin.Boolean'), ('enrollment', 'StoredEnrollment', 'StoredEnrollment')],
+        'SignInAdmission': [('userId', 'Int64', 'kotlin.Long'), ('operationId', 'String', 'kotlin.String')],
+    }.items():
+        left = re.findall(rf'^public struct {name}\b[^\n]*\{{(.*?)^\}}', swift, re.S | re.M)
+        right = re.findall(rf'^data class {name}\s*\(([^)]*)\)', kotlin, re.M)
+        require(len(left) == len(right) == 1, f'missing native receipt: {name}')
+        require(re.findall(r'^    public var (.*)$', left[0], re.M) == [f'{n}: {s}' for n, s, _ in fields]
+                and [f.strip() for f in right[0].split(',')] == [f'var `{n}`: {k}' for n, _, k in fields],
+                f'review native receipt: {name}')
+
+
 def audit(ledger, document, directory) -> dict:
     rows = mobile_rows(ledger['rpcs'], document)
+    managed_paths(rows)
     sources = reviewed_sources(directory)
-    methods, checksums = bindings(sources[SWIFT], sources[KOTLIN])
-    inspect = byte_fields(sources[SWIFT])
+    methods, graph = bindings(sources[SWIFT], sources[KOTLIN])
+    check_diagnostics(graph)
+    check_sign_in(sources[SWIFT], sources[KOTLIN])
     wire = wire_methods(methods)
     denied = refused()
     require(denied <= wire.keys(), 'missing compatibility refusals')
     mapped = {f'{s}/{m}': path for s, group in CANDIDATES.items() for m, path in group.items()}
-    require(not mapped.keys() & MIXED.keys(), 'ambiguous typed mapping')
+    require(MIXED.keys() <= mapped.keys(), 'missing typed alternative')
     matched = set()
     for path, row in rows.items():
         key = path.removeprefix('/tinkle.v1.').replace('Service/', '/')
@@ -248,26 +328,45 @@ def audit(ledger, document, directory) -> dict:
         typed = mapped.pop(key, None)
         mixed = MIXED.get(key)
         row.update(native_path=typed, mixed_path=mixed, byte_adapter=adapter, refused=direct in denied)
-        operation = typed or mixed
-        if not operation:
+        if row['scope'] == 'Managed':
+            require(not typed and not mixed, f'managed trigger listed as mobile: {key}')
+            if key in MANAGED:
+                owner, entry = 'rust', MANAGED[key]
+                require(entry not in wire.values(), f'raw adapter as coordinator: {key}')
+            else:
+                require(adapter and not row['refused'], f'missing managed adapter: {key}')
+                owner, entry = ('host' if key in HOST_MANAGED else 'adapter-only'), adapter
+            row.update(managed_owner=owner, managed_entry=entry, surface=review_path(graph, entry))
+            if key.startswith('Auth/') or entry == 'sendCode':
+                row['native_scope'] = 'protected-host'
             continue
-        name, _, action = operation.partition(':')
+        if not typed:
+            continue
+        name, _, action = typed.partition(':')
         require(row['scope'] == 'Mobile' and name in methods, f'wrong native path: {key}')
         swift, kotlin = methods[name]
-        if action:
-            check_action(sources, swift, action)
-        has_bytes = bool(re.search(r'\bData\b', swift))
-        require(has_bytes == ('kotlin.ByteArray' in kotlin) and not (typed and has_bytes), f'byte input/output: {key}')
-        nested = inspect(swift)
-        if typed and nested:
-            require((name == 'directIntent' and nested == ['DirectIntentCommand']) or
-                    (name in ('loadUsers', 'loadUserProfile') and nested == ['UserPhotoPreview']),
-                    f'unreviewed nested bytes: {key}')
-        require(not mixed or has_bytes or nested, f'review mixed path: {key}')
-        row.update(swift=swift, kotlin=kotlin, nested_bytes=nested)
+        surface = review_path(graph, typed)
+        row.update(swift=swift, kotlin=kotlin, nested_bytes=surface['nested_bytes'], surface=surface)
+        allowed = {'loadUsers': ['$result[].data.profile.photo.inlinePreview.jpeg'],
+                   'loadUserProfile': ['$result.photo.inlinePreview.jpeg']}
+        require(surface['bytes'] == allowed.get(name, []), f'unreviewed bytes: {key}')
+        if name in ('sendingDispatchVisualAction', 'submitPreparedPublication'):
+            prepare = ('sendingEnqueueVisualAction' if name == 'sendingDispatchVisualAction'
+                       else 'stagePreparedPublication')
+            stage = review_path(graph, prepare + ':' + action)
+            require(stage['selected'] == surface['selected'] and not stage['bytes'] and not stage['handles'],
+                    f'unreviewed preparation: {key}')
+            row['preparation_surface'] = stage
+        if mixed:
+            row['mixed_surface'] = review_path(graph, mixed)
+            review_mixed(graph, key, row)
+        if key in ('Messages/GetDialogs', 'Messages/GetHistory', 'Messages/GetMessages'):
+            row['chat_read'] = chat_evidence(key, row['mixed_surface'])
+        if key in ('Auth/SignIn', 'Auth/SendCode'):
+            row['native_scope'] = 'protected-host'
     require(not mapped and set(MIXED) <= {k.split('.')[2].replace('Service/', '/') for k in rows}, 'unmatched mapping')
     require(matched == wire.keys(), 'unmatched wire adapters')
-    return dict(ledger, rpcs=rows, checksums=checksums, sources=REVIEW, wire_methods=len(wire),
+    return dict(ledger, rpcs=rows, graph=graph, checksums=len(graph['operations']), sources=REVIEW, wire_methods=len(wire),
                 refusals=len(denied), client_methods=sum('.' not in n for n in methods))
 
 
@@ -287,6 +386,13 @@ if __name__ == '__main__':
         print('Source evidence only. No native execution or acceptance.')
         print({k: result[k] for k in ('client_methods', 'checksums', 'wire_methods', 'refusals')})
         print('Scopes:', dict(Counter(r['scope'] for r in result['rpcs'].values())))
+        graph = result['graph']
+        print('Graph:', {k: len(v) for k, v in graph.items()})
+        print('Exports with bytes:', sum(bool(o['bytes']) for o in graph['operations'].values()),
+              'with error text:', sum(any(p.startswith('$error.') for p in o['strings'])
+                                      for o in graph['operations'].values()))
+        print('Managed:', dict(Counter(r['managed_owner'] for r in result['rpcs'].values() if r['scope'] == 'Managed')))
         mobile = [r for r in result['rpcs'].values() if r['scope'] == 'Mobile']
         print('Mobile triggers:', len(mobile), 'candidate typed paths:', sum(bool(r['native_path']) for r in mobile),
-              'mixed examples:', sum(bool(r['mixed_path']) for r in mobile))
+              'encoded alternatives:', sum(bool(r['mixed_path']) for r in mobile),
+              'compatibility only:', sum(not r['native_path'] and not r['mixed_path'] for r in mobile))

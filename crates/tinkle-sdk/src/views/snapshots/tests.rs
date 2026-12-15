@@ -49,7 +49,7 @@ async fn chat_references_are_local_and_cannot_follow_readmission() {
     assert!(current.local_messages(1).await.is_err());
 }
 
-tokio::task_local! { static HOLD: (Arc<Notify>, Arc<Notify>); }
+tokio::task_local! { pub(in crate::views) static HOLD: (Arc<Notify>, Arc<Notify>); }
 
 pub(in crate::views) async fn after_selection() {
     if let Ok((selected, resume)) = HOLD.try_with(Clone::clone) {

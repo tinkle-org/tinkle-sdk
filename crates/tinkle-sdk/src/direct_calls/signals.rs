@@ -13,7 +13,8 @@ pub struct Lane {
     commands: Commands,
     connection: p::CallConnection,
     session: p::CallSession,
-    caller: bool,
+    caller_id: i64,
+    callee_id: i64,
     limit: usize,
     closed: AtomicBool,
     cursor: Mutex<Cursor>,
@@ -119,7 +120,8 @@ impl Commands {
         Ok(Some(Lane {
             incarnation,
             media: Default::default(),
-            caller: row.caller_id == self.owner,
+            caller_id: row.caller_id,
+            callee_id: row.callee_id,
             commands: self,
             connection,
             session,
@@ -175,6 +177,13 @@ impl Lane {
                 .bound_send_generation()
                 .zip(commands.client.bound_send_generation())
                 .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(&a, &b))
+    }
+    pub(super) fn matches_call(&self, commands: &Commands, row: &p::Call) -> bool {
+        self.commands.owner == commands.owner
+            && self.session.call_id == row.call_id
+            && self.caller_id == row.caller_id
+            && self.callee_id == row.callee_id
+            && self.on_socket(commands)
     }
     pub async fn report_media(
         &self,
@@ -234,7 +243,7 @@ impl Lane {
         self.commands.store.check().map_err(|_| super::conflict())
     }
     pub fn caller(&self) -> bool {
-        self.caller
+        self.caller_id == self.commands.owner
     }
     pub fn connection(&self) -> Result<Vec<u8>, TinkleError> {
         self.check()?;
@@ -249,8 +258,8 @@ impl Lane {
         let payload = p::CallSignalPayload::decode(bytes.as_slice()).map_err(|_| invalid())?;
         use p::call_signal_payload::Kind::*;
         let valid = match payload.kind.as_ref() {
-            Some(Offer(_)) => c.sent == 0 && self.caller,
-            Some(Answer(_)) => c.sent == 0 && !self.caller && c.pending.is_some(),
+            Some(Offer(_)) => c.sent == 0 && self.caller(),
+            Some(Answer(_)) => c.sent == 0 && !self.caller() && c.pending.is_some(),
             Some(Candidate(_) | EndOfCandidates(_)) => c.sent > 0,
             None => false,
         };
@@ -347,8 +356,8 @@ impl Lane {
             }
             use p::call_signal_payload::Kind::*;
             if !match &payload.kind {
-                Some(Offer(_)) => position == 1 && !self.caller,
-                Some(Answer(_)) => position == 1 && self.caller && c.sent > 0,
+                Some(Offer(_)) => position == 1 && !self.caller(),
+                Some(Answer(_)) => position == 1 && self.caller() && c.sent > 0,
                 // The host cannot apply or acknowledge a candidate without its target.
                 Some(Candidate(candidate)) => position > 1 && candidate.target.is_some(),
                 Some(EndOfCandidates(_)) => position > 1,

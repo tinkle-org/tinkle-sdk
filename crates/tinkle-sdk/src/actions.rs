@@ -1,6 +1,11 @@
 //! Durable owning-domain actions. Exact bytes precede dispatch; recovery only queries original keys.
 use super::*;
 use std::collections::{HashSet, VecDeque};
+use std::future::Future;
+
+#[path = "actions/visual.rs"]
+mod visual;
+pub use visual::VisualAction;
 
 /// Private static dispatch keeps each owner's request, status and recovery types together.
 trait Action: prost::Message + Default + Clone {
@@ -868,7 +873,16 @@ impl Sending<'_> {
         tinkle_sdk_schema::wire::validate_request(A::METHOD, &payload)
             .map_err(|_| SendError::InvalidRequest)?;
         let scope = Scope::capture(self.client).await?;
-        let target = request.target(actor(&scope)?);
+        Self::persist_action_scoped(&scope, job_id, &request, payload).await
+    }
+
+    async fn persist_action_scoped<A: Action>(
+        scope: &Arc<Scope>,
+        job_id: String,
+        request: &A,
+        payload: Vec<u8>,
+    ) -> Result<OutgoingJob, SendError> {
+        let target = request.target(actor(scope)?);
         crate::services::validate_target(Some(&target))?;
         let target_key = tinkle_sdk_schema::sync::target_key_for(
             target.kind.as_ref().ok_or(SendError::InvalidRequest)?,
@@ -1055,6 +1069,7 @@ impl Sending<'_> {
                 .session_state
                 .generation()
                 .filter(|g| g.open.load(Ordering::SeqCst))
+                .filter(|g| scope.generation.as_ref().is_none_or(|b| Arc::ptr_eq(b, g)))
                 .ok_or_else(|| {
                     SendError::Rpc(TinkleError::NotConnected("connect before sending".into()))
                 })?;
@@ -1063,13 +1078,45 @@ impl Sending<'_> {
             } else {
                 scope.clone()
             };
-            let caller = receiving_scope.caller().for_session_generation(generation);
+            // Typed visual writers pin a generation before entering run_action. Bootstrap
+            // and unbound compatibility photo/asset submissions keep their own admission.
+            let needs_active = generation.returning
+                && (A::METHOD == p::SendAlbumRequest::METHOD
+                    || (!A::SEND && scope.generation.is_some()));
+            let check_submission = || {
+                if needs_active {
+                    receiving_scope.check()?;
+                    if !self.client.session_state.active_on(&generation)
+                        || self.client.is_locally_suspended()
+                        || self.client.retirement.has_pending_loss()
+                    {
+                        return Err(SendError::ScopeChanged);
+                    }
+                }
+                Ok(())
+            };
+            check_submission()?;
+            let caller = receiving_scope
+                .caller()
+                .for_session_generation(generation.clone());
             scope
                 .transition(&mut job, OutgoingState::ActionDispatching, vec![], None)
                 .await?;
-            let result = caller
-                .call_raw_cancellable(A::METHOD, job.payload.clone(), 30_000, &token)
-                .await;
+            // Recheck after the SQLite CAS and any InitConnect wait. A denial withdraws
+            // Active itself; only the original scope, not Active, fences its settlement.
+            let result = {
+                let mut call = std::pin::pin!(caller.call_raw_cancellable(
+                    A::METHOD,
+                    job.payload.clone(),
+                    30_000,
+                    &token,
+                ));
+                std::future::poll_fn(|cx| {
+                    check_submission()?;
+                    call.as_mut().poll(cx).map(Ok::<_, SendError>)
+                })
+                .await?
+            };
             let status = match result {
                 Ok(bytes) => request.submitted(&bytes),
                 Err(error) => {

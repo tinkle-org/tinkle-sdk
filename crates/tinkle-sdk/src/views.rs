@@ -1,6 +1,7 @@
 //! Pull-driven local windows. A slow reader receives one complete replacement, never a delta.
 use crate::liveness::LiveGeneration;
 use crate::{CancelToken, Client, Storage, TinkleError};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -11,14 +12,80 @@ use tinkle_sdk_storage::{views::WindowSpec, DialogRow, OutgoingJobSummary, Stora
 use tokio::sync::{watch, Mutex, Semaphore};
 
 mod chat;
+mod remote;
 mod revisions;
 mod snapshots;
 pub use chat::{Chat, ChatId, MessageThread};
+pub use remote::*;
 pub use revisions::{ChatRevision, ChatRevisionSubscription};
 pub use snapshots::*;
 
 type Peer = (String, i64);
 type Stamp = (std::sync::Weak<LiveGeneration>, u64);
+
+/// One unfiltered scan. Only the next token needs to survive in plaintext.
+#[derive(Clone, Default)]
+pub(crate) struct DialogScan {
+    cursor: Option<String>,
+    seen: HashSet<[u8; 32]>,
+}
+
+impl DialogScan {
+    pub(crate) fn request(&self, limit: i32) -> p::GetDialogsRequest {
+        p::GetDialogsRequest {
+            cursor: self.cursor.clone(),
+            limit: Some(limit),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn more(&self) -> bool {
+        self.cursor.is_some()
+    }
+
+    /// Validate before using even a matching row. Missing/empty alone means exhaustion.
+    pub(crate) fn advance(&mut self, page: &p::GetDialogsResponse) -> Result<bool, TinkleError> {
+        let Some(next) = page.next_cursor.as_ref().filter(|c| !c.is_empty()) else {
+            self.cursor = None;
+            return Ok(false);
+        };
+        if !self.seen.insert(Sha256::digest(next).into()) {
+            return Err(TinkleError::Codec(
+                "invalid dialog continuation; refresh".into(),
+            ));
+        }
+        if self.seen.len() >= 256 {
+            return Err(TinkleError::Codec(
+                "dialog page budget exhausted; refresh".into(),
+            ));
+        }
+        self.cursor = Some(next.clone());
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Default)]
+struct DialogWindow {
+    scan: DialogScan,
+    targets: HashSet<p::Target>,
+}
+
+#[test]
+fn dialog_scan_accepts_terminal_page_at_budget_but_not_another_token() {
+    let mut scan = DialogScan::default();
+    let mut page = p::GetDialogsResponse::default();
+    for index in 1..256 {
+        page.next_cursor = Some(index.to_string());
+        assert!(scan.advance(&page).unwrap());
+    }
+    page.next_cursor = Some("256".into());
+    assert!(matches!(
+        scan.clone().advance(&page),
+        Err(TinkleError::Codec(_))
+    ));
+    page.next_cursor = None;
+    assert!(!scan.advance(&page).unwrap());
+}
 
 #[derive(Default)]
 pub(crate) struct DialogDemand {
@@ -313,8 +380,9 @@ struct Page {
     generation: u64,
     before: Option<i64>,
     peers: Option<Vec<(String, i64)>>,
-    dialog_cursor: Option<String>,
+    continuation: Option<Arc<DialogWindow>>,
     history_offset: Option<i64>,
+    history_anchors: Arc<HashSet<i64>>,
     more: Option<bool>,
 }
 
@@ -330,7 +398,6 @@ pub struct AppViewSubscription {
     close: watch::Receiver<()>,
     stop: CancelToken,
     delivered: Mutex<Option<(u64, i64)>>,
-    used_cursors: Mutex<HashSet<String>>,
     command: Mutex<()>,
 }
 impl Client {
@@ -394,7 +461,6 @@ impl Client {
                 limit,
             },
             anchor: watch::channel(initial).0,
-            used_cursors: Mutex::default(),
             close,
             stop: CancelToken::new(),
             delivered: Mutex::default(),
@@ -508,7 +574,7 @@ impl AppViewSubscription {
             if let Some(g) = &live {
                 if !matches_stamp(&page.stamp, g) {
                     // Serialize with explicit pagination; coalesce identical windows across readers.
-                    if self.update_head(g).await.is_err() {
+                    if let Err(e) = self.update_head(g).await {
                         self.check()?;
                         if let Err(TinkleError::Sync(_)) = check_publication(
                             self.db.clone(),
@@ -520,6 +586,11 @@ impl AppViewSubscription {
                         {
                             self.stop();
                             return Ok(None);
+                        }
+                        if !matches!(e, TinkleError::Sync(_))
+                            && e.recovery_decision() != crate::RecoveryDecision::Retry
+                        {
+                            return Err(e);
                         }
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
@@ -553,7 +624,7 @@ impl AppViewSubscription {
             tokio::select! {_=async {match demand.as_mut(){Some(d)=>{let _=d.changed().await;},None=>std::future::pending().await}}=>{},_=wake.changed()=>{},_=anchor.changed()=>{},_=tokio::time::sleep(Duration::from_millis(250))=>{}}
         }
     }
-    /// Return to the newest window and explicitly hydrate one page.
+    /// Return to the newest window, following empty dialog pages to the first visible row.
     pub async fn refresh(&self) -> Result<(), TinkleError> {
         self.run_command(false).await
     }
@@ -618,6 +689,9 @@ impl AppViewSubscription {
                     return Ok(());
                 }
             }
+            if older {
+                next.history_anchors = current.history_anchors;
+            }
             let resp = self
                 .client
                 .load_history_pages(
@@ -629,71 +703,37 @@ impl AppViewSubscription {
                     },
                     1,
                     Some(self.incarnation),
+                    Arc::make_mut(&mut next.history_anchors),
                 )
                 .await?;
             next.history_offset = resp.offset_id_offset;
-            if resp.more_available == Some(true) && next.history_offset.is_none() {
-                return Err(TinkleError::Codec("no advancing history offset".into()));
-            }
             next.more = Some(resp.more_available != Some(false) && next.history_offset.is_some());
         } else {
-            let live = self.dialog_generation().await;
-            if older
-                && live
-                    .as_ref()
-                    .is_some_and(|g| !matches_stamp(&current.stamp, g))
-            {
+            let g = self.dialog_generation().await.ok_or_else(|| {
+                TinkleError::NotConnected("active dialog connection required".into())
+            })?;
+            let rev = g.dialogs.revision();
+            if older && current.more.is_some() && !matches_stamp(&current.stamp, &g) {
                 return Err(TinkleError::Sync("stale dialog continuation".into()));
             }
-            let caller = live.as_ref().map_or_else(
-                || self.client.clone(),
-                |g| self.client.for_session_generation(g.clone()),
-            );
-            let version = live.as_ref().map(|g| g.dialogs.revision());
-            let cursor = if older { current.dialog_cursor } else { None };
-            let resp = caller
-                .load_dialogs_at_revision(
-                    p::GetDialogsRequest {
-                        limit: Some(self.spec.limit as i32),
-                        cursor: cursor.clone(),
-                        ..Default::default()
-                    },
-                    Some(self.incarnation),
-                    version,
-                )
-                .await?;
-            let mut used = self.used_cursors.lock().await;
-            if !older {
-                used.clear();
-            }
-            if let Some(c) = cursor {
-                if used.len() >= 256 {
-                    return Err(TinkleError::Codec(
-                        "dialog page budget exhausted; refresh".into(),
-                    ));
+            let bound = self.client.for_session_generation(g.clone());
+            let continuation = if older { current.continuation } else { None };
+            let result = self
+                .dialog_window(&bound, &g, rev, continuation.as_deref(), false)
+                .await;
+            if let Err(e) = &result {
+                // A rejected chain can only be replaced by a fresh head, not replayed.
+                if current.more == Some(true)
+                    && e.recovery_decision() != crate::RecoveryDecision::Retry
+                {
+                    self.anchor.send_modify(|p| {
+                        p.continuation = None;
+                        p.more = Some(false);
+                        p.generation = p.generation.wrapping_add(1);
+                    });
                 }
-                used.insert(c);
             }
-            next.dialog_cursor = resp.next_cursor.filter(|c| !c.is_empty());
-            if next
-                .dialog_cursor
-                .as_ref()
-                .is_some_and(|c| c.len() > 4096 || used.contains(c))
-            {
-                return Err(TinkleError::Codec("dialog cursor repeated; refresh".into()));
-            }
-            next.more = Some(next.dialog_cursor.is_some());
-            let mut seen = HashSet::new();
-            next.peers = Some(
-                resp.dialogs
-                    .into_iter()
-                    .filter_map(|d| match d.target?.kind? {
-                        p::target::Kind::ChatId(id) => Some(("room".to_string(), id)),
-                        p::target::Kind::UserId(id) => Some(("user".to_string(), id)),
-                    })
-                    .filter(|peer| seen.insert(peer.clone()))
-                    .collect(),
-            );
+            return self.publish_dialog_window(&g, rev, result?);
         }
         self.check()?;
         self.anchor.send_replace(next);
@@ -721,76 +761,80 @@ impl AppViewSubscription {
             .then_some(g)
     }
 
+    /// Explicit commands stop at a usable page; shared live heads fill the bounded window.
+    async fn dialog_window(
+        &self,
+        bound: &Client,
+        g: &Arc<LiveGeneration>,
+        rev: u64,
+        continuation: Option<&DialogWindow>,
+        fill: bool,
+    ) -> Result<Page, TinkleError> {
+        if continuation.is_none() && !bound.committed_sync_enabled() {
+            bound
+                .reconcile_dialog_removals(g, &self.principal, self.incarnation)
+                .await?;
+        }
+        let mut window = continuation.cloned().unwrap_or_default();
+        let mut peers = Vec::new();
+        loop {
+            self.check()?;
+            if !bound.session_state.active_on(g) || rev != g.dialogs.revision() {
+                return Err(closed());
+            }
+            let limit = self.spec.limit as i32 - peers.len() as i32;
+            let resp = bound
+                .load_dialogs_at_revision(&mut window.scan, limit, Some(self.incarnation), rev)
+                .await?;
+            let more = window.scan.more();
+            for target in resp.dialogs.into_iter().filter_map(|d| d.target) {
+                if window.targets.insert(target) {
+                    peers.push(peer(target).ok_or_else(closed)?);
+                }
+            }
+            if !more || peers.len() == self.spec.limit as usize || (!fill && !peers.is_empty()) {
+                return Ok(Page {
+                    stamp: Some((Arc::downgrade(g), rev)),
+                    peers: Some(peers),
+                    more: Some(more),
+                    continuation: more.then(|| Arc::new(window)),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
     async fn update_head(&self, g: &Arc<LiveGeneration>) -> Result<(), TinkleError> {
         let _command = self.command.lock().await;
         self.check()?;
+        if matches_stamp(&self.anchor.borrow().stamp, g) {
+            return Ok(());
+        }
         let bound = self.client.for_session_generation(g.clone());
         let mut cache = g.dialogs.heads.lock().await;
         let rev = g.dialogs.revision();
-        let stamp = Some((Arc::downgrade(g), rev));
-        let mut head = if let Some((_, page)) = cache
+        let head = if let Some((_, page)) = cache
             .get(&self.spec.limit)
             .filter(|(inc, p)| *inc == self.incarnation && matches_stamp(&p.stamp, g))
         {
             page.clone()
         } else {
-            bound
-                .reconcile_dialog_removals(g, &self.principal, self.incarnation)
-                .await?;
-            let mut next = Page {
-                stamp,
-                ..Default::default()
-            };
-            let mut seen = HashSet::new();
-            let mut peers = Vec::new();
-            // Privacy can leave short or empty pages with a continuation. Stop at the view limit.
-            for _ in 0..256 {
-                let limit = self.spec.limit as usize - peers.len();
-                let resp = bound
-                    .load_dialogs_at_revision(
-                        p::GetDialogsRequest {
-                            limit: Some(limit as i32),
-                            cursor: next.dialog_cursor.take(),
-                            ..Default::default()
-                        },
-                        Some(self.incarnation),
-                        Some(rev),
-                    )
-                    .await?;
-                if resp.dialogs.len() > limit {
-                    return Err(TinkleError::Codec("oversize dialog page".into()));
-                }
-                for d in resp.dialogs {
-                    if let Some(k) = d.target.and_then(peer) {
-                        if !peers.contains(&k) {
-                            peers.push(k);
-                        }
-                    }
-                }
-                next.dialog_cursor = resp.next_cursor.filter(|c| !c.is_empty());
-                if next
-                    .dialog_cursor
-                    .as_ref()
-                    .is_some_and(|c| c.len() > 4096 || !seen.insert(c.clone()))
-                {
-                    return Err(TinkleError::Codec("invalid dialog continuation".into()));
-                }
-                if next.dialog_cursor.is_none() || peers.len() == self.spec.limit as usize {
-                    break;
-                }
-                if rev != g.dialogs.revision() {
-                    return Err(closed());
-                }
-            }
-            next.more = Some(next.dialog_cursor.is_some());
-            next.peers = Some(peers);
+            let next = self.dialog_window(&bound, g, rev, None, true).await?;
             cache.insert(self.spec.limit, (self.incarnation, next.clone()));
             next
         };
+        self.publish_dialog_window(g, rev, head)
+    }
+
+    fn publish_dialog_window(
+        &self,
+        g: &Arc<LiveGeneration>,
+        rev: u64,
+        mut head: Page,
+    ) -> Result<(), TinkleError> {
         self.check()?;
-        self.used_cursors.lock().await.clear();
         g.dialogs.with_revision(rev, || {
-            if !bound.session_state.active_on(g) {
+            if !self.client.session_state.active_on(g) {
                 return Err(closed());
             }
             head.generation = self.anchor.borrow().generation.wrapping_add(1);
@@ -846,35 +890,23 @@ pub(crate) async fn confirmed_absences(
     rev: u64,
     mut absent: HashSet<Peer>,
 ) -> Result<Vec<Peer>, TinkleError> {
-    let mut cursor = None;
-    let mut used = HashSet::new();
-    for _ in 0..256 {
-        let page = c
-            .messages()
-            .get_dialogs(p::GetDialogsRequest {
-                limit: Some(100),
-                cursor,
-                ..Default::default()
-            })
-            .await?;
-        if page.dialogs.len() > 100 || rev != g.dialogs.revision() {
+    let mut scan = DialogScan::default();
+    loop {
+        if rev != g.dialogs.revision() {
             return Err(closed());
         }
+        let page = c.load_dialogs_network_only(scan.request(100)).await?;
+        if rev != g.dialogs.revision() {
+            return Err(closed());
+        }
+        let more = scan.advance(&page)?;
         for d in page.dialogs {
             absent.remove(&d.target.and_then(peer).ok_or_else(closed)?);
         }
-        cursor = page.next_cursor.filter(|s| !s.is_empty());
-        if absent.is_empty() || cursor.is_none() {
+        if absent.is_empty() || !more {
             return Ok(absent.into_iter().collect());
         }
-        if cursor
-            .as_ref()
-            .is_some_and(|s| s.len() > 4096 || !used.insert(s.clone()))
-        {
-            break;
-        }
     }
-    Err(TinkleError::Sync("removal recheck incomplete".into()))
 }
 impl Drop for AppViewSubscription {
     fn drop(&mut self) {

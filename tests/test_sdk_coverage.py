@@ -59,10 +59,10 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(Counter(row["route"] for row in rows.values()),
                          {"Unary": 164, "Managed": 27, "Durable": 18, "Facade": 73, "Unavailable": 3})
         self.assertEqual(Counter(row["execution"] for row in rows.values()),
-                         {"focused": 76, "dispatch-only": 146, "open": 60, "unavailable": 1, "test-only": 2})
-        self.assertEqual(len({row["execution_test"] for row in rows.values() if row["execution"] == "focused"}), 39)
+                         {"focused": 96, "dispatch-only": 133, "open": 53, "unavailable": 1, "test-only": 2})
+        self.assertEqual(len({row["execution_test"] for row in rows.values() if row["execution"] == "focused"}), 53)
         self.assertEqual(Counter(row["application"] for row in rows.values()),
-                         {"focused": 34, "open": 246, "cache-only": 2, "blocked": 3})
+                         {"focused": 54, "open": 228, "blocked": 3})
         for path, row in rows.items():
             self.assertIn("::", row["route_owner"], path)
             self.assertEqual("dispatch_test" in row, row["route"] == "Unary", path)
@@ -74,7 +74,7 @@ class CoverageTests(unittest.TestCase):
                 self.assertNotIn(row.get(axis + "_test"), (coverage["DISPATCH"], coverage["DENIAL"]))
         for key, owner, execution in [
             ("SocialService/GetDaily", "service_catalog::impl_services!", "dispatch-only"),
-            ("MessagesService/ReadThread", "services::typed_methods!", "open"),
+            ("MessagesService/ReadThread", "services::typed_methods!", "focused"),
             ("AuthService/SignInBot", "client::call_initialized", "unavailable"),
             ("UpdatesService/ListUpdates", "client::call_initialized", "test-only"),
             ("AuthService/ActivateEnrollment", "enrollment::activate_persisted", "focused"),
@@ -166,6 +166,11 @@ class CoverageTests(unittest.TestCase):
     def test_focused_fixtures_do_not_grant_response_or_recipient_coverage(self):
         ledger = self.ledger
         rows = ledger["rpcs"]
+        sign_in = rows["/tinkle.v1.AuthService/SignIn"]
+        self.assertEqual(sign_in["application_owner"], "enrollment::verify_sign_in")
+        self.assertEqual(sign_in["application_scope"], "human-conditional-store")
+        self.assertEqual(len(sign_in["supporting_tests"]), 4)
+        self.assertEqual(rows["/tinkle.v1.AuthService/ActivateEnrollment"]["application"], "open")
         for key, anchor in [("AuthService/SignIn", "INSTALL"), ("FilesService/AbortUpload", "FILE"),
                             ("AccountService/CancelProfilePhotoUpdate", "OWNERS"),
                             ("MessagesService/CancelSend", "SELECTOR"), ("SocialService/PublishDaily", "PUBLICATION")]:
@@ -193,9 +198,12 @@ class CoverageTests(unittest.TestCase):
             row = rpcs[f"/tinkle.v1.ContactsService/{method}"]
             self.assertEqual((row["route"], row["execution"], row["application"]),
                              ("Unary", "focused", "focused"))
-        for method in ("GetDialogs", "GetHistory"):
+        for method in ("GetDialogs", "GetHistory", "GetMessages"):
             row = rpcs[f"/tinkle.v1.MessagesService/{method}"]
-            self.assertEqual(row["application"], "cache-only")
+            self.assertEqual(row["application"], "focused")
+            self.assertEqual(row["application_scope"], "active-remote-chat")
+            if method != 'GetMessages':
+                self.assertEqual(row['local_snapshot']['test'], coverage['SNAPSHOT'])
             self.assertNotEqual(row["execution_test"], row["application_test"])
         for method in ("GetUpdateState", "ListUpdates"):
             row = rpcs[f"/tinkle.v1.UpdatesService/{method}"]
@@ -242,7 +250,9 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual((row["execution"], row["application"]), ("focused", "focused"))
             self.assertEqual(row["application_owner"], owner)
             self.assertTrue(row["supporting_tests"])
-        self.assertEqual(rpcs["/tinkle.v1.MessagesService/ReadThread"]["application"], "open")
+        for method in ('ReadThread', 'ReadMentions', 'ReadReactions'):
+            self.assertEqual(rpcs['/tinkle.v1.MessagesService/' + method]['application_owner'],
+                             'own_dialog::own_dialog_command')
         for name in ("ThreadChanged", "ReadStateChanged"):
             row = ledger["recipient_updates"][name]
             self.assertEqual((row["recipient"], row["evidence"]), ("reread", "test-only"))
@@ -264,8 +274,8 @@ class CoverageTests(unittest.TestCase):
         for path, primary, secondary, scope in [
             ("UsersService/GetUserComplete", "self_profile::get_self_profile", "contact_reads/users::load_user_profile", "focused"),
             ("MessagesService/ListThreadMessages", "thread_messages::load_thread_messages", "views/chat::load_messages", "focused"),
-            ("MessagesService/GetDialogs", "views/snapshots::chat_list_snapshot", "views/chat::local_chats", "cache-only"),
-            ("MessagesService/GetHistory", "views/snapshots::chat_history_snapshot", "views/chat::local_messages", "cache-only"),
+            ("MessagesService/GetDialogs", "views/remote::load_chats", "views/chat::local_chats", "cache-only"),
+            ("MessagesService/GetHistory", "views/remote::load_messages", "views/chat::local_messages", "cache-only"),
         ]:
             row = rows["/tinkle.v1." + path]
             reader = row["secondary_reader"]
@@ -284,6 +294,17 @@ class CoverageTests(unittest.TestCase):
             ("service_catalog.rs", "updates(&result)", "&[]"),
             ("service_catalog.rs", "methods::callsservice::END_GROUP_CALL,", "methods::callsservice::END_CALL,"),
             ("client.rs", "helpservice::ACCEPT_TERMS_OF_SERVICE", "helpservice::OTHER"),
+            ("services.rs", "body.target == req.target", "true"),
+            ("client.rs", "check(result.is_ok())?", "check(false)?"),
+            ("client.rs", "visited.insert(id)", "true"),
+            ('tests.rs', 'result.missing_ids, [2, 8]', 'result.missing_ids, [8]'),
+            ('own_dialog.rs', 'row.read_inbox_max_id, 8', 'true'),
+            ('community.rs', 'req.payload == original.1', 'true'),
+            ('direct_calls.rs', 'assert!(!lane.caller())', 'assert!(true)'),
+            ('group_management.rs', 'confirm(command(2))', 'other()'),
+            ("client.rs", "scan.advance(&resp)?", "false"),
+            ("attachment_composer.rs", "sequence.push(SAVE_RECENT_STICKER)", "other()"),
+            ("client_integration.rs", "lookup_discards_held_replies_on_replacement_or_cancellation", "removed"),
             ("restricted.rs", "self.expect(help::ACCEPT_TERMS_OF_SERVICE, request)", "other()"),
             ("restricted.rs", "consent.terms_id != self.id()", "false"),
             ("restricted.rs", "s.manage_video_chats", "true"),

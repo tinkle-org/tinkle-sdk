@@ -1,4 +1,5 @@
 use super::*;
+use tinkle_sdk::TinkleError;
 use tokio::{
     sync::{mpsc, oneshot},
     time::{timeout, Duration},
@@ -65,6 +66,250 @@ async fn answer(
         (0, None, None, None)
     );
     tx.send(page).unwrap();
+}
+
+fn continued(ids: &[i64], next: &str) -> p::GetDialogsResponse {
+    p::GetDialogsResponse {
+        next_cursor: Some(next.into()),
+        ..page(ids, 10)
+    }
+}
+
+async fn paging() -> (Client, syntra_net::tcp::HostHandle, mpsc::Receiver<Request>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c = Client::new_sqlite(
+        support::config(listener.local_addr().unwrap()),
+        support::source(),
+        Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap()),
+    );
+    let (ask, reads) = mpsc::channel::<Request>(1);
+    let server = tokio::spawn(async move {
+        let mut sec = support::server_security();
+        sec.mode = Mode::Returning;
+        sec.store = Some(Arc::new(Keys));
+        support::accept_with_security(listener.accept().await.unwrap().0, sec, move |req, _| {
+            let ask = ask.clone();
+            async move {
+                let bytes = match req.method.as_str() {
+                    methods::messagesservice::GET_DIALOGS => {
+                        let (tx, rx) = oneshot::channel();
+                        ask.send((p::GetDialogsRequest::decode(&*req.payload).unwrap(), tx))
+                            .await
+                            .unwrap();
+                        rx.await.unwrap().encode_to_vec()
+                    }
+                    methods::accountservice::GET_SESSIONS
+                    | methods::helpservice::GET_CONFIG
+                    | methods::helpservice::GET_APP_CONFIG
+                    | methods::messagesservice::SET_DIALOG_PIN => vec![],
+                    methods::connectionservice::KEEP_ALIVE => p::KeepAliveResponse {
+                        sequence: p::KeepAliveRequest::decode(&*req.payload).unwrap().sequence,
+                    }
+                    .encode_to_vec(),
+                    _ => panic!("unexpected RPC: {}", req.method),
+                };
+                Frame {
+                    version: 1,
+                    request_id: 1,
+                    body: Some(frame::Body::Result(RpcResult {
+                        outcome: Some(rpc_result::Outcome::Payload(bytes)),
+                    })),
+                }
+            }
+        })
+        .await
+        .unwrap()
+    });
+    push_enrollment::restore(&c, &support::trust(), 42).await;
+    (c, server.await.unwrap(), reads)
+}
+
+#[tokio::test]
+async fn refresh_and_older_cross_empty_and_moved_rows_without_losing_target_kind() {
+    timeout(Duration::from_secs(5), async {
+        let (c, h, mut reads) = paging().await;
+        let v = c.open_dialogs_view("user:42".into(), 2).await.unwrap();
+        c.messages()
+            .set_dialog_pin(p::SetDialogPinRequest {
+                target: room(7),
+                pinned: true,
+            })
+            .await
+            .unwrap();
+        let (result, ()) = tokio::join!(v.refresh(), async {
+            answer(&mut reads, continued(&[], " /+ "), None).await;
+            answer(&mut reads, continued(&[7], "B"), Some(" /+ ")).await;
+        });
+        result.unwrap();
+        let head = v.next().await.unwrap().unwrap();
+        assert!(head.can_load_older);
+        assert_eq!(head.dialogs[0].peer_kind, "room");
+        let (result, ()) = tokio::join!(v.load_older(), async {
+            answer(&mut reads, continued(&[], "C"), Some("B")).await;
+            answer(&mut reads, continued(&[7], "D"), Some("C")).await;
+            let mut user = continued(&[7], "");
+            user.dialogs[0].target = Some(p::Target {
+                kind: Some(p::target::Kind::UserId(7)),
+            });
+            user.messages.clear();
+            user.dialogs[0].space_id = (1 << 53) + 1;
+            answer(&mut reads, user, Some("D")).await;
+        });
+        result.unwrap();
+        let tail = v.next().await.unwrap().unwrap();
+        assert!(!tail.can_load_older);
+        assert_eq!(tail.dialogs.len(), 1);
+        assert_eq!(tail.dialogs[0].peer_kind, "user");
+        assert_eq!(tail.dialogs[0].space_id, (1 << 53) + 1);
+        v.load_older().await.unwrap();
+        assert!(reads.try_recv().is_err());
+        c.close().await;
+        h.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shared_head_keeps_cycle_history_until_explicit_refresh() {
+    timeout(Duration::from_secs(5), async {
+        let (c, h, mut reads) = paging().await;
+        let a = c.open_dialogs_view("user:42".into(), 1).await.unwrap();
+        let b = c.open_dialogs_view("user:42".into(), 1).await.unwrap();
+        c.messages()
+            .set_dialog_pin(p::SetDialogPinRequest {
+                target: room(1),
+                pinned: true,
+            })
+            .await
+            .unwrap();
+        let (head, ()) = tokio::join!(a.next(), async {
+            answer(&mut reads, continued(&[], "hidden"), None).await;
+            answer(&mut reads, continued(&[1], "B"), Some("hidden")).await;
+        });
+        assert!(head.unwrap().unwrap().can_load_older);
+        assert!(b.next().await.unwrap().unwrap().can_load_older);
+        let (result, ()) = tokio::join!(
+            b.load_older(),
+            answer(&mut reads, continued(&[2], "hidden"), Some("B"))
+        );
+        assert!(matches!(result, Err(TinkleError::Codec(s)) if !s.contains("hidden")));
+        assert!(!c
+            .sqlite_storage()
+            .unwrap()
+            .list_dialogs("user:42", 10)
+            .unwrap()
+            .iter()
+            .any(|d| d.peer_id == 2));
+        let (result, ()) = tokio::join!(b.refresh(), async {
+            answer(&mut reads, continued(&[], "hidden"), None).await;
+            answer(&mut reads, page(&[3], 11), Some("hidden")).await;
+        });
+        result.unwrap();
+        assert_eq!(b.next().await.unwrap().unwrap().dialogs[0].peer_id, 3);
+        c.close().await;
+        h.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn cycle(reads: &mut mpsc::Receiver<Request>, ids: &[i64]) {
+    answer(reads, continued(&[], "A"), None).await;
+    answer(reads, continued(&[], "B"), Some("A")).await;
+    answer(reads, continued(ids, "A"), Some("B")).await;
+}
+
+#[tokio::test]
+async fn cyclic_removal_recheck_retains_membership_and_restarts_at_head() {
+    timeout(Duration::from_secs(5), async {
+        let (c, h, mut reads) = paging().await;
+        let v = c.open_dialogs_view("user:42".into(), 1).await.unwrap();
+        let (result, ()) = tokio::join!(
+            v.refresh(),
+            answer(&mut reads, continued(&[7], "old"), None)
+        );
+        result.unwrap();
+        assert!(v.next().await.unwrap().unwrap().can_load_older);
+        push(
+            &h.host,
+            "type.googleapis.com/tinkle.v1.DialogRemoved",
+            p::DialogRemoved { target: room(7) },
+        )
+        .await;
+        let (result, ()) = tokio::join!(v.next(), cycle(&mut reads, &[]));
+        assert!(matches!(result, Err(TinkleError::Codec(_))));
+        assert_eq!(c.local_dialogs(42, 1).await.unwrap().len(), 1);
+        assert!(matches!(v.load_older().await, Err(TinkleError::Sync(_))));
+        let (result, ()) = tokio::join!(v.refresh(), async {
+            answer(&mut reads, page(&[7], 11), None).await;
+            answer(&mut reads, page(&[7], 11), None).await;
+        });
+        result.unwrap();
+        assert_eq!(v.next().await.unwrap().unwrap().dialogs[0].top_message, 11);
+        c.close().await;
+        h.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cyclic_page_cannot_supply_push_route_or_draft_basis() {
+    use tinkle_sdk::mobile_push::{Hint, PushPlatform};
+    struct Consent;
+    #[async_trait::async_trait]
+    impl PushPlatform for Consent {
+        async fn consent(&self, _: i64) -> Result<Option<f64>, TinkleError> {
+            Ok(Some(1.))
+        }
+        fn token(&self, _: i64) -> Result<Option<Vec<u8>>, TinkleError> {
+            unreachable!()
+        }
+        fn store_token(&self, _: i64, _: Option<Vec<u8>>) -> Result<(), TinkleError> {
+            unreachable!()
+        }
+    }
+    timeout(Duration::from_secs(5), async {
+        let (c, h, mut reads) = paging().await;
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64();
+        let payload = br#"{"v":1,"account_id":"42","target_id":"7","target_kind":"room"}"#;
+        let hint = Hint::capture(&c, payload, now, Some(42), &Consent)
+            .await
+            .unwrap()
+            .unwrap();
+        let (route, ()) = tokio::join!(c.mobile_open(42, &hint, &Consent), cycle(&mut reads, &[7]));
+        assert!(matches!(route, Err(TinkleError::Codec(_))));
+        assert!(c.local_dialogs(42, 1).await.unwrap().is_empty());
+        let (owner, ()) = tokio::join!(
+            c.load_own_dialog(42, room(7).unwrap()),
+            cycle(&mut reads, &[7])
+        );
+        assert!(matches!(owner, Err(TinkleError::Codec(_))));
+        assert!(reads.try_recv().is_err());
+        c.close().await;
+        h.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cloud_empty_cycle_fails_instead_of_claiming_exhaustion() {
+    use tinkle_sdk::CloudSyncStatus;
+    timeout(Duration::from_secs(4), async {
+        let (c, h, mut reads) = paging().await;
+        c.start_foreground_sync().await.unwrap();
+        cycle(&mut reads, &[]).await;
+        while c.cloud_sync_status().await != CloudSyncStatus::Failed {
+            assert!(reads.try_recv().is_err());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        c.close().await;
+        h.close().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
