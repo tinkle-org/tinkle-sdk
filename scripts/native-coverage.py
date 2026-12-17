@@ -16,14 +16,21 @@ SWIFT = 'TinkleSDK.swift'
 KOTLIN = 'com/tinkle/sdk/tinkle_sdk_ffi.kt'
 # Review full generated sources, including callback, enum and record definitions.
 REVIEW = {
-    SWIFT: '1e1536be3d101970a6af88713bf8a08797e645f14a02b39a8ab9a2e629947f7c',
-    KOTLIN: '76f3332288cf5c05cd0c1abe9f9ee804eb83c4a57f290120e55e554e7ca29ed9',
+    SWIFT: '30d33ba38f14dc4fdaef6b7ff806dfce97303c13fb472fed4a383a7b807f19ee',
+    KOTLIN: 'dffccbb08e5f101af8b19e217375480710d57958426332217fe25d4ec245f6bc',
 }
 
 # One concrete example per path, not a claim about every input or delivery route.
 # Unqualified names are TinkleClient methods. A suffix identifies the selected action.
 CANDIDATES = {
     'Account': {
+        'UpdateProfile': 'patchProfile', 'ValidateUsername': 'checkUsername',
+        'UpdateUsername': 'changeUsername', 'SendChangePhoneCode': 'beginPhoneChange',
+        'ChangePhoneNumber': 'PhoneChangeChallenge.submitCode',
+        'SelectProfilePhoto': 'selectOwnerPhoto', 'DeleteProfilePhoto': 'deleteOwnerPhoto',
+        'SetPrivacy': 'changePrivacyPreference',
+        'UpdateNotificationSetting': 'changeNotificationPreference',
+        'ResetNotificationSettings': 'resetNotificationPreferences',
         'SetProfilePhoto': 'sendingDispatchVisualAction:SetProfilePhoto',
         'GetContentSettings': 'loadSensitiveContent', 'SetContentSetting': 'setSensitiveContent',
         'GetProfilePhotos': 'ownerPhotoGallery', 'DeleteAccount': 'accountDeleteAccount',

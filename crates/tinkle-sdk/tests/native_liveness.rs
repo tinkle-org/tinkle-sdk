@@ -271,13 +271,7 @@ async fn elapse(seconds: u64) {
     tokio::task::yield_now().await;
 }
 
-#[tokio::test]
-/// Idempotent connect must keep one initialized loop with monotonic, nonoverlapping renewals.
-async fn exact_monotonic_sequences_initialize_once_and_renew_once() {
-    let fixture = Fixture::new(Mode::Returning, Reply::Echo).await;
-    let client = fixture.client(Mode::Returning);
-    client.connect().await.unwrap();
-    until(|| fixture.connections() == 1).await;
+async fn await_startup_review(client: &Client) {
     // Settle startup review before advancing timers beyond its three-second
     // request budget; an expired first request legitimately reinitializes.
     let review = client.subscribe_session_state().await.unwrap();
@@ -287,6 +281,16 @@ async fn exact_monotonic_sequences_initialize_once_and_renew_once() {
     .await
     .unwrap();
     review.stop();
+}
+
+#[tokio::test]
+/// Idempotent connect must keep one initialized loop with monotonic, nonoverlapping renewals.
+async fn exact_monotonic_sequences_initialize_once_and_renew_once() {
+    let fixture = Fixture::new(Mode::Returning, Reply::Echo).await;
+    let client = fixture.client(Mode::Returning);
+    client.connect().await.unwrap();
+    until(|| fixture.connections() == 1).await;
+    await_startup_review(&client).await;
     for expected in 1..=3 {
         client.connect().await.unwrap(); // Idempotent connect must not spawn/reset a loop.
         elapse(5).await;
@@ -397,6 +401,7 @@ async fn pause_wake_and_rotation_join_old_tasks_and_reset_only_on_new_connection
     let client = fixture.client(Mode::Returning);
     client.set_principal_user_id(42).await;
     client.connect().await.unwrap();
+    await_startup_review(&client).await;
     elapse(5).await;
     until(|| fixture.session(0).outstanding.load(Ordering::SeqCst) == 1).await;
     client.suspend().await;
@@ -405,22 +410,26 @@ async fn pause_wake_and_rotation_join_old_tasks_and_reset_only_on_new_connection
     assert_eq!(fixture.connections(), 1);
     client.resume().await;
     client.reconnect().await.unwrap();
+    await_startup_review(&client).await;
     elapse(5).await;
     until(|| fixture.session(1).outstanding.load(Ordering::SeqCst) == 1).await;
     // Wake without a preceding suspend must also retire this socket/task.
     client.resume().await;
     until(|| fixture.session(1).closed.load(Ordering::SeqCst)).await;
     client.connect().await.unwrap();
+    await_startup_review(&client).await;
     elapse(5).await;
     until(|| fixture.session(2).outstanding.load(Ordering::SeqCst) == 1).await;
     client.replace_trust_source(active_source(2)).await.unwrap();
     until(|| fixture.session(2).closed.load(Ordering::SeqCst)).await;
     client.connect().await.unwrap();
+    await_startup_review(&client).await;
     elapse(5).await;
     until(|| fixture.session(3).outstanding.load(Ordering::SeqCst) == 1).await;
     client.stop().await;
     until(|| fixture.session(3).closed.load(Ordering::SeqCst)).await;
     for index in 0..4 {
+        assert_eq!(fixture.session(index).initialized.load(Ordering::SeqCst), 1);
         assert_eq!(*fixture.session(index).sequences.lock().unwrap(), [1]);
         assert_eq!(fixture.session(index).outstanding.load(Ordering::SeqCst), 0);
     }

@@ -175,12 +175,22 @@ impl Client {
             .for_view_scope(self.reconcile_epoch(), generation.source_revision)
             .for_session_generation(generation.clone());
         let gone = self.owner_gone();
+        let disconnect = crate::account_sync::Disconnect::arm(&generation);
         Some(AbortTask::new(tokio::spawn(async move {
+            let _disconnect = disconnect;
             tokio::select! { biased;
                 _ = gone.cancelled() => (),
                 _ = generation.closed.cancelled() => (),
                 _ = caller.authorization.revoked.cancelled() => (),
-                _ = caller.cloud_loop(db,&generation,format!("user:{owner}")) => (),
+                _ = async {
+                    tokio::join!(
+                        async {
+                            caller.wait_foreground_sync().await;
+                            tokio::join!(caller.cloud_loop(db, &generation, format!("user:{owner}")), caller.profile_loop(&generation, owner));
+                        },
+                        crate::account_sync::run(&caller, &generation, owner),
+                    );
+                } => (),
             }
         })))
     }

@@ -1099,6 +1099,11 @@ impl Sending<'_> {
             let caller = receiving_scope
                 .caller()
                 .for_session_generation(generation.clone());
+            let ingress = if A::SEND {
+                Box::pin(crate::directory::UserIngress::capture(&caller)).await?
+            } else {
+                None
+            };
             scope
                 .transition(&mut job, OutgoingState::ActionDispatching, vec![], None)
                 .await?;
@@ -1117,8 +1122,8 @@ impl Sending<'_> {
                 })
                 .await?
             };
-            let status = match result {
-                Ok(bytes) => request.submitted(&bytes),
+            let bytes = match result {
+                Ok(bytes) => bytes,
                 Err(error) => {
                     let (_, mut outcome) = failure_outcome(&error);
                     // Even ResourceExhausted can be a post-admission response-size failure.
@@ -1134,10 +1139,22 @@ impl Sending<'_> {
                         .await?;
                     return Err(error.into());
                 }
-            }?;
-            return self
+            };
+            let status = request.submitted(&bytes)?;
+            let settled = self
                 .accept_action(&receiving_scope, job, &request, status, false, token)
                 .await;
+            if A::SEND {
+                Box::pin(crate::directory::carriers::finish(
+                    &caller,
+                    A::METHOD,
+                    &request.encode_to_vec(),
+                    &bytes,
+                    ingress,
+                ))
+                .await;
+            }
+            return settled;
         }
         let caller = scope.caller();
         let budget = caller.call_budget(30_000)?;
@@ -1157,6 +1174,11 @@ impl Sending<'_> {
             let caller = receiving_scope.caller();
             let manager = caller.live_mgr().await?;
             let revision = manager.action_hint_revision();
+            let ingress = if A::SEND && !deciding_cancel {
+                Box::pin(crate::directory::UserIngress::capture(&caller)).await?
+            } else {
+                None
+            };
             let bytes = caller
                 .call_raw_cancellable(
                     if deciding_cancel { A::CANCEL } else { A::GET },
@@ -1165,6 +1187,16 @@ impl Sending<'_> {
                     &token,
                 )
                 .await?;
+            if A::SEND && !deciding_cancel {
+                Box::pin(crate::directory::carriers::finish(
+                    &caller,
+                    A::GET,
+                    &request.query(false),
+                    &bytes,
+                    ingress,
+                ))
+                .await;
+            }
             let status = request.queried(&bytes, deciding_cancel)?;
             job = self
                 .accept_action(
@@ -1524,8 +1556,8 @@ async fn reconcile_send(
             .await?;
         return Err(SendError::ScopeChanged);
     }
-    let bytes = scope
-        .caller()
+    let caller = scope.caller();
+    let bytes = caller
         .call_raw_cancellable(
             tinkle_sdk_schema::sync::GET_MESSAGES_METHOD,
             p::GetMessagesRequest {

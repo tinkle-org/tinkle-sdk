@@ -1,3 +1,5 @@
+#[path = "support/mutation_response.rs"]
+mod mutation_response;
 #[allow(dead_code)]
 mod support;
 
@@ -192,6 +194,245 @@ fn mixed_updates() -> Vec<p::Update> {
 }
 
 const PHONE: &str = "+12025550123";
+
+#[tokio::test]
+async fn all_contact_mutations_reject_duplicate_nested_hint_fields() {
+    use mutation_response::{joined, message, scalar};
+    let (c, host, mut calls) = connected(returning(), 42).await;
+    let input = input("one", Some(8), Some(PHONE));
+    // A known hint previously accepted two user IDs after prost kept the last one.
+    let bad_hint = message(28, joined([scalar(1, 9), scalar(1, 8)]));
+    let add = joined([
+        message(1, row(&input).encode_to_vec()),
+        message(2, &bad_hint),
+    ]);
+    assert!(matches!(
+        exchange(
+            &mut calls,
+            c.add_contact(42, input.clone()),
+            rpc::ADD_CONTACT,
+            p::AddContactRequest {
+                contact: Some(expected(&input))
+            },
+            Outcome::Payload(add)
+        )
+        .await
+        .unwrap(),
+        AddContactOutcome::Unconfirmed
+    ));
+    let import = joined([
+        message(
+            1,
+            p::ImportedContact {
+                user_id: 8,
+                custom_id: "one".into(),
+            }
+            .encode_to_vec(),
+        ),
+        message(3, &bad_hint),
+    ]);
+    assert!(matches!(
+        exchange(
+            &mut calls,
+            c.import_contacts(42, vec![input.clone()]),
+            rpc::IMPORT_CONTACTS,
+            p::ImportContactsRequest {
+                contacts: vec![expected(&input)]
+            },
+            Outcome::Payload(import)
+        )
+        .await
+        .unwrap(),
+        ImportContactsOutcome::Unconfirmed
+    ));
+    assert!(matches!(
+        exchange(
+            &mut calls,
+            c.delete_contacts(42, vec!["one".into()]),
+            rpc::DELETE_CONTACTS,
+            p::DeleteContactsRequest {
+                custom_ids: vec!["one".into()]
+            },
+            Outcome::Payload(joined([scalar(1, 1), scalar(2, 1), message(4, &bad_hint)]))
+        )
+        .await
+        .unwrap(),
+        DeleteContactsOutcome::Unconfirmed
+    ));
+    let saved = joined([scalar(1, 1), message(2, &bad_hint)]);
+    assert_eq!(
+        exchange(
+            &mut calls,
+            c.delete_saved_contacts(42, vec![PHONE.into()]),
+            rpc::DELETE_BY_PHONES,
+            p::DeleteByPhonesRequest {
+                phones: vec![PHONE.into()]
+            },
+            Outcome::Payload(saved.clone())
+        )
+        .await
+        .unwrap(),
+        SavedContactsOutcome::Unconfirmed
+    );
+    assert_eq!(
+        exchange(
+            &mut calls,
+            c.clear_saved_contacts(42),
+            rpc::RESET_SAVED,
+            p::ResetSavedRequest {},
+            Outcome::Payload(saved.clone())
+        )
+        .await
+        .unwrap(),
+        SavedContactsOutcome::Unconfirmed
+    );
+    assert_eq!(
+        exchange(
+            &mut calls,
+            c.block_user(42, 8),
+            rpc::BLOCK,
+            p::BlockRequest { target: target(8) },
+            Outcome::Payload(saved.clone())
+        )
+        .await
+        .unwrap(),
+        ContactBlockOutcome::Unconfirmed
+    );
+    assert_eq!(
+        exchange(
+            &mut calls,
+            c.unblock_user(42, 8),
+            rpc::UNBLOCK,
+            p::UnblockRequest { target: target(8) },
+            Outcome::Payload(saved)
+        )
+        .await
+        .unwrap(),
+        ContactBlockOutcome::Unconfirmed
+    );
+    assert!(calls.is_empty());
+    c.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn every_contact_mutation_can_lose_its_waiter_without_replaying_on_repair_read() {
+    for method in [
+        rpc::IMPORT_CONTACTS,
+        rpc::ADD_CONTACT,
+        rpc::DELETE_CONTACTS,
+        rpc::DELETE_BY_PHONES,
+        rpc::RESET_SAVED,
+        rpc::BLOCK,
+        rpc::UNBLOCK,
+    ] {
+        let (c, host, mut calls) = connected(returning(), 42).await;
+        let input = input("one", Some(8), Some(PHONE));
+        let mut command = Box::pin(async {
+            match method {
+                rpc::IMPORT_CONTACTS => {
+                    let _ = c.import_contacts(42, vec![input.clone()]).await.unwrap();
+                }
+                rpc::ADD_CONTACT => {
+                    let _ = c.add_contact(42, input.clone()).await.unwrap();
+                }
+                rpc::DELETE_CONTACTS => {
+                    let _ = c.delete_contacts(42, vec!["one".into()]).await.unwrap();
+                }
+                rpc::DELETE_BY_PHONES => {
+                    let _ = c
+                        .delete_saved_contacts(42, vec![PHONE.into()])
+                        .await
+                        .unwrap();
+                }
+                rpc::RESET_SAVED => {
+                    let _ = c.clear_saved_contacts(42).await.unwrap();
+                }
+                rpc::BLOCK => {
+                    let _ = c.block_user(42, 8).await.unwrap();
+                }
+                _ => {
+                    let _ = c.unblock_user(42, 8).await.unwrap();
+                }
+            }
+        });
+        let (request, late) = timeout(WAIT, async {
+            tokio::select! {
+                _ = &mut command => panic!("completed before reply: {method}"),
+                call = calls.recv() => call.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(request.method, method);
+        drop(command);
+        let success = match method {
+            rpc::IMPORT_CONTACTS => payload(p::ImportContactsResponse {
+                imported_contacts: vec![p::ImportedContact {
+                    user_id: 8,
+                    custom_id: "one".into(),
+                }],
+                ..Default::default()
+            }),
+            rpc::ADD_CONTACT => payload(p::AddContactResponse {
+                contact: Some(row(&input)),
+                updates: vec![],
+            }),
+            rpc::DELETE_CONTACTS => payload(p::DeleteContactsResponse {
+                success: true,
+                deleted_count: 1,
+                ..Default::default()
+            }),
+            _ => Outcome::Payload(vec![8, 1]),
+        };
+        assert!(late.send(success).is_ok());
+        // A fresh explicit read must be the next request, never the abandoned command.
+        match method {
+            rpc::BLOCK | rpc::UNBLOCK => {
+                let page = exchange(
+                    &mut calls,
+                    c.load_blocked_peers(42, 0, 10),
+                    rpc::GET_BLOCKED,
+                    p::GetBlockedRequest {
+                        offset: 0,
+                        limit: 10,
+                    },
+                    blocked(1, &[9]),
+                )
+                .await
+                .unwrap();
+                assert_eq!(page.peer_ids, [9]);
+            }
+            rpc::DELETE_BY_PHONES | rpc::RESET_SAVED => {
+                let saved = exchange(
+                    &mut calls,
+                    c.load_saved_contacts(42),
+                    rpc::GET_SAVED,
+                    p::GetSavedRequest {},
+                    payload(p::GetSavedResponse::default()),
+                )
+                .await
+                .unwrap();
+                assert!(saved.is_empty());
+            }
+            _ => {
+                let result = exchange(
+                    &mut calls,
+                    c.load_contacts(42),
+                    rpc::GET_CONTACTS,
+                    p::GetContactsRequest { hash: 0 },
+                    payload(p::GetContactsResponse::default()),
+                )
+                .await
+                .unwrap();
+                assert!(result.contacts.is_empty());
+            }
+        }
+        assert!(calls.is_empty());
+        c.close().await;
+        host.close().await;
+    }
+}
 
 fn input(id: &str, user_id: Option<i64>, phone: Option<&str>) -> ContactInput {
     ContactInput {

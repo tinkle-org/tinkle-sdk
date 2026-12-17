@@ -79,6 +79,11 @@ impl Client {
         *self.foreground_sync.borrow() != Mode::Off
     }
 
+    pub(crate) async fn wait_foreground_sync(&self) {
+        let mut mode = self.foreground_sync.subscribe();
+        let _ = mode.wait_for(|mode| *mode != Mode::Off).await;
+    }
+
     /// Current generation only. An idle journal or initialized local cache is not proof.
     pub async fn cloud_sync_status(&self) -> Status {
         let live = self.live.read().await;
@@ -368,6 +373,11 @@ impl Client {
         let pass = pass.clone();
         self.cloud_db(move |db| pass.discover(db, &keys, now))
             .await?;
+        if !more {
+            if let Some(generation) = self.bound_transfer_generation() {
+                generation.account_updates.repair(true, false);
+            }
+        }
         Ok(more.then_some(scan))
     }
 
@@ -445,8 +455,7 @@ impl Client {
             .capture_cloud_scope(&pass.principal, &w.target, pass.incarnation)
             .await?;
         let page = self
-            .messages()
-            .get_history(p::GetHistoryRequest {
+            .history_users(p::GetHistoryRequest {
                 target: Some(target),
                 limit: 100,
                 offset_id: w.offset,

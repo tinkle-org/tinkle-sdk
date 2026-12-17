@@ -182,7 +182,7 @@ fn one_case(mut wire: &[u8]) -> Result<(u32, &[u8]), E> {
 
 // Prost merges singular fields and keeps the last oneof. A second ID must not
 // relabel another user's data, nor may a second status override a disclosure.
-fn check_profile(mut wire: &[u8]) -> Result<(), E> {
+pub(crate) fn check_profile(mut wire: &[u8]) -> Result<(), E> {
     let mut seen = 0u16;
     while !wire.is_empty() {
         let (tag, kind) = decode_key(&mut wire).map_err(|_| E::InvalidResponse)?;
@@ -244,6 +244,20 @@ macro_rules! profile_decoder {
 }
 profile_decoder!(user_data, p::user::UserData);
 profile_decoder!(complete, p::GetUserCompleteResponse);
+
+pub(crate) fn cached_profile(bytes: &[u8], id: i64) -> Result<UserProfile, E> {
+    let profile = complete(bytes, id)?;
+    if profile.presence.is_some()
+        || profile.deleted == Some(true)
+        || profile
+            .photo
+            .as_ref()
+            .is_some_and(|p| p.inline_preview.is_some())
+    {
+        return Err(E::InvalidResponse);
+    }
+    Ok(profile)
+}
 
 // Consume exactly one User envelope per input before allocating the next row.
 fn batch(mut wire: &[u8], ids: &[i64], out: &mut Vec<UserLookup>) -> Result<(), E> {

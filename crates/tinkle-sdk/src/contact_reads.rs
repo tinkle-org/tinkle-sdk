@@ -29,7 +29,7 @@ pub struct Contact {
     pub custom_id: String,
 }
 
-fn contact(c: p::Contact) -> Contact {
+pub(crate) fn contact(c: p::Contact) -> Contact {
     Contact {
         user_id: c.user_id,
         first_name: c.first_name,
@@ -252,7 +252,7 @@ impl From<Admission> for ContactBlockError {
     }
 }
 
-fn saved_contact(c: p::SavedContact) -> Result<SavedContact, E> {
+pub(crate) fn saved_contact(c: p::SavedContact) -> Result<SavedContact, E> {
     if c.phone.trim().is_empty() {
         return Err(E::InvalidResponse);
     }
@@ -344,13 +344,34 @@ impl ContactScope {
         Ok(())
     }
 
+    async fn revalidate(&self) -> Result<(), TinkleError> {
+        self.check()
+            .map_err(|_| TinkleError::Sync("contact command scope changed".into()))?;
+        if self
+            .caller
+            .bound_transfer_generation()
+            .is_some_and(|g| g.profile.get().is_some())
+        {
+            crate::client::self_profile::account_scope(&self.caller, self.owner).await?;
+            self.check()
+                .map_err(|_| TinkleError::Sync("contact command scope changed".into()))?;
+        }
+        Ok(())
+    }
+
     // Poll the same call across initialization waits. After handoff, only a definite
     // refusal or a validated reply on the original scope can settle this attempt.
     async fn attempt<T>(
         &self,
         request: Vec<u8>,
+        block_peer: Option<i64>,
         project: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Result<Option<T>, TinkleError> {
+        let _producer = self.caller.account_producer()?;
+        // Withdraw before handoff: dropping the future cannot prove non-delivery.
+        let _repair =
+            crate::directory::before_command(&self.caller, self.owner, block_peer).await?;
+        self.revalidate().await?;
         let mut call = std::pin::pin!(self.caller.call_raw(self.method, request, 30_000));
         let result = poll_fn(|cx| {
             if self.check().is_err() {
@@ -360,10 +381,56 @@ impl ContactScope {
         })
         .await;
         match result {
-            Some(Ok(bytes)) if bytes.len() <= MAX_RESPONSE_BYTES => {
+            Some(Ok(bytes)) => {
+                if bytes.len() > MAX_RESPONSE_BYTES
+                    || crate::service_catalog::mutation_response::validate(self.method, &bytes)
+                        .is_err()
+                {
+                    let _ = Box::pin(crate::preferences::unusable_reply(&self.caller, self.owner))
+                        .await;
+                    return Ok(None);
+                }
+                let mut wire = bytes.as_slice();
+                let tag = match self.method {
+                    rpc::IMPORT_CONTACTS => 3,
+                    rpc::DELETE_CONTACTS => 4,
+                    _ => 2,
+                };
+                let mut updates = Vec::new();
+                while !wire.is_empty() {
+                    let (field, kind) = decode_key(&mut wire)
+                        .map_err(|_| TinkleError::Codec("invalid contact reply".into()))?;
+                    if field == tag {
+                        let Some(update) = changed(&mut wire) else {
+                            let _ = Box::pin(crate::preferences::unusable_reply(
+                                &self.caller,
+                                self.owner,
+                            ))
+                            .await;
+                            return Ok(None);
+                        };
+                        updates.push(update);
+                    } else {
+                        skip_field(kind, field, &mut wire, Default::default())
+                            .map_err(|_| TinkleError::Codec("invalid contact reply".into()))?;
+                    }
+                }
+                // The receipt may be unusable while independent account withdrawals remain valid.
+                if crate::preferences::reply_account_hints(&self.caller, self.owner, &updates)
+                    .await
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                if self.revalidate().await.is_err() {
+                    return Ok(None);
+                }
                 Ok(project(&bytes).filter(|_| self.check().is_ok()))
             }
             Some(Err(mut error)) if definite_refusal(&error) => {
+                if self.caller.transfer_application_fence().is_err() {
+                    return Ok(None);
+                }
                 if let TinkleError::Syntra(SyntraError::Rpc { message, .. }) = &mut error {
                     *message = "contact command refused".into();
                 }
@@ -408,7 +475,9 @@ impl Client {
         let (method, request) = command.request(user_id);
         let scope = ContactScope::capture(self, owner, method).await?;
         Ok(scope
-            .attempt(request, |bytes| command.confirmed(user_id, bytes))
+            .attempt(request, Some(user_id), |bytes| {
+                command.confirmed(user_id, bytes)
+            })
             .await?
             .unwrap_or(ContactBlockOutcome::Unconfirmed))
     }
@@ -442,7 +511,8 @@ impl Client {
     }
 
     pub async fn load_contacts(&self, owner: i64) -> Result<ContactList, ContactReadError> {
-        // No retained hash: a conditional empty reply has no explicit not-modified flag.
+        // Zero omits the validator on the wire. Never send a retained hash: the
+        // response cannot distinguish a validator hit from a complete empty list.
         self.contact_read(
             owner,
             rpc::GET_CONTACTS,

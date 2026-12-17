@@ -148,6 +148,7 @@ impl Client {
                 limit,
                 ..Default::default()
             };
+            let ingress = Box::pin(crate::directory::UserIngress::capture(&caller)).await?;
             let call = caller.call_raw_cancellable(
                 LIST_THREAD_MESSAGES,
                 request.encode_to_vec(),
@@ -179,6 +180,15 @@ impl Client {
             if cancel.is_cancelled() {
                 return Err(E::Cancelled);
             }
+            Box::pin(crate::directory::carriers::finish(
+                &caller,
+                LIST_THREAD_MESSAGES,
+                &request.encode_to_vec(),
+                &bytes,
+                ingress,
+            ))
+            .await;
+            check()?;
             Ok(page)
         };
         tokio::select! { biased;

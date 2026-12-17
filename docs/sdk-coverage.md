@@ -34,8 +34,8 @@ audit checks both source digests, the contract and checksum tables before parsin
 On regeneration review the full changes before updating `REVIEW` or the mappings.
 Review hashes are not installed artifact approvals or proof of source freshness.
 
-The comparison maps **72 typed candidates**. Fifteen of those RPCs also have
-reviewed encoded alternatives, leaving 167 compatibility-only paths. `Auth/SendCode` and
+The comparison maps **82 typed candidates**. Fifteen of those RPCs also have
+reviewed encoded alternatives, leaving 157 compatibility-only paths. `Auth/SendCode` and
 `Auth/SignIn` map to `sendCode` and `verifySignIn` with `native_scope` set to
 `protected-host`. The mapping does not authorize JS access to enrollment metadata.
 
@@ -49,24 +49,24 @@ access or proves that a platform compiled or invoked the API.
 ### Native graphs and workflow entry points
 
 [`native_graph.py`](../scripts/native_graph.py) pairs implementations by the
-UniFFI symbol they call. The 570 checksums cover 538 methods (including
-callbacks), 23 functions and nine constructors. It compares the two languages'
-parameter and field order, signedness, optionality, list nesting, enum payloads,
-async declarations and declared error converters. It also compares method
-interfaces against those implementations. This parser is specific to the pinned
-generator's unformatted output. It does not check serialization code, runtime
-exceptions, default arguments or the meaning of opaque data.
+UniFFI symbol they call. The checksum inventory covers methods (including
+callbacks), functions, and constructors.
+It compares the two languages' parameter and field order, signedness, optionality,
+list nesting, enum payloads, async declarations, and declared error converters.
+It also compares method interfaces against those implementations. This parser
+is specific to the pinned generator's unformatted output. It does not check
+serialization code, runtime exceptions, default arguments, or the meaning of
+opaque data.
 
 In `--json`, start at `graph.operations["TinkleClient.loadChats"]`. Follow
 `inputs`, `result` and `error` into `graph.records` and `graph.enums` using Swift
-type names. There are 90 records and 78 enums, including nine errors. Object and
-callback references stop at a named handle; inspect their operations separately.
+type names. Object and callback references stop at a named handle; inspect
+their operations separately.
 The audit traces paths to bytes, strings and handles, not their values. `$result`
 and `$error` distinguish outputs from arguments; `[]` marks a list element.
-`nested_bytes` names the enclosing record or enum. Of 570 exports, 362 can
-carry bytes. A string in a declared error is possible on 498: 399 directly via
-`FfiError`, 84 through `FfiSendError.Rpc`, and 15 through `Client` variants.
-These overlapping counts measure native signatures, not actual disclosures.
+`nested_bytes` names the enclosing record or enum. Inspect declared error paths
+through `FfiError`, `FfiSendError.Rpc`, and `Client` variants as well as results.
+These paths describe native signatures, not actual disclosures.
 Never forward diagnostics, exception strings or protected handles to JS.
 
 An RPC's `surface` narrows only explicitly selected input cases. For example,
@@ -91,12 +91,14 @@ does not prove remote abort. Rust workflow entries include conditional effects:
   the membership endpoint; its raw adapter refuses dispatch.
 - `mediaRefreshRepresentation` checks the channel for a chat photo. Upload status,
   missing parts and completion belong to `filesUploadPath`. `startForegroundSync`
-  enables configuration refresh, `reconcileNow` uses tracked conversations, and
-  successful sticker submission can update recents.
+  enables configuration and eligible [self-profile](#self-profile) refresh,
+  `reconcileNow` uses tracked conversations, and successful sticker submission
+  can update recents.
 
 The checker verifies entry points and scope, not that a given execution reaches
-the RPC. See [workflow evidence](native-workflows.md) and the [167 compatibility
-adapters](native-adapters.md) for policy, tests and remaining gaps. `retry_only`
+the RPC. See [workflow evidence](native-workflows.md) and the [compatibility
+adapter review](native-adapters.md) for policy and tests. Use the current mapping
+for classification. `retry_only`
 marks three typed retries for retained albums and publications. `preparation_surface`
 captures the local step before typed publication or visual dispatch. For the
 five encoded job alternatives, `dispatch_surface` records the separate resume
@@ -105,14 +107,14 @@ the selected byte paths even when an operation still carries other bytes.
 
 ## RPC ownership and execution
 
-| Route | Paths | Direct `updates` field | Focused execution | Other execution evidence |
-|---|---:|---:|---:|---|
-| Unary | 164 | 87 | 31 | 133 dispatch-only |
-| Facade | 73 | 41 | 20 | 53 open |
-| Managed | 27 | 4 | 27 | — |
-| Durable | 18 | 13 | 18 | — |
-| Unavailable | 3 | 0 | 0 | 1 unavailable, 2 test-only |
-| **Total** | **285** | **145** | **96** | **189** |
+| Route | Paths | Direct `updates` field |
+|---|---:|---:|
+| Unary | 164 | 87 |
+| Facade | 73 | 41 |
+| Managed | 27 | 4 |
+| Durable | 18 | 13 |
+| Unavailable | 3 | 0 |
+| **Total** | **285** | **145** |
 
 Every `route_owner` identifies a Rust function or macro. Names are relative to
 `crates/tinkle-sdk/src` without `.rs`; test paths are relative to `crates/tinkle-sdk`.
@@ -123,9 +125,10 @@ routes use `sending::resume_scoped` or `actions::run_action` with the submitting
 type's method, lookup and cancellation bindings. `client::call_initialized` owns
 the three refusals. A refusal is not an implementation.
 
-The 96 focused rows share 53 primary `execution_test` functions. The
-`execution_owner` may be a trigger such as `connect` for the heartbeat fixture.
-Raw denial and dispatch tests alone do not qualify a row as focused.
+Use the audit's `rpcs … execution` and `rpcs … application` summaries for current
+totals. Several rows can share an `execution_test`, and `execution_owner` may be
+a trigger such as `connect` for the heartbeat fixture. Raw denial and dispatch
+tests alone do not qualify a row as focused.
 
 - Enrollment checks challenge delivery, staging before activation, recovery after
   a lost reply, rotation and retirement on restore. Session and logout fixtures
@@ -151,7 +154,95 @@ recovery without replay, dropped waiters, overlap, logout, and trust replacement
 [`service_review_regressions.rs`](../crates/tinkle-sdk/tests/service_review_regressions.rs)
 checks user mismatch before candidate storage and recovery with the same operation.
 
+### Self profile
+
+`Users/GetUserComplete` supplies the remote self read. The
+[owner-details contract](device-enrollment.md#self-profile) requires one refresh
+commit for both projections and a self revision even for details-only changes.
+Check these separately from basic `SelfProfile` delivery. They add no RPC and
+do not widen the sign-in receipt.
+
+`local_profile_tests` links [enrollment fixtures](../crates/tinkle-sdk/tests/support/self_profile.rs) for
+revision delivery after commit and cold offline restore, a newer hint during
+refresh, and logout cleanup. They do not establish recipient replay.
+
+Other fixtures check no-RPC misses, namespace replacement, invalidation without
+sync, withheld phone numbers, and retirement. [Storage tests](../crates/tinkle-sdk-storage/src/self_profile.rs)
+cover migration rollback, stale writes across reopen, and owner isolation.
+[Schema 11 runtime recovery](device-enrollment.md#account-runtime-recovery) adds
+legacy disclosure withdrawal and prearmed crash markers. Its
+[storage tests](../crates/tinkle-sdk-storage/src/account_runtime.rs) and
+[SDK restart tests](../crates/tinkle-sdk/tests/support/account_restart.rs) are
+separate from actual mobile cold-restore qualification. Independent review closed
+the scoped runtime guard and final-delivery findings; this is host evidence only.
+[Native adapter tests](../bindings/tinkle-sdk-ffi/src/account.rs) check signed-out
+errors, decimal IDs, and absent avatars. These source checks do not establish
+test execution, mobile integration, production acceptance, or encryption at rest.
+
+### Identity, sessions, and deletion
+
+- [Identity fixtures](../crates/tinkle-sdk/tests/identity.rs) check requests for
+  seven [owner operations](native-workflows.md#owner-identity). Read
+  `application_scope` before interpreting a focused row. A valid but taken name,
+  malformed assignment reply, and foreign photo are negative cases. The phone
+  pair checks single-use submission and exact number matching. Neither a receipt
+  nor an identity fixture proves the adapter consumed every reply update.
+- `Account/GetSessions` separates direct execution (`services::get_sessions`)
+  from automatic review (`session::review_loop`). The three commands have
+  separate [reply evidence](#response-updates). A successful refresh does not
+  attribute a change to a particular request.
+- [Deletion restart fixtures](../crates/tinkle-sdk/tests/support/deletion_restart.rs)
+  distinguish [replay prevention](device-enrollment.md#account-deletion-and-restart)
+  from confirmation. They check lost replies, reopen, interrupted protected
+  cleanup, and namespace replacement. The process-exit case checks one deletion
+  and no remote Logout across separate clients. It does not test mobile storage.
+
 ### User and chat readers
+
+For an admitted SQLite account with a conditional protected store, use the
+[local directory](../crates/tinkle-sdk/src/directory.rs) and [preferences](../crates/tinkle-sdk/src/preferences.rs).
+`subscribeAccountRevisions` returns separate directory and preferences clocks.
+On change, reread the applicable projection; on termination discard the previous scope. No observer
+starts synchronization. The opted-in foreground worker reconciles contacts,
+saved numbers, block membership, known users, preferences and the owner gallery.
+Session summaries come from the existing device review. These summaries omit
+identifiers and cannot authorize device actions. The [account fixtures](../crates/tinkle-sdk/tests/support/account_state.rs)
+check committed reads and live repairs, not production recipient recovery.
+For `GetPrivacy` and `GetNotificationSettings`, distinguish foreground retrieval
+from local reads after repair and reopen. These checks alone do not qualify
+[preference writes](native-workflows.md#private-preferences-and-gallery).
+
+The [reliability fixtures](../crates/tinkle-sdk/tests/support/account_reliability.rs)
+check persistent first-basic-page failure, progress to the tail of a 105-user
+roster, unrelated settings, and sustained roster/privacy cancellation. The
+[directory scheduler](../crates/tinkle-sdk/src/directory/refresh.rs) rotates lanes
+before handoff and advances its basic-page position even when that page fails.
+These are bounded foreground repair checks, not proof of difference-only recovery.
+
+[`directory::UserIngress`](../crates/tinkle-sdk/src/directory.rs) captures the
+original directory fence for authorized message, dialog, and history user
+sidecars. It commits basic disclosure without granting extended-profile authority;
+presence and inline previews are not persisted. If no private profile demand is
+bound, legacy message hydration remains available without private-directory writes.
+Once bound, a protected-scope error must fail rather than silently opt out.
+[Viewer fixtures](../crates/tinkle-sdk/tests/support/viewer_users.rs) check photo
+representation merging, withheld fields, held sidecars across peer update 28,
+observer delivery, and offline withdrawal. The viewer-directory review closes
+ordinary carrier ingress at the pinned source boundary. The
+[descriptor inventory](../crates/tinkle-sdk/src/directory/carrier_tests.rs)
+`every_pinned_user_carrier_has_an_explicit_owner_or_exception` accounts for
+**24 ordinary User-bearing response carriers and five explicit exceptions**:
+`Users/GetUsers` has its own ordered reader, human `Auth/SignIn` has protected
+admission semantics, and `Auth/SignInBot`, `Help/GetUserInfo`, and
+`Help/EditUserInfo` do not supply ordinary viewer-directory authority.
+
+[`directory/carriers.rs`](../crates/tinkle-sdk/src/directory/carriers.rs) and the
+[encrypted viewer fixtures](../crates/tinkle-sdk/tests/support/viewer_users.rs)
+cover ordinary message, search, reaction, poll, thread, and nested channel
+carriers, ID-only room results, membership withdrawal, malformed wire, retained
+negative work, and original-scope CAS. Roles, IDs, cached search entities, and
+stored receipts cannot grant profile disclosure. This closes the reviewed host
+source item, not actual-screen zero-retrieval or native acceptance.
 
 `Messages/GetMessages` links the [Rust lookup checks](native-chat-reads.md) to
 the encrypted batching fixture and five supporting tests. Run `cargo test
@@ -190,8 +281,10 @@ The audit also checks invalid inputs, owner mismatch and unconfirmed reports.
 Import tests cover a held attempt, duplicate dispatch prevention and owner change.
 The reset test distinguishes redacted refusals from unknown outcomes. These writes
 use `contact_reads::attempt` and validate replies in `contact_reads/writes/reply.rs`.
-They do not exercise the generated adapter's hint path or prove `ContactsChanged`
-recipient replay.
+These primary fixtures alone do not establish generated adapter delivery or
+`ContactsChanged` recipient repair. The shared host response review and actual
+recipient-worker fixtures below provide their separate evidence; neither is
+production or native qualification.
 
 ### Human-owner bot sessions
 
@@ -268,21 +361,83 @@ through `tinkle_response_updates!`. This tests extraction, not domain behavior.
 
 `response_handling` describes the reviewed route, not every way to call a method:
 
-- `typed-hints` (128): 87 named unaries and 41 facades pass the extractor to
-  `service_catalog::invoke`. On a current Returning session, selected changes can
-  request reads or invalidate state. This does not establish projection or settlement.
+- `typed-hints` (131): 87 named unaries and 41 facades pass the extractor to
+  `service_catalog::invoke`; three managed session commands use
+  `service_catalog::session_command`. Selected changes can request reads or
+  invalidate state. This does not establish projection or settlement.
 - `call-hint` (1): `EndGroupCall` passes decoded updates to the current call inbox
   when available. This path does not use the generated extractor.
 - `send-dialog-hint` (3): live text, media and album replies have a separate
   `response_updates::send_dialog_hint` path. Stored receipts are not live replies.
-- `open` (13): three session mutations and ten durable photo, asset or cancellation
-  routes have no reviewed general update handling on that route.
+- `open` (10): ten durable photo, asset, or cancellation routes lack reviewed
+  general update handling on that route.
 - `no-field` (140): no direct repeated field. This says nothing about nested data.
 
-`typed_extractor` records 134 typed adapter sites, including six alternative direct
-adapters for durable methods. These overlap the route counts. `response_test`
-links the mixed `SetDraft` reducer fixture, the `EndCall` inbox fixture and the
-`EndGroupCall` paired-room host probe.
+`typed_extractor` records **137 update-bearing typed adapters**. The six direct
+alternatives for durable methods do not close gaps on the durable routes.
+`response_test` links the session commands, mixed `SetDraft` reducer fixture,
+`EndCall` inbox fixture, and `EndGroupCall` paired-room host probe.
+
+`ConfirmSession`, `RevokeSession`, and `RevokeSessions` share the
+[mixed-reply fixture](../crates/tinkle-sdk/src/session_review_tests.rs)
+`session_commands_route_mixed_updates_and_refresh_from_full_reads_only`. It
+checks action hints even on `revoked=false`, holds the full read, and verifies
+that only the read replaces the list. [Command review](device-enrollment.md#session-review-and-state)
+requests a read independently of the extractor. Routing sibling hints is
+best-effort on the original Active generation; it never confirms a command,
+replays a mutation, or advances a recipient cursor.
+
+### Account and Contacts mutation wire validation
+
+[`service_catalog/mutation_response.rs`](../crates/tinkle-sdk/src/service_catalog/mutation_response.rs)
+checks the exact wire fields of 19 Account/Contacts mutation replies before
+protobuf decoding can merge contradictory evidence. It rejects duplicate singular
+fields recursively, conflicting or repeated oneof cases, non-boolean scalar
+values, and invalid receipt enums. Legal repeated fields and repeated update
+entries remain distinct; future update cases are opaque hints, not receipt proof.
+The domain owner must still validate the receipt and original scope.
+
+[Structural tests](../crates/tinkle-sdk/src/service_catalog/mutation_response_tests.rs)
+enumerate all 19 replies and sampled nested singular occurrences. Encrypted
+workflow checks are separate: [identity](../crates/tinkle-sdk/tests/identity.rs),
+[contacts](../crates/tinkle-sdk/tests/contact_reads.rs),
+[content settings](../crates/tinkle-sdk/tests/content_settings.rs),
+[preference writers](../crates/tinkle-sdk/tests/support/preference_writers.rs), and
+[session review](../crates/tinkle-sdk/src/session_review_tests.rs).
+Independent QA now explicitly recommends host Verify closure for **all 19**:
+
+| Service | Reviewed response workflows |
+|---|---|
+| Account (12) | `UpdateNotificationSetting`, `ResetNotificationSettings`, `SetPrivacy`, `ChangePhoneNumber`, `SetContentSetting`, `UpdateProfile`, `UpdateUsername`, `SelectProfilePhoto`, `DeleteProfilePhoto`, `ConfirmSession`, `RevokeSession`, `RevokeSessions` |
+| Contacts (7) | `ImportContacts`, `AddContact`, `DeleteContacts`, `DeleteByPhones`, `ResetSaved`, `Block`, `Unblock` |
+
+Deterministic cancellation fixtures observe dispatch, drop the held caller, and
+assert exactly one mutation for every method. The eleven alternate writers reuse
+`service_catalog::route_domain_hints` for configuration, actions, dialogs, calls,
+and publication invalidation without applying account siblings twice. Malformed
+receipts retain conservative negatives for the **original** account before any
+protected-store or SQL await; no merged positive receipt is salvaged. SQL failure
+or cancellation retains enrollment-owned work, blocks reads, and permits local
+negative retry only, without retrieval or mutation replay.
+
+[Final-delivery fixtures](../crates/tinkle-sdk/tests/support/account_delivery.rs)
+check synchronous preference-slot and directory-revision fences after the last
+await, with unchanged controls and zero extra retrieval. Internal preparation is
+separate from public delivery checks so obsolete preparation does not report
+spurious busy failures. Bounded fixture-only retries accept only the three exact
+read-scope `Sync` errors under the original deadline; they do not retry mutations,
+change semantic assertions, or turn unknown into success. These checks and the
+independent review close the 19 manual **host** Verify cells, not RN, iOS, Android,
+or the other response workflows. See [rechecking the evidence](#rechecking-the-evidence)
+for host test selections and the [reported workspace and host results](../../messenger-mobile/e2e/ios/ACCOUNT-WORKFLOWS.md#current-reported-host-checks-and-evidence-availability)
+for the separate workspace run. See [native handoff limits](native-workflows.md#account-workflows-native-handoff-limits)
+for what remains outside host verification.
+
+The [mobile fixture contract](../../messenger-mobile/e2e/ios/ACCOUNT-WORKFLOWS.md#fixture-handoff-required-from-the-sdk-owner)
+names `account_workflows` for the `native-fixture` controls and
+`account_workflows_probe` for the encrypted client probes. It describes the
+request trace and quiet-window checks. Host fixture checks do not establish
+installed app behavior.
 
 `call_delivery` traces `call_updates::apply` through `sync::receive` to
 `client::next_event`. Admitted changes can wake the reader with `CallsChanged`;
@@ -300,8 +455,9 @@ mobile acceptance or recipient replay.
   links the named unary loopback sweep, which checks routing, not domain semantics.
   `unavailable` is a refusal; `test-only` is restricted recipient recovery. Neither
   authorizes production dispatch.
-- **Application:** 54 focused, 228 open and three blocked.
-  Bot sign-in and both Updates methods are blocked. Neither thread reads nor
+- **Application:** inspect `application_owner`, `application_scope` where present,
+  and `application_test` separately from execution. Bot sign-in and both Updates
+  methods are blocked. Neither thread reads nor
   block confirmations establish `ThreadChanged` or `PeerBlockChanged` replay.
 - **Cache only:** `local_snapshot` retains the no-RPC list and history tests
   separately from remote evidence. `chat_revisions` records committed snapshot
@@ -312,15 +468,71 @@ mobile acceptance or recipient replay.
   Reread demand is not completion. Unsupported and ephemeral changes block the
   page. `test-only` links a focused fixture; `source-only` records a branch, not
   positive verification. The shared empty-input test is not 78 success cases.
-  Nine cases link test-only fixtures; 69 have source evidence only. Of all 78,
-  55 are unsupported and two reject ephemeral data. `ConversationAccessChanged`
+  Seventeen cases link test-only fixtures; 61 have source evidence only. Of all 78,
+  21 are reread policies, 48 are unsupported, and two reject ephemeral data. `ConversationAccessChanged`
   also links mixed-page withdrawal and SQLite tests
   for quarantine across reset and fresh-head restoration with checkpoint commit.
   These support the same test-only case. Live notifications and mutation-response
   hints are separate. `publication_viewer` records one-shot live invalidation
   outside both inventories. It proves neither `GetDaily`/`GetPost` reads nor replay.
 
+### Account recipient fixtures, tags 28–35
+
+All eight account/people variants now have test-only **reread** evidence in
+[`updates/account_tests.rs`](../crates/tinkle-sdk/src/updates/account_tests.rs)
+and [storage account tests](../crates/tinkle-sdk-storage/src/updates/account_tests.rs).
+They cover scoped negative effects, coalescing, checkpoint transactions,
+malformed and unsupported siblings, nonadvancing partial pages, rollback,
+reopen/reset, isolation, and process exit. A blocked mixed page can commit valid
+withdrawals and repair obligations at the **old** checkpoint without accepting
+its positive effects.
+
+The earlier `update_step` fixtures seed repaired projections. Three additional
+[real-worker tests](../crates/tinkle-sdk/src/updates/worker_tests.rs) now drive
+encrypted recipient RPCs through the committed supervisor and actual account
+read owners, without seeding repaired rows:
+
+- `recipient_initial_cut_and_reset_wait_for_all_actual_account_workers` checks
+  initial cut and reset while directory, preferences, self, and session replies
+  are held.
+- `recipient_all_eight_tags_wait_for_real_replies_and_refence_inflight_hints`
+  checks each tag 28–35 plus owner tag 28, including preference/self hints during
+  held reads. Pending repair remains `Failed`, never `CaughtUp`, until actual
+  replies repair the projections and settle the durable obligations.
+- `recipient_interrupted_restart_reissues_durable_work_without_reseeding`
+  stops and drops the client, reopens the same SQLite state, and resumes the
+  original cut and work. This is **stop/drop/reopen**, not an OS-kill test.
+
+The missing session-summary slot 12 invalidation and session-owner wake are fixed
+in [`preferences.rs`](../crates/tinkle-sdk/src/preferences.rs),
+[`client.rs`](../crates/tinkle-sdk/src/client.rs), and the test-only recipient
+repair path in [`updates.rs`](../crates/tinkle-sdk/src/updates.rs). Production
+committed recipient processing is still `cfg(test)`-gated: `GetUpdateState` and
+`ListUpdates` remain unavailable in production. The source audit remains 17
+test-only / 61 source-only, 21 reread / 48 unsupported; all 78 Qualified cells
+stay unchecked. Stronger host fixtures do not add variants or production policy
+qualification. Keep live notifications, reply hints, and recipient processing
+separate.
+
 ## Rechecking the evidence
+
+For owner commands, local projections, device review, and deletion recovery:
+
+```sh
+cargo test --offline --locked -p tinkle-sdk --test identity
+cargo test --offline --locked -p tinkle-sdk --lib session_review_tests::
+cargo test --offline --locked -p tinkle-sdk --test enrollment_integration -- self_profile:: account_state:: deletion_restart::
+```
+
+For the added account recipient, migration, and runtime fixtures (these commands
+are recheck instructions, not a claim of a new full workspace run):
+
+```sh
+cargo test --offline --locked -p tinkle-sdk --lib account_tests::
+cargo test --offline --locked -p tinkle-sdk --lib recipient_workers::
+cargo test --offline --locked -p tinkle-sdk-storage --lib -- updates::account::tests:: account_runtime::tests::
+cargo test --offline --locked -p tinkle-sdk --test enrollment_integration -- account_state::reliability:: account_state::restart:: account_state::viewer_users::
+```
 
 For scoped acknowledgments, community commands and call transitions:
 
@@ -331,7 +543,8 @@ cargo test --offline --locked -p tinkle-sdk --test service_catalog -- own_dialog
 The [workflow review](native-workflows.md) separates the command receipt from
 readback, and durable explicit retry from automatic replay. Incoming-call
 acknowledgment is a managed step of Answer. Cancel and Decline read back call
-state but their native results still contain encoded bytes.
+state. [Typed results](native-workflows.md#typed-discovery-and-terminal-actions)
+are distinct from the encoded alternatives.
 
 For user and chat reads, contact writes and the paired-room host probe:
 

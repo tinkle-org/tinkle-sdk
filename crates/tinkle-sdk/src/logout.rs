@@ -43,6 +43,7 @@ pub(crate) struct LogoutCleanup {
 #[derive(Default)]
 struct CleanupProgress {
     principal: Option<String>,
+    preserve_deletion: bool,
     confirmed: bool,
     cache_cleared: bool,
     cleared_stores: Vec<usize>,
@@ -185,8 +186,23 @@ impl Client {
         self.pause_retirement_schedule().await;
         let mut progress = self.logout_cleanup.progress.lock().await;
         if progress.principal.is_none() {
+            // Check before transport retirement discards the installed source. An unreadable
+            // guard can only suppress remote work, never confirm a deletion.
+            progress.preserve_deletion = match cause {
+                CleanupCause::AccountDeleted { .. } => self.sqlite_storage().is_some(),
+                _ => !matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        self.deletion_blocks_logout()
+                    )
+                    .await,
+                    Ok(Ok(false))
+                ),
+            };
             let budget = match cause {
-                CleanupCause::Logout { budget } => budget.as_ref(),
+                CleanupCause::Logout { budget } => {
+                    budget.as_ref().filter(|_| !progress.preserve_deletion)
+                }
                 CleanupCause::Retired { .. } | CleanupCause::AccountDeleted { .. } => None,
             };
             let (principal, confirmed) = self.retire_signed_out_transport(budget).await;
@@ -239,7 +255,10 @@ impl Client {
         drop(_flow);
         // Credential invalidation must not queue behind cache locks or SQLite.
         // Bound the attempt so a later caller can retry unfinished local work.
-        let cache = if !progress.cache_cleared {
+        // Never erase the replay guard while the protected ACTIVE slot may still reopen.
+        let cache = if failed && progress.preserve_deletion {
+            Err(TinkleError::SecureStore)
+        } else if !progress.cache_cleared {
             let principal = progress
                 .principal
                 .as_deref()

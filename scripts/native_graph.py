@@ -17,20 +17,24 @@ def checked(pairs, label):
     return result
 
 
-def kotlin_type(value):
+def kotlin_type(value, records=()):
     if value.endswith('?'):
-        return kotlin_type(value[:-1]) + '?'
+        return kotlin_type(value[:-1], records) + '?'
     if value.startswith('List<') and value.endswith('>'):
-        return '[' + kotlin_type(value[5:-1]) + ']'
+        return '[' + kotlin_type(value[5:-1], records) + ']'
     if value.startswith('kotlin.'):
         if value[7:] not in SCALARS:
             raise ValueError(f'unsupported Kotlin scalar: {value}')
         return SCALARS[value[7:]]
     value = value.removeprefix('com.tinkle.sdk.')
+    return value if value in records else kotlin_error(value)
+
+
+def kotlin_error(value):
     return value.removesuffix('Exception') + 'Error' if value.endswith('Exception') else value
 
 
-def fields(text, kotlin=False):
+def fields(text, kotlin=False, records=()):
     pairs = []
     for i, field in enumerate(text.split(',') if text.strip() else [], 1):
         field = re.sub(r'^(?:var|val) ', '', field.strip()).removesuffix(' = null')
@@ -38,7 +42,9 @@ def fields(text, kotlin=False):
         if not sep:
             label, value = f'v{i}', field
         value = value.strip()
-        pairs.append((label, kotlin_type(value) if kotlin else value))
+        if kotlin:
+            value = kotlin_type(value, records)
+        pairs.append((label, value))
     return checked(pairs, 'field')
 
 
@@ -47,7 +53,7 @@ def definitions(swift, kotlin):
     records = checked(((name, fields(','.join(re.findall(r'^    public var (.*)$', body, re.M))))
                        for name, body in re.findall(r'^public struct (\w+)[^\n]*\{(.*?)^\}', swift, re.M | re.S)
                        if not name.startswith('FfiConverter')), 'Swift record')
-    other = checked(((name, fields(body, True)) for name, body in
+    other = checked(((name, fields(body, True, records)) for name, body in
                      re.findall(r'^data class (\w+)\s*\(([^)]*)\)', kotlin, re.M)), 'Kotlin record')
     for name in sorted(records.keys() | other.keys()):
         if list(records.get(name, {}).items()) != list(other.get(name, {}).items()) or not records.get(name):
@@ -65,7 +71,7 @@ def definitions(swift, kotlin):
 
     seen = set()
     for kind, raw, header, body in re.findall(r'^(sealed|enum) class (\w+)([^\n]*)\{(.*?)^\}', kotlin, re.M | re.S):
-        name = kotlin_type(raw)
+        name = kotlin_error(raw) if 'kotlin.Exception' in header else kotlin_type(raw)
         if name in seen or not enums.get(name) or (name in errors) != ('kotlin.Exception' in header):
             raise ValueError(f'unknown or duplicate enum: {name}')
         seen.add(name)
@@ -74,7 +80,7 @@ def definitions(swift, kotlin):
             expected = [(re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', case).upper(), args)
                         for case, args in enums[name].items()]
         else:
-            cases = [(case, fields(args, True)) for case, args in re.findall(
+            cases = [(case, fields(args, True, records)) for case, args in re.findall(
                 rf'^    (?:data class|class|object) (\w+)(?:\(([^)]*)\))?\s*:\s*{raw}\(\)', body, re.M)]
             expected = [(case[0].upper() + case[1:], args) for case, args in enums[name].items()]
         if (len(cases) != len(expected) or any(a != b or list(x.items()) != list(y.items())
@@ -143,6 +149,7 @@ SYMBOL = r'\buniffi_tinkle_sdk_ffi_fn_((?:method|constructor|func)_\w+)\('
 
 
 def calls(source, swift, owners):
+    records = set(re.findall(r'^data class (\w+)', source, re.M))
     matches = list(re.finditer(SWIFT_CALL if swift else KOTLIN_CALL, source, re.M))
     for i, match in enumerate(matches):
         body = source[match.end():matches[i+1].start() if i+1 < len(matches) else None]
@@ -165,19 +172,20 @@ def calls(source, swift, owners):
         else:
             suspend, name, constructor, args, suffix = match.groups()
             name = 'init' if constructor else name
-            result = kotlin_type((suffix or '').lstrip(': '))
+            result = kotlin_type((suffix or '').lstrip(': '), records)
             asynchronous = bool(suspend)
-            errors = [kotlin_type(sync or async_error) for sync, async_error in re.findall(
+            errors = [kotlin_error(sync or async_error) for sync, async_error in re.findall(
                 r'uniffiRustCallWithError\((\w+Exception)\)|\b(\w+Exception)\.ErrorHandler', body)]
         if len(errors) > 1:
             raise ValueError(f'ambiguous native error: {symbol}')
         if name == 'init' and kind == 'constructor':
             result = owner
-        yield symbol, dict(owner=owner, name=name, inputs=fields(args, not swift), result=result or None,
+        yield symbol, dict(owner=owner, name=name, inputs=fields(args, not swift, records), result=result or None,
                            asynchronous=asynchronous, error=errors[0] if errors else None)
 
 
 def interfaces(source, swift, operations):
+    records = set(re.findall(r'^data class (\w+)', source, re.M))
     pattern = (r'^public protocol (\w+): AnyObject, Sendable \{(.*?)^\}' if swift else
                r'^public interface (\w+) \{(.*?)^\}')
     methods = {}
@@ -190,8 +198,8 @@ def interfaces(source, swift, operations):
             name, signature, args, suffix = match.groups()
             key = f'{owner}.{name}'
             op = operations.get(key)
-            result = (suffix.partition('->')[2].strip() if swift else kotlin_type(suffix.lstrip(': ')))
-            if (not op or key in methods or list(fields(args, not swift).items()) != list(op['inputs'].items())
+            result = (suffix.partition('->')[2].strip() if swift else kotlin_type(suffix.lstrip(': '), records))
+            if (not op or key in methods or list(fields(args, not swift, records).items()) != list(op['inputs'].items())
                     or (result or None) != op['result']
                     or (('async' in suffix if swift else 'suspend fun' in match[0]) != op['asynchronous'])
                     or (swift and ('throws' in suffix) != bool(op['error']))):

@@ -7,6 +7,9 @@ use futures_util::poll;
 use syntra_net::tcp::HostHandle;
 use tokio::{net::TcpListener, time::timeout};
 
+#[path = "../tests/support/account_overflow.rs"]
+mod account_overflow;
+
 const WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 const ID: i64 = i64::MAX - 1;
 
@@ -464,6 +467,8 @@ async fn transport_drop_revokes_without_another_hint_and_pump_keeps_running() {
     use syntra_core::proto::{frame, Frame, Notification};
     let (client, host, _) = fixture(42, 1).await;
     let (conn, _) = client.live_conn().await.unwrap();
+    let generation = client.session_generation().unwrap();
+    assert!(!generation.account_updates.full_withdrawal_pending());
     let version = client.version().await.unwrap();
     let stop = client
         .watch_publication_invalidation(42, Kind::Post, ID)
@@ -479,6 +484,8 @@ async fn transport_drop_revokes_without_another_hint_and_pump_keeps_running() {
     }
     assert_eq!(conn.notification_loss().0, 1);
     timeout(WAIT, stop).await.unwrap();
+    // This fixture has no SQLite reader, so both repair demands remain inspectable.
+    assert!(generation.account_updates.full_withdrawal_pending());
     let fresh = client
         .watch_publication_invalidation(42, Kind::Daily, ID)
         .unwrap();

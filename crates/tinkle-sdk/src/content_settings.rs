@@ -48,6 +48,23 @@ impl Account<'_> {
         owner: i64,
         desired: SensitiveContentPreference,
     ) -> Result<SensitiveContentOutcome, TinkleError> {
+        // Both public spellings must leave the same durable miss after handoff.
+        if self
+            .client
+            .session_generation()
+            .ok()
+            .is_some_and(|g| g.profile.get().is_some())
+        {
+            return self.change_sensitive_content(owner, desired).await;
+        }
+        self.set_sensitive_content_once(owner, desired).await
+    }
+
+    pub(crate) async fn set_sensitive_content_once(
+        &self,
+        owner: i64,
+        desired: SensitiveContentPreference,
+    ) -> Result<SensitiveContentOutcome, TinkleError> {
         use SensitiveContentOutcome::*;
 
         let scope = ContentScope::capture(self.client, owner)?;
@@ -104,6 +121,7 @@ impl Drop for ContentWriter<'_> {
 
 struct ContentScope {
     caller: Client,
+    _producer: Option<crate::client::self_profile::AccountProducer>,
     owner: i64,
     budget: syntra_runtime::elapsed::ElapsedDeadline,
 }
@@ -125,8 +143,10 @@ impl ContentScope {
             .for_application_scope(epoch, revision)
             .for_session_generation(generation);
         caller.check_owner_read(Some(owner))?;
+        let producer = caller.account_producer()?;
         Ok(Self {
             caller,
+            _producer: producer,
             owner,
             budget: client.call_budget(30_000)?,
         })
@@ -154,6 +174,7 @@ impl ContentScope {
         request: impl Message,
         progress: &CallProgress,
     ) -> Result<SensitiveContentPreference, TinkleError> {
+        self.revalidate().await?;
         let bytes = self
             .caller
             .call_initialized_with_budget(
@@ -171,11 +192,43 @@ impl ContentScope {
                 }
                 error
             })?;
+        if let Err(error) = crate::service_catalog::mutation_response::validate(method, &bytes) {
+            if method == SET_CONTENT_SETTING {
+                let _ =
+                    Box::pin(crate::preferences::unusable_reply(&self.caller, self.owner)).await;
+            }
+            return Err(error);
+        }
+        if method == SET_CONTENT_SETTING {
+            let reply = p::SetContentSettingResponse::decode(bytes.as_slice())
+                .map_err(|_| TinkleError::Codec("invalid content settings".into()))?;
+            let siblings: Vec<_> = reply
+                .updates
+                .iter()
+                .filter(|u| !matches!(u.change, Some(p::update::Change::ContentSettingsChanged(_))))
+                .cloned()
+                .collect();
+            crate::preferences::reply_account_hints(&self.caller, self.owner, &siblings).await?;
+        }
         let state = decode(&bytes, method)
             .ok_or_else(|| TinkleError::Codec("invalid content settings".into()))?;
+        self.revalidate().await?;
         self.caller
             .check_call_admission_progress(method, Some(progress))?;
         Ok(state)
+    }
+
+    async fn revalidate(&self) -> Result<(), TinkleError> {
+        self.caller.check_owner_read(Some(self.owner))?;
+        if self
+            .caller
+            .bound_transfer_generation()
+            .is_some_and(|g| g.profile.get().is_some())
+        {
+            crate::client::self_profile::account_scope(&self.caller, self.owner).await?;
+            self.caller.check_owner_read(Some(self.owner))?;
+        }
+        Ok(())
     }
 }
 

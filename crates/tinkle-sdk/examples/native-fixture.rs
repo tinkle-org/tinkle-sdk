@@ -1,6 +1,11 @@
 //! Host-only mobile test harness. Application traffic is encrypted Syntra TCP
 //! using the published SDK. A separate loopback JSON control socket allocates
 //! fixtures and reads request logs; it is never a client transport or SDK API.
+#[path = "support/account_workflows.rs"]
+mod account_workflows;
+#[cfg(test)]
+#[path = "support/account_workflows_probe.rs"]
+mod account_workflows_probe;
 #[path = "support/cloud_bootstrap.rs"]
 mod cloud_bootstrap;
 #[cfg(test)]
@@ -50,6 +55,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 struct Gateway {
+    account_workflows: Option<Arc<account_workflows::Fixture>>,
     cloud: Option<cloud_bootstrap::Link>,
     mobile: Option<mobile_acceptance::Authority>,
     retirement: Option<CancellationToken>,
@@ -130,9 +136,27 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
         let Ok(request) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if gateways
+            .get(&request["id"].as_u64().unwrap_or(0))
+            .is_some_and(|g| g.account_workflows.is_some())
+            && !account_workflows::valid_control(&request)
+        {
+            let reply = json!({"error":"invalid account workflows control"});
+            deliver_reply(stream.get_mut(), &reply, None, &mut gateways).await;
+            continue;
+        }
         let mut created = None;
         let reply = match request["op"].as_str() {
             Some("create") => {
+                if request.get("account_workflows").is_some()
+                    && !account_workflows::valid_create(&request)
+                {
+                    let reply = json!({"error":"invalid account workflows fixture options"});
+                    deliver_reply(stream.get_mut(), &reply, None, &mut gateways).await;
+                    continue;
+                }
+                let account_workflows = (request["account_workflows"] == true)
+                    .then(|| Arc::new(account_workflows::Fixture::default()));
                 let listener = TcpListener::bind("127.0.0.1:0").await?;
                 let port = listener.local_addr()?.port();
                 // Explicit opt-in matches the Rust-validated enrollment vector.
@@ -239,8 +263,9 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                 let stop = CancellationToken::new();
                 let (cloud_tx, mut transitions): (cloud_bootstrap::Link, _) =
                     tokio::sync::mpsc::channel(1);
-                let cloud =
-                    (mobile.is_some() && request["cloud_bootstrap"] == true).then_some(cloud_tx);
+                let cloud = (account_workflows.is_some()
+                    || mobile.is_some() && request["cloud_bootstrap"] == true)
+                    .then_some(cloud_tx);
                 // A retirement fixture has exactly one enrollment and no other authority mode.
                 let retirement = if request["remote_retirement"] == true {
                     if mobile.is_none()
@@ -265,6 +290,7 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                 let mut rev = cloud.as_ref().map(|_| 1);
                 let task_stop = stop.clone();
                 let fixture_authority = mobile.clone();
+                let task_account_workflows = account_workflows.clone();
                 let task = tokio::spawn(async move {
                     let mut connections = tokio::task::JoinSet::new();
                     let mut result = Ok(());
@@ -288,7 +314,7 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                             Some((transition,reply))=transitions.recv(), if rev.is_some()=>{
                                 use cloud_bootstrap::Transition::*;
                                 let state=match transition {
-                                    Disconnect if rev==Some(1) && listener.is_some()=>{
+                                    Disconnect if (task_account_workflows.is_some() || rev==Some(1)) && listener.is_some()=>{
                                         // Refuse TCP before retiring live sockets. Accept-then-EOF is an
                                         // unverified secure handshake, not an offline endpoint.
                                         drop(listener.take());
@@ -325,6 +351,8 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                         let second_phase =
                             paired && pair.as_ref().unwrap().receiver_host.lock().unwrap().1 != 0;
                         let mobile = if second_phase { second.clone() } else { mobile };
+                        let account_workflows = task_account_workflows.clone();
+                        let mobile = account_workflows.as_ref().map(|f| f.authority()).or(mobile);
                         let account = mobile.as_ref().map(|a| a.account());
                         if paired {
                             visible_list::event(&log, json!({"accept":socket_id}));
@@ -387,8 +415,12 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                                 let mobile = mobile.clone();
                                 let room = room.clone();
                                 let sends = sends.clone();
+                                let account_workflows = account_workflows.clone();
                                 let (pair, sender) = (rpc_pair.clone(), rpc_sender.clone());
                                 async move {
+                                    if let Some(fixture) = account_workflows {
+                                        return fixture.dispatch(mobile.as_ref().unwrap(), mode, socket_id, &initialized, &method, &payload, cancel).await;
+                                    }
                                     let wrapped = method == "/tinkle.v1.ConnectionService/InitConnect";
                                     let (method, payload) = if wrapped {
                                         let Ok(request) = tinkle_sdk_schema::proto::InitConnectRequest::decode(payload.as_slice()) else { return HandlerOutcome::error(syntra_core::ErrorCode::InvalidArgument, "invalid initialization") };
@@ -596,6 +628,7 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                 gateways.insert(
                     next_id,
                     Gateway {
+                        account_workflows,
                         cloud,
                         mobile: fixture_authority,
                         retirement,
@@ -609,9 +642,19 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                 created = Some(next_id);
                 json!({"id": next_id, "port": port, "pin": public})
             }
-            Some(op @ ("cloud_disconnect" | "cloud_advance")) => {
+            Some(
+                op @ ("cloud_disconnect"
+                | "cloud_advance"
+                | "account_workflows_offline"
+                | "account_workflows_online"),
+            ) => {
                 match gateways
                     .get(&request["id"].as_u64().unwrap_or(0))
+                    .filter(|g| {
+                        !op.starts_with("account_workflows_")
+                            || g.account_workflows.is_some()
+                                && account_workflows::simple_control(&request)
+                    })
                     .and_then(|g| g.cloud.as_ref())
                 {
                     Some(link) => {
@@ -619,7 +662,7 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         let _ = link
                             .send((
-                                if op == "cloud_disconnect" {
+                                if matches!(op, "cloud_disconnect" | "account_workflows_offline") {
                                     Disconnect
                                 } else {
                                     Advance
@@ -702,15 +745,35 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                 }
                 json!({"notified":notified})
             }
+            Some(op) if op.starts_with("account_workflows_") => {
+                match gateways.get(&request["id"].as_u64().unwrap_or(0)) {
+                    Some(gateway) => match &gateway.account_workflows {
+                        Some(fixture) => fixture.control(&request, &gateway.hosts).await,
+                        None => json!({"error":"not an account workflows fixture"}),
+                    },
+                    None => json!({"error":"unknown fixture"}),
+                }
+            }
             Some("requests") => gateways
                 .get(&request["id"].as_u64().unwrap_or(0))
-                .map(|g| g.log.lock().unwrap().clone())
+                .map(|g| {
+                    let mut log = g.log.lock().unwrap().clone();
+                    if let Some(fixture) = &g.account_workflows {
+                        log["account_workflows"] = fixture.snapshot();
+                    }
+                    log
+                })
                 .unwrap_or_else(|| json!({"error":"unknown fixture"})),
             Some("expect_restore") => match gateways
                 .get(&request["id"].as_u64().unwrap_or(0))
                 .filter(|gateway| gateway.retirement.is_none())
-                .and_then(|gateway| gateway.mobile.as_ref())
-            {
+                .and_then(|gateway| {
+                    gateway
+                        .account_workflows
+                        .as_ref()
+                        .map(|f| f.authority())
+                        .or_else(|| gateway.mobile.clone())
+                }) {
                 Some(authority) => {
                     authority.expect_disposition_probe();
                     json!({"armed":true})
@@ -1316,6 +1379,7 @@ mod tests {
         let mut gateways = HashMap::from([(
             7,
             Gateway {
+                account_workflows: None,
                 cloud: None,
                 mobile: None,
                 retirement: None,

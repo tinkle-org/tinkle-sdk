@@ -18,6 +18,7 @@ use tinkle_sdk::{
 /// Each instance/process shares the same durable lock, incarnation and revision.
 pub struct DiskStore {
     pub path: PathBuf,
+    pub exit_before_erase: Option<i32>,
     events: Option<std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>>,
     restore_permits: Arc<Mutex<DiskRestoreLocks>>,
 }
@@ -53,6 +54,7 @@ impl DiskStore {
             .clone();
         Self {
             path,
+            exit_before_erase: None,
             events: None,
             restore_permits,
         }
@@ -263,6 +265,10 @@ impl SecureEnrollmentStore for DiskStore {
     }
     /// Erase records at the marked revision while retaining the cleanup tombstone.
     async fn finish_clear(&self, expected: &str) -> Result<bool, SecureStoreError> {
+        // Only the dedicated logout subprocess arms this fault.
+        if let Some(code) = self.exit_before_erase {
+            std::process::exit(code);
+        }
         self.transaction(|state| {
             if revision(state)? != expected || state["marker"] != true {
                 return Ok(false);

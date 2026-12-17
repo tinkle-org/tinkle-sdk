@@ -54,6 +54,11 @@ data class Detail (var `diagnostic`: kotlin.String)
 
 
 class NativeCoverageTests(unittest.TestCase):
+    def test_exception_suffix_alone_does_not_make_a_record_an_error(self):
+        self.assertEqual(graph['kotlin_type']('List<PrivacyException>?', {'PrivacyException'}),
+                         '[PrivacyException]?')
+        self.assertEqual(graph['kotlin_type']('FfiException'), 'FfiError')
+
     def test_duplicate_and_missing_checksums_are_errors(self):
         for pairs in ([], [('check', 1), ('check', 1)]):
             with self.assertRaises(ValueError):
@@ -137,10 +142,16 @@ class NativeCoverageTests(unittest.TestCase):
         result = audit['audit'](audit['SDK']['check'](), Path(os.environ['TINKLE_METHOD_LEDGER']).read_text(),
                                 Path(os.environ['TINKLE_HOST_BINDINGS']))
         self.assertEqual([result[k] for k in ('checksums', 'client_methods', 'wire_methods', 'refusals')],
-                         [570, 428, 261, 19])
+                         [600, 453, 261, 19])
         rows = result['rpcs']
         exports = result['graph']['operations']
-        self.assertEqual(len(exports), 570)
+        self.assertEqual(len(exports), 600)
+        self.assertEqual(exports['TinkleClient.subscribeAccountRevisions']['result'], 'AccountRevisionSubscription')
+        self.assertIn('PhoneChangeChallenge.submitCode', exports)
+        self.assertEqual(exports['TinkleClient.localSelfProfile']['result'], 'SelfProfile?')
+        self.assertEqual(exports['TinkleClient.subscribeSelfProfile']['result'], 'SelfProfileSubscription')
+        self.assertEqual(exports['SelfProfileSubscription.next']['result'], 'Int64?')
+        self.assertIn('SelfProfileSubscription.stop', exports)
         self.assertEqual(exports['TinkleClient.verifySignIn']['error'], 'SignInError')
         self.assertEqual(exports['TinkleClient.verifySignIn']['handles'], ['store:FfiSecureEnrollmentStore'])
         self.assertEqual(exports['ProtectedEnrollmentRecord.fromSecureStorage']['bytes'], ['bytes'])
@@ -187,7 +198,7 @@ class NativeCoverageTests(unittest.TestCase):
         self.assertEqual(rows['/tinkle.v1.FilesService/AbortUpload']['managed_owner'], 'adapter-only')
         self.assertEqual(rows['/tinkle.v1.PaymentsService/VerifyStorePurchase']['managed_owner'], 'host')
         self.assertEqual(len(rows), 285)
-        self.assertEqual(sum(bool(r['native_path']) for r in rows.values()), 72)
+        self.assertEqual(sum(bool(r['native_path']) for r in rows.values()), 82)
         self.assertEqual(sum(bool(r['mixed_path']) for r in rows.values()), 15)
         sign_in = rows['/tinkle.v1.AuthService/SignIn']
         self.assertEqual((sign_in['native_path'], sign_in['native_scope'], sign_in['nested_bytes']),

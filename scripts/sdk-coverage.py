@@ -30,6 +30,10 @@ DENIAL = "tests/service_catalog.rs::raw_retired_and_unimplemented_routes_are_rej
 ENROLL = "tests/enrollment_integration.rs::"
 INSTALL = ENROLL + "secure_persistence_precedes_bootstrap_activation_and_fresh_returning"
 SESSIONS = ENROLL + "account_sessions_list_and_revoke_use_the_published_contract"
+REVIEW = "src/session_review_tests.rs::"
+ACCOUNT_STATE = "tests/support/account_state.rs::"
+WRITERS = "tests/support/preference_writers.rs::"
+IDENTITY = "tests/identity.rs::"
 RENEW = "tests/native_liveness.rs::exact_monotonic_sequences_initialize_once_and_renew_once"
 TOKEN = "tests/support/mobile_push.rs::mobile_push_cold_receipt_requires_live_access_and_unchanged_consent"
 FILE = "tests/files_integration.rs::files_chunked_upload_download_happy_path"
@@ -70,6 +74,20 @@ BOT_SESSIONS = BOT_TESTS + "loads_fresh_ordered_sessions_and_revokes_only_the_se
 REACTION_TESTS = "src/updates/reaction_tests.rs::"
 RECENTS = REACTION_TESTS + "recent_reactions_changed_coalesces_and_commits_exact_private_order"
 HELD_RECENTS = REACTION_TESTS + "recent_reactions_held_reads_reject_wipe_and_generation_loss"
+ACCOUNT_TESTS = "src/updates/account_tests.rs::"
+WORKER_TESTS = "src/updates/worker_tests.rs::"
+ACCOUNT_PAGE = ACCOUNT_TESTS + "recipient_rpc_page_routes_all_eight_policies_and_mixed_safety_without_production_admission"
+# Negative projections and read obligations only, not replayed account values.
+ACCOUNT_POLICIES = {
+    "UserChanged": "work.users.insert(x.user_id)",
+    "ContactsChanged": "work.contacts=true;work.all_users=true;",
+    "PeerBlockChanged": "work.blocked=true;work.users.insert(x.user_id)",
+    "PrivacyChanged": "work.slots.insert(x.kindasu8)",
+    "NotificationSettingsChanged": "work.slots.extend(x.scopes.iter().map(|s|6+*sasu8))",
+    "ContentSettingsChanged": "work.slots.insert(10)",
+    "ProfilePhotosChanged": "work.slots.insert(11)",
+    "SessionChanged": "work.slots.insert(12)",
+}
 
 # Extra fixture markers are scoped to the named test. Internal triggers need not
 # share the wire method's name. A protocol-facing fixture earns execution only.
@@ -97,7 +115,7 @@ EXECUTION = [
     ("Account/ConfirmSession", "services::confirm_session",
      "src/session_review_tests.rs::confirmation_success_survives_generation_closure",
      "generation.closed.cancel()", "confirmed.id, OTHER", "snapshot.sessions.is_none()"),
-    ("Account/RevokeSession", "services::revoke_session", SESSIONS, ".revoke_session(id).await.is_err()", ".session_calls.len(), 4"),
+    ("Account/RevokeSession", "services::revoke_session", SESSIONS, ".revoke_session(id).await.is_err()", ".revoke_session(\"78e5c289-656b-4428-a091-2dddf6828465\") .await .unwrap()"),
     ("Account/RevokeSessions", "services::revoke_other_sessions", SESSIONS, "assert!(client.account().revoke_other_sessions().await.unwrap())"),
     ("Account/RegisterPush", "mobile_push::mobile_apns", TOKEN, "::REGISTER_PUSH =>", 'r.token == "ab01"'),
     ("Account/UnregisterPush", "mobile_push::mobile_apns", TOKEN, "::UNREGISTER_PUSH =>", "platform.device.lock().unwrap().is_none()"),
@@ -183,12 +201,12 @@ UPDATES = {
     "project": "MessageAdded MessageEdited MessageReactionsChanged PollChanged MessagesRemoved",
     "reread": """HistoryChanged MessageChanged DialogChanged DialogRemoved DraftChanged
         ThreadChanged ReadStateChanged UnreadMentionsChanged UnreadReactionsChanged RecentReactionsChanged SessionChanged
-        ConfigurationChanged SendStatusChanged ReconciliationRequired""",
+        ConfigurationChanged SendStatusChanged ReconciliationRequired UserChanged ContactsChanged
+        PeerBlockChanged PrivacyChanged NotificationSettingsChanged ContentSettingsChanged ProfilePhotosChanged""",
     "ephemeral-reject": "TypingChanged RoomOnlineCountChanged",
     "unsupported": """MessagePinsChanged ScheduledMessagesChanged
         ChatAdded ChatChanged ChatRemoved ChatMembersChanged ChatMemberPermissionsChanged
-        ChatSettingsChanged JoinRequestsChanged UserChanged ContactsChanged PeerBlockChanged
-        PrivacyChanged NotificationSettingsChanged ContentSettingsChanged ProfilePhotosChanged
+        ChatSettingsChanged JoinRequestsChanged
         InstalledPacksChanged StickerPackChanged StickerAssetChanged RecentStickersChanged
         FavoriteStickersChanged ChatPhotoUpdateChanged ChannelPhotoUpdateChanged
         ProfilePhotoUpdateChanged AssetChangeChanged ChatPhotoRepresentationChanged
@@ -210,6 +228,7 @@ UPDATE_TESTS = [
     ("HistoryChanged", MIXED),
     ("MessageAdded", SYNC),
     ("MessagesRemoved", SYNC),
+    *((name, ACCOUNT_PAGE) for name in ACCOUNT_POLICIES),
 ]
 
 
@@ -286,11 +305,22 @@ def inventory(root):
 RUST_TOKENS = re.compile(r'("(?:\\.|[^"\\])*")|/\*.*?\*/|//[^\n]*', re.S)
 
 
-def test_anchor(sdk, anchor, *markers, calls=()):
+def flow_source(source):
+    # Historical comments are not current match arms or fixture evidence.
+    return RUST_TOKENS.sub(lambda m: m[1] or ' ', source)
+
+
+def test_anchor(sdk, anchor, *markers, calls=(), helper=None):
     file, name = anchor.split("::")
     if file.startswith("tests/support/"):
         module = Path(file).stem
-        require(f'#[path = "support/{module}.rs"]\nmod {module};' in (sdk / "tests/service_catalog.rs").read_text(),
+        if module == 'preference_writers':
+            require('#[path = "preference_writers.rs"]\nmod preference_writers;' in
+                    (sdk / 'tests/support/account_state.rs').read_text(), f'missing fixture module: {file}')
+            module = 'account_state'
+        enrollment = module in ('self_profile', 'account_state', 'deletion_restart')
+        harness = 'enrollment_integration' if enrollment else 'service_catalog'
+        require(f'#[path = "support/{module}.rs"]\nmod {module};' in (sdk / f"tests/{harness}.rs").read_text(),
                 f"missing fixture module: {file}")
     # Match this test, not a nearby fixture, helper or similarly named function.
     pattern = (r"^( *)#\[(?:tokio::)?test(?:\([^\n]*\))?\]\s+"
@@ -301,8 +331,18 @@ def test_anchor(sdk, anchor, *markers, calls=()):
         raise ValueError(f"missing Rust test: {anchor}")
     if re.search(r"#\[ignore[^\n]*\]\s*$", source[:test.start()]):
         raise ValueError(f"ignored Rust test: {anchor}")
-    body = ' '.join(RUST_TOKENS.sub(lambda m: m[1] or ' ', test[2]).split())
-    code = ' '.join(RUST_TOKENS.sub(' ', test[2]).split())
+    body = test[2]
+    if helper:
+        # Session matrix wrappers must invoke the inspected helper for all three commands.
+        wrapper = compact(RUST_TOKENS.sub(' ', body))
+        require(wrapper == 'formethodin[rpc::CONFIRM_SESSION,rpc::REVOKE_SESSION,rpc::REVOKE_SESSIONS,]'
+                + '{' + helper + '(method).await;}', f'missing helper invocation matrix: {anchor}')
+        function = re.search(rf'^async fn {re.escape(helper)}\(method: &str\) \{{(.*?)^\}}', source, re.M | re.S)
+        if not function:
+            raise ValueError(f'missing Rust fixture helper: {helper}')
+        body = function[1]
+    code = ' '.join(RUST_TOKENS.sub(' ', body).split())
+    body = ' '.join(flow_source(body).split())
     require(re.search(r"\b(?:assert(?:_eq|_ne)?|anyhow::ensure)!", code), f"missing Rust assertion: {anchor}")
     for marker in markers:
         require(marker in body, f"missing {marker} in {anchor}")
@@ -317,7 +357,7 @@ def check_function(source, operation, *markers, sync=False):
                          source, re.M | re.S)
     if not function:
         raise ValueError(f"missing Rust operation: {operation}")
-    body = compact(function[0])
+    body = compact(flow_source(function[0]))
     for marker in markers:
         require(marker in body, f"missing {marker} in {operation}")
 
@@ -359,6 +399,8 @@ def direct_owner(sdk, key):
     owner = module + "::" + ("revoke_other_sessions" if method == "RevokeSessions" else name)
     if key in DIRECT:
         owner, marker = DIRECT[key]
+    elif method in ("ConfirmSession", "RevokeSession", "RevokeSessions"):
+        marker = f"service_catalog::session_command(self.client,tinkle_sdk_schema::methods::accountservice::{constant},&p::{method}Request"
     elif method in ("GetRoomMembers", "GetRoomOnlineCount"):
         marker = f".call_room_query({constant},"
     elif method in ("GetMessages", "ListMessageChanges"):
@@ -369,7 +411,7 @@ def direct_owner(sdk, key):
         sync = (sdk.parent / "tinkle-sdk-schema/src/sync.rs").read_text()
         require(f'{constant}_METHOD: &str = "/tinkle.v1.MessagesService/{method}"' in sync, key)
     else:
-        receiver = "self" if module == "push" else "&caller" if method == "ConfirmSession" else "self.client"
+        receiver = "self" if module == "push" else "self.client"
         if key in ('Messages/GetHistory', 'Messages/GetDialogs'):
             receiver = '&scope.caller'
         marker = f"call_typed({receiver},tinkle_sdk_schema::methods::{service.lower()}service::{constant},"
@@ -435,8 +477,9 @@ def trace_routes(sdk, rows):
             and f"invoke(self.client,methods::$module::$constant,&request,true,{extract})" in unary,
             "review named unary dispatch and extraction")
     owner_operation(sdk, "service_catalog::invoke", "letresult=call_typed(&caller,path,req,30_000).await?;",
-                    "letentries=updates(&result);",
-                    "crate::response_updates::hints(entries)")
+                    "letentries=updates(&result);", "route_hints(&caller,&generation,Reply::Ordinary(path),entries).await?;")
+    owner_operation(sdk, "service_catalog::route_hints", "crate::response_updates::hints(entries)",
+                    "generation.profile_hint(entries)", "mgr.mark_action_hint()")
     typed = compact(services.partition("macro_rules! typed_methods {")[2].partition("\n}")[0])
     require("pubasyncfn$method(&self,$r:p::$req)->Result<p::$resp,TinkleError>" in typed
             and 'service_catalog::invoke(self.client,concat!("/tinkle.v1.",$service,"/",$wire),&$r,false,'
@@ -479,6 +522,28 @@ def trace_routes(sdk, rows):
         else:
             row["route_owner"] = durable.get(key) or adapter or direct_owner(sdk, key)
 
+    command = "service_catalog::session_command"
+    owner_operation(sdk, command, ".for_session_generation(generation.clone())", "generation.source_revision!=revision",
+                    "caller.session_state.begin_command(&caller,&generation)", "call_typed(&caller,path,req,3_000)",
+                    "letentries=updates(&result);", "route_hints(&caller,&generation,Reply::SessionCommand,entries).await",
+                    "caller.transfer_application_fence()?", "caller.session_state.accepts_command_reply(&generation)")
+    owner_operation(sdk, "session::begin_command", "Transition::CommandStarted(generation.clone())", sync=True)
+    guard = (sdk / "src/session.rs").read_text().partition("impl Drop for CommandReview<'_> {")[2].partition("\n}")[0]
+    check_function(guard, "drop", "self.caller.session_state.active_on(self.generation)",
+                   "self.caller.session_state.dirty(Some(self.generation.clone()))", sync=True)
+    for method in ("ConfirmSession", "RevokeSession", "RevokeSessions"):
+        row = rows["Account/" + method]
+        response = row["prost_response"]
+        require(row["route"] == "Managed" and row["response_updates"], f"review session response: {method}")
+        operation = owner_operation(sdk, row["route_owner"],
+                                    f"|r:&p::{response}|{{tinkle_sdk_schema::tinkle_response_updates!({response},r)}}")
+        row.update(response_handling="typed-hints", response_owner=command, typed_extractor=row["route_owner"],
+                   response_test=test_anchor(sdk, REVIEW + "session_commands_route_mixed_updates_and_refresh_from_full_reads_only",
+                                             response + " {", "mgr.action_hint_revision(), index as u64 + 1",
+                                             "snapshot.sessions.as_ref(), Some(&expected)",
+                                             "*state.commands.lock().unwrap(), [ rpc::CONFIRM_SESSION, rpc::REVOKE_SESSION, rpc::REVOKE_SESSIONS ]",
+                                             calls=(f"account.{operation}(", "updates: mixed_updates()")))
+
     for method in ("SendMessage", "SendMedia", "SendAlbum"):
         row = rows["Messages/" + method]
         require(row["response_updates"], f"review send dialog hint: {method}")
@@ -514,7 +579,7 @@ def reader_evidence(sdk, rows):
     # These readers share an existing RPC or cache entry. Never replace its primary claim.
     owner_operation(sdk, "client::get_messages", "self.fetch_message_batches(")
     owner_operation(sdk, "client::fetch_message_batches", "self.message_read_scope(GET_MESSAGES_METHOD)",
-                    ".read(api.get_messages_batch(req))", "message_ids.chunks(MAX_MESSAGE_IDS_PER_REQUEST)")
+                    ".read_users(api.get_messages_batch(req))", "message_ids.chunks(MAX_MESSAGE_IDS_PER_REQUEST)")
     owner_operation(sdk, "client::message_read_scope", "self.transfer_application_fence()?",
                     "caller.call_generation=Some(generation.clone())")
     scope = compact((sdk / 'src/client.rs').read_text().partition('impl MessageReadScope {')[2].partition('\n}')[0])
@@ -572,6 +637,15 @@ def reader_evidence(sdk, rows):
     secondary("Users/GetUserComplete", "contact_reads/users::load_user_profile", "owner,GET_USER_COMPLETE)",
               profile, "42, id", "GET_USER_COMPLETE, p::GetUserCompleteRequest { user_id: id }",
               "fresh.phone_number.is_none()", "error.code(), ErrorCode::NotFound")
+    owner_operation(sdk, "self_profile/local::local_self_profile", "scope.read().await?", "checked_profile(")
+    owner_operation(sdk, "self_profile::fetch_owner", "GET_USER_COMPLETE", "decode_owner(")
+    owner_operation(sdk, "self_profile/local::refresh_profile", ".fetch_owner().await", "scope.commit(slot,row,")
+    rows["Users/GetUserComplete"]["local_profile_tests"] = supporting(sdk, "tests/support/self_profile.rs::", [
+        ("foreground_revisions_follow_commits_and_survive_cold_offline_restore", "!restored.is_connected()"),
+        ("owner_details_share_profile_revision_and_do_not_enter_peer_search", "reader.local_user_profile(42,42)"),
+        ("new_hint_during_repair_rejects_the_older_result", "account.local_self_profile()"),
+        ("logout_removes_the_committed_profile", "committed_revision(&path), None"),
+    ])
     secondary("Messages/GetDialogs", "views/chat::local_chats", ".chat_list_snapshot(self.chat_owner()?", local,
               "1", "history.revision, chats.revision", "assert!(!c.is_connected().await)")
     secondary("Messages/GetHistory", "views/chat::local_messages", ".chat_history_snapshot(self.scope.owner,self.key.clone()", local,
@@ -592,7 +666,7 @@ def contact_write_evidence(sdk, rows, record):
                                                calls=(f".{method.lower()}_user(",))
                                    for test in (UNCERTAIN, CONTACT_TESTS + loss)]
     owner_operation(sdk, "contact_reads/writes::write_contacts", "ContactScope::capture(self,owner,method)",
-                    "Flight::reserve(&scope)", ".attempt(request.encode_to_vec(),project)", ".unwrap_or(unconfirmed)")
+                    "Flight::reserve(&scope)", ".attempt(request.encode_to_vec(),None,project)", ".unwrap_or(unconfirmed)")
     owner_operation(sdk, "contact_reads::attempt", ".call_raw(self.method,request,", "project(&bytes).filter(|_|self.check().is_ok())")
     for method, operation, decoder, test, args, *checks in CONTACT_WRITES:
         key = "Contacts/" + method
@@ -709,21 +783,520 @@ def scoped_command_evidence(sdk, rows, record):
         group + 'scheduled_start_denial_reads_back_scheduled_without_retry', 'Outcome::Scheduled', calls=('.confirm(',))]
 
 
+def identity_evidence(sdk, rows, record):
+    fixture = (sdk / 'tests/identity.rs').read_text()
+    check_function(fixture, 'respond', 'assert_eq!(req.method,method)', 'assert!(req.payload==expected.encode_to_vec())')
+    owner_operation(sdk, 'identity::check', 'enrollment.active_user_id==Some(self.owner)',
+                    'c.session_state.active_on(&self.generation)', sync=True)
+    owner_operation(sdk, 'identity::attempt', 'self.check(method)?', 'call.as_mut().poll(cx)')
+    owner_operation(sdk, 'identity::query', 'self.caller.call_raw(method,request.encode_to_vec(),', 'self.revalidate(method).await?')
+    owner_operation(sdk, 'identity::mutate', 'Ok(reply)=>project(reply)', 'Err(_)=>None', 'self.attempt(method,call)',
+                    'self.revalidate(method).await.is_err()')
+    # Keep the outcome paired with the actual invocation, not an input rejection or a sibling assertion.
+    for method, operation, scope, projection, invocation, reply in [
+        ('UpdateProfile', 'patch_profile', 'owner-identity', 'patch.about.is_none_or(|v|v==profile.about)',
+         'account .patch_profile( 42, ProfilePatch { name: None, about: Some(String::new()) } ) '
+         '.await .unwrap(), IdentityOutcome::Confirmed',
+         'payload(p::UpdateProfileResponse { profile: Some(p::Profile {'),
+        ('ValidateUsername', 'check_username', 'owner-identity', 'available:reply.available',
+         'account.check_username(42, "taken".into()).await.unwrap(), UsernameCheck { valid: true, available: false }',
+         'username: "taken".into(), }, payload(p::ValidateUsernameResponse { valid: true, available: false,'),
+        ('UpdateUsername', 'change_username', 'malformed-reply-unconfirmed', 'assigned.username==username',
+         'account.change_username(42, "other".into()).await.unwrap(), IdentityOutcome::Unconfirmed',
+         'username: "other".into(), }, Outcome::Payload(vec![0xff])'),
+        ('SelectProfilePhoto', 'select_owner_photo', 'foreign-photo-unconfirmed', 'photo.user_id==owner&&photo.photo_id==photo_id',
+         'account.select_owner_photo(42, 9, 12).await.unwrap(), OwnerPhotoReceipt::Unconfirmed',
+         'expected_revision: 12, }, payload(p::SelectProfilePhotoResponse { photo: Some(p::ProfilePhoto { user_id: 43, photo_id: 9,'),
+        ('DeleteProfilePhoto', 'delete_owner_photo', 'owner-identity', 'reply.gallery_revision>expected_revision',
+         'account.delete_owner_photo(42, 9, 13).await.unwrap(), '
+         'OwnerPhotoReceipt::Confirmed { gallery_revision: 14, selected_photo_id: 0 }',
+         'expected_revision: 13, }, payload(p::DeleteProfilePhotoResponse { deleted: true,'),
+    ]:
+        owner = 'identity::' + operation
+        rpc = 'rpc::' + snake(method).upper()
+        dispatch = ('.query(rpc::VALIDATE_USERNAME,&p::ValidateUsernameRequest{' if method == 'ValidateUsername'
+                    else f'.account().{snake(method)}(')
+        owner_operation(sdk, owner, f'Scope::capture(self.client,owner,{rpc})', dispatch, projection)
+        key = 'Account/' + method
+        record(key, owner, IDENTITY + 'explicit_clear_taken_name_and_conditional_gallery_receipts',
+               f'assert_eq!( {invocation} )', reply, 'assert!(calls.is_empty())',
+               calls=(f'respond( &mut calls, {rpc}, p::{method}Request {{',), app=True)
+        rows[key]['application_scope'] = scope
+    interrupted = test_anchor(sdk, IDENTITY + 'interrupted_gallery_commands_are_not_reissued',
+                              'req.method, rpc::SELECT_PROFILE_PHOTO', 'result.unwrap(), OwnerPhotoReceipt::Unconfirmed',
+                              calls=('account.select_owner_photo(42, 9, 12)', 'drop(reply)',
+                                     'account.delete_owner_photo(42, 9, 13)', 'assert!(calls.is_empty())'))
+    rows['Account/SelectProfilePhoto']['supporting_tests'] = [interrupted]
+    rows['Account/DeleteProfilePhoto']['supporting_tests'] = [interrupted, test_anchor(
+        sdk, ACCOUNT_STATE + 'private_gallery_hint_and_confirmed_delete_each_require_a_fresh_snapshot',
+        'receipt, tinkle_sdk::OwnerPhotoReceipt::Confirmed', '(cleared.revision, cleared.selected), (3, 0)',
+        'account_data.deletes, 1', calls=('.delete_owner_photo(OWNER, snapshot.selected, snapshot.revision)',
+                                         'repair.released.notify_one()', 'assert!(cleared.ids.is_empty())'))]
+
+    check_function(fixture, 'send_request', 'p::SendChangePhoneCodeRequest{phone_number:PHONE.into(),', sync=True)
+    check_function(fixture, 'submission', 'p::ChangePhoneNumberRequest{phone_number:PHONE.into(),',
+                   'verification_id:id.into()', sync=True)
+    check_function(fixture, 'challenge', 'account.begin_phone_change(42,PHONE.into(),',
+                   'respond(calls,rpc::SEND_CHANGE_PHONE_CODE,send_request(),',
+                   'payload(p::SendChangePhoneCodeResponse{verification_id:id.into()', 'result.unwrap()')
+    owner_operation(sdk, 'identity/phone::begin_phone_change', 'slot.scope.query(rpc::SEND_CHANGE_PHONE_CODE,&request)',
+                    'Zeroizing::new(reply.verification_id)', '!slot.current()', 'verification:Mutex::new(Some(verification))')
+    owner_operation(sdk, 'identity/phone::submit_code', '.take().ok_or_else(stale)?', '!active.remove(&self.slot.key)',
+                    'invoke(&scope.caller,rpc::CHANGE_PHONE_NUMBER,&request.0,true,', 'reply.phone_number==*self.phone')
+    replacement = test_anchor(sdk, IDENTITY + 'replacement_denial_and_cancel_never_replay_a_code',
+                              'error.code(), ErrorCode::InvalidArgument', 'req.method,rpc::CHANGE_PHONE_NUMBER',
+                              calls=('assert!(first.submit_code(', 'second.submit_code(', 'drop(reply)',
+                                     'assert!(third.submit_code(', 'client.set_principal_user_id(43)',
+                                     'assert!(fourth.submit_code(', 'assert!(calls.is_empty())'))
+    for method, operation in [('SendChangePhoneCode', 'begin_phone_change'), ('ChangePhoneNumber', 'submit_code')]:
+        key = 'Account/' + method
+        record(key, 'identity/phone::' + operation, IDENTITY + 'only_the_requested_phone_confirms_the_change',
+               'IdentityOutcome::Unconfirmed', 'PHONE, IdentityOutcome::Confirmed', 'assert_eq!(result.unwrap(), expected)',
+               trigger='let pending = challenge(&client, &mut calls, id).await;', app=True,
+               calls=('tokio::join!( pending.submit_code(', 'assert!(pending.submit_code(', 'assert!(calls.is_empty())',
+                      'respond( &mut calls, rpc::CHANGE_PHONE_NUMBER, submission(id),',
+                      'payload(p::ChangePhoneNumberResponse { phone_number: returned.into()'))
+        rows[key].update(application_scope='single-use-phone-change', supporting_tests=[replacement])
+
+
+def preference_evidence(sdk, rows, record):
+    fixture = (sdk / 'tests/support/account_state.rs').read_text()
+    check_function(fixture, 'foreground', 'client.start_foreground_sync().await.unwrap()')
+    check_function(fixture, 'hold_repair', 'arm(fixture,rpc)', 'send_hint(fixture,name,hint).await', 'gate.entered.notified()')
+    check_function(fixture, 'reply', 'account::GET_PRIVACY=>{letkind=GetPrivacyRequest::decode(bytes)',
+                   'account::GET_NOTIFICATION_SETTINGS=>payload(GetNotificationSettingsResponse{', sync=True)
+    owner_operation(sdk, 'account_sync::drive', 'preferences::sync(client,owner,&mutpreference).await')
+    owner_operation(sdk, 'preferences::sync', 'scope.refresh(slot).await', 'scope.commit(values).await?')
+    owner_operation(sdk, 'preferences::commit', 'db.commit_preferences(&snapshot,&generation,&values)')
+    owner_operation(sdk, 'preferences::call', '.call_raw(method,request.encode_to_vec(),', 'decode_response(method,&bytes)')
+    owner_operation(sdk, 'preferences::decode_response',
+                    'letmax=ifmatches!(method,rpc::GET_NOTIFICATION_SETTINGS|rpc::RESET_NOTIFICATION_SETTINGS){3}else{1};',
+                    '(1,_)ifsettings<max=>settings+=1', 'decode(wire)', sync=True)
+    owner_operation(sdk, 'preferences::local', 'Scope::capture(client,owner,false)', 'db.check_preference_slot(&snapshot,slot)')
+    check_function(fixture, 'check_local', 'privacy.fresh,fresh', 'notifications.value.preview,Some(false)',
+                   'devices.value[0].current', 'account.local_session_summaries(91).await.is_err()')
+    reopen = test_anchor(sdk, ACCOUNT_STATE + 'background_commits_survive_reopen_and_local_reads_never_retrieve',
+                         'application_calls, calls', 'assert_eq!(remaining, 0)',
+                         calls=('reader.restore_active_enrollment(store)', 'check_local(&reader, false)', 'reader.logout()'))
+    for method, operation, slot, projection, gate, withdrawal, result in [
+        ('GetPrivacy', 'local_privacy_preference', 'topicasu8', 'privacy(self.owner,kind.try_into()?',
+         'let privacy = hold_repair( &fixture, "PrivacyChanged", PrivacyChanged { kind: PrivacyTopic::Calls as i32, }',
+          'stable_snapshot(|| account.local_privacy_preference(OWNER, PrivacyTopic::Calls)) .await .unwrap() .is_none()',
+          'stable_snapshot(|| account.local_privacy_preference(OWNER, PrivacyTopic::Calls)) .await .unwrap() .unwrap() .value .audience, PrivacyAudience::Nobody'),
+        ('GetNotificationSettings', 'local_notification_preference', '6+categoryasu8', 'notifications(reply.settings)',
+         'let all = hold_repair( &fixture, "NotificationSettingsChanged", NotificationSettingsChanged { scopes: vec![] }',
+          'stable_snapshot(|| account.local_notification_preference(OWNER, category)) .await .unwrap() .is_none()',
+         'assert_eq!( row.value.preview, Some(category == NotificationCategory::Users) )'),
+    ]:
+        key = 'Account/' + method
+        constant = snake(method).upper()
+        owner_operation(sdk, 'preferences::refresh', f'.call(rpc::{constant},p::{method}Request{{', projection)
+        reader = 'preferences::' + operation
+        owner_operation(sdk, reader, f'local(self.client,owner,{slot},')
+        record(key, 'preferences::refresh', ACCOUNT_STATE + 'privacy_all_notification_scopes_and_content_repair_independently',
+               f'{gate}, account::{constant},', result, trigger='foreground(&fixture, &path).await',
+               calls=('hold_repair( &fixture,', withdrawal), app=True)
+        rows[key].update(application_owner=reader, application_scope='committed-preference-repair', supporting_tests=[reopen])
+    return reopen
+
+
+def preference_writer_evidence(sdk, rows, record):
+    fixture = (sdk / 'tests/support/preference_writers.rs').read_text()
+    check_function((sdk / 'tests/support/account_state.rs').read_text(), 'reply',
+                   'account::UPDATE_NOTIFICATION_SETTING|account::RESET_NOTIFICATION_SETTINGS|account::SET_PRIVACY'
+                   '=>self.writers.reply(method,bytes)', sync=True)
+    check_function(fixture, 'expect', '.push_back((method,request.encode_to_vec(),reply))', sync=True)
+    check_function(fixture, 'reply', 'self.pending.pop_front()', 'assert_eq!(method,expected)',
+                   'assert!(bytes==request,', sync=True)
+    check_function(fixture, 'done', 'assert!(state.account_data.writers.pending.is_empty())', sync=True)
+    check_function(fixture, 'reopen', 'client.restore_active_enrollment(store)', 'assert!(!client.foreground_sync_enabled())')
+    check_function(fixture, 'change', 'UpdateNotificationSettingRequest{scope:Usersasi32,enabled:Some(false),'
+                   'preview:None,sound:Some(String::new())', sync=True)
+    check_function(fixture, 'privacy_request', 'SetPrivacyRequest{kind:Callsasi32,allow_value:Nobodyasi32,',
+                   'rules:ifpreserve{vec![PrivacyRuleInput{target_id:PEER,action:PrivacyDecision::Allowasi32', sync=True)
+    check_function(fixture, 'repair_notifications', 'reopen(f,path,store)', 'arm(f,account::GET_NOTIFICATION_SETTINGS)',
+                   '.local_notification_preference(OWNER,category).await.unwrap().is_none()',
+                   'reader.start_foreground_sync()', 'gate.entered.notified()', 'gate.released.notify_one()',
+                   'wait_repaired(&db).await', 'assert_eq!(row.value.sound,"bell")', 'done(f)')
+    module = 'preferences/commands::'
+    owner_operation(sdk, module + 'command', '.call_raw(method,request.encode_to_vec(),',
+                     'mutation_response::validate(method,&bytes)', 'decode_response(method,&bytes)',
+                     'Box::pin(unusable_reply(&self.client,self.owner)).await')
+    owner_operation(sdk, module + 'begin_change', 'db.begin_preference_change(&snapshot,&slots)')
+    owner_operation(sdk, module + 'accept',
+                    'retain_reply_hints(&self.client,self.owner,updates,&slots)?;',
+                    'let_=reply_general_hints(&self.client,updates).await;',
+                    'reply_negatives_ready(&self.client,self.owner).await?;', 'self.finish(values,updates).await?')
+    owner_operation(sdk, module + 'finish', 'reply_invalidations(self.owner,updates,&values)',
+                    'db.apply_preferences(&snapshot,&generation,&values,&[])')
+    for method, operation, primary, request, checks, outcome in [
+        ('UpdateNotificationSetting', 'change_notification_preference',
+         'patch_preserves_omission_and_withdraws_only_the_sibling_across_reopen', 'change(), changed(vec![Users as i32, Groups as i32])',
+         ('patch.matches(r)', 'notification(row,category)?'),
+         ('receipt.enabled, Some(false)', 'receipt.preview, Some(true)', 'assert!(receipt.sound.is_empty())',
+          'assert!(!users.fresh && users.value == receipt)', '.local_notification_preference(OWNER, Groups) .await .unwrap() .is_none()')),
+        ('ResetNotificationSettings', 'reset_notification_preferences',
+         'reset_commits_all_categories_and_rejects_partial_defaults', 'ResetNotificationSettingsRequest {}, payload(reset())',
+         ('scope.begin_change(NOTIFICATIONS.to_vec())', 'reset_notifications(reply.settings)'),
+         ('account.reset_notification_preferences(OWNER).await.unwrap()', 'for category in [Users, Groups, Channels]',
+          'row.value.enabled, Some(true)', 'row.value.preview, Some(true)', 'partial.settings.pop()',
+          'account.reset_notification_preferences(OWNER).await, Err(TinkleError::Codec(_))', 'repair_notifications(&f, &path, store)')),
+        ('SetPrivacy', 'change_privacy_preference', 'privacy_preserves_fresh_rules_and_explicit_empty_clears_without_preflight',
+         'privacy_request(preserve), payload(SetPrivacyResponse {',
+         ('scope.begin_change(vec![slot]).await?;letreply:p::GetPrivacyResponse=scope.call(rpc::GET_PRIVACY,',
+          'scope.begin_change(vec![slot]).await?;letreply:p::SetPrivacyResponse', 'ifresult!=wanted'),
+         ('account::GET_PRIVACY, GetPrivacyRequest { kind: Calls as i32 }', 'receipt.audience, Nobody',
+          'receipt.exceptions == [PrivacyException { user_id: PEER, decision: PrivacyDecision::Allow',
+          'assert!(receipt.exceptions.is_empty())', 'assert!(row.fresh && row.value == receipt)', 'application_calls, before + 3')),
+    ]:
+        key = 'Account/' + method
+        owner = module + operation
+        constant = snake(method).upper()
+        owner_operation(sdk, owner, 'Flight::reserve(self.client)', 'Scope::capture(self.client,owner,true)',
+                         'scope.begin_change(', f'.command(rpc::{constant},p::{method}Request{{', '.accept(&reply.updates,', *checks)
+        record(key, owner, WRITERS + primary, 'seeded(&f, &path).await', app=True,
+               calls=(f'expect( &f, account::{constant}, {request}', *outcome))
+        # The application path decodes raw replies, independently of the named unary's extractor.
+        rows[key].update(application_scope='owner-preference-write', application_response_owner=module + 'accept')
+    rejected = test_anchor(sdk, WRITERS + 'wrong_patch_and_contradictory_privacy_leave_durable_misses_then_repair',
+                           'coverage(&db), (1, 9)', calls=(
+                               '.change_notification_preference(OWNER, Users, patch()) .await, Err(TinkleError::Codec(_))',
+                               '.change_privacy_preference(OWNER, Calls, Nobody, Some(vec![])) .await, Err(TinkleError::Codec(_))',
+                               'reopen(&f, &path, store)', 'wait_repaired(&db)', 'calls.fresh && calls.value.audience == Nobody',
+                               'users.fresh && users.value.enabled == Some(true)', 'done(&f)'))
+    rows['Account/UpdateNotificationSetting']['supporting_tests'] = [rejected, *supporting(sdk, WRITERS, [
+        ('patch_with_unusable_scope_hint_requires_complete_read_after_reopen', 'vec![99]', 'repair_notifications(&f, &path, store)'),
+        ('ambiguous_patch_wakes_live_repair_without_replaying_the_mutation', 'assert!(error.is_unknown_outcome())',
+         'account::GET_NOTIFICATION_SETTINGS', 'row.value.preview, Some(true)'),
+    ], '.change_notification_preference(OWNER, Users, patch())')]
+    rows['Account/ResetNotificationSettings']['supporting_tests'] = supporting(sdk, WRITERS, [
+        ('cancelled_reset_leaves_only_a_durable_read_and_excludes_overlap', 'Err(TinkleError::Sync(_))'),
+    ], 'account.reset_notification_preferences(OWNER)', 'drop(command)', 'repair_notifications(&f, &path, store)')
+    rows['Account/SetPrivacy']['supporting_tests'] = [rejected, *supporting(sdk, WRITERS, [
+        ('denied_preflight_withdraws_old_rules_and_never_dispatches_set', 'error.code(), ErrorCode::PermissionDenied',
+         '.local_privacy_preference(OWNER, Calls) .await .unwrap() .is_none()'),
+        ('newer_privacy_hint_during_preservation_prevents_stale_set', 'revision(&db, slot) > before', 'Err(TinkleError::CursorStore(_))'),
+    ], '.change_privacy_preference(OWNER, Calls, Nobody, None)', 'done(&f)')]
+
+
+def managed_application(sdk, rows, key, owner, scope, anchor, *checks, calls, support=()):
+    # Managed execution, including a routed reply, is not itself application evidence.
+    row = rows[key]
+    require(row['route'] == 'Managed' and row['execution'] == 'focused' and row['application'] == 'open'
+            and anchor not in (DISPATCH, DENIAL) and checks and calls, f'invalid managed application: {key}')
+    owner_operation(sdk, owner)
+    row.update(application='focused', application_owner=owner, application_scope=scope,
+               application_test=test_anchor(sdk, anchor, *checks, calls=calls), supporting_tests=list(support))
+
+
+def session_evidence(sdk, rows, reopen):
+    require('mod session_review_tests;' in (sdk / 'src/lib.rs').read_text(), 'missing session review tests')
+    fixture = (sdk / 'src/session_review_tests.rs').read_text()
+    check_function(fixture, 'accept', 'accountservice::GET_SESSIONS=>', 'GetSessionsResponse{sessions:snapshot}',
+                   'ConfirmSessionRequest::decode(bytes.as_slice()).unwrap().session_id,OTHER',
+                   'RevokeSessionRequest::decode(bytes.as_slice()).unwrap().session_id,OTHER', '_=>assert!(bytes.is_empty())')
+    check_function(fixture, 'ready', 'client.subscribe_session_state()', 'review(&stream).await.sessions,Some(sessions())')
+    owner_operation(sdk, 'session::start_review', 'coordinator.review_loop(caller)', sync=True)
+    owner_operation(sdk, 'session::review_loop', 'account.get_sessions()', 'self.review_current(&generation,demand)',
+                    'self.submit(Transition::Review(generation.clone(),demand,sessions))', 'r.prepare(&sessions)',
+                    'write.commit(demand)')
+    owner_operation(sdk, 'session::apply', 'self.active_on(&generation)&&self.demand==demand',
+                    'self.state.sessions=Some(sessions)', sync=True)
+    owner_operation(sdk, 'preferences::prepare', 'DeviceRows::filtered(sessions,&binding.reference.session_id)', sync=True)
+    owner_operation(sdk, 'preferences::apply', 'coordinator.review_current(&generation,demand)',
+                    'db.commit_preferences(&snapshot,&key,&[value])')
+    owner_operation(sdk, 'preferences::local_session_summaries', 'decode::<DeviceRows>(bytes)?.summaries()')
+    summaries = test_anchor(sdk, ACCOUNT_STATE + 'session_hint_withdraws_summary_without_revoking_authorization',
+                            'tinkle_sdk::SessionAuthorization::Active', 'assert!(latest.fresh)', 'latest.value[0].active_date, 10',
+                            calls=('SessionChanged { session_id: SESSION.into(), }, account::GET_SESSIONS,',
+                                   'stable_snapshot(|| account.local_session_summaries(OWNER)) .await .unwrap() .is_none()',
+                                   'sessions.released.notify_one()'))
+    retry = test_anchor(sdk, REVIEW + 'failed_review_read_retries_while_live_without_listener',
+                        'state.reads.load(Ordering::SeqCst), 2', 'review(&stream).await.sessions, Some(sessions())',
+                        calls=('state.fail_read.store(true,', 'stream.next().await.unwrap().sessions.is_none()'))
+    managed_application(sdk, rows, 'Account/GetSessions', 'session::review_loop', 'automatic-session-review',
+                        REVIEW + 'startup_read_dirty_race', 'snapshot.sessions, Some(sessions())',
+                        'state.reads.load(Ordering::SeqCst), 2', 'state.max_reads.load(Ordering::SeqCst), 1',
+                        'late.next().await.unwrap(), snapshot', calls=('hint(&server.host)', 'client.subscribe_session_state()'),
+                        support=[retry, summaries, reopen])
+    denied = test_anchor(sdk, REVIEW + 'empty_revocation_reply_still_refreshes_and_denial_withdraws_review',
+                         'denied.status.authorization, crate::SessionAuthorization::Unknown',
+                         calls=('assert!(account.revoke_session(OTHER).await.unwrap())', 'review(&stream).await.sessions.unwrap(), sessions()[..1]',
+                                'account.confirm_session(OTHER).await.unwrap_err()', 'assert!(denied.sessions.is_none())'))
+    ambiguous = test_anchor(sdk, REVIEW + 'ambiguous_and_malformed_commands_refresh_without_replaying_or_signing_out',
+                            '[ rpc::REVOKE_SESSIONS, rpc::REVOKE_SESSION, rpc::CONFIRM_SESSION ]',
+                            calls=('account.revoke_other_sessions().await.unwrap_err()', 'assert!(error.is_unknown_outcome())',
+                                   'account.revoke_session(OTHER).await, Err(crate::TinkleError::Codec(_))',
+                                   'account.confirm_session(OTHER).await, Err(crate::TinkleError::Codec(_))',
+                                   'review(&stream).await.sessions, Some(vec![])', 'assert!(!client.is_signed_out())'))
+    for method, result, outcome, extra, helper, *checks in [
+        ('ConfirmSession', 'session.id!=session_id||session.current||session.unconfirmed',
+         'assert_eq!( account.confirm_session(OTHER).await.unwrap(), confirmation().session.unwrap() )',
+          'sign_out_during_confirm_withholds_the_result_and_review', None, 'account.confirm_session(OTHER)',
+         'Err(crate::TinkleError::SignedOut)', 'assert!(terminal.sessions.is_none())'),
+        ('RevokeSession', 'Ok(response.revoked)', 'assert!(!account.revoke_session(OTHER).await.unwrap())',
+          'dropped_command_fences_older_read_and_leaves_review_due_without_replay', 'dropped_command',
+          'rpc::CONFIRM_SESSION => account.confirm_session(OTHER).await.map(drop)',
+          'rpc::REVOKE_SESSION => account.revoke_session(OTHER).await.map(drop)',
+          '_ => account.revoke_other_sessions().await.map(drop)',
+          'drop(command)', 'review(&stream).await.sessions, Some(remaining)', '*state.commands.lock().unwrap(), [method]'),
+        ('RevokeSessions', 'Ok(response.revoked)', 'assert!(account.revoke_other_sessions().await.unwrap())',
+          'replacement_fences_late_reply_and_inherited_caller', 'replaced_command',
+          'rpc::CONFIRM_SESSION => account.confirm_session(OTHER).await.map(drop)',
+          'rpc::REVOKE_SESSION => account.revoke_session(OTHER).await.map(drop)',
+          '_ => account.revoke_other_sessions().await.map(drop)',
+          'Err(crate::TinkleError::NotConnected(_))', 'mgr.action_hint_revision(), 0', '*state.commands.lock().unwrap(), [method]'),
+    ]:
+        key = 'Account/' + method
+        row = rows[key]
+        owner_operation(sdk, row['route_owner'], result)
+        managed_application(sdk, rows, key, row['route_owner'], 'session-command-and-full-review', row['response_test'],
+                            'snapshot.status.authorization, crate::SessionAuthorization::Active',
+                            calls=(outcome, 'poll!(Box::pin(stream.next())).is_pending()', 'state.read_release.notify_one()',
+                                   'let snapshot = review(&stream).await', 'state.reads.load(Ordering::SeqCst), index + 2'),
+                            support=[ambiguous, test_anchor(sdk, REVIEW + extra, calls=checks, helper=helper)])
+        if method in ('ConfirmSession', 'RevokeSession'):
+            row['supporting_tests'].append(denied)
+
+
+def enrollment_evidence(sdk, rows):
+    # The protected host consumes the returned challenge; INSTALL alone uses fixed sign-in details.
+    example = (sdk / 'examples/native-fixture.rs').read_text()
+    require('mod cloud_probe;' in example and 'mod mobile_acceptance;' in example, 'missing enrollment fixture')
+    check_function((sdk / 'examples/support/cloud_probe.rs').read_text(), 'enroll_as',
+                   'letcode=client.auth().send_code(SendCodeRequest{', 'code.verification_id)?',
+                   'client.auth().sign_in(details,&operation)', '.activate_enrollment(&candidate.enrollment)')
+    check_function((sdk / 'examples/support/mobile_acceptance.rs').read_text(), 'try_reply',
+                   'authservice::SEND_CODEifbootstrap', 's.challenged=true', 'r.verification_id=="fixture-verification"',
+                   'if!s.challenged||!verified', sync=True)
+    owner_operation(sdk, 'services::send_code', 'response.verification_id.trim().is_empty()', 'Ok(response)')
+    managed_application(sdk, rows, 'Auth/SendCode', 'services::send_code', 'protected-challenge-handoff',
+                        'examples/native-fixture.rs::remote_retirement_uses_verified_disposition_after_socket_loss',
+                        'state.next().await.unwrap().status.authorization, SessionAuthorization::Active',
+                        calls=('cloud_probe::enroll_as(&client, dir.path(),', 'client.subscribe_session_state().await?'))
+    owner_operation(sdk, 'services::resume_enrollment', 'resume_request(operation)?', '.persist_delivery(operation,')
+    owner_operation(sdk, 'enrollment::persist_delivery', 'Record::delivery(self,operation,delivery,active_allowed)',
+                    'SecureWrite::Candidate')
+    owner_operation(sdk, 'enrollment::activate_persisted', 'ifstatus!=expected', 'SecureWrite::Active',
+                    '.install_enrollment(&active,')
+    recovery = ENROLL + 'verification_uncertainty_never_discards_or_replays'
+    managed_application(sdk, rows, 'Auth/ResumeEnrollment', 'services::resume_enrollment', 'protected-restart',
+                        recovery, '"lost" | "active-write"', 'active.operation_id, id', 'reopened.principal().await, "user:42"',
+                        '.filter(|e| **e == "sign-in") .count(), 1', calls=('.load_enrollment_operation(store, &id)',
+                        'let candidate = reopened.auth().resume_enrollment(&op)', '.activate_enrollment(&candidate)'))
+    sign_in = rows['Auth/SignIn']
+    managed_application(sdk, rows, 'Auth/ActivateEnrollment', 'enrollment::verify_sign_in', 'human-conditional-store',
+                        sign_in['application_test'], '"candidate-durable", "activation-bootstrap", "active-durable"',
+                        'client.session_status().await.authorization, tinkle_sdk::SessionAuthorization::Active',
+                        'returning_admissions, 1', calls=('.verify_sign_in(details(), store.clone())',), support=[recovery])
+    owner_operation(sdk, 'services::rotate_enrollment', '.persist_rotation(operation,')
+    owner_operation(sdk, 'enrollment::persist_rotation', 'proposed.session_id!=old.session_id',
+                    'proposed.enrollment_epoch<=old.enrollment_epoch', 'SecureWrite::Candidate')
+    managed_application(sdk, rows, 'Auth/RotateEnrollment', 'services::rotate_enrollment', 'protected-rotation',
+                        rows['Auth/RotateEnrollment']['execution_test'], 'active.session_id, SESSION',
+                        calls=('let next = client.auth().rotate_enrollment(&operation)', 'client.auth().activate_enrollment(&next)'),
+                        support=supporting(sdk, ENROLL, [
+                            ('observer_delayed_predecessor_cannot_clear_rotation_or_pending_activation',
+                             'EnrollmentObservation::Superseded', 'fixture.store.clears.load(Ordering::SeqCst), 0'),
+                        ], '.rotate_enrollment(&operation)', 'assert!(!client.is_signed_out())'))
+    owner_operation(sdk, 'enrollment::restore_active_enrollment', 'ifconditional{letobserved=self.observe_restored_enrollment()')
+    owner_operation(sdk, 'retirement::observe_restored_enrollment', '.observe_retirement_locked_until(', 'cleanup.await?')
+    owner_operation(sdk, 'retirement::observe_retirement_locked_until', 'response.reference.as_ref()!=Some(&binding.reference)',
+                    'response.disposition!=DeviceEnrollmentDisposition::Retiredasi32', 'self.logout_cleanup.join_retirement(')
+    managed_application(sdk, rows, 'Auth/GetEnrollmentDisposition', 'enrollment::restore_active_enrollment',
+                        'conditional-retirement', rows['Auth/GetEnrollmentDisposition']['execution_test'],
+                        '.cleanup_pending', 'logouts, 0', calls=('restored.restore_active_enrollment(store.clone())',
+                        'assert!(fixture.store.load_active().await.unwrap().is_none())'), support=supporting(sdk, ENROLL, [
+                            ('observer_unknown_mismatch_future_errors_and_eof_never_erase', 'ProbeReply::Malformed',
+                             'ProbeReply::Mismatch("session")', 'queries.len(), 1', 'clears.load(Ordering::SeqCst), 0'),
+                        ], 'restored.restore_active_enrollment(', 'assert!(fixture.store.load_active().await.unwrap().is_some())'))
+
+
+def lifecycle_evidence(sdk, rows):
+    owner_operation(sdk, 'push::logout', 'self.logout_cleanup.join(self.background_clone())')
+    owner_operation(sdk, 'logout::join_cause', 'client.begin_signed_out(', 'client.finish_logout(&cause)', sync=True)
+    owner_operation(sdk, 'logout::finish_logout', 'self.retire_signed_out_transport(budget)', 'progress.confirmed|=confirmed',
+                    'store.begin_clear(revision)', 'store.finish_clear(revision)', 'self.logout_wipe_and_reset(principal)')
+    owner_operation(sdk, 'client::retire_signed_out_transport', '.is_ok_and(|response|response.logged_out)')
+    managed_application(sdk, rows, 'Account/Logout', 'push::logout', 'local-cleanup-and-remote-outcome',
+                        ENROLL + 'remote_failure_or_lost_ack_never_reverses_local_logout', 'revoked, lost_ack', 'logouts, 1',
+                        calls=('assert!(!client.logout().await.unwrap())', 'assert_signed_out(&client, &fixture)',
+                               'assert!(fixture.store.load_active().await.unwrap().is_none())'), support=supporting(sdk, ENROLL, [
+                            ('dropped_logout_waiter_retains_cleanup_and_cumulative_confirmation', 'waiter.abort()',
+                             'assert!(client.logout().await.unwrap())', 'logouts, 1'),
+                            ('interrupted_logout_fences_disk_restart', '"interrupt_logout_child"', 'Some(BEFORE_ERASE)',
+                             'assert!(marked.cleanup_pending)', 'reopened.finish_clear(&marked.revision)', 'state.logouts, 1'),
+                        ]))
+    rows['Account/DeleteAccount']['supporting_tests'] = supporting(sdk, 'tests/support/deletion_restart.rs::', [
+        ('lost_reply_blocks_replay_and_direct_logout_after_reopen', 'DeleteAccountOutcome::Unconfirmed',
+         'restored.account().delete_account().await, Err(TinkleError::Configuration(_))'),
+        ('confirmed_deletion_survives_interrupted_protected_cleanup', 'store.fail_finish.store(true, Ordering::SeqCst)',
+         'Err(TinkleError::SecureStore)'),
+    ], 'client.account().delete_account()', '.restore_active_enrollment(', 'assert!(!restored.logout().await.unwrap())',
+       '(state.deletions, state.logouts), (1, 0)')
+
+    owner_operation(sdk, 'client::call_initialized_inner', 'initialized.lock().await', 'if*ready{',
+                    'client:Some(self.config.client_info.proto())', 'decoded.merge(response.as_slice())', '*ready=true')
+    managed_application(sdk, rows, 'Connection/InitConnect', 'client::call_initialized_inner', 'bootstrap-initialization',
+                        ENROLL + 'fresh_reconnect_installs_the_whole_metadata_snapshot_again', 'initializations.len(), 1',
+                        'info.len(), 2', 'info[0].2, info[1].2', 'info[1].2.device_id.is_empty()',
+                        calls=('.send_code(SendCodeRequest {', 'client.reconnect()'), support=supporting(sdk, ENROLL, [
+                            ('client_initialization_is_once_per_connection_and_first_call_queue_is_bounded',
+                             'queued.code(), ErrorCode::DeadlineExceeded', 'calls.load(Ordering::SeqCst), 1,'),
+                        ], '.send_code(', 'release.notify_one()'))
+    owner_operation(sdk, 'client::connect_generation', 'ifreturning{', 'LivenessTask::spawn(caller,generation,owner_gone)')
+    owner_operation(sdk, 'liveness::run', 'response.sequence==sequence', 'client.fail_liveness(&generation,&error)')
+    owner_operation(sdk, 'client::fail_liveness', 'self.session_state.network(generation.clone(),false)',
+                    'Arc::ptr_eq(generation,&live.generation)', 'reconnect_blocked|=blocked')
+    live = 'tests/native_liveness.rs::'
+    managed_application(sdk, rows, 'Connection/KeepAlive', 'liveness::run', 'returning-liveness',
+                        live + 'terminal_authorization_and_bad_echo_park_the_existing_supervisor',
+                        'Reply::Reject(ErrorCode::PermissionDenied)', 'Reply::WrongSequence', 'Reply::Malformed',
+                        'fixture.connections(), 1', 'sequences.lock().unwrap(), [1]',
+                        calls=('client.start(vec![])', 'assert!(!client.is_connected().await)'), support=supporting(sdk, live, [
+                            ('pause_wake_and_rotation_join_old_tasks_and_reset_only_on_new_connection',
+                             'client.replace_trust_source(active_source(2))', 'sequences.lock().unwrap(), [1]',
+                             'outstanding.load(Ordering::SeqCst), 0'),
+                            ('one_outstanding_unknown_outcome_closes_without_replaying_observation',
+                             'renewals.load(Ordering::SeqCst), 1', 'assert!(!client.is_connected().await)'),
+                         ], 'client.connect()', 'Reply::Hang'))
+
+
+def mutation_evidence(sdk):
+    # Separate source anchors, not promotions of RPC, response, or recipient qualification.
+    groups = [
+        ('Account', 2, 'UpdateNotificationSetting ResetNotificationSettings SetPrivacy ChangePhoneNumber '
+         'SetContentSetting UpdateProfile UpdateUsername ConfirmSession RevokeSession RevokeSessions'),
+        ('Contacts', 2, 'AddContact DeleteByPhones ResetSaved Block Unblock'),
+        ('Account', 3, 'SelectProfilePhoto'), ('Contacts', 3, 'ImportContacts'),
+        ('Account', 4, 'DeleteProfilePhoto'), ('Contacts', 4, 'DeleteContacts'),
+    ]
+    methods = {f'{service}/{method}': tag for service, tag, names in groups for method in names.split()}
+    branches = []
+    for tag in (2, 3, 4):
+        branches.append('|'.join(f'{service[0].lower()}::{snake(method).upper()}'
+                                for service, field, names in groups if field == tag
+                                for method in names.split()) + f'=>{tag},')
+    module = 'service_catalog/mutation_response::'
+    owner_operation(sdk, module + 'validate', 'letupdates=matchmethod{' + ''.join(branches) + '_=>returnOk(()),};',
+                    'count==4096', 'update_layout(&update_fields)?;',
+                    'exact(".tinkle.v1.Update",update,0,false)?;', 'exact_fields(&name,&receipt)', sync=True)
+    owner_operation(sdk, module + 'exact_fields',
+                    'wire::validate_message(name,bytes).map_err(|_|invalid())?;exact(name,bytes,0,true)', sync=True)
+    owner_operation(sdk, module + 'exact', 'field.label!=Some(3)&&!fields.insert(tag)',
+                    'field.oneof_index.is_some_and(|i|!oneofs.insert(i))', 'depth+1,receipt,', sync=True)
+    owner_operation(sdk, module + 'scalar', 'field.r#type==Some(8)&&value>1',
+                    'value!=valueasi32asi64asu64', 'ifreceipt&&field.r#type==Some(14)', sync=True)
+    owner_operation(sdk, 'services::call_typed',
+                    'mutation_response::validate(method,&out)?;letresponse=Resp::decode(&*out)')
+    owner_operation(sdk, 'contact_reads::attempt', 'mutation_response::validate(self.method,&bytes)',
+                    'preferences::unusable_reply(&self.caller,self.owner)',
+                    'preferences::reply_account_hints(&self.caller,self.owner,&updates)')
+    owner_operation(sdk, 'content_settings::call', 'mutation_response::validate(method,&bytes)',
+                    'preferences::unusable_reply(&self.caller,self.owner)',
+                    'preferences::reply_account_hints(&self.caller,self.owner,&siblings)')
+    source = (sdk / 'src/service_catalog/mutation_response.rs').read_text()
+    require('#[cfg(test)]\n#[path = "mutation_response_tests.rs"]\nmod tests;' in source,
+            'missing mutation response test module')
+    require('pub(crate) mod mutation_response;' in (sdk / 'src/service_catalog.rs').read_text(),
+            'missing mutation response module')
+    fixture = flow_source((sdk / 'src/service_catalog/mutation_response_tests.rs').read_text())
+    samples = re.findall(r'([ac])::(\w+),\s*([234]),\s*p::(\w+)Response\s*\{', fixture)
+    expected = [(service[0].lower(), snake(method).upper(), str(tag), method)
+                for key, tag in methods.items() for service, method in [key.split('/')]]
+    require(len(samples) == 19 and Counter(samples) == Counter(expected), 'review all 19 mutation samples')
+    structural = supporting(sdk, 'src/service_catalog/mutation_response_tests.rs::', [
+        ('all_19_replies_reject_every_sampled_singular_occurrence_without_rejecting_repeated_updates',
+         'assert_eq!(samples.len(), 19)', 'duplicates(&name, &known)', 'validate(method, &corrupted).is_err()'),
+        ('conflicting_nested_oneofs_bool_coercion_and_invalid_receipt_enums_are_rejected',
+         'for (method, updates, receipt) in samples()', 'for update in [&conflicting, &same_case]',
+         'validate(method, &scalar(1, 2)).is_err()'),
+        ('repeated_update_budget_is_per_entry_not_per_change_tag',
+         'for _ in 0..4096', 'validate(a::REVOKE_SESSION, &wire).is_err()', 'validate(a::REVOKE_SESSION, &large).unwrap()'),
+    ], 'validate(')
+    workflow = [
+        test_anchor(sdk, IDENTITY + 'mutation_receipts_reject_duplicate_singular_fields_before_prost_merges',
+                    'IdentityOutcome::Unconfirmed', 'OwnerPhotoReceipt::Unconfirmed',
+                    calls=('account.patch_profile(', 'account.change_username(', 'account.select_owner_photo(',
+                           'account.delete_owner_photo(', 'pending.submit_code(', 'assert!(calls.is_empty())')),
+        test_anchor(sdk, CONTACT_TESTS + 'all_contact_mutations_reject_duplicate_nested_hint_fields',
+                    'let bad_hint = message(28, joined([scalar(1, 9), scalar(1, 8)]))',
+                    'ContactBlockOutcome::Unconfirmed', 'SavedContactsOutcome::Unconfirmed',
+                    calls=tuple(f'c.{operation}(' for operation in ('import_contacts', 'add_contact', 'delete_contacts',
+                                'delete_saved_contacts', 'clear_saved_contacts', 'block_user', 'unblock_user'))),
+        test_anchor(sdk, CONTENT + 'duplicate_nested_hint_identity_requires_readback_not_toggle_replay',
+                    'Unconfirmed', calls=('.set_sensitive_content(',)),
+        test_anchor(sdk, WRITERS + 'nested_singular_preferences_never_commit_last_value_wins',
+                    'matches!(result, Err(TinkleError::Codec(_)))',
+                    calls=('.change_notification_preference(', '.reset_notification_preferences(',
+                           '.change_privacy_preference(', 'reopen(&f, &path, store)', 'wait_repaired(')),
+        test_anchor(sdk, REVIEW + 'session_mutations_reject_merged_fields_and_keep_full_review_due',
+                    'matches!(result, Err(crate::TinkleError::Codec(_)))',
+                    'state.commands.lock().unwrap().len(), index + 1',
+                    calls=('.confirm_session(', '.revoke_session(', '.revoke_other_sessions(', 'review(&stream).await')),
+    ]
+    cancellation = [test_anchor(
+        sdk, CONTACT_TESTS + 'every_contact_mutation_can_lose_its_waiter_without_replaying_on_repair_read',
+        'assert_eq!(request.method, method)', 'assert!(late.send(success).is_ok())',
+        calls=('drop(command)', 'c.load_blocked_peers(', 'c.load_saved_contacts(', 'c.load_contacts(',
+               *(f'c.{operation}(' for operation in ('import_contacts', 'add_contact', 'delete_contacts',
+                 'clear_saved_contacts', 'block_user', 'unblock_user')))), test_anchor(
+        sdk, WRITERS + 'cancelled_single_slot_writes_reopen_unknown_and_repair_only_by_read',
+        'coverage(&db), (1, 11)', 'assert_once(&f, method)',
+        calls=('drop(command)', '.change_notification_preference(', '.change_privacy_preference(',
+               '.set_sensitive_content(', '.change_sensitive_content(', 'reader.start_foreground_sync()', 'wait_repaired(&db)'))]
+    owner_operation(sdk, 'preferences::retain_reply_hints', 'Arc::ptr_eq(&client.session_generation()?,generation)',
+                    'crate::account_sync::retain_account(', sync=True)
+    owner_operation(sdk, 'preferences::reply_account_hints',
+                    'retain_reply_hints(client,owner,changes,&slots)?;let_=reply_general_hints(client,changes).await;',
+                    'reply_negatives_ready(client,owner).await')
+    owner_operation(sdk, 'account_sync::drain',
+                    'letfailed_users=!users.empty()&&directory().is_err();',
+                    'letfailed_settings=!settings.empty()&&preferences().is_err();',
+                    'state.users.merge(users)', 'state.settings.merge(settings)', sync=True)
+    writers = (sdk / 'tests/support/preference_writers.rs').read_text()
+    check_function(writers, 'alternate_confirmed', 'account.change_notification_preference(',
+                   'account.reset_notification_preferences(', 'account.change_privacy_preference(',
+                   'account.change_sensitive_content(', 'contact_confirmation(client,method).await')
+    check_function((sdk / 'tests/support/account_state.rs').read_text(), 'contact_confirmation',
+                   *(f'client.{operation}(' for operation in ('import_contacts', 'add_contact', 'delete_contacts',
+                     'delete_saved_contacts', 'clear_saved_contacts', 'block_user', 'unblock_user')))
+    retained = supporting(sdk, WRITERS, [
+        ('every_alternate_writer_retains_failed_sibling_negatives_without_retrieval',
+         'for method in ALTERNATE_WRITERS', 'assert!(runtime_armed(&db))',
+         'assert_eq!(f.state.lock().unwrap().application_calls, calls)', 'assert_once(&f, method)',
+         'reopen(&f, &path, store)', 'DROP TRIGGER fail_sibling'),
+        ('malformed_content_keeps_independent_settings_and_general_negatives_when_directory_fails',
+         'assert_eq!(non_session_calls(&f), calls)', 'revision(&db, 8), withdrawn,',
+         'assert_once(&f, account::SET_CONTENT_SETTING)'),
+        ('cancelled_negative_wait_retains_enrollment_work_and_marker_without_rpc_retry',
+         'drop(command)', 'assert_eq!(runtime_armed(&db), stop_with_fault)',
+         'reopen(&f, &path, store)', 'assert_once(&f, contacts::RESET_SAVED)'),
+        ('self_profile_negative_failure_cannot_certify_clean_stop_or_expose_owner',
+         'Err(TinkleError::CursorStore(_))', 'assert!(runtime_armed(&db))',
+         'reopen(&f, &path, store)', 'assert_once(&f, contacts::RESET_SAVED)'),
+    ], 'dispatched(')
+    test_anchor(sdk, retained[0], calls=('alternate_confirmed(&client, method)', 'queue_alternate('))
+    return dict(scope='source anchors only', methods=methods, structural_tests=structural,
+                workflow_tests=workflow, cancellation_tests=cancellation, retained_negative_tests=retained)
+
+
 def workflow_evidence(sdk, rows):
-    def record(key, owner, anchor, *markers, app=False, trigger=None):
+    def record(key, owner, anchor, *markers, app=False, trigger=None, calls=()):
         require(key in rows and rows[key]["execution"] in ("open", "dispatch-only"),
                 f"unknown, restricted or duplicate workflow: {key}")
         row = rows[key]
         require(anchor not in (DISPATCH, DENIAL) and markers, f"invalid workflow: {key}")
         operation = owner_operation(sdk, owner)
         call = trigger or f".{operation}("
-        test_anchor(sdk, anchor, *markers, calls=(call,))
+        test_anchor(sdk, anchor, *markers, calls=(call, *calls))
         row.update(execution="focused", execution_owner=owner, execution_test=anchor)
         if app:
             require(row["application"] == "open", f"duplicate application: {key}")
             row.update(application="focused", application_owner=owner, application_test=anchor)
 
     scoped_command_evidence(sdk, rows, record)
+    identity_evidence(sdk, rows, record)
     for claim in EXECUTION:
         record(*claim)
     for key, owner, anchor, *checks in TYPED:
@@ -820,6 +1393,11 @@ def workflow_evidence(sdk, rows):
                         "enrollment user mismatch", "assert!(!is_new_user)", calls=(".sign_in(", ".resume_enrollment(")),
         ])
     owner_operation(sdk, "services::activate_enrollment", ".activate_persisted(")
+    reopen = preference_evidence(sdk, rows, record)
+    preference_writer_evidence(sdk, rows, record)
+    session_evidence(sdk, rows, reopen)
+    enrollment_evidence(sdk, rows)
+    lifecycle_evidence(sdk, rows)
     owner_operation(sdk, "services::search", "cache_search::search(self.client,req)")
     owner_operation(sdk, "liveness::run", ".call_keep_alive(")
     owner_operation(sdk, "mobile_push::mobile_apns", ".register_push(", ".unregister_push(")
@@ -969,7 +1547,7 @@ def paired_room_evidence(sdk):
 
 def call_delivery(sdk):
     # The shared inbox test uses EndCall. Do not assign it to EndGroupCall.
-    owner_operation(sdk, "service_catalog::invoke", "calls.apply(entries,epoch,revision)")
+    owner_operation(sdk, "service_catalog::route_hints", "calls.apply(entries,epoch,revision)")
     owner_operation(sdk, "call_updates::current", "self.epoch==epoch", "self.generation.source_revision==revision",
                     "self.session.active_on(&self.generation)", sync=True)
     owner_operation(sdk, "call_updates::apply", "self.current(epoch,revision)", "floors.admit(self.owner,entry)",
@@ -996,7 +1574,9 @@ def content_evidence(sdk, rows):
                     "decode(&bytes,method)", ".check_call_admission_progress(method,Some(progress))")
     owner_operation(sdk, "content_settings::load_sensitive_content", "ContentScope::capture(self.client,owner)?.read()")
     owner_operation(sdk, "content_settings::read", "self.call(GET_CONTENT_SETTINGS,p::GetContentSettingsRequest{}")
-    owner_operation(sdk, "content_settings::set_sensitive_content", "ContentWriter::reserve(self.client)",
+    owner_operation(sdk, "content_settings::set_sensitive_content", 'g.profile.get().is_some()',
+                    'self.change_sensitive_content(owner,desired).await', 'self.set_sensitive_content_once(owner,desired).await')
+    owner_operation(sdk, "content_settings::set_sensitive_content_once", "ContentWriter::reserve(self.client)",
                     "ifscope.read().await?==desired{returnOk(AlreadySet);}", "scopes:vec![SENSITIVE]",
                     "scope.call(SET_CONTENT_SETTING,request,&progress)", "Ok(state)ifstate==desired=>Ok(Confirmed)",
                     "observed:scope.read().await.ok()")
@@ -1079,14 +1659,167 @@ def recent_page_evidence(sdk, row, project):
         "assert!(replace(false).is_err", "assert!(held.commit", calls=("Transition::Reset(", "db.clear_principal(USER)"))]
 
 
+def account_page_evidence(sdk, rows, source, project):
+    fixture = (sdk / 'src/updates/account_tests.rs').read_text()
+    storage = sdk.parent / 'tinkle-sdk-storage'
+    require('#[cfg(test)]\n#[path = "updates/account_tests.rs"]\nmod account_tests;' in source,
+            'missing account recipient test module')
+    require('#[cfg(test)]\n#[path = "account_tests.rs"]\nmod tests;' in
+            (storage / 'src/updates/account.rs').read_text(), 'missing account storage test module')
+    group = '|'.join(name + '(_)' for name in ACCOUNT_POLICIES if name != 'SessionChanged')
+    require(f'_account@({group})=>{{#[cfg(test)]if!valid_account_change(&_account,None)'
+            '{returnErr(invalid());}#[cfg(not(test))]returnErr(invalid());}' in compact(project),
+            'review test-only account recipient admission')
+    owner_operation(sdk, 'updates::account_withdrawal',
+                    'valid_account_change(change,Some(owner))', '.project(change.clone(),"recipient-policy-probe")',
+                    'UserChanged(x)ifx.user_id==owner=>work.profile=true',
+                    'NotificationSettingsChanged(x)ifx.scopes.is_empty()=>work.slots.extend(7..=9)',
+                    *ACCOUNT_POLICIES.values(), sync=True)
+    owner_operation(sdk, 'updates::update_step', '#[cfg(test)]let(mutaccount,blocked)=',
+                    'account_withdrawal(owner,&batch.updates)', 'self.bind_recipient_account(owner,&mutwork).await?',
+                    'self.withdraw_recipient_account(pos,&work).await?', 'page.applied.account=account;',
+                    'page.project(entry.change.ok_or_else(invalid)?,&self.cloud_namespace)?',
+                    '#[cfg(test)]ifletSome(work)=&account{wake_account_repair(self,generation,work);}')
+    owner_operation(sdk, 'updates::wake_account_repair', 'generation.account_updates.repair(',
+                    'generation.invalidate_profile()',
+                    'ifwork.slots.contains(&12){client.session_state.dirty(Some(generation.clone()));}', sync=True)
+    owner_operation(sdk, 'updates::withdraw_recipient_account', 'pos.withdraw_account(db,&withdrawal,',
+                    'caller.check_owner_read(Some(owner)).is_ok()', 'wake_account_repair(')
+    check_function((storage / 'src/updates.rs').read_text(), 'commit',
+                   'account.apply(&tx,self)?', 'tx.commit()', sync=True)
+    check_function(fixture, 'hints', *(f'Change::{name}(p::{name}' for name in ACCOUNT_POLICIES), sync=True)
+    hints = flow_source(fixture).partition('fn hints()')[2].partition('\n}')[0]
+    require(re.findall(r'Change::(\w+)\(', hints) == list(ACCOUNT_POLICIES),
+            'review account fixture policy cardinality/order')
+    check_function(fixture, 'recipient_fixture', 'LIST_UPDATES=>{', 'tx.send((req,reply)).await.unwrap()',
+                   'test(&client,&reader,&pass,&db,&observer,&scope,&mutcalls).await', 'assert!(calls.is_empty())')
+    primary = test_anchor(sdk, ACCOUNT_PAGE, 'assert!(!client.committed_sync_enabled())',
+                          'Ok(Step::Rescan)', 'revision.directory, before.directory + 1',
+                          'revision.preferences > before.preferences', 'pos.checkpoint(), Some(b"next".as_slice())',
+                          'send.send(reply([hints(), hints()].concat(), b"next"))',
+                          'caught_up_after_repair(reader, pass, calls, b"next")',
+                          calls=('recipient_fixture(', 'reader.update_step(pass, true)',
+                                 'send.send(reply([hints(), hints()].concat(),',
+                                 'caught_up_after_repair(reader, pass, calls,'))
+    supports = supporting(sdk, ACCOUNT_TESTS, [
+        ('all_eight_recipient_dispositions_are_negative_scoped_and_coalesced',
+         'let expected = [ (false, false, vec![7], vec![]), (true, false, vec![], vec![]), '
+         '(false, true, vec![8], vec![]), (false, false, vec![], vec![4]), '
+         '(false, false, vec![], vec![8]), (false, false, vec![], vec![10]), '
+         '(false, false, vec![], vec![11]), (false, false, vec![], vec![12]), ];',
+         'hints().into_iter().zip(expected)', 'account_withdrawal(42, &[hint.clone(), hint.clone()])',
+         'page.project(hint.change.unwrap(), "source").unwrap()',
+         'work.slots.into_iter().collect::<Vec<_>>(), slots',
+         'page.applied.messages.is_empty() && page.applied.accepted.is_none()'),
+        ('recipient_account_progress_withdrawal_and_repair_roll_back_and_publish_after_commit',
+         'pos .commit(&db, page(),', 'assert!(!wake.has_changed().unwrap())',
+         'assert!(wake.has_changed().unwrap())', 'next.checkpoint(), Some(b"next".as_slice())',
+         'db.load_journal(OWNER, "target:user:7").unwrap(), Some(91)'),
+        ('mixed_unsupported_and_invalid_owner_hints_withdraw_only_valid_siblings_at_old_progress',
+         'Change::ScheduledMessagesChanged(', 'session_id: "bad"', 'user_id: 99',
+         '.withdraw_account(&db, &binding(work), || true)', 'pos.checkpoint(), Some(b"cut".as_slice())'),
+        ('malformed_account_leaves_cannot_hide_valid_withdrawals_or_move_progress',
+         'decode(&raw_page(tag, &body))', 'assert!(batch.updates[1].change.is_none()',
+         'assert!(!valid && work.is_empty())', 'all.slots.into_iter().collect::<Vec<_>>(), [7, 8, 9]'),
+        ('recipient_account_negatives_survive_quarantine_hydration_race_before_repair_and_retry',
+         'reader.update_step(pass, true)', 'send.send(recipient_reply(updates, b"must-not-advance", false))',
+         'Err(TinkleError::Codec(_))', 'db.load_journal(OWNER, denied).unwrap(), Some(91)',
+         'pos.checkpoint(), Some(b"cut".as_slice())', 'caught_up_after_repair(reader, pass, calls, b"cut")'),
+        ('recipient_account_negatives_survive_nonadvancing_partial_before_repair_and_retry',
+         'reader.update_step(pass, true)', 'send.send(recipient_reply(updates, b"cut", true))',
+         'Err(TinkleError::Codec(_))', 'pos.checkpoint(), Some(b"cut".as_slice())',
+         'caught_up_after_repair(reader, pass, calls, b"cut")'),
+    ])
+    storage_tests = supporting(sdk, '../tinkle-sdk-storage/src/updates/account_tests.rs::', [
+        ('recipient_account_restart_reset_repair_and_wipe_keep_scopes_and_journals_separate',
+         'drop(db)', 'Transition::Reset(b"reset")', 'db.clear_principal(P)',
+         'db.load_journal(P, "target:user:7").unwrap(), Some(93)'),
+        ('recipient_account_failures_and_stale_workers_cannot_publish_or_change_binding',
+         'CREATE TRIGGER fail_account_progress', 'held.commit(&db, transition(), || true).is_err()',
+         'db.directory_revision(P, "other-enrollment").unwrap(), 0'),
+        ('recipient_account_blocked_page_retry_survives_reopen_and_completed_repair',
+         '.withdraw_account(&db, &work("scope-a"), || true)', 'drop(db)',
+         'repair(&db, P, "scope-a")', 'pos.pending() == Pending::None && pos.partial()'),
+        ('recipient_account_negative_backlog_coalesces_without_losing_new_peers',
+         '.withdraw_account(&db, &work, || true)', 'assert!(count < 32)', 'assert_eq!(count, 160)'),
+        ('recipient_account_initial_and_replacement_cuts_require_a_full_domain_rebuild',
+         'Transition::AccountCut', 'Transition::AccountReset', 'work.slots = (1..=12).collect()',
+         'assert_eq!(read().checkpoint(), Some(b"initial".as_slice()))'),
+        ('recipient_account_process_exit_before_commit_recovers_the_prior_atomic_state',
+         '|| std::process::exit(73)', 'assert_eq!(status.code(), Some(73))',
+         'Some(b"cut".as_slice())', 'db.directory_revision(P, "scope-a").unwrap(), before'),
+    ])
+    workers = account_worker_evidence(sdk)
+    for name in ACCOUNT_POLICIES:
+        row = rows[name]
+        require(row.get('test') == primary and row['recipient'] == 'reread', f'review account replay: {name}')
+        row.update(withdrawal_owner='updates::account_withdrawal', repair_owner='updates::wake_account_repair',
+                   supporting_tests=supports.copy(), storage_tests=storage_tests.copy(), actual_worker_tests=workers.copy())
+
+
+def account_worker_evidence(sdk):
+    require('#[path = "../tests/support/account_overflow.rs"]\nmod account_overflow;' in
+            (sdk / 'src/publication_viewer_tests.rs').read_text(), 'missing account overflow fixture module')
+    require('#[path = "../../src/updates/worker_tests.rs"]\nmod recipient_workers;' in
+            (sdk / 'tests/support/account_overflow.rs').read_text(), 'missing actual recipient worker module')
+    fixture = (sdk / 'src/updates/worker_tests.rs').read_text()
+    check_function(fixture, 'hints', *(f'Change::{name}(' for name in ACCOUNT_POLICIES), sync=True)
+    hints = flow_source(fixture).partition('fn hints()')[2].partition('\n}')[0]
+    require(re.findall(r'Change::(\w+)\(', hints) == list(ACCOUNT_POLICIES),
+            'review actual worker policy cardinality/order')
+    check_function(fixture, 'new', 'rpc::updatesservice::GET_UPDATE_STATE=>',
+                   'rpc::updatesservice::LIST_UPDATES=>', 'plan.polls.push(req.after_checkpoint.to_vec())',
+                   'held.send(Held(d,reply))', sync=True)
+    check_function(fixture, 'release', 'reply.send(None)', sync=True)
+    check_function(fixture, 'blocked', 'client.cloud_sync_status().await==CloudSyncStatus::Failed',
+                   'assert_ne!(client.cloud_sync_status().await,CloudSyncStatus::CaughtUp)')
+    check_function(fixture, 'caught_up', 'client.cloud_sync_status().await!=CloudSyncStatus::CaughtUp',
+                   'assert_eq!(progress(db),(checkpoint.to_vec(),0,0))',
+                   'sessions.fresh&&sessions.value.len()==1&&sessions.value[0].active_date>0')
+    return supporting(sdk, WORKER_TESTS, [
+        ('recipient_initial_cut_and_reset_wait_for_all_actual_account_workers',
+         'blocked(&client, &db, b"cut", 1)', 'Page::ResetRequired(',
+         'blocked(&client, &db, b"reset", 1)', 'caught_up(&client, &db, b"reset")',
+         'assert_eq!(gate.plan.lock().unwrap().cuts, 1)'),
+        ('recipient_all_eight_tags_wait_for_real_replies_and_refence_inflight_hints',
+         'for (index, change) in hints()', '7 => Domain::Sessions',
+         'let replacement = gate.held(&[domain]).await', 'assert_eq!( payloads, 0,',
+         'client.local_is_blocked(OWNER, PEER).await.unwrap(), Some(false)',
+         'rpc::accountservice::GET_SESSIONS', 'plan.reads.iter().filter(|m| m.as_str() == method).count() >= 2'),
+        ('recipient_interrupted_restart_reissues_durable_work_without_reseeding',
+         'gate.restore(path, store)', 'assert!(!client.committed_sync_enabled())',
+         'assert_eq!(progress(&db), durable)', 'assert_eq!(obligations(&db), work)',
+         'gate.plan.lock().unwrap().cuts, 0,', '.all(|p| p == b"durable")'),
+    ], 'client.start_committed_sync()', 'gate.held(', 'blocked(', 'gate.release(', 'caught_up(')
+
+
 def publication_viewer(sdk):
     owner = "publication_viewer::watch_publication_invalidation"
     operation = owner_operation(sdk, owner, sync=True)
+    require('#[cfg(test)]\n#[path = "publication_viewer_tests.rs"]\nmod tests;' in
+            (sdk / 'src/publication_viewer.rs').read_text(), 'missing publication viewer test module')
+    owner_operation(sdk, 'publication_viewer::invalidation', 'ifid>0&&revision>0',
+                    '_=>Invalidation::All', sync=True)
+    owner_operation(sdk, 'publication_viewer::decode', 'ifany.merge(payload).is_err(){any.value.clear();}',
+                    '"type.googleapis.com/tinkle.v1.DailyRemoved"',
+                    '"type.googleapis.com/tinkle.v1.PostChanged"',
+                    '.map_or(Some(Invalidation::All),invalidation)', sync=True)
+    owner_operation(sdk, 'publication_viewer::invalidate_publication_viewers',
+                    'Arc::ptr_eq(generation,&live.generation)', 'self.session_state.active_on(generation)',
+                    'live.handle.conn.is_closed()')
     return dict(owner=owner, scope="live invalidation only", tests=[
         test_anchor(sdk, "tests/support/publications.rs::publication_viewer_requires_returning_and_stops_on_removal_or_rpc_denial",
                     "DailyRemoved", "PermissionDenied", "post.await", calls=(f".{operation}(",)),
         test_anchor(sdk, "src/publication_viewer_tests.rs::encrypted_leaves_stop_only_matching_viewers_even_before_first_poll",
-                    "notify(removed(ID))", "poll!(&mut other).is_pending()", calls=(f".{operation}(",)),
+                     "notify(removed(ID))", "poll!(&mut other).is_pending()", calls=(f".{operation}(",)),
+        test_anchor(sdk, 'src/publication_viewer_tests.rs::malformed_recognized_hints_stop_all_armed_viewers_before_first_poll',
+                    'malformed("DailyRemoved")', 'malformed("PostChanged")', 'removed(-1)', 'revision: 0',
+                    calls=(f'.{operation}(', 'host.host.notify(payload)', 'timeout(WAIT, daily)', 'timeout(WAIT, post)')),
+        test_anchor(sdk, 'src/publication_viewer_tests.rs::reply_hints_require_the_original_scope_and_fail_closed_on_recognized_loss',
+                    'Change::PostRemoved(p::PostRemoved::default())', '[(epoch + 1, revision), (epoch, revision + 1)]',
+                    'assert!(poll!(&mut daily).is_pending())', 'assert!(poll!(&mut daily).is_ready())',
+                    calls=('.for_application_scope(e, r)', '.for_application_scope(epoch, revision)',
+                           '.invalidate_publication_viewers(&entries)')),
     ])
 
 
@@ -1133,13 +1866,15 @@ def update_rows(sdk):
     require('#[cfg(test)]\n#[path = "updates/reaction_tests.rs"]\nmod reaction_tests;' in source,
             "missing reaction test module")
     # Only top-level patterns of the exhaustive Page::project match (not nested matches).
-    project = source.partition("fn project(&mut self, change: p::update::Change")[2]
+    project = flow_source(source).partition("fn project(&mut self, change: p::update::Change")[2]
     body = project.partition("match change {")[2].partition("\n        }")[0]
-    arms = re.findall(r"^ {12}([\w()\s|]+?) => ([^\n]*)", body, re.M)
+    arms = re.findall(r"^ {12}([\w()@\s|]+?) => ([^\n]*)", body, re.M)
     require(len(arms) == body.count("=>"), "review Page::project match syntax")
     cases = {}
     for pattern, action in arms:
+        pattern = re.sub(r'^\w+\s*@\s*\((.*)\)$', r'\1', pattern.strip(), flags=re.S)
         for variant in pattern.split("|"):
+            require(re.fullmatch(r'\w+\(\w+\)', variant.strip()), f'review update pattern: {variant}')
             name = variant.strip().split("(")[0]
             require(name not in cases, f"duplicate match: {name}")
             cases[name] = action.startswith("return Err(invalid())")
@@ -1158,6 +1893,7 @@ def update_rows(sdk):
                 and f"Change::{name}(" in fixture, f"invalid recipient evidence: {name}")
         rows[name].update(evidence="test-only", test=test_anchor(sdk, anchor))
     recent_page_evidence(sdk, rows["RecentReactionsChanged"], body)
+    account_page_evidence(sdk, rows, source, body)
     access = rows["ConversationAccessChanged"]
     access["withdrawal_test"] = test_anchor(sdk, MIXED, "Change::ConversationAccessChanged(")
     access["storage_tests"] = [
@@ -1171,6 +1907,7 @@ def update_rows(sdk):
 def check(root=ROOT) -> dict:
     sdk = root / "crates/tinkle-sdk"
     return dict(schema=VERSION, rpcs=rpc_rows(sdk, inventory(root)),
+                mutation_validation=mutation_evidence(sdk),
                 call_delivery=call_delivery(sdk),
                 chat_revisions=chat_revisions(sdk),
                 publication_viewer=publication_viewer(sdk),

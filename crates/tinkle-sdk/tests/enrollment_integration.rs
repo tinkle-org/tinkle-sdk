@@ -1,6 +1,12 @@
 //! Native encrypted enrollment, durability ordering, recovery and initialization.
+#[path = "support/account_state.rs"]
+mod account_state;
+#[path = "support/deletion_restart.rs"]
+mod deletion_restart;
 #[path = "support/retirement_store.rs"]
 mod retirement_store;
+#[path = "support/self_profile.rs"]
+mod self_profile;
 mod support;
 use async_trait::async_trait;
 use prost::Message;
@@ -137,6 +143,16 @@ struct State {
     returning_attempts: usize,
     session_calls: Vec<String>,
     session_denial: Option<ErrorCode>,
+    application_calls: usize,
+    account_data: account_state::Data,
+    profile_requests: Vec<i64>,
+    profile_name: Option<&'static str>,
+    profile_details: Option<(&'static str, &'static str)>,
+    profile_control: Arc<ProbeControl>,
+    profile_withheld: bool,
+    profile_updates: usize,
+    deletions: usize,
+    lose_deletion_reply: bool,
     logouts: usize,
     logout_error: bool,
     lost_logout: bool,
@@ -270,6 +286,14 @@ fn denied() -> HandlerOutcome {
 /// Serve enrollment, disposition, and session RPCs with configurable negative responses.
 /// Record authority transitions and enforce admission mode and persistence ordering.
 fn application(state: &mut State, mode: Mode, method: &str, bytes: &[u8]) -> HandlerOutcome {
+    if method != "/tinkle.v1.ConnectionService/KeepAlive" {
+        state.application_calls += 1;
+    }
+    if mode == Mode::Returning && !state.revoked {
+        if let Some(reply) = state.account_data.reply(method, bytes) {
+            return reply;
+        }
+    }
     match method {
         "/tinkle.v1.AuthService/GetEnrollmentDisposition" => {
             assert_eq!(mode, Mode::Bootstrap);
@@ -341,7 +365,7 @@ fn application(state: &mut State, mode: Mode, method: &str, bytes: &[u8]) -> Han
                         app_version: "2".into(),
                         app_build: "00042".into(),
                         created_date: 1,
-                        active_date: 2,
+                        active_date: state.account_data.active_date.unwrap_or(2),
                         ip: "127.0.0.1".into(),
                         country: "".into(),
                         region: "".into(),
@@ -362,6 +386,57 @@ fn application(state: &mut State, mode: Mode, method: &str, bytes: &[u8]) -> Han
                     updates: vec![],
                 }),
             }
+        }
+        "/tinkle.v1.AccountService/DeleteAccount" if mode == Mode::Returning => {
+            assert!(bytes.is_empty());
+            state.deletions += 1;
+            payload(DeleteAccountResponse { deleted: true })
+        }
+        "/tinkle.v1.AccountService/UpdateProfile" if mode == Mode::Returning => {
+            let request = UpdateProfileRequest::decode(bytes).unwrap();
+            state.profile_updates += 1;
+            payload(UpdateProfileResponse {
+                profile: Some(Profile {
+                    name: request.name.unwrap(),
+                    ..Default::default()
+                }),
+                updates: vec![Update {
+                    change: Some(update::Change::UserChanged(UserChanged { user_id: 42 })),
+                }],
+            })
+        }
+        "/tinkle.v1.UsersService/GetUserComplete" => {
+            let id = GetUserCompleteRequest::decode(bytes).unwrap().user_id;
+            state.profile_requests.push(id);
+            if mode != Mode::Returning
+                || state.revoked
+                || state.active.as_ref().map(|a| a.user_id) != Some(id)
+            {
+                return denied();
+            }
+            payload(GetUserCompleteResponse {
+                id,
+                phone_number: (!state.profile_withheld).then(|| "+12025550148".into()),
+                name: Some(state.profile_name.unwrap_or("Owner").into()),
+                username: state.profile_details.map(|(name, _)| name.into()),
+                about: state.profile_details.map(|(_, about)| about.into()),
+                ..Default::default()
+            })
+        }
+        "/tinkle.v1.HelpService/GetConfig" if mode == Mode::Returning => {
+            payload(GetConfigResponse {
+                expires: 300,
+                ..Default::default()
+            })
+        }
+        "/tinkle.v1.HelpService/GetAppConfig" if mode == Mode::Returning => {
+            payload(GetAppConfigResponse {
+                hash: 1,
+                config: Some(Default::default()),
+            })
+        }
+        "/tinkle.v1.MessagesService/GetDialogs" if mode == Mode::Returning => {
+            payload(GetDialogsResponse::default())
         }
         "/tinkle.v1.AccountService/Logout" => {
             state.logouts += 1;
@@ -622,18 +697,42 @@ impl Fixture {
                                 );
                                 (method, bytes)
                             };
-                            let (outcome, probe_reply, probe_control) = {
+                            let (outcome, probe_reply, probe_control, gate) = {
                                 let mut state = state.lock().unwrap();
                                 let outcome = application(&mut state, mode, &method, &bytes);
                                 if method.ends_with("/SignIn") && state.lost_sign_in {
                                     state.lost_sign_in = false;
                                     host.suspend();
                                 }
-                                if method.ends_with("/Logout") && state.lost_logout {
+                                if (method.ends_with("/Logout") && state.lost_logout)
+                                    || (method.ends_with("/DeleteAccount")
+                                        && state.lose_deletion_reply)
+                                {
                                     host.suspend();
                                 }
-                                (outcome, state.probe_reply, state.probe_control.clone())
+                                let gate = if method.ends_with("/GetUserComplete")
+                                    && GetUserCompleteRequest::decode(bytes.as_slice())
+                                        .unwrap()
+                                        .user_id
+                                        == 42
+                                {
+                                    Some(state.profile_control.clone())
+                                } else {
+                                    state.account_data.gate(&method)
+                                };
+                                (
+                                    outcome,
+                                    state.probe_reply,
+                                    state.probe_control.clone(),
+                                    gate,
+                                )
                             };
+                            if let Some(control) = gate {
+                                if control.hold.swap(false, Ordering::SeqCst) {
+                                    control.entered.notify_one();
+                                    control.released.notified().await;
+                                }
+                            }
                             if method.ends_with("/GetEnrollmentDisposition") {
                                 probe_control.entered.notify_one();
                                 if probe_control.hold.load(Ordering::SeqCst) {
@@ -737,6 +836,8 @@ struct FencedStore {
     refuse_discard: AtomicBool,
     fail_restore_release: AtomicBool,
     snapshot_gate: AtomicBool,
+    snapshot_skip: Mutex<usize>,
+    snapshot_calls: std::sync::atomic::AtomicUsize,
     snapshot_entered: tokio::sync::Notify,
     snapshot_released: tokio::sync::Notify,
     restore_gate: Arc<tokio::sync::Mutex<()>>,
@@ -760,6 +861,8 @@ impl FencedStore {
             refuse_discard: AtomicBool::new(false),
             fail_restore_release: AtomicBool::new(false),
             snapshot_gate: AtomicBool::new(false),
+            snapshot_skip: Default::default(),
+            snapshot_calls: Default::default(),
             snapshot_entered: Default::default(),
             snapshot_released: Default::default(),
             restore_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -874,7 +977,19 @@ impl SecureEnrollmentStore for FencedStore {
                 has_pending: !state.2.is_empty(),
             }
         };
-        if self.snapshot_gate.swap(false, Ordering::SeqCst) {
+        self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+        let hold = if self.snapshot_gate.load(Ordering::SeqCst) {
+            let mut skip = self.snapshot_skip.lock().unwrap();
+            if *skip > 0 {
+                *skip -= 1;
+                false
+            } else {
+                self.snapshot_gate.swap(false, Ordering::SeqCst)
+            }
+        } else {
+            false
+        };
+        if hold {
             self.snapshot_entered.notify_one();
             self.snapshot_released.notified().await;
         }
@@ -949,15 +1064,19 @@ impl SecureEnrollmentStore for FencedStore {
 async fn enrolled_fenced(fixture: &Fixture) -> (Client, Arc<FencedStore>) {
     let client = fixture.client();
     let store = FencedStore::new(fixture.store.clone());
-    let operation = client.prepare_enrollment(store.clone()).await.unwrap();
+    activate_fenced(&client, store.clone()).await;
+    (client, store)
+}
+
+async fn activate_fenced(client: &Client, store: Arc<dyn SecureEnrollmentStore>) {
+    let operation = client.prepare_enrollment(store).await.unwrap();
     let signed_in = client.auth().sign_in(details(), &operation).await.unwrap();
     client
         .auth()
         .activate_enrollment(&signed_in.enrollment)
         .await
         .unwrap();
-    review_ready(&client).await;
-    (client, store)
+    review_ready(client).await;
 }
 
 /// Wait for SDK-owned startup review before injecting a denial intended for another RPC.
@@ -1866,9 +1985,17 @@ async fn observer_stop_drains_status_first_restore_and_fences_its_late_install()
 }
 
 /// A separate process reads only the retained host record and trusted public configuration.
-#[tokio::test]
-#[ignore = "subprocess helper for observer_offline_retirement_survives_process_restart"]
-async fn observer_disk_restart_child() {
+fn disk_child() -> (Client, retirement_store::DiskStore) {
+    let (config, source, store) = disk_child_inputs();
+    let client = Client::new(config, source, tinkle_sdk::InMemoryCursorStore::new());
+    (client, store)
+}
+
+fn disk_child_inputs() -> (
+    tinkle_sdk::ClientConfig,
+    tinkle_sdk::TrustSource,
+    retirement_store::DiskStore,
+) {
     let path = std::path::PathBuf::from(std::env::var("TINKLE_OBSERVER_PRIVATE_FIXTURE").unwrap());
     let port: u16 = std::env::var("TINKLE_OBSERVER_PORT")
         .unwrap()
@@ -1879,17 +2006,24 @@ async fn observer_disk_restart_child() {
     for (index, byte) in public_key.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&pin[index * 2..index * 2 + 2], 16).unwrap();
     }
-    let store = Arc::new(retirement_store::DiskStore::new(path));
+    let store = retirement_store::DiskStore::new(path);
     let trust = tinkle_sdk::ServerTrust {
         server_public_key: public_key,
         server_key_id: 7,
         scope: "tinkle-fixture".into(),
     };
-    let client = Client::new(
+    (
         support::config(([127, 0, 0, 1], port).into()),
         tinkle_sdk::TrustSource::Bootstrap(trust),
-        tinkle_sdk::InMemoryCursorStore::new(),
-    );
+        store,
+    )
+}
+
+#[tokio::test]
+#[ignore = "subprocess helper for observer_offline_retirement_survives_process_restart"]
+async fn observer_disk_restart_child() {
+    let (client, store) = disk_child();
+    let store = Arc::new(store);
     assert!(matches!(
         client.restore_active_enrollment(store.clone()).await,
         Err(tinkle_sdk::TinkleError::SignedOut)
@@ -1933,27 +2067,11 @@ async fn observer_offline_retirement_survives_process_restart() {
     drop(client);
     retire_current(&fixture);
     let attempts = fixture.state.lock().unwrap().returning_attempts;
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--ignored", "--exact", "observer_disk_restart_child"])
-        .env("TINKLE_OBSERVER_PRIVATE_FIXTURE", &store.path)
-        .env(
-            "TINKLE_OBSERVER_PORT",
-            fixture.config.primary_port.to_string(),
-        )
-        .env(
-            "TINKLE_OBSERVER_PUBLIC_PIN",
-            support::trust()
-                .server_public_key
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>(),
-        );
-    let result = tokio::task::spawn_blocking(move || command.status())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(result.success());
+    assert!(
+        run_disk_child(&fixture, &store, "observer_disk_restart_child")
+            .await
+            .success()
+    );
     assert_eq!(fixture.state.lock().unwrap().returning_attempts, attempts);
     assert_eq!(fixture.state.lock().unwrap().logouts, 0);
     let reopened = Arc::new(retirement_store::DiskStore::new(store.path.clone()));
@@ -1970,6 +2088,131 @@ async fn observer_offline_retirement_survives_process_restart() {
         fixture.state.lock().unwrap().bootstrap_admissions,
         bootstrap
     );
+}
+
+async fn run_disk_child(
+    fixture: &Fixture,
+    store: &retirement_store::DiskStore,
+    test: &str,
+) -> std::process::ExitStatus {
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .kill_on_drop(true)
+        .args(["--ignored", "--exact", test])
+        .env("TINKLE_OBSERVER_PRIVATE_FIXTURE", &store.path)
+        .env(
+            "TINKLE_OBSERVER_PORT",
+            fixture.config.primary_port.to_string(),
+        )
+        .env(
+            "TINKLE_OBSERVER_PUBLIC_PIN",
+            support::trust()
+                .server_public_key
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        );
+    tokio::time::timeout(Duration::from_secs(15), command.status())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+const BEFORE_ERASE: i32 = 73;
+
+#[tokio::test]
+#[ignore = "subprocess helper for interrupted_logout_fences_disk_restart"]
+async fn interrupt_logout_child() {
+    let (client, mut store) = disk_child();
+    store.exit_before_erase = Some(BEFORE_ERASE);
+    client
+        .restore_active_enrollment(Arc::new(store))
+        .await
+        .unwrap();
+    review_ready(&client).await;
+    let _ = client.logout().await;
+    panic!("logout never reached erasure");
+}
+
+#[tokio::test]
+async fn interrupted_logout_fences_disk_restart() {
+    let fixture = Fixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("namespace.json");
+    let store = Arc::new(retirement_store::DiskStore::with_events(
+        path.clone(),
+        fixture.store.events.clone(),
+    ));
+    let client = fixture.client();
+    activate_fenced(&client, store.clone()).await;
+    client.stop().await;
+    drop(client);
+    let before = store.namespace_snapshot().await.unwrap().unwrap();
+    let active = before.active.unwrap();
+    let id = fixture
+        .state
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .operation_id
+        .clone();
+    assert_eq!(
+        run_disk_child(&fixture, &store, "interrupt_logout_child")
+            .await
+            .code(),
+        Some(BEFORE_ERASE)
+    );
+
+    let reopened = Arc::new(retirement_store::DiskStore::new(path));
+    let marked = reopened.namespace_snapshot().await.unwrap().unwrap();
+    assert!(marked.cleanup_pending);
+    assert_eq!(marked.revision, before.revision);
+    assert!(marked.active.unwrap().expose_secret() == active.expose_secret());
+    assert!(reopened.load_active().await.is_err());
+    assert!(reopened.load_operation(&id).await.is_err());
+    let calls = fixture.state.lock().unwrap().application_calls;
+    let attempts = fixture.state.lock().unwrap().returning_attempts;
+    let fresh = fixture.client();
+    assert!(matches!(
+        fresh.restore_active_enrollment(reopened.clone()).await,
+        Err(tinkle_sdk::TinkleError::SecureStore)
+    ));
+    assert!(matches!(
+        fresh.prepare_enrollment(reopened.clone()).await,
+        Err(tinkle_sdk::TinkleError::SecureStore)
+    ));
+    assert!(!fresh.is_connected().await);
+    assert!(!store
+        .begin_restore(&before.incarnation, &before.revision, &active, "late")
+        .await
+        .unwrap());
+    for (kind, operation) in [
+        (SecureWrite::Operation, SESSION),
+        (SecureWrite::Candidate, id.as_str()),
+        (SecureWrite::Active, id.as_str()),
+    ] {
+        assert!(store
+            .commit_current(&before.revision, kind, operation, &active)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    // Host recovery finishes only the marked revision, without another remote intent.
+    assert!(reopened.finish_clear(&marked.revision).await.unwrap());
+    let erased = store.namespace_snapshot().await.unwrap().unwrap();
+    assert!(erased.cleanup_pending && erased.active.is_none() && !erased.has_pending);
+    assert!(store
+        .commit_current(&before.revision, SecureWrite::Operation, SESSION, &active)
+        .await
+        .unwrap()
+        .is_none());
+    fresh.stop().await;
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.application_calls, calls);
+    assert_eq!(state.returning_attempts, attempts);
+    assert_eq!(state.logouts, 1);
 }
 
 /// Concurrent foreground callers join one held status-first entry before Returning.
@@ -2635,6 +2878,82 @@ async fn conditional_cleanup_marker_blocks_restart_and_late_writes() {
     assert!(fixture.client().prepare_enrollment(store).await.is_err());
 }
 
+#[tokio::test]
+async fn confirmed_deletion_retries_only_local_cleanup_and_retains_authorization_cause() {
+    use tinkle_sdk::{SessionAuthorization, SessionCleanup, SessionSignOutReason};
+    let fixture = Fixture::new().await;
+    let (client, store) = enrolled_fenced(&fixture).await;
+    let auth = client.subscribe_authorization();
+    assert_eq!(
+        auth.next().await.unwrap().authorization,
+        SessionAuthorization::Active
+    );
+    store.fail_finish.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client.account().delete_account().await,
+        Err(tinkle_sdk::TinkleError::SecureStore)
+    ));
+    let failed = tokio::time::timeout(Duration::from_secs(2), auth.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.authorization, SessionAuthorization::SignedOut);
+    assert_eq!(failed.reason, Some(SessionSignOutReason::AccountDeleted));
+    assert_eq!(failed.cleanup, SessionCleanup::Failed);
+    let marked = store.namespace_snapshot().await.unwrap().unwrap();
+    assert!(marked.cleanup_pending && marked.active.is_some());
+    store.fail_finish.store(false, Ordering::SeqCst);
+    assert!(!client.logout().await.unwrap());
+    assert!(!client.logout().await.unwrap());
+    let complete = tokio::time::timeout(Duration::from_secs(2), auth.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(complete.reason, failed.reason);
+    assert_eq!(complete.cleanup, SessionCleanup::Complete);
+    assert!(store
+        .namespace_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .active
+        .is_none());
+    auth.stop();
+    client.stop().await;
+    let state = fixture.state.lock().unwrap();
+    assert_eq!((state.deletions, state.logouts), (1, 0));
+}
+
+#[tokio::test]
+async fn lost_deletion_reply_stays_unconfirmed_across_reconnect() {
+    let fixture = Fixture::new().await;
+    let (client, store) = enrolled_fenced(&fixture).await;
+    fixture.state.lock().unwrap().lose_deletion_reply = true;
+    assert_eq!(
+        client.account().delete_account().await.unwrap(),
+        tinkle_sdk::DeleteAccountOutcome::Unconfirmed
+    );
+    assert!(!client.is_signed_out());
+    assert!(store.load_active().await.unwrap().is_some());
+    client.reconnect().await.unwrap();
+    review_ready(&client).await;
+    assert!(matches!(
+        client.account().delete_account().await,
+        Err(tinkle_sdk::TinkleError::Configuration(_))
+    ));
+    assert!(!client.logout().await.unwrap());
+    assert!(store
+        .namespace_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .active
+        .is_none());
+    client.stop().await;
+    let state = fixture.state.lock().unwrap();
+    assert_eq!((state.deletions, state.logouts), (1, 0));
+}
+
 /// Even a pending old cleanup receipt cannot clear a host's new namespace incarnation.
 #[tokio::test]
 async fn namespace_reset_rejects_old_cleanup_receipts_and_old_writes() {
@@ -2684,6 +3003,12 @@ async fn session_status_distinguishes_unknown_authorization_and_cleanup() {
     assert_eq!(active.network, SessionNetwork::Available);
     assert_eq!(active.authorization, SessionAuthorization::Active);
     let connection = client.connection_id().await;
+    review_ready(&client).await;
+    let auth = client.subscribe_authorization();
+    assert_eq!(
+        auth.next().await.unwrap().authorization,
+        active.authorization
+    );
     fixture.state.lock().unwrap().session_denial = Some(ErrorCode::PermissionDenied);
     let error = client.account().get_sessions().await.unwrap_err();
     assert_eq!(error.code(), ErrorCode::PermissionDenied);
@@ -2692,6 +3017,14 @@ async fn session_status_distinguishes_unknown_authorization_and_cleanup() {
     assert_eq!(client.connection_id().await, connection);
     assert_eq!(denied.authorization, SessionAuthorization::Unknown);
     assert_eq!(denied.cleanup, SessionCleanup::NotStarted);
+    let observed = tokio::time::timeout(Duration::from_secs(2), auth.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.authorization, denied.authorization);
+    assert_eq!(observed.reason, None);
+    assert_eq!(observed.cleanup, denied.cleanup);
+    auth.stop();
     assert!(!client.is_signed_out());
     assert!(fixture.store.load_active().await.unwrap().is_some());
     fixture.state.lock().unwrap().session_denial = Some(ErrorCode::Unauthenticated);
@@ -3882,7 +4215,17 @@ async fn account_sessions_list_and_revoke_use_the_published_contract() {
         .await
         .unwrap());
     assert!(client.account().revoke_other_sessions().await.unwrap());
-    assert_eq!(fixture.state.lock().unwrap().session_calls.len(), 4);
+    let revocations = || {
+        fixture
+            .state
+            .lock()
+            .unwrap()
+            .session_calls
+            .iter()
+            .filter(|m| !m.ends_with("/GetSessions"))
+            .count()
+    };
+    assert_eq!(revocations(), 2);
     for id in [
         "",
         "42",
@@ -3891,7 +4234,7 @@ async fn account_sessions_list_and_revoke_use_the_published_contract() {
     ] {
         assert!(client.account().revoke_session(id).await.is_err());
     }
-    assert_eq!(fixture.state.lock().unwrap().session_calls.len(), 4);
+    assert_eq!(revocations(), 2);
     fixture.state.lock().unwrap().session_denial = Some(ErrorCode::PermissionDenied);
     let error = client.account().get_sessions().await.unwrap_err();
     assert_eq!(error.code(), ErrorCode::PermissionDenied);

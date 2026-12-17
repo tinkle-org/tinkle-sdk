@@ -1,4 +1,11 @@
-//! A single remote read for the already admitted account. No restore or cache writes.
+//! The active account's private profile. Admission never depends on a cached row.
+
+#[path = "self_profile/local.rs"]
+mod local;
+pub(crate) use local::account_scope;
+pub(crate) use local::AccountProducer;
+pub(crate) use local::ProfileDemand;
+pub use local::SelfProfileSubscription;
 
 use super::{CallProgress, Client};
 use crate::{Account, CancelToken, TinkleError, TrustSource};
@@ -8,7 +15,7 @@ use syntra_core::SyntraError;
 use tinkle_sdk_schema::{methods::usersservice::GET_USER_COMPLETE, proto as p};
 use zeroize::Zeroizing;
 
-/// Personal data for the current account only. Do not log or persist this snapshot.
+/// Personal data for the current account only. Keep outside logs and host caches.
 #[derive(PartialEq, Eq)]
 pub struct SelfProfile {
     /// Positive ID from the authenticated enrollment, verified against the reply.
@@ -29,6 +36,10 @@ impl Account<'_> {
     /// Fetch the current owner's profile once, accepting at most 64 KiB before decoding.
     /// An unavailable or changed session is an error, not evidence of absent enrollment.
     pub async fn get_self_profile(&self) -> Result<SelfProfile, TinkleError> {
+        Ok(self.fetch_owner().await?.0)
+    }
+
+    async fn fetch_owner(&self) -> Result<(SelfProfile, OwnerDetails), TinkleError> {
         let client = self.client;
         let (epoch, revision) = client.transfer_application_fence()?;
         let generation = client.session_generation()?;
@@ -65,7 +76,7 @@ impl Account<'_> {
                 }
                 error
             })?;
-        let profile = decode_profile(&bytes, user_id)?;
+        let profile = decode_owner(&bytes, user_id)?;
         caller.check_call_admission_progress(GET_USER_COMPLETE, Some(&progress))?;
         Ok(profile)
     }
@@ -108,18 +119,45 @@ fn retired() -> TinkleError {
     TinkleError::NotConnected("self profile scope unavailable".into())
 }
 
-/// Bound the entire response before decoding, including undisclosed fields.
+struct OwnerDetails {
+    username: Option<String>,
+    about: Option<String>,
+}
+
+#[cfg(test)]
 fn decode_profile(bytes: &[u8], user_id: i64) -> Result<SelfProfile, TinkleError> {
+    Ok(decode_owner(bytes, user_id)?.0)
+}
+
+fn decode_owner(bytes: &[u8], user_id: i64) -> Result<(SelfProfile, OwnerDetails), TinkleError> {
     let invalid = || TinkleError::Codec("invalid self profile".into());
     if user_id <= 0 || bytes.len() > 64 * 1024 {
         return Err(invalid());
     }
+    crate::contact_reads::check_profile(bytes).map_err(|_| invalid())?;
     let user = p::GetUserCompleteResponse::decode(bytes).map_err(|_| invalid())?;
     let phone = user.phone_number.ok_or_else(invalid)?;
-    let digits = phone.strip_prefix('+').ok_or_else(invalid)?;
     let display_name = user.name.unwrap_or_default();
-    if user.id != user_id
-        || !(7..=15).contains(&digits.len())
+    if user.id != user_id || user.deleted == Some(true) {
+        return Err(invalid());
+    }
+    Ok((
+        checked_profile(user_id, phone, display_name)?,
+        OwnerDetails {
+            username: user.username.filter(|s| s.len() <= 64),
+            about: user.about.filter(|s| s.chars().count() <= 500),
+        },
+    ))
+}
+
+fn checked_profile(
+    user_id: i64,
+    phone: String,
+    display_name: String,
+) -> Result<SelfProfile, TinkleError> {
+    let invalid = || TinkleError::Codec("invalid self profile".into());
+    let digits = phone.strip_prefix('+').ok_or_else(invalid)?;
+    if !(7..=15).contains(&digits.len())
         || digits.starts_with('0')
         || !digits.bytes().all(|b| b.is_ascii_digit())
         || display_name.chars().count() > 100
@@ -176,6 +214,13 @@ mod tests {
             ));
         };
         reject(&[0x12, 5, b'+']);
+        reject(
+            &p::GetUserCompleteResponse {
+                deleted: Some(true),
+                ..response()
+            }
+            .encode_to_vec(),
+        );
         let mut user = response();
         user.id = 42;
         reject(&user.encode_to_vec());

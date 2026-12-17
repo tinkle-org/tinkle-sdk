@@ -1,9 +1,14 @@
 //! Single-attempt unary services. Private projections stay scoped to the originating
 //! Returning connection; they never enter shared caches, journals or retry queues.
-use crate::{services::call_typed, Account, Channels, Client, Messages, TinkleError};
+use crate::{
+    liveness::LiveGeneration, services::call_typed, Account, Channels, Client, Messages,
+    TinkleError,
+};
 use prost::Message;
 use std::sync::Arc;
 use tinkle_sdk_schema::{methods, proto as p};
+
+pub(crate) mod mutation_response;
 
 macro_rules! facades {
     ($($name:ident: $get:ident),+) => {$(
@@ -43,22 +48,121 @@ pub(crate) async fn invoke<Req: Message, Resp: Message + Default>(
     let caller = client
         .for_application_scope(epoch, revision)
         .for_session_generation(generation.clone());
+    let _producer = caller.account_producer()?;
     let result = call_typed(&caller, path, req, 30_000).await?;
     let entries = updates(&result);
+    route_hints(&caller, &generation, Reply::Ordinary(path), entries).await?;
+    caller.transfer_application_fence()?;
+    if !Arc::ptr_eq(&client.session_generation()?, &generation) {
+        return Err(TinkleError::NotConnected(
+            "service connection retired".into(),
+        ));
+    }
+    Ok(result)
+}
+
+/// Keep the three-second command budget and the commit result independent of review I/O.
+pub(crate) async fn session_command<Req: Message, Resp: Message + Default>(
+    client: &Client,
+    path: &str,
+    req: &Req,
+    updates: fn(&Resp) -> &[p::Update],
+) -> Result<Resp, TinkleError> {
+    let (epoch, revision) = client.transfer_application_fence()?;
+    let retired = || TinkleError::NotConnected("session command scope changed".into());
+    let generation = client.session_state.generation().ok_or_else(retired)?;
+    // Revocations retain base transport admission; only Returning can drive review.
+    if client
+        .bound_transfer_generation()
+        .is_some_and(|g| !Arc::ptr_eq(g, &generation))
+        || generation.source_revision != revision
+        || (generation.returning && !client.session_state.active_on(&generation))
+        || (!generation.returning && path == methods::accountservice::CONFIRM_SESSION)
+    {
+        return Err(retired());
+    }
+    let caller = client
+        .for_application_scope(epoch, revision)
+        .for_session_generation(generation.clone());
+    let _producer = caller.account_producer()?;
+    let review = caller.session_state.begin_command(&caller, &generation);
+    let result = call_typed(&caller, path, req, 3_000)
+        .await
+        .map_err(|mut error| {
+            if let TinkleError::Syntra(syntra_core::SyntraError::Rpc { message, .. }) = &mut error {
+                *message = "session command failed".into();
+            }
+            error
+        })?;
+    // Fence concurrent reads before any further await, even with no session hint.
+    drop(review);
+    // Socket closure alone cannot undo a commit. Never deliver it into a replacement scope.
+    if caller.session_state.active_on(&generation) {
+        let entries = updates(&result);
+        // Failure to find the original live manager is not failure of the command.
+        let _ = route_hints(&caller, &generation, Reply::SessionCommand, entries).await;
+    }
+    caller.transfer_application_fence()?;
+    if !caller.session_state.accepts_command_reply(&generation) {
+        return Err(retired());
+    }
+    Ok(result)
+}
+
+enum Reply<'a> {
+    Ordinary(&'a str),
+    SessionCommand,
+    Domain,
+}
+
+/// Alternate account writers settle account state themselves, not through this router.
+pub(crate) async fn route_domain_hints(
+    caller: &Client,
+    generation: &Arc<LiveGeneration>,
+    entries: &[p::Update],
+) -> Result<(), TinkleError> {
+    let (_, revision) = caller.transfer_application_fence()?;
+    if revision != generation.source_revision
+        || !caller.session_state.active_on(generation)
+        || !Arc::ptr_eq(&caller.session_generation()?, generation)
+        || caller
+            .bound_transfer_generation()
+            .is_none_or(|g| !Arc::ptr_eq(g, generation))
+    {
+        return Err(TinkleError::NotConnected("reply connection retired".into()));
+    }
+    route_hints(caller, generation, Reply::Domain, entries).await
+}
+
+/// Hints only target the original managers; they never settle a mutation or move a cursor.
+async fn route_hints(
+    caller: &Client,
+    generation: &Arc<LiveGeneration>,
+    reply: Reply<'_>,
+    entries: &[p::Update],
+) -> Result<(), TinkleError> {
     let dialog_fallback = entries.is_empty()
         && matches!(
-            path,
-            methods::messagesservice::SET_DIALOG_PIN
-                | methods::messagesservice::MOVE_DIALOG_TO_SPACE
-                | methods::messagesservice::SET_DRAFT
+            reply,
+            Reply::Ordinary(
+                methods::messagesservice::SET_DIALOG_PIN
+                    | methods::messagesservice::MOVE_DIALOG_TO_SPACE
+                    | methods::messagesservice::SET_DRAFT
+            )
         );
     if !entries.is_empty() || dialog_fallback {
-        // Hints go only to the original generation's managers. A hint is never
-        // permission to replay the mutation, hydrate its body, or move a cursor.
         caller.invalidate_publication_viewers(entries).await;
         let mgr = caller.live_mgr().await?;
-        caller.transfer_application_fence()?;
-        if revision == generation.source_revision {
+        let (epoch, revision) = caller.transfer_application_fence()?;
+        if revision == generation.source_revision
+            && (matches!(reply, Reply::Ordinary(_)) || caller.session_state.active_on(generation))
+        {
+            // Ordinary user carriers route these before publishing their sidecars.
+            if !matches!(reply, Reply::Domain)
+                && !matches!(reply, Reply::Ordinary(path) if crate::directory::carriers::owns(path))
+            {
+                generation.profile_hint(entries);
+            }
             if let Some(calls) = &mgr.calls {
                 calls.apply(entries, epoch, revision);
             }
@@ -74,7 +178,8 @@ pub(crate) async fn invoke<Req: Message, Resp: Message + Default>(
             if hints.config {
                 generation.cloud.hint();
             }
-            if hints.sessions {
+            // Session commands already request a review on every exit, even without hints.
+            if hints.sessions && matches!(reply, Reply::Ordinary(_)) {
                 caller.session_state.dirty(Some(generation.clone()));
             }
             if hints.actions {
@@ -82,18 +187,12 @@ pub(crate) async fn invoke<Req: Message, Resp: Message + Default>(
             }
             if hints.journal {
                 mgr.demand_tracked().await;
-            } else {
+            } else if !hints.targets.is_empty() {
                 mgr.demand_named(hints.targets).await;
             }
         }
     }
-    caller.transfer_application_fence()?;
-    if !Arc::ptr_eq(&client.session_generation()?, &generation) {
-        return Err(TinkleError::NotConnected(
-            "service connection retired".into(),
-        ));
-    }
-    Ok(result)
+    Ok(())
 }
 
 macro_rules! validate {

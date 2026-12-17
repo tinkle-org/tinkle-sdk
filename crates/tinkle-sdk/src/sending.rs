@@ -984,6 +984,7 @@ impl<'a> Sending<'a> {
             .client
             .for_application_scope(scope.epoch, scope.revision)
             .for_session_generation(generation);
+        let ingress = Box::pin(crate::directory::UserIngress::capture(&caller)).await?;
         scope
             .transition(&mut job, OutgoingState::Dispatching, vec![], None)
             .await?;
@@ -1028,6 +1029,14 @@ impl<'a> Sending<'a> {
                         None,
                     )
                     .await?;
+                Box::pin(crate::directory::carriers::finish(
+                    &caller,
+                    &job.method,
+                    &job.payload,
+                    &job.response,
+                    ingress,
+                ))
+                .await;
                 if !pending {
                     self.hydrate(&scope, &job).await?;
                 }

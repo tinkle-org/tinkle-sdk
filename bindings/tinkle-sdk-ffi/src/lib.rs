@@ -21,6 +21,14 @@
 uniffi::setup_scaffolding!();
 
 mod account;
+mod account_revisions;
+pub use account_revisions::*;
+mod directory;
+mod identity;
+mod preferences;
+pub use directory::*;
+pub use identity::*;
+pub use preferences::*;
 pub mod billing;
 mod community;
 pub mod contact_reads;
@@ -72,7 +80,7 @@ pub use account::{
     AccountAuthorization, AccountAuthorizationState, AccountAuthorizationSubscription,
     AccountCleanup, AccountDeletion, AccountNetwork, AccountSession, AccountSignOutReason,
     AccountState, AccountStateSubscription, AccountStatus, OwnerPhotoGalleryView, SelfProfile,
-    SensitiveContentOutcome, SensitiveContentPreference,
+    SelfProfileSubscription, SensitiveContentOutcome, SensitiveContentPreference,
 };
 pub use sending::{
     FfiMediaError, FfiOutgoingJob, FfiOutgoingJobSummary, FfiOutgoingState, FfiSendError,

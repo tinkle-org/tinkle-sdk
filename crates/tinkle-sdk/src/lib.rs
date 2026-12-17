@@ -21,6 +21,8 @@
 //! `Some(true)` more, `Some(false)` done, `None` legacy window-edge
 //! heuristic) heal journal skips without moving the cursor.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod account_revisions;
 #[cfg(all(tinkle_async_actions, not(target_arch = "wasm32")))]
 mod action_api;
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,6 +47,22 @@ pub mod community;
 pub(crate) mod config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod contact_reads;
+#[cfg(not(target_arch = "wasm32"))]
+pub use account_revisions::*;
+#[cfg(not(target_arch = "wasm32"))]
+mod account_sync;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod directory;
+#[cfg(not(target_arch = "wasm32"))]
+pub use directory::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod preferences;
+#[cfg(not(target_arch = "wasm32"))]
+pub use preferences::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod identity;
+#[cfg(not(target_arch = "wasm32"))]
+pub use identity::*;
 pub(crate) mod cursor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod direct_calls;
@@ -117,7 +135,7 @@ pub use client::owner_photos::{OwnerPhoto, OwnerPhotoGallery};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use client::restricted;
 #[cfg(not(target_arch = "wasm32"))]
-pub use client::self_profile::SelfProfile;
+pub use client::self_profile::{SelfProfile, SelfProfileSubscription};
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::{BotRuntimeSession, Client, DeleteAccountOutcome, RevokeBotSessionOutcome};
 #[cfg(not(target_arch = "wasm32"))]

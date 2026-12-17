@@ -32,6 +32,11 @@ async fn query<Req: prost::Message, Resp: prost::Message + Default>(
     let budget = caller.call_budget(30_000)?;
     let manager = caller.live_mgr().await?;
     let hint_revision = manager.action_hint_revision();
+    let mut ingress = if crate::directory::carriers::owns(method) {
+        Box::pin(crate::directory::UserIngress::capture(&caller)).await?
+    } else {
+        None
+    };
     let bytes = caller
         .call_raw_cancellable(
             method,
@@ -44,6 +49,7 @@ async fn query<Req: prost::Message, Resp: prost::Message + Default>(
         return Err(invalid());
     }
     let mut result = Resp::decode(bytes.as_slice()).map_err(|_| invalid())?;
+    let mut sidecar = bytes;
     let current = caller.live_mgr().await?;
     // A direct cancellation is never submitted twice. Its returned PROCESSING state requires
     // a later lookup; direct reads can refetch once without renewing their original budget.
@@ -51,6 +57,9 @@ async fn query<Req: prost::Message, Resp: prost::Message + Default>(
         && (!std::sync::Arc::ptr_eq(&manager, &current)
             || hint_revision != manager.action_hint_revision())
     {
+        if crate::directory::carriers::owns(method) {
+            ingress = Box::pin(crate::directory::UserIngress::capture(&caller)).await?;
+        }
         let bytes = caller
             .call_raw_cancellable(
                 method,
@@ -63,12 +72,25 @@ async fn query<Req: prost::Message, Resp: prost::Message + Default>(
             return Err(invalid());
         }
         result = Resp::decode(bytes.as_slice()).map_err(|_| invalid())?;
+        // The second request needs its own pre-request CAS; the first reply
+        // must not adopt a later directory revision.
+        sidecar = bytes;
     }
     if client.reconcile_epoch() != epoch
         || client.retirement.revision() != revision
         || client.principal().await != principal
     {
         return Err(invalid());
+    }
+    if crate::directory::carriers::owns(method) {
+        Box::pin(crate::directory::carriers::finish(
+            &caller,
+            method,
+            &request.encode_to_vec(),
+            &sidecar,
+            ingress,
+        ))
+        .await;
     }
     Ok(result)
 }

@@ -1,6 +1,6 @@
 # Native workflow evidence beyond chat reads
 
-Stage 0.2 Rust and FFI source review at [pin `95f17503ad84`](../PROTO_PINNING.md): **72/239 typed candidates, 0 mixed-only, 167 [compatibility-only](native-adapters.md)**. Four batches add typed alternatives to all 15 former mixed examples: [chat reads](native-chat-reads.md) (3), [direct calls](#direct-calls) (4), [photo and asset actions](#photo-and-asset-actions) (5), and [album](#attachment-composer) plus [publication submission](#publication-submission) (1 + 2).
+The [native mapping](../scripts/native-coverage.py) at [pin `95f17503ad84`](../PROTO_PINNING.md) identifies **82/239 typed candidates, 0 mixed-only, and 157 compatibility-only** Mobile RPCs. The ten additional candidates cover [identity](#owner-identity) and [preferences](#private-preferences-and-gallery). The 15 encoded alternatives cover [chat reads](native-chat-reads.md) (3), [direct calls](#direct-calls) (4), [photo and asset actions](#photo-and-asset-actions) (5), and [album](#attachment-composer) plus [publication submission](#publication-submission) (1 + 2).
 
 Each of those 15 RPCs has a typed `native_path` and retains its encoded alternative as `mixed_path`. Count the RPC once. A `:` suffix selects a case, not the whole export. This source review does not establish app or JS exposure, installed platform approval, or recipient replay.
 
@@ -52,22 +52,52 @@ Unmarked entries are candidates. **Managed** means a conditional step, not a sep
 
 ### Session review
 
-[Account exports](../bindings/tinkle-sdk-ffi/src/account.rs#L448) call [session facades](../crates/tinkle-sdk/src/services.rs) with a 3-second requested budget. No expected owner argument, durable mutation queue, or automatic mutation retry. Cancellation after dispatch leaves the result uncertain. FFI maps unknown confirmation and revocation outcomes to `Network`; refresh the list instead of repeating.
+[Account exports](../bindings/tinkle-sdk-ffi/src/account.rs) call [session facades](../crates/tinkle-sdk/src/services.rs) with a 3-second requested budget and no expected owner argument. FFI maps unknown confirmation and revocation outcomes to `Network`. Wait for authoritative review rather than repeating a mutation.
 
-- `Account/GetSessions` returns decoded rows under base admission, without per-row identity validation. Separate [automatic review](../crates/tinkle-sdk/src/session.rs#L458) requires Active, replaces only current in-memory snapshots, retries failed reads with capped backoff, and observes socket closure. [Tests](../crates/tinkle-sdk/src/session_review_tests.rs): `startup_read_dirty_race`, `failed_review_read_retries_while_live_without_listener`.
-- `Account/ConfirmSession` binds Returning, validates session ID, marks review dirty, and requires the same confirmed, non-current session. A valid reply can survive socket closure, not local sign-out. [Fixture](../crates/tinkle-sdk/examples/native-fixture.rs#L1084): `session_review_projects_confirmation_and_returns_typed_denial`; [race](../crates/tinkle-sdk/src/session_review_tests.rs#L257): `confirmation_success_survives_generation_closure`.
-- `Account/RevokeSession`, `Account/RevokeSessions` use base admission, respectively a checked UUID or an empty request for other sessions. Return `revoked`, not a refreshed list. [List and both revocations](../crates/tinkle-sdk/tests/enrollment_integration.rs#L3870): `account_sessions_list_and_revoke_use_the_published_contract` includes bad IDs and denial. [Failures](../crates/tinkle-sdk/tests/service_review_regressions.rs): `rpc_denials_withdraw_authorization_only_for_device_errors`, `revoke_other_sessions_lost_response_is_unknown_and_never_replayed`.
+- `Account/GetSessions` directly returns decoded rows under base admission, without per-row identity validation. [Automatic review](../crates/tinkle-sdk/src/session.rs) accepts a full read only for the current Active generation and demand. The separate [SQLite summary](../crates/tinkle-sdk/src/preferences/model.rs) validates identities against the enrolled session and omits session IDs, review flags, IP, and location. Summary persistence does not gate in-memory delivery or authorize commands.
+- `Account/ConfirmSession` requires Active Returning and a valid session ID. Only the same confirmed, non-current session is a valid receipt.
+- `Account/RevokeSession` sends a checked UUID; `Account/RevokeSessions` sends an empty request for other sessions. Both return `revoked`, including false. They retain base admission on non-Returning connections; a Returning generation must be Active.
 
-**Open:** malformed list rows, replacement during direct delivery, and response-update handling for all three mutations.
+All three mutations use [`service_catalog::session_command`](../crates/tinkle-sdk/src/service_catalog.rs). On Active Returning, entry fences older reads and exit requests a full review even on error, drop, or an empty update list, provided the generation is still Active. Decoded sibling [hints](sdk-coverage.md#response-updates) target only the original live scope. Neither a hint nor a receipt installs rows. Socket closure alone need not discard a commit result; denial, sign-out, and replacement fence delivery.
+
+[Review fixtures](../crates/tinkle-sdk/src/session_review_tests.rs): `session_commands_route_mixed_updates_and_refresh_from_full_reads_only`, `dropped_command_fences_older_read_and_leaves_review_due_without_replay`, `confirmation_success_survives_generation_closure`, and `replacement_fences_late_reply_and_inherited_caller`. **Open:** installed delivery and recipient replay. See [host review rules](device-enrollment.md#session-review-and-state).
 
 ### Push and sign-out
 
 - `Account/RegisterPush`, `Account/UnregisterPush` — [push exports](../bindings/tinkle-sdk-ffi/src/push.rs#L160) → [Client](../crates/tinkle-sdk/src/push.rs#L1037). Base admission, known token kind for registration, nonblank token for both. Registration discards the decoded reply; removal returns `removed`. No token journal or retry here. Unregister explicitly before logout; dropping the waiter does not establish removal. [Bootstrap fixture](../crates/tinkle-sdk/tests/push_integration.rs#L869): `push_token_lifecycle_round_trip`; [parser](../crates/tinkle-sdk/src/push.rs#L1197): `token_kind_parses_known_only`. **Open:** negative RPC, rotation races, and actual provider delivery; [mobile token storage](../crates/tinkle-sdk/src/mobile_push.rs#L284) is separate.
 - `Account/Logout` — [cleanup coordinator](../crates/tinkle-sdk/src/logout.rs) fences locally even offline. [retire_signed_out_transport](../crates/tinkle-sdk/src/client.rs) needs an open Returning socket and budget for remote revocation; only decoded `logged_out` confirms. Both successful boolean outcomes require local store and cache cleanup. Dropped waiters leave shared work running; retry unfinished local steps only. [Tests](../crates/tinkle-sdk/tests/enrollment_integration.rs#L3678): `confirmed_remote_revocation_is_distinct_from_acknowledged_local_clearing`, `remote_failure_or_lost_ack_never_reverses_local_logout`, `logout_storage_retry_keeps_remote_confirmation_without_another_mutation`, `dropped_logout_waiter_retains_cleanup_and_cumulative_confirmation`. **Open:** actual host clear failure across process death.
-- `Account/DeleteAccount` — [accountDeleteAccount](../bindings/tinkle-sdk-ffi/src/account.rs#L162) → [deletion owner](../crates/tinkle-sdk/src/delete_account.rs). Rechecks Returning generation, source, and enrolled principal under locks. Reserves one attempt; the task survives waiter drop. Only `deleted` starts local cleanup without remote logout. False releases the reservation; ambiguous dispatch leaves it reserved and unconfirmed. Never infer deletion from disconnect or replay automatically. [Tests](../crates/tinkle-sdk/tests/service_catalog.rs#L336): `deletion_confirmation_and_ambiguity_do_not_issue_logout_or_replay` (both outcomes, malformed reply, dropped waiter, wrong owner). **Open:** the in-process reservation alone does not resolve ambiguity after restart.
+- `Account/DeleteAccount` — [accountDeleteAccount](../bindings/tinkle-sdk-ffi/src/account.rs) → [deletion owner](../crates/tinkle-sdk/src/delete_account.rs). Rechecks Returning generation, source, and enrolled principal, then sends one empty request. The task survives waiter drop. Only `deleted=true` starts `AccountDeleted` cleanup without remote Logout. With SQLite, the [reservation](device-enrollment.md#account-deletion-and-restart) survives reopen and suppresses both resubmission and remote Logout in the same scope. It cannot resolve an unknown outcome. [Command fixture](../crates/tinkle-sdk/tests/service_catalog.rs): `deletion_confirmation_and_ambiguity_do_not_issue_logout_or_replay`. [Restart fixtures](../crates/tinkle-sdk/tests/support/deletion_restart.rs) cover process exit, interrupted protected cleanup, and a replacement namespace.
+
+### Owner identity
+
+The [typed exports](../bindings/tinkle-sdk-ffi/src/identity.rs) use [owner-scoped commands](../crates/tinkle-sdk/src/identity.rs). The displayed positive owner must match the principal and enrolled user on the original Active Returning connection. Rust rechecks lifecycle and source, including the protected namespace when bound to local profile state. These checks are stronger than validation on the encoded adapters.
+
+| Account RPC | Native entry | Request and receipt |
+| --- | --- | --- |
+| `UpdateProfile` | `patchProfile` | Supply name, about, or both. Omission preserves a field; empty about clears it. Name must be nonblank (≤100 characters), about ≤500. The returned profile must match every supplied field. |
+| `ValidateUsername`, `UpdateUsername` | `checkUsername`, `changeUsername` | 5–32 ASCII letters, digits, or underscores; start with a letter and avoid consecutive underscores. Invalid syntax yields a negative local check. `valid` and `available` do not reserve the name. Assignment must match the requested spelling or its lowercase form, with a valid timestamp if present. |
+| `SendChangePhoneCode`, `ChangePhoneNumber` | `beginPhoneChange`, `PhoneChangeChallenge.submitCode` | Bind the new number, language request, and [single-use challenge](../crates/tinkle-sdk/src/identity/phone.rs) to the originating scope. A newer request supersedes the old challenge. Check optional expiry and consume the verification ID before dispatch. Only the requested number confirms the change. Keep the handle and verification ID native. |
+| `SelectProfilePhoto`, `DeleteProfilePhoto` | `selectOwnerPhoto`, `deleteOwnerPhoto` | Positive photo ID and displayed nonzero `u64` gallery revision. Selection requires the matching owner photo and a nondecreasing revision. Deletion requires `deleted`, a higher revision, and a selection other than the deleted ID (zero means none). A cached gallery at the supplied revision adds membership and selection checks. |
+
+Profile, username, and phone mutations return `IdentityOutcome`; gallery edits return `OwnerPhotoReceipt` with revision and selection on confirmation. Definite refusals retain status without peer diagnostics. Missing, contradictory, lost, or stale success evidence can leave `Unconfirmed`.
+
+On a bound cache, completion, uncertainty, or a dropped mutation can invalidate the [self profile](device-enrollment.md#self-profile). Gallery edits also withdraw the gallery before dispatch and request repair even on refusal. Reread committed state rather than replaying or treating a receipt as a cache write.
+
+[Identity fixtures](../crates/tinkle-sdk/tests/identity.rs) cover explicit clears, taken names, mismatched receipts, interrupted edits, challenge replacement, and same-owner source changes. [Account fixtures](../crates/tinkle-sdk/tests/support/account_state.rs) distinguish gallery confirmation from a fresh snapshot. These tests do not establish device delivery.
+
+The [Account and Contacts mutation response review](sdk-coverage.md#account-and-contacts-mutation-wire-validation)
+now has independent QA host Verify closure for all 19 Account/Contacts mutation
+workflows. Exact wire validation, dispatch-held cancellation with one mutation,
+original-account retained negatives, SQL failure barriers, and final local-read
+delivery are separate proof groups. Eleven alternate writers preserve general
+sibling routing without applying account effects twice. Read repair never
+replays a mutation. This closes only the 19 host Verify cells, not generated
+native delivery, RN/platform gates, or recipient qualification.
 
 ### Private preferences and gallery
 
+- [Preference commands](../crates/tinkle-sdk/src/preferences/commands.rs) serialize owner writes and withdraw affected SQLite slots before mutation. `Account/SetPrivacy` → `changePrivacyPreference` preserves exceptions by fresh read when omitted; an explicit empty list removes them. `Account/UpdateNotificationSetting` → `changeNotificationPreference` preserves omissions and distinguishes empty sound (default). `Account/ResetNotificationSettings` → `resetNotificationPreferences` checks the returned set. Commit depends on validation and the original snapshot; competing invalidations can force repair. An interrupted write leaves read work, not a queued mutation.
+- [Local preference exports](../bindings/tinkle-sdk-ffi/src/preferences.rs) report freshness separately from values. `changeSensitiveContent` wraps the single-toggle path below and can commit an observed value without confirming the toggle. `localOwnerPhotoGallery` returns IDs, selection, and revision, not download authority. Observe the preferences clock via [`subscribeAccountRevisions`](../bindings/tinkle-sdk-ffi/src/account_revisions.rs), independently of directory and self revisions.
 - `Account/GetContentSettings`, `Account/SetContentSetting` — [content settings](../crates/tinkle-sdk/src/content_settings.rs) use [Active owner checks](../crates/tinkle-sdk/src/self_profile.rs#L77). Decode one preference, empty or sensitive only. Single writer, fresh read, skip a match, toggle at most once. No local preference write. Ambiguity permits readback, not attribution; reload after cancellation. [Tests](../crates/tinkle-sdk/tests/content_settings.rs): `reads_fresh_skips_matches_and_toggles_only_sensitive_in_both_directions`, `invalid_preflight_never_authorizes_a_toggle`, `ambiguous_or_inconsistent_toggle_only_reconciles_by_read`, `lost_reply_does_not_replay_on_reconnect`. **Open:** competing device changes between read and toggle.
 - `Account/GetProfilePhotos` — [ownerPhotoGallery](../crates/tinkle-sdk/src/owner_photos.rs#L86) checks Active, enrolled owner, and principal; omits user ID. Requires positive revision, ≤10 distinct owner photos with positive file and photo IDs, and explicit selection (zero or a member). One uncached snapshot; retry by fresh read. [Tests](../crates/tinkle-sdk/tests/support/owner_photos.rs): `owner_gallery_reads_one_self_snapshot_preserving_order_presence_and_width`, `owner_gallery_rejects_invalid_snapshots_without_retrying`, `owner_gallery_discards_a_held_reply_after_account_or_source_change`. **Open:** cancellation of the gallery export itself; download cancellation is a different path.
 
@@ -79,9 +109,49 @@ Unmarked entries are candidates. **Managed** means a conditional step, not a sep
 | --- | --- | --- |
 | `Contacts/GetContacts`, `Contacts/GetSaved`, `Contacts/GetBlocked` | [Independent reads](../crates/tinkle-sdk/src/contact_reads.rs#L444): hash zero, consistent count and positive IDs; nonblank saved phone and valid optional timestamp; nonnegative offset, limit 1–100, bounded distinct non-self peers. | `independent_reads_preserve_contact_details_and_blocked_page_order`, `malformed_or_inconsistent_replies_never_publish_partial_lists`, `concurrent_denial_withdraws_access_even_on_the_same_open_socket`. No stable multi-page snapshot established. |
 | `Users/GetUsers`, `Users/GetUserComplete` | [User reads](../crates/tinkle-sdk/src/contact_reads/users.rs): positive IDs, batches of 100 under one budget, exact ordered slots including duplicates and empty disclosures. Empty input still checks viewer. Complete checks requested ID and preserves `NotFound`. No partial delivery. | `exact_slots_across_batches_preserve_duplicates_and_presence`, `complete_profile_uses_only_current_disclosures`, `rejects_foreign_missing_extra_and_ambiguous_rows`, `principal_aba_drops_pending_batch_and_stops_followups`. JPEG previews still need host disclosure review. |
-| `Contacts/Block`, `Contacts/Unblock` | [Block commands](../crates/tinkle-sdk/src/contact_reads.rs#L190): positive non-self user, one true acknowledgement, no contradictory change for that user. | `commands_send_only_the_user_target_once_and_accept_optional_matching_changes`, `malformed_missing_duplicate_or_contradictory_confirmations_are_uncertain`, `late_unblock_confirmation_after_denial_is_unconfirmed_on_the_open_socket`. No recipient block replay proof. |
-| `Contacts/ImportContacts`, `Contacts/AddContact` | [Writes](../crates/tinkle-sdk/src/contact_reads/writes.rs) reserve one flight per method. Validate custom ID, names, and user or phone. Import 1–500 unique custom IDs; account for each once, preserving unresolved and retry entries. Add checks resolved user and selectors. | `import_contacts_preserves_unresolved_and_retry_entries_without_replay`, `add_contact_sends_both_selectors_once_and_returns_the_resolved_contact`, `imports_and_adds_reject_foreign_duplicate_or_incomplete_reports`. Retry entries are data, not automatic submissions. Test cancellation during handoff. |
-| `Contacts/DeleteContacts`, `Contacts/DeleteByPhones`, `Contacts/ResetSaved` | Same write guard. Distinct nonempty custom IDs or validated phone numbers; reset alone sends an empty request. [Replies](../crates/tinkle-sdk/src/contact_reads/writes/reply.rs#L121) reconcile counts and failed IDs, or require true for saved numbers. | `delete_contacts_preserves_counts_and_explicit_failures_without_replay`, `saved_contacts_delete_by_phone_and_clear_use_distinct_single_requests`, `deletions_reject_contradictions_foreign_updates_and_ambiguous_wire`, `invalid_contact_writes_and_foreign_owners_never_dispatch`. Still need recipient refresh after partial failure. |
+| `Contacts/Block`, `Contacts/Unblock` | [Block commands](../crates/tinkle-sdk/src/contact_reads.rs#L190): positive non-self user, one true acknowledgement, no contradictory change for that user. | `commands_send_only_the_user_target_once_and_accept_optional_matching_changes`, `malformed_missing_duplicate_or_contradictory_confirmations_are_uncertain`, `late_unblock_confirmation_after_denial_is_unconfirmed_on_the_open_socket`. Test-only recipient worker repair is separate from confirmation and production qualification. |
+| `Contacts/ImportContacts`, `Contacts/AddContact` | [Writes](../crates/tinkle-sdk/src/contact_reads/writes.rs) reserve one flight per method. Validate custom ID, names, and user or phone. Import 1–500 unique custom IDs; account for each once, preserving unresolved and retry entries. Add checks resolved user and selectors. | `import_contacts_preserves_unresolved_and_retry_entries_without_replay`, `add_contact_sends_both_selectors_once_and_returns_the_resolved_contact`, `imports_and_adds_reject_foreign_duplicate_or_incomplete_reports`. Retry entries are data, not automatic submissions. The [host mutation review](sdk-coverage.md#account-and-contacts-mutation-wire-validation) covers dispatch-held cancellation; native handoff remains separate. |
+| `Contacts/DeleteContacts`, `Contacts/DeleteByPhones`, `Contacts/ResetSaved` | Same write guard. Distinct nonempty custom IDs or validated phone numbers; reset alone sends an empty request. [Replies](../crates/tinkle-sdk/src/contact_reads/writes/reply.rs#L121) reconcile counts and failed IDs, or require true for saved numbers. | `delete_contacts_preserves_counts_and_explicit_failures_without_replay`, `saved_contacts_delete_by_phone_and_clear_use_distinct_single_requests`, `deletions_reject_contradictions_foreign_updates_and_ambiguous_wire`, `invalid_contact_writes_and_foreign_owners_never_dispatch`. Actual directory-worker repair is host-tested separately; partial reports never authorize replay. |
+
+### Committed viewer disclosures and repair
+
+[`directory::UserIngress`](../crates/tinkle-sdk/src/directory.rs) shares the
+captured directory fence across the reviewed ordinary carrier paths. A basic snapshot can withdraw an old extended disclosure but
+cannot grant new extended fields. The [photo merge](../crates/tinkle-sdk/src/directory/refresh.rs)
+compares representations only for the same selected immutable main; omission
+withdraws the photo, and presence and inline preview bytes remain transient.
+Legacy reads without a bound private profile demand skip private ingress; a bound
+scope failure is not permission to downgrade to that optional path.
+
+[Viewer tests](../crates/tinkle-sdk/tests/support/viewer_users.rs) check sidecars,
+photo revisions, peer update 28 during a held read, directory CAS, observation,
+offline withdrawal, and legacy admission. The resumed review also covers message
+mutations, search, reactions, polls, threads, nested channel users, ID-only room
+results, and membership withdrawal. The [descriptor inventory](../crates/tinkle-sdk/src/directory/carrier_tests.rs)
+accounts for all 24 ordinary User-bearing carriers and five explicit exceptions;
+see [carrier scope](sdk-coverage.md#user-and-chat-readers). The pinned host-source
+review closes ordinary viewer-directory ingress only. It does not cover other
+domain behavior or native acceptance.
+
+[Repair tests](../crates/tinkle-sdk/tests/support/account_reliability.rs) check a
+persistent first-basic-page failure without starving tail users or settings, and
+sustained roster/privacy cancellation without publishing stale disclosures.
+[`account_sync.rs`](../crates/tinkle-sdk/src/account_sync.rs) keeps directory and
+preferences demand independent; their schedulers rotate before handoff. These
+foreground checks do not qualify production recipient replay. Tags 28–35 now
+also have [three committed-supervisor fixtures](sdk-coverage.md#account-recipient-fixtures-tags-2835)
+that complete repair through actual workers, including held replies, initial
+cut/reset, owner tag 28, and stop/drop/reopen. They supplement the older seeded
+fixtures; production remains disabled and all Qualified cells remain unchecked.
+
+Use the [schema 11 runtime contract](device-enrollment.md#account-runtime-recovery)
+for migration, unclean reopen, and clean-stop token rules. The SDK restart
+fixtures are not actual-app cold restore. The scoped runtime guard-race and final
+delivery reviews are closed at host level. Public reads recheck the touched
+preference slot or directory revision synchronously after the last await;
+[delivery fixtures](../crates/tinkle-sdk/tests/support/account_delivery.rs) retain
+negative and unchanged controls without retrieval. Fixture-only bounded scope
+retries do not weaken these explicit rejection tests.
 
 ## Dialog commands and private reads
 
@@ -206,6 +276,29 @@ The [encoded enqueue alternatives](../bindings/tinkle-sdk-ffi/src/actions.rs) ta
 
 These links require the adjacent `messenger-mobile` checkout. The named Returning adapters supply transport, not the host policy. Evidence below is Swift source and fixtures, not Android parity or installed runtime evidence.
 
+### Account workflows native handoff limits
+
+The reported host comparison matches **600** Swift/Kotlin checksums. The account
+workflow evidence here does not establish a 601st export or new installed
+approval. The [Swift cache selector](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/TinkleSession.swift)
+refuses to allocate a replacement cache when retained enrollment lacks its cache
+receipt. [ProtectedCache](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/ProtectedCache.swift)
+checks database identity and sidecars; [host fixtures](../../messenger-mobile/modules/react-native-tinkle-sdk/tests/authorization/Host.swift)
+exercise protection rejection and profile/revision listener cleanup, while
+[CacheHost.swift](../../messenger-mobile/modules/react-native-tinkle-sdk/tests/authorization/CacheHost.swift)
+reopens an original cache and real WAL after process exit. These are host and
+synthetic-provider checks, not actual app storage or final-scheduler acceptance.
+
+The [Android scratch host](#android-account-workflows-scratch-host) has separate
+build, linkage, original protected restore, Linked Devices, and device delivery gates.
+
+The reviewed opt-in JS readers add no durable store. The
+[`useAppView` hook](../../messenger-mobile/src/features/chats/hooks/useAppView.ts)
+no longer refreshes on mount, but that source change does not establish
+whole-app screen independence. See the mobile [application sink limits](../../messenger-mobile/docs/contract/sdk-api.md#application-owned-sinks)
+and [iOS account workflow evidence](../../messenger-mobile/e2e/ios/ACCOUNT-WORKFLOWS.md#current-outcome-and-evidence-scope-2026-12-17)
+for the reported checks and remaining acceptance gaps.
+
 ### Group media
 
 [GroupCallNative](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/GroupCallNative.swift#L84) binds owner membership and routes bytes. [GroupCallController](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/GroupCallController.swift#L160) checks operation identity, closure, and endpoint currency around sends. Peer and share state is in memory. Departure or shutdown can invalidate late results; neither proves remote cancellation.
@@ -280,4 +373,25 @@ See [compatibility-only native adapters](native-adapters.md) for the remaining M
 - **Host source checks:** [iOS](../../messenger-mobile/modules/react-native-tinkle-sdk/scripts/test_restricted_authorization.py) `test_classic_rejections_only_use_status_and_never_attach_nserror` and [Android](../../messenger-mobile/modules/react-native-tinkle-sdk/android/test_authorization.py) `test_classic_commands_and_view_pulls_reject_without_throwables` inspect status mapping, rejection arguments, and logging patterns. The same files check generated restricted paths in `test_app_generation_is_opt_in_and_check_rejects_module_edits` and `test_exact_outputs_and_check`, respectively.
 - **JS boundary:** [bridgeError.ts](../../messenger-mobile/modules/react-native-tinkle-sdk/src/bridgeError.ts) reads an allowlisted own data-property code without invoking a getter, builds a new error, and removes its stack. Unknown bridge or verification failures become `E_TINKLE_SDK`; unknown read statuses become `E_TINKLE_INVALID_RESPONSE`. [Unary tests](../../messenger-mobile/modules/react-native-tinkle-sdk/src/unary.test.ts): `keeps %s without native diagnostics or retry`, `rejects arbitrary codes, thrown strings and getters without reading diagnostics`. [Read tests](../../messenger-mobile/modules/react-native-tinkle-sdk/src/localReads.ios.test.ts): `only reviewed statuses cross the callback, including cancellation when native teardown throws`. [Account tests](../../messenger-mobile/modules/react-native-tinkle-sdk/src/account.test.ts): `deletion and retirement preserve recovery signals without carrying native error data`.
 
+- **Application sink:** [AppPersistence.ios.test.tsx](../../messenger-mobile/__tests__/AppPersistence.ios.test.tsx) keeps the actual App root, singleton store, DI, session gate, and navigation wired together with injected native/telemetry boundaries. The [dev bridge](../../messenger-mobile/src/devBridge.ts) exposes only allowlisted UI flags with no dispatch; [store](../../messenger-mobile/src/store/index.ts) disables automatic DevTools. Raw telemetry/progress logging is removed, and rejected telemetry calls are handled without diagnostic propagation. See [mobile sink limits](../../messenger-mobile/docs/contract/sdk-api.md#application-owned-sinks).
+
 **Open:** source checks and injected JS failures do not establish installed behavior. Verify nested exceptions, callbacks, stale delivery, and logs on both platforms with the actual bindings. Review [response updates and recipient evidence](sdk-coverage.md#response-updates) separately.
+
+### Android account workflows scratch host
+
+Android's [scratch candidate generator](../../messenger-mobile/modules/react-native-tinkle-sdk/android/candidate_host.py)
+prepares a separate host and provider source. The [default scratch screen](../../messenger-mobile/modules/react-native-tinkle-sdk/android/candidate-host/index.js.in)
+calls local self and user readers, authorization/self observers, and the existing
+Linked Devices review listener after manual restore. The reported 50 Python
+preparation/source/host checks include six injected JS tests and use synthetic
+packaging; neither count means all 47 registered methods were exercised.
+The default screen exposes no mutations. Native restore may recover enrollment,
+wipe work, and synchronization.
+
+`com.tinkle.stageonecandidate` is a fresh application namespace, not the installed
+app's enrollment. No genuine candidate AAR or disposable enrollment is available
+for cold testing yet. Kotlin/C++ compilation, AAR execution, original protected
+restore, and actual callback delivery remain open. These Android source checks
+do not change the iOS evidence. See [mobile registration](../../messenger-mobile/docs/contract/sdk-api.md#android-opt-in-registration)
+and the [Android account workflows candidate runbook](../../messenger-mobile/scripts/ACCOUNT-WORKFLOWS-ANDROID-CANDIDATE.md)
+for the separate build and runtime checks.
