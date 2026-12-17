@@ -1,4 +1,6 @@
 //! Encrypted Returning gateway tests. Inspect every content request after InitConnect.
+#[path = "support/mutation_response.rs"]
+mod mutation_response;
 #[allow(dead_code)]
 mod support;
 
@@ -27,6 +29,48 @@ use tokio::{
 
 const WAIT: Duration = Duration::from_secs(4);
 const SENSITIVE: i32 = p::ContentScope::Sensitive as i32;
+
+#[tokio::test]
+async fn duplicate_nested_hint_identity_requires_readback_not_toggle_replay() {
+    use mutation_response::{joined, message, scalar};
+    timeout(WAIT, async {
+        let (client, host, mut calls, _) = fixture(returning(), 42).await;
+        let malformed = joined([
+            message(
+                1,
+                p::ContentSettings {
+                    scopes: vec![SENSITIVE],
+                }
+                .encode_to_vec(),
+            ),
+            message(2, message(28, joined([scalar(1, 43), scalar(1, 42)]))),
+        ]);
+        let account = client.account();
+        tokio::join!(
+            async {
+                assert_eq!(
+                    account.set_sensitive_content(42, Enabled).await.unwrap(),
+                    Unconfirmed {
+                        observed: Some(Enabled)
+                    }
+                );
+            },
+            script(
+                &mut calls,
+                [
+                    (rpc::GET_CONTENT_SETTINGS, read(&[])),
+                    (rpc::SET_CONTENT_SETTING, Outcome::Payload(malformed)),
+                    (rpc::GET_CONTENT_SETTINGS, read(&[SENSITIVE])),
+                ]
+            )
+        );
+        assert!(calls.is_empty());
+        client.close().await;
+        host.close().await;
+    })
+    .await
+    .unwrap();
+}
 
 struct Keys;
 impl secure_channel::KeyStore for Keys {
@@ -597,14 +641,63 @@ async fn denial_on_open_channel_fences_preflight_and_post_dispatch_reply() {
 #[tokio::test]
 async fn same_owner_replacement_cannot_inherit_a_pending_change() {
     timeout(WAIT, async {
+        for dispatched in [false, true] {
+            let (client, host, mut calls, _) = fixture(returning(), 42).await;
+            let account = client.account();
+            let (result, ()) = tokio::join!(account.set_sensitive_content(42, Enabled), async {
+                let mut preflight = expect(&mut calls, rpc::GET_CONTENT_SETTINGS).await;
+                if dispatched {
+                    preflight.send(read(&[])).unwrap();
+                    preflight = expect(&mut calls, rpc::SET_CONTENT_SETTING).await;
+                }
+                client.replace_trust_source(returning()).await.unwrap();
+                let _ = preflight.send(if dispatched {
+                    changed(&[SENSITIVE])
+                } else {
+                    read(&[])
+                });
+            });
+            if dispatched {
+                assert_eq!(result.unwrap(), Unconfirmed { observed: None });
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(calls.is_empty());
+            client.close().await;
+            host.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_toggle_releases_writer_and_next_decision_reads_first() {
+    timeout(WAIT, async {
         let (client, host, mut calls, _) = fixture(returning(), 42).await;
         let account = client.account();
-        let (result, ()) = tokio::join!(account.set_sensitive_content(42, Enabled), async {
-            let preflight = expect(&mut calls, rpc::GET_CONTENT_SETTINGS).await;
-            client.replace_trust_source(returning()).await.unwrap();
-            let _ = preflight.send(read(&[]));
-        });
-        assert!(result.is_err());
+        let mut command = Box::pin(account.set_sensitive_content(42, Enabled));
+        let late = tokio::select! {
+            _ = &mut command => panic!("toggle completed before reply"),
+            reply = async {
+                expect(&mut calls, rpc::GET_CONTENT_SETTINGS).await.send(read(&[])).unwrap();
+                expect(&mut calls, rpc::SET_CONTENT_SETTING).await
+            } => reply,
+        };
+        assert!(matches!(
+            account.set_sensitive_content(42, Enabled).await,
+            Err(TinkleError::Sync(_))
+        ));
+        drop(command);
+        late.send(changed(&[SENSITIVE])).unwrap();
+        let (result, ()) = tokio::join!(
+            account.set_sensitive_content(42, Enabled),
+            script(
+                &mut calls,
+                [(rpc::GET_CONTENT_SETTINGS, read(&[SENSITIVE]))]
+            )
+        );
+        assert_eq!(result.unwrap(), AlreadySet);
         assert!(calls.is_empty());
         client.close().await;
         host.close().await;

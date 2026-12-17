@@ -3,7 +3,7 @@
 use crate::{FfiError, TinkleClient};
 use std::sync::Arc;
 
-/// Personal data for the current account. Keep this snapshot out of logs and caches.
+/// Personal data for the current account. Keep this snapshot out of logs and host caches.
 #[derive(uniffi::Record)]
 pub struct SelfProfile {
     /// Exact positive account ID as a decimal string.
@@ -24,6 +24,24 @@ impl From<tinkle_sdk::SelfProfile> for SelfProfile {
             display_name: profile.display_name,
             avatar_url: None,
         }
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct SelfProfileSubscription {
+    inner: tinkle_sdk::SelfProfileSubscription,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SelfProfileSubscription {
+    /// Current revision, then committed changes. Discard prior data on termination.
+    pub async fn next(&self) -> Result<Option<i64>, FfiError> {
+        Ok(self.inner.next().await?)
+    }
+
+    /// Stop this observer without interrupting account sync.
+    pub fn stop(&self) {
+        self.inner.stop();
     }
 }
 
@@ -134,7 +152,28 @@ impl TinkleClient {
             .into())
     }
 
-    /// Fetch the already authorized account's profile once. Does not restore enrollment.
+    /// Read committed owner data without connecting. An absent profile means unknown.
+    pub async fn local_self_profile(&self) -> Result<Option<SelfProfile>, FfiError> {
+        Ok(self
+            .core_client()
+            .account()
+            .local_self_profile()
+            .await?
+            .map(Into::into))
+    }
+
+    /// Observe local revisions without starting synchronization.
+    pub async fn subscribe_self_profile(&self) -> Result<Arc<SelfProfileSubscription>, FfiError> {
+        Ok(Arc::new(SelfProfileSubscription {
+            inner: self
+                .core_client()
+                .account()
+                .subscribe_self_profile()
+                .await?,
+        }))
+    }
+
+    /// Compatibility network request. Never use as a fallback on a local miss.
     pub async fn get_self_profile(&self) -> Result<SelfProfile, FfiError> {
         let profile = self.core_client().account().get_self_profile().await?;
         Ok(profile.into())
@@ -652,11 +691,21 @@ mod tests {
     #[tokio::test]
     async fn self_profile_export_distinguishes_offline_and_signed_out() {
         let client = offline_client();
+        assert!(client.local_self_profile().await.is_err());
+        assert!(client.subscribe_self_profile().await.is_err());
         assert!(matches!(
             client.get_self_profile().await,
             Err(FfiError::NotConnected)
         ));
         client.logout().await.unwrap();
+        assert!(matches!(
+            client.local_self_profile().await,
+            Err(FfiError::Auth(_))
+        ));
+        assert!(matches!(
+            client.subscribe_self_profile().await,
+            Err(FfiError::Auth(_))
+        ));
         assert!(matches!(
             client.get_self_profile().await,
             Err(FfiError::Auth(_))

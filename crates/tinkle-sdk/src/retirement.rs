@@ -46,6 +46,7 @@ pub enum EnrollmentObservation {
 /// One exact protected enrollment paired with the local source installation.
 #[derive(Clone)]
 pub(crate) struct RetainedEnrollment {
+    pub(crate) profile: Arc<std::sync::OnceLock<Arc<crate::client::self_profile::ProfileDemand>>>,
     pub(crate) trust: ServerTrust,
     pub(crate) reference: DeviceEnrollmentReference,
     pub(crate) user_id: i64,
@@ -262,6 +263,7 @@ impl RetirementObserver {
         let mut state = self.binding.lock().unwrap_or_else(|e| e.into_inner());
         state.advance();
         let binding = Arc::new(RetainedEnrollment {
+            profile: Default::default(),
             trust,
             reference: reference(status),
             user_id: status.user_id,
@@ -320,7 +322,7 @@ impl RetirementObserver {
     }
 
     /// Retain the full reference without holding a lock across network I/O.
-    fn current(&self) -> Option<Arc<RetainedEnrollment>> {
+    pub(crate) fn current(&self) -> Option<Arc<RetainedEnrollment>> {
         self.binding
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -423,7 +425,7 @@ impl RetirementObserver {
 }
 
 /// Project the complete immutable lookup input; it carries no admission authority.
-fn reference(status: &DeviceEnrollmentStatus) -> DeviceEnrollmentReference {
+pub(crate) fn reference(status: &DeviceEnrollmentStatus) -> DeviceEnrollmentReference {
     DeviceEnrollmentReference {
         session_id: status.session_id.clone(),
         handle: status.handle.clone(),

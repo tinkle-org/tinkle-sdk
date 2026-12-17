@@ -1,6 +1,6 @@
-# Stage 0.2: compatibility-only native adapters
+# Compatibility-only native adapters
 
-At [pin `95f17503ad84`](../PROTO_PINNING.md), the Rust and FFI source review counts **72/239 typed candidates, 0 mixed-only, and 167 compatibility-only** Mobile RPCs. Each compatibility-only RPC has a non-refused protobuf byte adapter. A [workflow](native-workflows.md) may use it internally without making it a typed candidate.
+At [pin `95f17503ad84`](../PROTO_PINNING.md), the Rust and FFI source review counts **82/239 typed candidates, 0 mixed-only, and 157 compatibility-only** Mobile RPCs. Each compatibility-only RPC has a non-refused protobuf byte adapter. A [workflow](native-workflows.md) may use it internally without making it a typed candidate.
 
 All 15 earlier encoded examples remain as `mixed_path` alongside a typed `native_path` for the same RPC. Neither those alternatives nor separate retries add rows here. Test names identify source evidence, not runs, app or JS exposure, installed platform approval, or recipient replay.
 
@@ -14,14 +14,14 @@ python3 -B -c '
 import json, sys
 rows = [(r["route_owner"], p, r) for p, r in json.load(sys.stdin)["rpcs"].items()
         if r["scope"] == "Mobile" and r["native_path"] is None and r["mixed_path"] is None]
-assert len(rows) == 167 and all(r["byte_adapter"] and not r["refused"] for _, _, r in rows)
+assert len(rows) == 157 and all(r["byte_adapter"] and not r["refused"] for _, _, r in rows)
 for owner, path, r in sorted(rows):
     test = r.get("execution_test", r.get("dispatch_test", "-"))
     print(owner, path, r["byte_adapter"], r["execution"], test, r["trigger"], r["mobile_refs"])
 '
 ```
 
-Resolve `mobile_refs` in the [mobile ledger](../../messenger-mobile/docs/contract/methods.md). The [SDK audit](../scripts/sdk-coverage.py) marks 102 dispatch-only, 53 open, and 12 focused (eight job routes, two file reads, search, and sticker lookup). Focused evidence need not exercise the byte export.
+Resolve `mobile_refs` in the [mobile ledger](../../messenger-mobile/docs/contract/methods.md). The current [SDK audit](../scripts/sdk-coverage.py) join marks 95 dispatch-only, 48 open, and 14 focused (eight job routes, two file reads, two account preference reads, search, and sticker lookup). Focused evidence need not exercise the byte export. The 41 focused account workflow RPCs do not promote these compatibility dependencies. The separate [independent response review](sdk-coverage.md#account-and-contacts-mutation-wire-validation) closes only 19 Account/Contacts host Verify cells, not this backlog or native/platform acceptance.
 
 ## Shared behavior
 
@@ -30,26 +30,36 @@ Resolve `mobile_refs` in the [mobile ledger](../../messenger-mobile/docs/contrac
 - Unless noted, adapters decode the named request, call once, and re-encode the reply. Malformed input returns `FfiError::Codec`. There is no result persistence, automatic retry, or caller cancel token.
 - Dropping a waiter does not undo server work. Reread after an uncertain mutation and discard stale delivery. Native task cancellation remains unverified.
 
-## Named unaries (102) — `service_catalog::impl_services!`
+## Named unaries (97) — `service_catalog::impl_services!`
 
-[FFI `export_services!`](../bindings/tinkle-sdk-ffi/src/service_catalog.rs) and [SDK `invoke(true)`](../crates/tinkle-sdk/src/service_catalog.rs) cap incoming and re-encoded requests at 256 KiB. Require Returning; bind and recheck the same generation, reconciliation epoch, and source revision. Only `Messages/SetDialogPin` and `MoveDialogToSpace` add target validation here; move also requires a nonnegative space ID. The other 100 have no method-specific `validate!` checks.
+[FFI `export_services!`](../bindings/tinkle-sdk-ffi/src/service_catalog.rs) and [SDK `invoke(true)`](../crates/tinkle-sdk/src/service_catalog.rs) cap incoming and re-encoded requests at 256 KiB. Require Returning; bind and recheck the same generation, reconciliation epoch, and source revision. Only `Messages/SetDialogPin` and `MoveDialogToSpace` add target validation within this compatibility subset; move also requires a nonnegative space ID. The other 95 have no method-specific `validate!` checks.
 
 For both macro groups, the Returning branch can [process response hints](sdk-coverage.md#response-updates), including dialog refresh on empty updates for pin/move. Hints do not validate domain success, persist the reply, or advance a replay cursor.
 
 - [Routing](../crates/tinkle-sdk/tests/service_catalog.rs#L491): `named_unaries_cross_returning_once_each` uses empty replies. `local_identity_is_not_a_returning_generation` rejects `GetMyEntitlements` without Returning. [FFI](../bindings/tinkle-sdk-ffi/src/service_catalog.rs#L110): `named_adapters_decode_before_admission` rejects malformed bytes. **Gap:** paired permission, reply, and lost-mutation tests per method.
 - Caller policy differs. [iOS `perform`](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/TinkleSession.swift#L498) checks the owner for phone changes and blocks generic `CreateRefund`. [Refund review](../crates/tinkle-sdk/src/billing/refund.rs) and [checkout](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/PremiumCheckout.swift#L81) recheck the receipt, consent, and cancellation, save the original before submission, and require a definitive original-key miss plus fresh confirmation for exact retry. [Swift fixtures](../../messenger-mobile/modules/react-native-tinkle-sdk/tests/storekit/BillingTests.swift): `testRefundRecoveryAndExactExplicitRetry`, `testRefundRechecksReceiptAndNeverReplaysOnAmbiguousLookup`.
 
-## Facade macro (52) — `services::typed_methods!`
+## Facade macro (47) — `services::typed_methods!`
 
 [FFI `service_methods!`](../bindings/tinkle-sdk-ffi/src/services.rs) caps requests at 256 KiB, including room and search below. The [SDK macro](../crates/tinkle-sdk/src/services.rs#L435) validates per method, then calls `invoke(false)`. With Returning it uses the same scope checks and hints as named unaries; otherwise it falls back to `call_typed` under base admission without those checks or hints. Replies generally get protobuf decoding only.
 
 | Family | Local checks and limits of evidence |
 | --- | --- |
-| [Account (5)](../crates/tinkle-sdk/src/services.rs#L968) | Profile lengths, username ≤64 bytes (empty allowed on update), positive gallery photo and revision for select/delete. **Gap:** direct success and stale revision refusal. |
 | [Messages (24)](../crates/tinkle-sdk/src/services.rs#L724) | Targets, IDs, scopes, edit content, paging, and poll options as applicable. Scheduled lookup selects IDs or keys; cancellation is a separate ID mutation. [Tests](../crates/tinkle-sdk/tests/messages_service_regressions.rs): `all_messages_methods_cross_the_encrypted_boundary` checks dispatch; `scheduled_selection_and_poll_close_validate_before_transport` rejects bad selectors. **Gap:** cancellation receipt matching. |
 | [Stickers (23)](../crates/tinkle-sdk/src/services.rs#L1056) | Pack names, versions, revision and ordering checks vary; recent/favorite reads have empty validators. `GetStickerAssets` selects IDs or exact references. [Composer](../crates/tinkle-sdk/src/sending/attachments.rs#L211) additionally checks one matching version and metadata. [Test](../crates/tinkle-sdk/tests/support/attachment_composer.rs#L424): `sticker_lost_reply_reopens_without_lookup_or_resend`. **Gap:** direct wrong-version replies and paired pack tests. |
 
 [Group management](../crates/tinkle-sdk/src/group_membership/management.rs#L222), not the adapters, checks group ownership via `Messages/GetChats`, channel owner/admin video-chat rights via `Channels/GetParticipant`, and call ID, room, state, and revision via `Calls/GetGroupCall`. [Fixture](../crates/tinkle-sdk/tests/support/group_management.rs#L93): `group_management_confirm_restart_race_and_stale_views` covers group recovery and stale views, not channel rights.
+
+The five Account facade methods previously counted here now have
+[typed owner paths](native-workflows.md#owner-identity), so their byte alternatives
+are not compatibility-only rows. Their [19-reply wire validation](sdk-coverage.md#account-and-contacts-mutation-wire-validation)
+and deterministic cancellation, retained-negative, and read-repair fixtures now
+have independent host Verify closure for the exact 19 reviewed workflows. That
+does not qualify the byte alternatives or every response path.
+Host checksum agreement remains 600, not evidence of a new export or native
+acceptance. [Schema 11 recovery](device-enrollment.md#account-runtime-recovery),
+native cache protection, and the [Android scratch handoff](native-workflows.md#android-account-workflows-scratch-host)
+must be checked independently of adapter counts.
 
 ## Durable status and cancellation (8) — `actions::run_action`
 

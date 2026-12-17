@@ -13,6 +13,7 @@
 use prost::Message;
 
 use crate::client::Client;
+use crate::directory::{carriers, UserIngress};
 use crate::errors::TinkleError;
 use tinkle_sdk_schema::proto as p;
 
@@ -468,8 +469,41 @@ where
     let mut buf = Vec::with_capacity(req.encoded_len());
     req.encode(&mut buf)
         .map_err(|e| TinkleError::Codec(format!("encode {method}: {e}")))?;
-    let out = client.call_raw(method, buf, timeout_ms).await?;
-    Resp::decode(&*out).map_err(|e| TinkleError::Codec(format!("decode {method}: {e}")))
+    let carrier = carriers::owns(method);
+    let (budget, ingress) = if carrier {
+        let budget = client.call_budget(timeout_ms)?;
+        let ingress = Box::pin(UserIngress::capture(client)).await?;
+        (Some(budget), ingress)
+    } else {
+        (None, None)
+    };
+    let caller = ingress.as_ref().map_or(client, |value| value.caller());
+    let remaining = budget
+        .as_ref()
+        .map(Client::remaining_timeout_ms)
+        .transpose()?
+        .unwrap_or(timeout_ms);
+    let result = caller.call_raw(method, buf, remaining).await;
+    let out = carriers::received(method, result, ingress.as_ref())?;
+    let response = crate::service_catalog::mutation_response::validate(method, &out)
+        .and_then(|()| {
+            Resp::decode(out.as_slice())
+                .map_err(|e| TinkleError::Codec(format!("decode {method}: {e}")))
+        })
+        .inspect_err(|_| carriers::retain_rejected(method, Some(&out), ingress.as_ref()))?;
+    if carrier {
+        // Clone only the scoped handle, never the response or a stored receipt.
+        let caller = caller.clone();
+        Box::pin(carriers::finish(
+            &caller,
+            method,
+            &req.encode_to_vec(),
+            &out,
+            ingress,
+        ))
+        .await;
+    }
+    Ok(response)
 }
 
 /// An explicit server anchor takes precedence. With incomplete acceptance data,
@@ -912,30 +946,22 @@ impl<'a> Account<'a> {
         if !tinkle_sdk_schema::sync::session_id(session_id) {
             return Err(TinkleError::Codec("invalid session identifier".into()));
         }
-        let generation = self.client.session_generation()?;
-        let caller = self.client.for_session_generation(generation.clone());
-        // Invalidate an in-flight read before dispatch, including ambiguous outcomes.
-        self.client.session_state.dirty(Some(generation.clone()));
-        let response: Result<tinkle_sdk_schema::proto::ConfirmSessionResponse, TinkleError> =
-            call_typed(
-                &caller,
-                tinkle_sdk_schema::methods::accountservice::CONFIRM_SESSION,
-                &tinkle_sdk_schema::proto::ConfirmSessionRequest {
-                    session_id: session_id.into(),
-                },
-                3_000,
-            )
-            .await;
-        self.client.session_state.dirty(Some(generation.clone()));
-        let session = response?
+        let response = crate::service_catalog::session_command(
+            self.client,
+            tinkle_sdk_schema::methods::accountservice::CONFIRM_SESSION,
+            &p::ConfirmSessionRequest {
+                session_id: session_id.into(),
+            },
+            |r: &p::ConfirmSessionResponse| {
+                tinkle_sdk_schema::tinkle_response_updates!(ConfirmSessionResponse, r)
+            },
+        )
+        .await?;
+        let session = response
             .session
             .ok_or_else(|| TinkleError::Codec("missing confirmed session".into()))?;
         if session.id != session_id || session.current || session.unconfirmed {
             return Err(TinkleError::Codec("invalid confirmed session".into()));
-        }
-        // Transport retirement cannot undo a confirmed mutation; local sign-out remains terminal.
-        if self.client.is_signed_out() {
-            return Err(TinkleError::SignedOut);
         }
         Ok(session)
     }
@@ -945,13 +971,15 @@ impl<'a> Account<'a> {
         if !crate::enrollment::uuid(session_id) {
             return Err(TinkleError::Codec("invalid session identifier".into()));
         }
-        let response: tinkle_sdk_schema::proto::RevokeSessionResponse = call_typed(
+        let response = crate::service_catalog::session_command(
             self.client,
             tinkle_sdk_schema::methods::accountservice::REVOKE_SESSION,
-            &tinkle_sdk_schema::proto::RevokeSessionRequest {
+            &p::RevokeSessionRequest {
                 session_id: session_id.into(),
             },
-            3_000,
+            |r: &p::RevokeSessionResponse| {
+                tinkle_sdk_schema::tinkle_response_updates!(RevokeSessionResponse, r)
+            },
         )
         .await?;
         Ok(response.revoked)
@@ -959,11 +987,13 @@ impl<'a> Account<'a> {
 
     /// Revoke every other device, preserving this device and its local enrollment.
     pub async fn revoke_other_sessions(&self) -> Result<bool, TinkleError> {
-        let response: tinkle_sdk_schema::proto::RevokeSessionsResponse = call_typed(
+        let response = crate::service_catalog::session_command(
             self.client,
             tinkle_sdk_schema::methods::accountservice::REVOKE_SESSIONS,
-            &tinkle_sdk_schema::proto::RevokeSessionsRequest {},
-            3_000,
+            &p::RevokeSessionsRequest {},
+            |r: &p::RevokeSessionsResponse| {
+                tinkle_sdk_schema::tinkle_response_updates!(RevokeSessionsResponse, r)
+            },
         )
         .await?;
         Ok(response.revoked)

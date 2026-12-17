@@ -155,6 +155,26 @@ enum Transition {
         Vec<tinkle_sdk_schema::proto::Session>,
     ),
     Dirty(Option<Arc<LiveGeneration>>),
+    CommandStarted(Arc<LiveGeneration>),
+}
+
+/// The caller may drop its future after the server has performed the command.
+/// Leave a read due on the original account, never a second command.
+pub(crate) struct CommandReview<'a> {
+    caller: &'a Client,
+    generation: &'a Arc<LiveGeneration>,
+}
+
+impl Drop for CommandReview<'_> {
+    fn drop(&mut self) {
+        if self.caller.transfer_application_fence().is_ok()
+            && self.caller.session_state.active_on(self.generation)
+        {
+            self.caller
+                .session_state
+                .dirty(Some(self.generation.clone()));
+        }
+    }
 }
 
 /// Single latest-value mailbox: slow consumers coalesce revisions, never terminal state.
@@ -226,6 +246,7 @@ pub(crate) struct SessionCoordinator {
 
 /// Only this owner consumes ingress, assigns revisions, and registers consumers.
 struct Reducer {
+    denied: bool,
     rx: mpsc::Receiver<Transition>,
     state: SessionState,
     generation: Option<Arc<LiveGeneration>>,
@@ -236,9 +257,20 @@ struct Reducer {
     authorization_closed: CancelToken,
     dirty: bool,
     demand: u64,
+    preference_epoch: u128,
 }
 
 impl SessionCoordinator {
+    /// Fence older reads immediately, but don't issue a speculative pre-commit fetch.
+    pub(crate) fn begin_command<'a>(
+        &self,
+        caller: &'a Client,
+        generation: &'a Arc<LiveGeneration>,
+    ) -> CommandReview<'a> {
+        self.submit(Transition::CommandStarted(generation.clone()));
+        CommandReview { caller, generation }
+    }
+
     /// Allocate bounded ingress without requiring an entered async runtime at construction.
     pub(crate) fn new(signed_out: bool) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(1);
@@ -250,6 +282,7 @@ impl SessionCoordinator {
         Arc::new(Self {
             tx,
             owner: Mutex::new(Reducer {
+                denied: false,
                 rx,
                 state: SessionState {
                     revision: 0,
@@ -275,6 +308,7 @@ impl SessionCoordinator {
                 authorization_closed: CancelToken::new(),
                 dirty: false,
                 demand: 0,
+                preference_epoch: 0,
             }),
             review_wake: Notify::new(),
             review_task: Mutex::new(None),
@@ -373,11 +407,26 @@ impl SessionCoordinator {
     }
     pub(crate) fn active_on(&self, generation: &Arc<LiveGeneration>) -> bool {
         let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-        owner.matches(generation)
-            && owner.state.status.authorization == SessionAuthorization::Active
-            && generation.returning
-            && generation.open.load(Ordering::SeqCst)
-            && !generation.retiring.load(Ordering::SeqCst)
+        owner.active_on(generation)
+    }
+
+    /// An accepted command can finish after transport loss, but not denial or replacement.
+    pub(crate) fn accepts_command_reply(&self, generation: &Arc<LiveGeneration>) -> bool {
+        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        owner.matches(generation) && !owner.denied && owner.state.reason.is_none()
+    }
+
+    pub(crate) fn review_current(&self, generation: &Arc<LiveGeneration>, demand: u64) -> bool {
+        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        owner.active_on(generation) && owner.demand == demand && !owner.dirty
+    }
+
+    // An outstanding review makes the prior display stale even before SQLite withdrawal.
+    pub(crate) fn preference_epoch(&self, generation: &Arc<LiveGeneration>) -> Option<(u128, u64)> {
+        let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        owner
+            .active_on(generation)
+            .then_some((owner.preference_epoch, owner.demand))
     }
 
     /// Called once at socket installation, after the Returning proof becomes active.
@@ -406,7 +455,11 @@ impl SessionCoordinator {
     pub(crate) fn denial(&self, generation: Arc<LiveGeneration>) {
         self.submit(Transition::Denial(generation));
     }
-    /// Test inspection of the authoritative proof projection, not a parallel authentication flag.
+    /// Offline access must distinguish a known denial from ordinary disconnection.
+    pub(crate) fn denied(&self) -> bool {
+        self.owner.lock().unwrap_or_else(|e| e.into_inner()).denied
+    }
+
     #[cfg(test)]
     pub(crate) fn authenticated(&self) -> bool {
         self.snapshot().status.authorization == SessionAuthorization::Active
@@ -449,9 +502,41 @@ impl SessionCoordinator {
         })));
     }
 
+    // Retry with a new preflight and read, never a reply captured before a missing fence.
+    async fn retry_review(
+        &self,
+        generation: &Arc<LiveGeneration>,
+        demand: u64,
+        attempt: u32,
+    ) -> bool {
+        if attempt >= 3 {
+            return false;
+        }
+        let delay = tokio::time::sleep(std::time::Duration::from_secs(2 << attempt));
+        tokio::pin!(delay);
+        loop {
+            let wake = self.review_wake.notified();
+            if !self.review_current(generation, demand) {
+                return false;
+            }
+            tokio::select! {biased;
+                _=generation.closed.cancelled()=>return false,
+                _=&mut delay=>break,
+                _=wake=>{},
+            }
+        }
+        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if !owner.active_on(generation) || owner.demand != demand || owner.dirty {
+            return false;
+        }
+        owner.dirty = true;
+        true
+    }
+
     /// Fetch sequentially with bounded failure backoff. Generation closure cancels old read work.
     async fn review_loop(&self, client: Client) {
         let mut failures = 0u32;
+        let mut retry: Option<(Arc<LiveGeneration>, u64, u32)> = None;
         loop {
             let wake = self.review_wake.notified();
             let fetch = {
@@ -460,7 +545,7 @@ impl SessionCoordinator {
                     let fetch = owner
                         .generation
                         .clone()
-                        .filter(|g| g.open.load(Ordering::SeqCst))
+                        .filter(|g| owner.active_on(g))
                         .map(|g| (g, owner.demand));
                     if fetch.is_some() {
                         owner.dirty = false;
@@ -475,6 +560,21 @@ impl SessionCoordinator {
                 continue;
             };
             let caller = client.for_session_generation(generation.clone());
+            let attempt = retry
+                .take()
+                .filter(|(g, d, _)| Arc::ptr_eq(g, &generation) && *d == demand)
+                .map_or(0, |(_, _, n)| n);
+            let review = if let Some(profile) = generation.profile.get() {
+                tokio::select! {biased;
+                    _=generation.closed.cancelled()=>{failures=0;continue},
+                    result=crate::preferences::begin_review(&caller,profile.owner)=>result.map(Some),
+                }
+            } else {
+                Ok(None)
+            };
+            if !self.review_current(&generation, demand) {
+                continue;
+            }
             let account = caller.account();
             let result = tokio::select! { biased;
                 _ = generation.closed.cancelled() => { failures = 0; continue; },
@@ -483,9 +583,44 @@ impl SessionCoordinator {
             match result {
                 Ok(sessions) => {
                     failures = 0;
-                    self.submit(Transition::Review(generation, demand, sessions));
+                    if !self.review_current(&generation, demand) {
+                        continue;
+                    }
+                    let write = review.and_then(|r| r.map(|r| r.prepare(&sessions)).transpose());
+                    self.submit(Transition::Review(generation.clone(), demand, sessions));
+                    let result = match write {
+                        Ok(None) => continue,
+                        Ok(Some(write)) => tokio::select! {biased;
+                            _=generation.closed.cancelled()=>continue,
+                            result=write.commit(demand)=>result,
+                        },
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        if !self.review_current(&generation, demand) {
+                            continue;
+                        }
+                        if !matches!(error, TinkleError::Codec(_) | TinkleError::SignedOut)
+                            && self.retry_review(&generation, demand, attempt).await
+                        {
+                            retry = Some((generation, demand, attempt + 1));
+                        } else if self.review_current(&generation, demand) {
+                            tracing::warn!("session summary unavailable until next review");
+                        }
+                    }
                 }
-                Err(_) => {
+                Err(error) => {
+                    if let Ok(Some(review)) = review {
+                        tokio::select! {biased;
+                            _=generation.closed.cancelled()=>{failures=0;continue},
+                            result=review.reject(demand,&error)=>if result.is_err() && self.review_current(&generation,demand){
+                                tracing::warn!("session summary withdrawal failed");
+                            },
+                        }
+                    }
+                    if !self.review_current(&generation, demand) {
+                        continue;
+                    }
                     self.dirty(Some(generation.clone()));
                     failures = failures.saturating_add(1);
                     let delay = std::time::Duration::from_secs((1u64 << failures.min(5)).min(30));
@@ -500,6 +635,13 @@ impl SessionCoordinator {
 }
 
 impl Reducer {
+    fn active_on(&self, generation: &Arc<LiveGeneration>) -> bool {
+        self.matches(generation)
+            && self.state.status.authorization == SessionAuthorization::Active
+            && generation.returning
+            && generation.open.load(Ordering::SeqCst)
+            && !generation.retiring.load(Ordering::SeqCst)
+    }
     /// Reduce one typed transition and replace the latest mailbox atomically with the snapshot.
     fn apply(&mut self, event: Transition) {
         let previous = self.state.clone();
@@ -509,6 +651,7 @@ impl Reducer {
                 if !signed_out && generation.open.load(Ordering::SeqCst) =>
             {
                 self.generation = Some(generation);
+                self.preference_epoch = rand::random();
                 self.state.status.network = SessionNetwork::Available;
                 self.state.status.authorization = SessionAuthorization::Unknown;
                 self.state.sessions = None;
@@ -529,12 +672,14 @@ impl Reducer {
                         .as_ref()
                         .is_some_and(|g| g.returning && g.open.load(Ordering::SeqCst))
                 {
+                    self.denied = false;
                     SessionAuthorization::Active
                 } else {
                     SessionAuthorization::Unknown
                 };
             }
             Transition::Denial(generation) if !signed_out && self.matches(&generation) => {
+                self.denied = true;
                 self.state.status.authorization = SessionAuthorization::Unknown;
                 self.state.sessions = None;
                 self.dirty = true;
@@ -551,6 +696,12 @@ impl Reducer {
             Transition::Cleanup(status) => self.state.status.cleanup = status,
             Transition::Store(safe) => self.state.status.restart_safe_store = safe,
             Transition::Observation(value) => self.state.status.enrollment_observation = value,
+            Transition::CommandStarted(generation) if self.active_on(&generation) => {
+                // Fold queued work into the guaranteed completion read. A later
+                // live hint can still request an independent read during the call.
+                self.dirty = false;
+                self.demand = self.demand.saturating_add(1);
+            }
             Transition::Dirty(generation)
                 if !signed_out && generation.as_ref().is_none_or(|g| self.matches(g)) =>
             {
@@ -558,17 +709,10 @@ impl Reducer {
                 self.demand = self.demand.saturating_add(1);
             }
             Transition::Review(generation, demand, sessions)
-                if !signed_out
-                    && self.matches(&generation)
-                    && generation.open.load(Ordering::SeqCst)
-                    && self.state.status.authorization == SessionAuthorization::Active =>
+                if self.active_on(&generation) && self.demand == demand =>
             {
-                // A newer hint/confirmation fences this old snapshot; refetch instead.
-                if self.demand == demand {
-                    self.state.sessions = Some(sessions);
-                } else {
-                    self.dirty = true;
-                }
+                // Newer demand owns scheduling, including a pending command's exit guard.
+                self.state.sessions = Some(sessions);
             }
             _ => {}
         }
@@ -625,6 +769,53 @@ mod tests {
         owner.network(generation.clone(), true);
         owner.authentication(true);
         generation
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistence_retry_preserves_review_and_yields_to_new_demand() {
+        let owner = SessionCoordinator::new(false);
+        let generation = active(&owner);
+        let demand = owner.owner.lock().unwrap().demand;
+        let start = tokio::time::Instant::now();
+        for attempt in 0..=3 {
+            owner.owner.lock().unwrap().dirty = false;
+            owner.submit(Transition::Review(generation.clone(), demand, vec![]));
+            assert_eq!(
+                owner.retry_review(&generation, demand, attempt).await,
+                attempt < 3
+            );
+            assert_eq!(owner.snapshot().sessions, Some(vec![]));
+            let state = owner.owner.lock().unwrap();
+            assert_eq!(state.demand, demand);
+            assert_eq!(state.dirty, attempt < 3);
+        }
+        assert_eq!(start.elapsed().as_secs(), 14);
+        let (scheduled, ()) = tokio::join!(owner.retry_review(&generation, demand, 0), async {
+            owner.dirty(Some(generation.clone()))
+        });
+        assert!(!scheduled);
+        assert_eq!(start.elapsed().as_secs(), 14);
+        let replacement = active(&owner);
+        let current = owner.owner.lock().unwrap().demand;
+        owner.owner.lock().unwrap().dirty = false;
+        assert!(!owner.retry_review(&generation, current, 0).await);
+        assert!(owner.review_current(&replacement, current));
+    }
+
+    #[test]
+    fn session_freshness_expires_at_demand_and_connection_boundaries() {
+        let owner = SessionCoordinator::new(false);
+        let first = active(&owner);
+        let initial = owner.preference_epoch(&first).unwrap();
+        owner.dirty(Some(first.clone()));
+        let pending = owner.preference_epoch(&first).unwrap();
+        assert_eq!(initial.0, pending.0);
+        assert_ne!(initial.1, pending.1);
+        owner.network(first.clone(), false);
+        assert!(owner.preference_epoch(&first).is_none());
+        let second = active(&owner);
+        assert_ne!(initial.0, owner.preference_epoch(&second).unwrap().0);
+        assert!(owner.preference_epoch(&first).is_none());
     }
 
     #[tokio::test]

@@ -1,0 +1,408 @@
+use super::*;
+use crate::session_review_tests::mutation_response as wire;
+use wire::{joined, message, scalar};
+
+fn samples() -> Vec<(&'static str, u32, Vec<u8>)> {
+    let notification = p::NotificationSetting {
+        scope: 1,
+        enabled: Some(true),
+        preview: Some(false),
+        sound: "bell".into(),
+    };
+    let photo = p::ProfilePhoto {
+        photo_id: 9,
+        user_id: 42,
+        file_id: 81,
+        created_at: Some(prost_types::Timestamp {
+            seconds: 1_800_000_000,
+            nanos: 1,
+        }),
+        thumbnail: Some(p::Thumbnail {
+            file_id: 82,
+            width: 80,
+            height: 80,
+        }),
+        representation_revision: Some(2),
+        ..Default::default()
+    };
+    let contact = p::Contact {
+        user_id: 8,
+        first_name: "Ada".into(),
+        last_name: Some("L".into()),
+        phone: "+12025550123".into(),
+        custom_id: "one".into(),
+    };
+    vec![
+        (
+            a::UPDATE_NOTIFICATION_SETTING,
+            2,
+            p::UpdateNotificationSettingResponse {
+                setting: Some(notification.clone()),
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            a::RESET_NOTIFICATION_SETTINGS,
+            2,
+            p::ResetNotificationSettingsResponse {
+                settings: (1..=3)
+                    .map(|scope| p::NotificationSetting {
+                        scope,
+                        ..notification.clone()
+                    })
+                    .collect(),
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            a::SET_PRIVACY,
+            2,
+            p::SetPrivacyResponse {
+                setting: Some(p::PrivacySetting {
+                    kind: 1,
+                    allow_value: 2,
+                    rules: vec![
+                        p::PrivacyRule {
+                            target_id: 8,
+                            action: 1,
+                        },
+                        p::PrivacyRule {
+                            target_id: 9,
+                            action: 2,
+                        },
+                    ],
+                }),
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            a::CHANGE_PHONE_NUMBER,
+            2,
+            p::ChangePhoneNumberResponse {
+                phone_number: "+12025550123".into(),
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            a::SET_CONTENT_SETTING,
+            2,
+            p::SetContentSettingResponse {
+                settings: Some(p::ContentSettings { scopes: vec![1] }),
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            a::UPDATE_PROFILE,
+            2,
+            p::UpdateProfileResponse {
+                profile: Some(p::Profile {
+                    name: "Name".into(),
+                    about: "About".into(),
+                }),
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            a::UPDATE_USERNAME,
+            2,
+            p::UpdateUsernameResponse {
+                username: Some(p::Username {
+                    username: "other".into(),
+                    assigned_at: Some(prost_types::Timestamp {
+                        seconds: 1_800_000_000,
+                        nanos: 1,
+                    }),
+                }),
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            a::SELECT_PROFILE_PHOTO,
+            3,
+            p::SelectProfilePhotoResponse {
+                photo: Some(photo),
+                gallery_revision: 13,
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            a::DELETE_PROFILE_PHOTO,
+            4,
+            p::DeleteProfilePhotoResponse {
+                deleted: true,
+                selected_photo_id: 7,
+                gallery_revision: 14,
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            a::CONFIRM_SESSION,
+            2,
+            p::ConfirmSessionResponse {
+                session: Some(p::Session {
+                    id: "78e5c289-656b-4428-a091-2dddf6828465".into(),
+                    current: false,
+                    unconfirmed: false,
+                    device_model: "device".into(),
+                    app_build: "001".into(),
+                    ..Default::default()
+                }),
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            a::REVOKE_SESSION,
+            2,
+            p::RevokeSessionResponse {
+                revoked: true,
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            a::REVOKE_SESSIONS,
+            2,
+            p::RevokeSessionsResponse {
+                revoked: true,
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            c::IMPORT_CONTACTS,
+            3,
+            p::ImportContactsResponse {
+                imported_contacts: vec![
+                    p::ImportedContact {
+                        user_id: 8,
+                        custom_id: "one".into(),
+                    },
+                    p::ImportedContact {
+                        user_id: 0,
+                        custom_id: "two".into(),
+                    },
+                ],
+                retry_contacts: vec![contact.clone()],
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            c::ADD_CONTACT,
+            2,
+            p::AddContactResponse {
+                contact: Some(contact),
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            c::DELETE_CONTACTS,
+            4,
+            p::DeleteContactsResponse {
+                success: false,
+                deleted_count: 1,
+                failed_custom_ids: vec!["two".into(), "three".into()],
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            c::DELETE_BY_PHONES,
+            2,
+            p::DeleteByPhonesResponse {
+                success: true,
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            c::RESET_SAVED,
+            2,
+            p::ResetSavedResponse {
+                success: true,
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            c::BLOCK,
+            2,
+            p::BlockResponse {
+                blocked: true,
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+        (
+            c::UNBLOCK,
+            2,
+            p::UnblockResponse {
+                unblocked: true,
+                updates: vec![],
+            }
+            .encode_to_vec(),
+        ),
+    ]
+}
+
+#[test]
+fn repeated_update_budget_is_per_entry_not_per_change_tag() {
+    let mut wire = p::RevokeSessionResponse {
+        revoked: true,
+        updates: vec![],
+    }
+    .encode_to_vec();
+    let hint = message(
+        2,
+        p::Update {
+            change: Some(p::update::Change::UserChanged(p::UserChanged {
+                user_id: 42,
+            })),
+        }
+        .encode_to_vec(),
+    );
+    for _ in 0..4096 {
+        wire.extend_from_slice(&hint);
+    }
+    validate(a::REVOKE_SESSION, &wire).unwrap();
+    wire.extend_from_slice(&hint);
+    assert!(validate(a::REVOKE_SESSION, &wire).is_err());
+    // Cross the descriptor validator's per-buffer limit with legal repeated hints.
+    let hint = message(2, message(32, message(1, [1; 80])));
+    let large = hint.repeat(4096);
+    assert!(large.len() > 262144);
+    validate(a::REVOKE_SESSION, &large).unwrap();
+}
+
+// Generate duplicate occurrences, not duplicate values in legal repeated fields.
+fn duplicates(name: &str, bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut corruptions = Vec::new();
+    let mut wire = bytes;
+    while !wire.is_empty() {
+        let start = bytes.len() - wire.len();
+        let (tag, kind) = decode_key(&mut wire).unwrap();
+        let body = if kind == WireType::LengthDelimited {
+            Some(super::body(&mut wire).unwrap())
+        } else {
+            skip_field(kind, tag, &mut wire, Default::default()).unwrap();
+            None
+        };
+        let end = bytes.len() - wire.len();
+        let field = if name == ".google.protobuf.Timestamp" {
+            None
+        } else {
+            Some(
+                descriptor(name)
+                    .unwrap()
+                    .field
+                    .iter()
+                    .find(|f| f.number == Some(tag as i32))
+                    .unwrap(),
+            )
+        };
+        if field.is_none_or(|f| f.label != Some(3)) {
+            corruptions.push(joined([
+                bytes[..end].to_vec(),
+                bytes[start..end].to_vec(),
+                bytes[end..].to_vec(),
+            ]));
+        }
+        if let Some(field) = field.filter(|f| f.r#type == Some(11)) {
+            for nested in duplicates(field.type_name.as_deref().unwrap(), body.unwrap()) {
+                corruptions.push(joined([
+                    bytes[..start].to_vec(),
+                    message(tag, nested),
+                    bytes[end..].to_vec(),
+                ]));
+            }
+        }
+    }
+    corruptions
+}
+
+#[test]
+fn all_19_replies_reject_every_sampled_singular_occurrence_without_rejecting_repeated_updates() {
+    let samples = samples();
+    assert_eq!(samples.len(), 19);
+    let hint = message(
+        13,
+        joined([message(1, scalar(1, 8)), scalar(2, 1), scalar(3, 1)]),
+    );
+    for (method, updates, receipt) in samples {
+        let name = format!(".tinkle.v1.{}Response", method.rsplit('/').next().unwrap());
+        validate(method, &receipt).unwrap();
+        let wire = joined([
+            message(updates, &hint),
+            receipt,
+            message(updates, &hint),
+            message(updates, [0xa2, 6, 0]),
+        ]);
+        validate(method, &wire).unwrap_or_else(|e| panic!("{method}: {e}"));
+        // Unknown update cases are intentionally not included in descriptor mutation.
+        let known = wire[..wire.len() - message(updates, [0xa2, 6, 0]).len()].to_vec();
+        let corruptions = duplicates(&name, &known);
+        assert!(corruptions.len() >= 3, "{method}");
+        for corrupted in corruptions {
+            assert!(validate(method, &corrupted).is_err(), "{method}");
+        }
+    }
+}
+
+#[test]
+fn conflicting_nested_oneofs_bool_coercion_and_invalid_receipt_enums_are_rejected() {
+    let conflicting = message(13, message(1, joined([scalar(1, 8), scalar(2, 8)])));
+    let same_case = message(13, message(1, joined([scalar(1, 8), scalar(1, 8)])));
+    for (method, updates, receipt) in samples() {
+        for update in [&conflicting, &same_case] {
+            assert!(
+                validate(method, &joined([receipt.clone(), message(updates, update)])).is_err(),
+                "{method}"
+            );
+        }
+    }
+    for method in [
+        a::REVOKE_SESSION,
+        a::REVOKE_SESSIONS,
+        c::BLOCK,
+        c::UNBLOCK,
+        c::RESET_SAVED,
+        c::DELETE_BY_PHONES,
+    ] {
+        assert!(validate(method, &scalar(1, 2)).is_err());
+    }
+    for value in [99, 0x1_0000_0001] {
+        assert!(validate(
+            a::UPDATE_NOTIFICATION_SETTING,
+            &message(1, scalar(1, value))
+        )
+        .is_err());
+        assert!(validate(
+            a::SET_PRIVACY,
+            &message(1, joined([scalar(1, 1), scalar(2, value)]))
+        )
+        .is_err());
+        assert!(validate(a::SET_CONTENT_SETTING, &message(1, scalar(1, value))).is_err());
+    }
+    // Invalid hint enums still reach the domain's conservative invalidation policy.
+    validate(
+        a::UPDATE_NOTIFICATION_SETTING,
+        &message(2, message(32, scalar(1, 99))),
+    )
+    .unwrap();
+    assert!(validate(
+        a::UPDATE_NOTIFICATION_SETTING,
+        &message(2, message(32, scalar(1, 0x1_0000_0001))),
+    )
+    .is_err());
+}

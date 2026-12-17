@@ -56,6 +56,18 @@ async fn paired_room_encrypted_end_and_lost_reply_notify_the_original_participan
                 .await?;
             anyhow::ensure!(joined.session.is_some());
             enroll_as(&a, a_dir.path(), "+12025550148").await?;
+            // Startup review uses the enrollment lock. Wait for its committed projection
+            // before the synchronous opt-in, which fails closed on a busy enrollment lock.
+            loop {
+                match a.account().local_session_summaries(71).await {
+                    Ok(Some(summary)) if summary.fresh => break,
+                    Ok(_) => {},
+                    Err(tinkle_sdk::TinkleError::Sync(reason))
+                        if matches!(reason.as_str(), "account preference scope changed" | "view scope changed") => {},
+                    Err(error) => return Err(error.into()),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             let manager = RestrictedHost::opt_in(&a, 71)?;
             let review = manager.review_end_group_call(Room::Group(ROOM), 802).await?;
             let revision = review.revision();

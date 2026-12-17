@@ -1,6 +1,7 @@
 //! Typed actor-private status queries; no cache hydration or mutation replay.
 use crate::sending::actions::Status;
 use crate::{
+    directory::{carriers, UserIngress},
     services::{Account, Messages, Stickers},
     Client, TinkleError,
 };
@@ -23,6 +24,7 @@ async fn query<Req: prost::Message, Resp: prost::Message + Default>(
     method: &str,
     request: &Req,
     cancel: Option<crate::CancelToken>,
+    validate: impl Fn(&Resp) -> Result<(), TinkleError>,
 ) -> Result<Resp, TinkleError> {
     let epoch = client.reconcile_epoch();
     let revision = client.retirement.revision();
@@ -32,45 +34,66 @@ async fn query<Req: prost::Message, Resp: prost::Message + Default>(
     let budget = caller.call_budget(30_000)?;
     let manager = caller.live_mgr().await?;
     let hint_revision = manager.action_hint_revision();
-    let bytes = caller
-        .call_raw_cancellable(
-            method,
-            request.encode_to_vec(),
-            Client::remaining_timeout_ms(&budget)?,
-            &token,
-        )
-        .await?;
-    if bytes.len() > 4 * 1024 * 1024 {
-        return Err(invalid());
-    }
-    let mut result = Resp::decode(bytes.as_slice()).map_err(|_| invalid())?;
-    let current = caller.live_mgr().await?;
-    // A direct cancellation is never submitted twice. Its returned PROCESSING state requires
-    // a later lookup; direct reads can refetch once without renewing their original budget.
-    if method.contains("/Get")
-        && (!std::sync::Arc::ptr_eq(&manager, &current)
-            || hint_revision != manager.action_hint_revision())
-    {
-        let bytes = caller
+    let carrier = carriers::owns(method);
+    let mut first = true;
+    const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+    loop {
+        // Capture a new fence for a refetch; dispatch and retention use the same ingress.
+        let ingress = if carrier {
+            Box::pin(UserIngress::capture(&caller)).await?
+        } else {
+            None
+        };
+        let scoped = ingress.as_ref().map_or(&caller, UserIngress::caller);
+        let wire = scoped
             .call_raw_cancellable(
                 method,
                 request.encode_to_vec(),
                 Client::remaining_timeout_ms(&budget)?,
                 &token,
             )
-            .await?;
-        if bytes.len() > 4 * 1024 * 1024 {
+            .await;
+        let bytes = carriers::received(method, wire, ingress.as_ref())?;
+        if bytes.len() > RESPONSE_LIMIT {
+            carriers::retain_rejected(method, None, ingress.as_ref());
             return Err(invalid());
         }
-        result = Resp::decode(bytes.as_slice()).map_err(|_| invalid())?;
+        let result = Resp::decode(bytes.as_slice())
+            .map_err(|_| invalid())
+            .inspect_err(|_| carriers::retain_rejected(method, None, ingress.as_ref()))?;
+        let validated = validate(&result)
+            .inspect_err(|_| carriers::retain_rejected(method, Some(&bytes), ingress.as_ref()));
+        // A direct cancellation is never submitted twice. Reads can refetch
+        // once without renewing the original budget or publishing the first reply.
+        if first {
+            let current = caller.live_mgr().await?;
+            if method.contains("/Get")
+                && (!std::sync::Arc::ptr_eq(&manager, &current)
+                    || hint_revision != manager.action_hint_revision())
+            {
+                first = false;
+                continue;
+            }
+        }
+        if client.reconcile_epoch() != epoch
+            || client.retirement.revision() != revision
+            || client.principal().await != principal
+        {
+            return Err(invalid());
+        }
+        validated?;
+        if carrier {
+            Box::pin(carriers::finish(
+                &caller,
+                method,
+                &request.encode_to_vec(),
+                &bytes,
+                ingress,
+            ))
+            .await;
+        }
+        return Ok(result);
     }
-    if client.reconcile_epoch() != epoch
-        || client.retirement.revision() != revision
-        || client.principal().await != principal
-    {
-        return Err(invalid());
-    }
-    Ok(result)
 }
 fn invalid() -> TinkleError {
     TinkleError::Codec("invalid domain action status".into())
@@ -169,20 +192,21 @@ macro_rules! status_query {
                 if !($valid)(&request) {
                     return Err(invalid());
                 }
-                let response: $resp = query(
+                query(
                     self.client,
                     concat!("/tinkle.v1.", $service, "/", $wire),
                     &request,
                     cancel,
+                    |response: &$resp| {
+                        let status = response.$field.as_ref().ok_or_else(invalid)?;
+                        status.validate().map_err(|_| invalid())?;
+                        if !($bound)(&request, status) || ($cancel && status.state == 1) {
+                            return Err(invalid());
+                        }
+                        response.validate_body()
+                    },
                 )
-                .await?;
-                let status = response.$field.as_ref().ok_or_else(invalid)?;
-                status.validate().map_err(|_| invalid())?;
-                if !($bound)(&request, status) || ($cancel && status.state == 1) {
-                    return Err(invalid());
-                }
-                response.validate_body()?;
-                Ok(response)
+                .await
             }
         }
     };

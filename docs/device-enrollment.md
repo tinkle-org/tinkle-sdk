@@ -37,7 +37,7 @@ Rust persists the operation before one SignIn attempt, stores the validated
 STAGED candidate, activates it, and persists ACTIVE before authenticating a
 fresh Returning connection. Only `SessionAuthorization::Active` yields
 `SignInAdmission { user_id, operation_id }`. Use these identifiers to bind the
-native cache and read the self profile separately.
+native cache and read the [self profile](#self-profile) separately.
 
 `send_code` and enrollment RPCs strip server diagnostic text while preserving
 error codes. `SignInError` carries no server or store diagnostics:
@@ -89,9 +89,8 @@ The direct-call lab's `DirectLab-2026-11-28-041920.ips` recorded a stack guard
 fault in `ClientHandshake::start_with_resolver` while UniFFI polled `sign_in`.
 The client now boxes the connection-generation future inside the existing
 revocation race; it does not move the handshake to a detached task. On the
-arm64 iPhone 12 mini simulator (iOS 27.2), the source-built debug slice passed
-the flow through `ListActiveCalls` on Returning. This checks enrollment, not
-media or the packaged XCFramework.
+simulator, check the source-built debug slice through `ListActiveCalls` on
+Returning. This check does not qualify media or the packaged XCFramework.
 
 `SignInDetails`, `DurableOperation`, `PersistedEnrollment` and `SecretBlob` are
 non-Clone, Debug-redacted secret owners. Generated secret-bearing protobufs stay
@@ -202,6 +201,150 @@ persistence succeeds does the SDK install fresh Returning and its application
 principal. An activation or persistence failure must be recovered with the
 retained operation, rather than by inventing a new operation or repeating SMS.
 
+## Self profile
+
+Self-profile data is separate from sign-in admission. Use
+[`client.account()`](../crates/tinkle-sdk/src/self_profile/local.rs) or the matching
+[`TinkleClient` methods](../bindings/tinkle-sdk-ffi/src/account.rs):
+
+| Method | Behavior |
+|---|---|
+| `local_self_profile()` | Reads the committed owner ID, phone, and display name without an RPC, even after offline ACTIVE restore. `None` means unknown or withdrawn, not signed out. |
+| `subscribe_self_profile()` | Returns an independent `SelfProfileSubscription`. Call `next()` one at a time for the current revision (zero before the first commit), then coalesced committed revisions. Reread the self projections on each revision. `stop()` ends only this observer. |
+| `get_self_profile()` | Compatibility read: calls `Users/GetUserComplete` once on authenticated Returning. It neither populates the cache nor notifies observers. |
+
+**Owner details contract.** Username and about belong to a distinct self-details
+projection. `local_user_profile(owner, owner)` reads it under the same protected scope. The self-profile refresh commits or withdraws it atomically with
+the basic profile from the same `Users/GetUserComplete` result. Observe **self**
+revisions, including details-only changes, not the directory or preferences
+clock. Do not populate these fields from a peer lookup, a mutation receipt, or
+`SignInAdmission`. An omitted disclosure is not an instruction to clear a field.
+
+Local reads and observation require SQLite, the matching ACTIVE Returning owner,
+and a current [conditional namespace](#conditional-namespace-contract) with no
+pending enrollment or cleanup. Rows are scoped to principal, deployment,
+enrollment, and namespace incarnation. A principal or cached row alone grants
+no access. Suspension, authorization denial, and pending enrollment loss block
+local reads. Discard displayed data on a miss, error, or stream end (`None`).
+
+An owner `UserChanged`, `ReconciliationRequired`, or detected notification loss
+invalidates the snapshot even with sync off. Local reads and observers do not start sync. Opt in
+with [`Client::start_foreground_sync()`](../crates/tinkle-sdk/src/cloud.rs) for
+refresh on authenticated Returning connections and after invalidation. Newer
+invalidations block stale replies. During refresh, a definite `NotFound`, a
+malformed profile, or a withheld phone withdraws the snapshot without signing out.
+
+**Storage.** The current SQLite schema is **11**, installed by
+[`tinkle-sdk-storage/src/lib.rs`](../crates/tinkle-sdk-storage/src/lib.rs).
+The earlier v10 self-profile tables remain, but upgrading a legacy cache now
+conservatively withdraws account disclosures. See [runtime recovery](#account-runtime-recovery)
+before interpreting an offline miss. Completed sign-out, retirement, or
+account-deletion cleanup clears the owner's rows.
+
+Treat phone, display name, username, and about as plaintext cache data. Protected
+enrollment storage does **not** encrypt SQLite. Protect the directory, database,
+and sidecars (including recreated journals, WAL, and SHM files), exclude them
+from backups, and reject a missing required database or a replaced open file.
+Keep snapshots out of logs and separate host caches. The [mobile candidate checks](../../messenger-mobile/docs/contract/sdk-api.md#cache-protection)
+are point-in-time checks, not evidence of continuous filesystem protection.
+See [self-profile coverage](sdk-coverage.md#self-profile).
+
+## Account runtime recovery
+
+[`account_runtime.rs`](../crates/tinkle-sdk-storage/src/account_runtime.rs) adds
+`account_runtime_v1` in schema 11. Migration and the version stamp share one
+transaction. Legacy caches have no clean-stop proof, so migration withdraws
+**all legacy account scopes**, not just the next admitted account:
+
+- Clear owner phone, display name, username, and about.
+- Withdraw contacts, saved numbers, block membership, and basic/extended user
+  disclosures, retaining known user IDs for repair.
+- Withdraw all 12 preference slots, including gallery and session summaries,
+  retaining gallery revision floors.
+- Preserve journals, outgoing work, deletion reservations, and unrelated retained
+  state; withdrawal is not credential erasure or a cache reset.
+
+Coordinate an **exclusive upgrade**: stop every cache consumer and close old
+database handles before migration. A schema-v10 implementation rejects a new open
+of schema 11, but the version check does not stop an already-open old handle.
+Do not treat the migration or its wipe triggers as mixed-version concurrency support.
+
+[`bind_profile_demand`](../crates/tinkle-sdk/src/self_profile/local.rs) persists a
+fresh non-secret runtime token on each bind before the notification pump starts.
+It binds principal, deployment, enrollment, protected account scope, and cache
+incarnation. Replacement withdraws the previous and requested scopes before
+installing the new marker; an old token cannot read through or disarm it.
+
+[`Client::stop`](../crates/tinkle-sdk/src/client.rs) captures the token before
+teardown, joins runtime work, drains withdrawals, and rechecks the captured
+interval under the connection gate before attempting to disarm it. Outstanding
+caller-owned producers, failed or unfinished negative writes, cancellation, or
+replacement cannot certify a clean interval. Producer admission and marker
+removal share a lock; a final synchronous queue check closes the race after the
+asynchronous drain. `Drop` does not disarm the marker. Independent review and
+deterministic regressions cover the reviewed SDK-owned account workflow callers,
+not every raw-call or compatibility selector or response handler outside those workflows.
+
+On unclean offline restore, the local account scope check recovers the marker
+**before exposing any account projection**. It atomically withdraws the matching
+owner profile/details, directory disclosures, and preference slots, then removes
+the recovered marker. Reads return unknown until an authorized read owner repairs
+them. This neither wipes protected enrollment nor advances or clears message
+journals, submits mutations, or retries OTP authentication.
+
+Accepted negative work belongs to the enrollment-owned backlog before any
+protected-store or SQL await. Caller cancellation and failed transactions cannot
+discard it or certify a clean stop. Account reads remain behind the failed-write
+barrier; retry persists negatives only, without retrieval. Local preference and
+directory delivery also performs a synchronous slot/revision check after the
+last await. The [delivery fixtures](../crates/tinkle-sdk/tests/support/account_delivery.rs)
+check withdrawal and unchanged controls without additional application RPCs.
+Internal preparation checks remain separate from public delivery checks.
+
+[Storage fixtures](../crates/tinkle-sdk-storage/src/account_runtime.rs) cover
+migration rollback, sparse scopes, retained work, token replacement, wipe fences,
+and process exit before or during withdrawal. The
+[SDK restart fixtures](../crates/tinkle-sdk/tests/support/account_restart.rs)
+exercise an accepted encrypted hint with the negative writer held, process exit,
+and offline recovery. These host fixtures do not prove cold restore with the
+original Keychain/Keystore and cache in either actual app.
+
+Independent QA closed the scoped host response and carrier items; see
+[the exact 19 reviewed workflows](sdk-coverage.md#account-and-contacts-mutation-wire-validation)
+and [24 ordinary carriers plus five exceptions](sdk-coverage.md#user-and-chat-readers).
+The three [actual recipient-worker fixtures](../crates/tinkle-sdk/src/updates/worker_tests.rs)
+add initial-cut/reset, tags 28–35 plus owner tag 28, held replies, and durable
+stop/drop/reopen evidence. They do not simulate OS kill or admit production
+recipient processing. Actual native readers, original protected cold restore,
+final native callbacks, and zero screen-triggered retrieval remain separate gates.
+
+## Account deletion and restart
+
+[`client.account().delete_account()`](../crates/tinkle-sdk/src/delete_account.rs)
+(`accountDeleteAccount` over FFI) is a single, non-keyed mutation. Check the
+displayed owner in the host; the Rust call takes no owner argument. It binds the
+Returning generation, application scope, and enrolled principal. Dropping the
+waiter does not stop an admitted attempt or its cleanup.
+
+| Result | Recovery |
+|---|---|
+| `NotDeleted` | A decoded false result releases the reservation. A pre-dispatch failure or definite RPC refusal also attempts release but returns an error. |
+| `Unconfirmed` | An ambiguous dispatch leaves the reservation in place. Do not resend, infer success from disconnection, or treat the reservation as a sign-out. |
+| `Deleted` | A positive reply starts retained local cleanup without remote Logout. Success waits for cleanup. If cleanup fails, inspect `SessionState.reason` and `status.cleanup`; retry only unfinished local work. |
+
+With SQLite, Rust commits an [`account_deletion_v1` reservation](../crates/tinkle-sdk-storage/src/deletion.rs)
+before dispatch. The key combines the principal with a digest of the deployment
+and enrollment binding, including the enrollment reference and namespace
+incarnation when available. Release checks the cache incarnation. Without SQLite,
+the in-process reservation cannot protect a new process.
+
+After reopen, a matching reservation blocks another deletion and suppresses
+remote Logout even if the caller goes directly to `logout()`. An unreadable or
+timed-out guard check also suppresses remote Logout. [Local cleanup](../crates/tinkle-sdk/src/logout.rs)
+preserves the guard if protected clearing fails. The guard alone neither blocks
+ACTIVE restore nor establishes the server outcome; the [mobile deletion marker](../../messenger-mobile/docs/contract/sdk-api.md#account-deletion)
+separately gates admission. See [restart fixtures](../crates/tinkle-sdk/tests/support/deletion_restart.rs).
+
 ## Local sign-out and remote revocation
 
 `crates/tinkle-sdk/src/{logout,client,push}.rs` capture one remote-eligibility
@@ -209,7 +352,7 @@ budget of `min(3s, config.connection.max_rpc_timeout)` at high-level Logout entr
 fence and before lifecycle, connection, or initialization waits, retaining it with
 the first cleanup cause. Concurrent callers join that owner; neither joining,
 waiter cancellation, local cleanup retry, nor a later Logout renews the budget or
-changes a retirement-only cause into remote Logout. The remote mutation is
+changes a retirement or account-deletion cause into remote Logout. The remote mutation is
 attempted only on the captured Returning generation while positive time remains, passing
 only floored remaining milliseconds through initialization and runtime handoff.
 
@@ -302,6 +445,11 @@ The subscription does not keep the Client alive or wait for host UI callbacks.
 `None`; dropping it has the same effect. Client stop/shutdown or release also
 ends waiting. A later subscription receives the retained current state.
 
+For authorization alone, use `Client::subscribe_authorization()` on the same
+client. It reports authorization, first sign-out reason, and cleanup without
+using the full-state consumer slot. Share the existing full-state reader with
+device review; do not open another client or subscription to fetch the list.
+
 ```rust,no_run
 use tinkle_sdk::{Client, SessionState, TinkleError};
 
@@ -321,16 +469,29 @@ async fn observe_account(
 | --- | --- |
 | `revision` | Monotonic local projection revision, not a server journal checkpoint |
 | `status` | Network, authorization, cleanup, protected-store capability, and last enrollment observation |
-| `reason` | First irreversible sign-out cause: `SelfLogout` or `SessionRetired`; cleanup retries never replace it |
+| `reason` | First irreversible sign-out cause: `SelfLogout`, `SessionRetired`, or `AccountDeleted`; cleanup retries never replace it |
 | `sessions: Option<Vec<Session>>` | Complete authoritative `GetSessions` snapshot; `None` means no current fetched list, while `Some(vec![])` is a fetched empty list |
 
 The SDK fetches `GetSessions` on each authenticated Returning establishment,
 including startup, foreground reconnection, and reconnect. Recognized
-`SessionChanged` hints mark the list dirty, and confirmation marks it dirty before
-and after dispatch. Reads run sequentially on the same ordinary Returning socket.
-Failed reads remain dirty and retry with bounded backoff. A hint during a read
-requires another fetch; stale-generation responses and confirmation replies
-cannot replace the full retained list. No host polling loop is required.
+`SessionChanged` hints request a full review. Reads run sequentially on the
+ordinary Returning socket and retry failures with capped backoff. Only a full
+`GetSessions` read for the current Active generation and demand can replace the
+list. A hint during a read supersedes that read. An unchanged snapshot need not
+produce a new revision.
+
+For confirmation and both revocations, [command entry](../crates/tinkle-sdk/src/service_catalog.rs)
+on Active Returning supersedes older reads and folds queued demand into the
+completion read. A new live hint can still request a read during the attempt.
+Exit requests review on the original generation if still Active, including on
+false, error, missing updates, or future drop. This is a read, never a retry of
+the mutation. The [reply hints](sdk-coverage.md#response-updates) and command
+result are independent of review completion.
+
+Socket closure alone can leave a valid command result deliverable, but clears
+the live list. Denial, local sign-out, or scope replacement prevents delivery of
+a late success. Cached `local_session_summaries` omit session IDs and cannot
+authorize a selection, even when fresh.
 
 `crates/tinkle-sdk/src/services.rs` owns the account facade; native hosts use the
 corresponding `TinkleClient` methods in `bindings/tinkle-sdk-ffi/src/account.rs`:

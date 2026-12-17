@@ -854,6 +854,9 @@ impl Client {
                 task.shutdown().await;
             }
             live.pump.shutdown().await;
+            if let Some(task) = live.cloud_task.as_mut() {
+                task.shutdown().await;
+            }
             if !live.media.shutdown().await
                 || !crate::liveness::transport_joined(&mut live.handle).await
             {
@@ -1719,6 +1722,7 @@ impl Client {
 
         let principal = self.principal.read().await.clone();
         let active_owner = owner.filter(|id| *id > 0 && principal == format!("user:{id}"));
+        self.bind_profile_demand(&generation, active_owner).await?;
         let calls = active_owner.map(|id| {
             crate::call_updates::CallInbox::new(
                 id,
@@ -1745,9 +1749,8 @@ impl Client {
             sync_mgr.set_signal_tx(tx).await;
         }
 
-        // Dispatch the exact application Any binding. Account hints only demand
-        // a review read. Existing opaque conversation
-        // hints still reconcile, but malformed recognized payloads are discarded.
+        // Dispatch the exact application Any binding. Keep opaque conversation
+        // hints, but never use a rejected typed payload to demand reconciliation.
         let pump_conn = conn.clone();
         let pump_mgr = sync_mgr.clone();
         let pump_ok = self.transport_ok.clone();
@@ -1763,31 +1766,34 @@ impl Client {
         let effect_retirement = self.retirement.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let effect_authority = self.authorization.clone();
-        let pump =
-            AbortTask::new(tokio::spawn(async move {
-                while let Some(payload) = viewer_pump.next(&pump_conn).await {
-                    #[cfg(tinkle_async_actions)]
-                    macro_rules! emit_hint {
-                        ($kind:ident, $value:expr) => {
-                            if pump_generation.returning
-                                && principal != UNKNOWN_PRINCIPAL
-                                && pump_generation.open.load(Ordering::SeqCst)
-                            {
-                                pump_mgr.mark_action_hint();
-                                pump_mgr
-                                    .emit_event(SyncEvent::$kind(crate::sync::MediaHintEvent {
-                                        notification: $value,
-                                        principal: principal.clone(),
-                                        epoch: effect_epoch,
-                                        source_revision: pump_generation.source_revision,
-                                    }))
-                                    .await;
-                            }
-                        };
-                    }
-                    match tinkle_sdk_schema::sync::notification(&payload) {
+        // Installation can be cancelled after the pump accepts hints but before cloud startup.
+        let disconnect = crate::account_sync::Disconnect::arm(&generation);
+        let pump = AbortTask::new(tokio::spawn(async move {
+            let _disconnect = disconnect;
+            while let Some(payload) = viewer_pump.next(&pump_conn, &pump_generation).await {
+                #[cfg(tinkle_async_actions)]
+                macro_rules! emit_hint {
+                    ($kind:ident, $value:expr) => {
+                        if pump_generation.returning
+                            && principal != UNKNOWN_PRINCIPAL
+                            && pump_generation.open.load(Ordering::SeqCst)
+                        {
+                            pump_mgr.mark_action_hint();
+                            pump_mgr
+                                .emit_event(SyncEvent::$kind(crate::sync::MediaHintEvent {
+                                    notification: $value,
+                                    principal: principal.clone(),
+                                    epoch: effect_epoch,
+                                    source_revision: pump_generation.source_revision,
+                                }))
+                                .await;
+                        }
+                    };
+                }
+                match tinkle_sdk_schema::sync::notification(&payload) {
                     Ok(tinkle_sdk_schema::sync::Notification::UnselectedUpdate) => {}
                     Ok(tinkle_sdk_schema::sync::Notification::DialogUpdate(update)) => {
+                        pump_generation.profile_hint(std::slice::from_ref(&update));
                         if pump_mgr.calls.as_ref().is_some_and(|c| {
                             c.current(
                                 current_epoch.load(Ordering::SeqCst),
@@ -1836,9 +1842,11 @@ impl Client {
                         emit_hint!(AssetChangeChanged, value);
                     }
                     #[cfg(tinkle_async_actions)]
-                    Ok(tinkle_sdk_schema::sync::Notification::ProfilePhotoRepresentationChanged(
-                        value,
-                    )) => {
+                    Ok(
+                        tinkle_sdk_schema::sync::Notification::ProfilePhotoRepresentationChanged(
+                            value,
+                        ),
+                    ) => {
                         emit_hint!(ProfilePhotoRepresentationChanged, value);
                     }
                     #[cfg(tinkle_async_actions)]
@@ -1848,9 +1856,11 @@ impl Client {
                         emit_hint!(ChatPhotoRepresentationChanged, value);
                     }
                     #[cfg(tinkle_async_actions)]
-                    Ok(tinkle_sdk_schema::sync::Notification::StickerAssetRepresentationChanged(
-                        value,
-                    )) => {
+                    Ok(
+                        tinkle_sdk_schema::sync::Notification::StickerAssetRepresentationChanged(
+                            value,
+                        ),
+                    ) => {
                         emit_hint!(StickerAssetRepresentationChanged, value);
                     }
                     Ok(tinkle_sdk_schema::sync::Notification::MessageChanged(notification)) => {
@@ -1891,13 +1901,34 @@ impl Client {
                             }
                         }
                     }
-                    Ok(tinkle_sdk_schema::sync::Notification::SessionChanged(_)) => {
+                    Ok(tinkle_sdk_schema::sync::Notification::SessionChanged(session)) => {
+                        pump_generation.account_updates.hints(&[
+                            tinkle_sdk_schema::proto::Update {
+                                change: Some(
+                                    tinkle_sdk_schema::proto::update::Change::SessionChanged(
+                                        session,
+                                    ),
+                                ),
+                            },
+                        ]);
                         pump_state.dirty(Some(pump_generation.clone()));
                     }
                     Ok(tinkle_sdk_schema::sync::Notification::ConfigurationChanged) => {
                         pump_generation.cloud.hint();
                     }
-                    Ok(tinkle_sdk_schema::sync::Notification::Hint) => {
+                    hint @ (Ok(
+                        tinkle_sdk_schema::sync::Notification::Hint
+                        | tinkle_sdk_schema::sync::Notification::ReconciliationRequired,
+                    )
+                    | Err(_)) => {
+                        if matches!(
+                            hint,
+                            Ok(tinkle_sdk_schema::sync::Notification::ReconciliationRequired)
+                        ) {
+                            pump_generation.invalidate_profile();
+                            pump_generation.account_updates.all();
+                        }
+                        // Only exact publication/gap bindings can stop viewers on decode failure.
                         if viewer_pump.watched()
                             && current_epoch.load(Ordering::SeqCst) == effect_epoch
                             && effect_retirement.revision() == pump_generation.source_revision
@@ -1905,22 +1936,23 @@ impl Client {
                         {
                             viewer_pump.hint(&payload);
                         }
-                        pump_mgr.handle_hint(&payload).await;
-                    }
-                    Err(_) => {}
-                }
-                }
-                pump_generation.closed.cancel();
-                if pump_generation.open.swap(false, Ordering::SeqCst) {
-                    pump_ok.store(false, Ordering::SeqCst);
-                    pump_state.network(pump_generation.clone(), false);
-                    // Returning failures are classified by its bounded in-flight
-                    // KeepAlive (if any) before the supervisor may reconnect.
-                    if !pump_generation.returning {
-                        pump_mgr.emit_signal(RecoverySignal::PumpDead).await;
+                        if hint.is_ok() {
+                            pump_mgr.handle_hint(&payload).await;
+                        }
                     }
                 }
-            }));
+            }
+            pump_generation.closed.cancel();
+            if pump_generation.open.swap(false, Ordering::SeqCst) {
+                pump_ok.store(false, Ordering::SeqCst);
+                pump_state.network(pump_generation.clone(), false);
+                // Returning failures are classified by its bounded in-flight
+                // KeepAlive (if any) before the supervisor may reconnect.
+                if !pump_generation.returning {
+                    pump_mgr.emit_signal(RecoverySignal::PumpDead).await;
+                }
+            }
+        }));
 
         let mut live_w = self.live.write().await;
         if live_w.is_some() {
@@ -1963,10 +1995,7 @@ impl Client {
                 Ok::<(), TinkleError>(())
             })??;
         self.authorization.set_authentication_known(returning);
-        if let (Some(live), Some(owner)) = (
-            live_w.as_mut(),
-            owner.filter(|_| self.foreground_sync_enabled()),
-        ) {
+        if let (Some(live), Some(owner)) = (live_w.as_mut(), owner) {
             live.cloud_task = self.start_cloud_config(live.generation.clone(), owner);
         }
         if let Some(calls) = live_w.as_ref().and_then(|l| l.sync_mgr.calls.as_ref()) {
@@ -2145,8 +2174,12 @@ impl Client {
         if caller.call_generation.is_none() {
             caller.call_generation = self.session_state.generation();
         }
-        caller
-            .call_initialized_with_budget(method, payload, &budget, token, None, None)
+        let _membership = tokio::select! { biased;
+            _ = budget.expired() => return Err(Self::call_budget_elapsed()),
+            _ = token.cancelled() => return Err(TinkleError::Syntra(syntra_core::SyntraError::Cancelled("call cancelled".into()))),
+            result = Box::pin(crate::directory::carriers::before_membership(&caller,method,&payload)) => result?,
+        };
+        Box::pin(caller.call_initialized_with_budget(method, payload, &budget, token, None, None))
             .await
     }
 
@@ -2197,9 +2230,18 @@ impl Client {
         ready: Option<tokio::sync::MutexGuard<'_, bool>>,
     ) -> Result<Vec<u8>, TinkleError> {
         self.check_call_admission_progress(method, progress)?;
+        let snapshot_ingress = if crate::directory::carriers::snapshot(method) {
+            tokio::select! { biased;
+                _ = budget.expired() => return Err(Self::call_budget_elapsed()),
+                _ = token.cancelled() => return Err(TinkleError::Syntra(syntra_core::SyntraError::Cancelled("call cancelled".into()))),
+                result = Box::pin(crate::directory::UserIngress::capture(self)) => result?,
+            }
+        } else {
+            None
+        };
         // Preserve the conservative outer pre-poll timeout; do not post-check an
         // SDK-selected response with ElapsedDeadline::run.
-        let result = tokio::select! {
+        let mut result = tokio::select! {
             biased;
             _ = self.authorization.revoked.cancelled(), if !self.logout_only => Err(TinkleError::SignedOut),
             _ = budget.expired() => Err(Self::call_budget_elapsed()),
@@ -2215,6 +2257,30 @@ impl Client {
                 }
             }
             self.observe_denial(error);
+        }
+        if let Ok(bytes) = &mut result {
+            if let Err(error) =
+                crate::directory::carriers::filter_snapshot_users(self, method, bytes)
+            {
+                result = Err(error);
+            }
+        }
+        if let (Ok(bytes), Some(ingress)) = (&result, snapshot_ingress) {
+            let mut sidecars =
+                crate::directory::carriers::SnapshotSidecars::prepare(method, bytes, ingress);
+            tokio::select! { biased;
+                _ = budget.expired() => return Err(Self::call_budget_elapsed()),
+                _ = token.cancelled() => return Err(TinkleError::Syntra(syntra_core::SyntraError::Cancelled("call cancelled".into()))),
+                () = Box::pin(sidecars.finish_snapshot()) => {},
+            }
+            // The final poll can finish after the cutoff; keep withdrawals armed until delivery.
+            budget.check().map_err(|_| Self::call_budget_elapsed())?;
+            if token.is_cancelled() {
+                return Err(TinkleError::Syntra(syntra_core::SyntraError::Cancelled(
+                    "call cancelled".into(),
+                )));
+            }
+            sidecars.settle();
         }
         if let (Ok(bytes), Some(g)) = (&result, &self.call_generation) {
             if self.session_state.active_on(g) {
@@ -2377,15 +2443,18 @@ impl Client {
                 .await
                 .map_err(Into::into);
         }
-        if method == tinkle_sdk_schema::methods::accountservice::LOGOUT
-            && self
-                .logout_cleanup
-                .suppress_logout(&self.principal.read().await)
-        {
-            return Err(TinkleError::Configuration(
-                "remote logout suppressed after account deletion attempt".into(),
-            ));
-        }
+        let _raw_logout =
+            if method == tinkle_sdk_schema::methods::accountservice::LOGOUT && !self.logout_only {
+                let admission = self.logout_cleanup.reserve_raw_logout()?;
+                if self.deletion_blocks_logout().await? {
+                    return Err(TinkleError::Configuration(
+                        "remote logout suppressed after account deletion attempt".into(),
+                    ));
+                }
+                Some(admission)
+            } else {
+                None
+            };
         if method == "/tinkle.v1.ConnectionService/InitConnect" {
             return Err(TinkleError::Configuration(
                 "InitConnect is owned by the client snapshot".into(),
@@ -2668,12 +2737,12 @@ impl Client {
         let scope = self.message_read_scope(GET_MESSAGES_METHOD).await?;
         let api = scope.caller.messages();
         if req.message_ids.len() <= MAX_MESSAGE_IDS_PER_REQUEST {
-            return scope.read(api.get_messages_batch(req)).await;
+            return scope.read_users(api.get_messages_batch(req)).await;
         }
         let mut merged = GetMessagesResponse::default();
         for chunk in req.message_ids.chunks(MAX_MESSAGE_IDS_PER_REQUEST) {
             let response = scope
-                .read(api.get_messages_batch(GetMessagesRequest {
+                .read_users(api.get_messages_batch(GetMessagesRequest {
                     target: req.target,
                     message_ids: chunk.to_vec(),
                 }))
@@ -3790,7 +3859,7 @@ impl Client {
                 max_id: None,
                 min_id: None,
             };
-            let history = match self.messages().get_history(history_req).await {
+            let history = match self.history_users(history_req).await {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::debug!(code = ?e.code(), "new-message catch-up history failed");
@@ -4453,7 +4522,7 @@ impl Client {
         } else {
             None
         };
-        match self.messages().get_history(req).await {
+        match self.history_users(req).await {
             Ok(resp) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.sqlite.is_some() {
@@ -4823,6 +4892,9 @@ impl Client {
                 task.shutdown().await;
             }
             live.pump.shutdown().await;
+            if let Some(task) = live.cloud_task.as_mut() {
+                task.shutdown().await;
+            }
             if !live.media.shutdown().await
                 || !crate::liveness::transport_joined(&mut live.handle).await
             {
@@ -4842,24 +4914,54 @@ impl Client {
 
     /// Stop observation, supervisor, and transport before draining native commits outside the dial gate.
     pub async fn stop(&self) {
+        let stopped = self.retirement.current().and_then(|binding| {
+            let profile = binding.profile.get()?.clone();
+            let proof = profile.runtime().ok().flatten()?;
+            Some((profile, proof))
+        });
         #[cfg(not(target_arch = "wasm32"))]
         self.view_close.send_replace(());
         self.close_provisioning_admission();
         self.session_state.stop_consumer();
         self.pause_retirement_schedule().await;
         self.stop_supervisor().await;
-        {
+        let joined = {
             let _connect = self.connect_lock.lock().await;
-            if self.teardown_connection().await {
+            let joined = self.teardown_connection().await;
+            if joined {
                 self.release_closed_provisioning();
             }
-        }
+            joined
+        };
         // Download publication takes connect_lock. Joining under that gate deadlocks.
         // This is terminal for downloads; suspend intentionally leaves the group reusable.
         #[cfg(not(target_arch = "wasm32"))]
         self.download_manager().shutdown().await;
         // Explicit stop may drain writes, but must not hold up logout's
         // transport retirement/protected-store invalidation via connect_lock.
+        if let Some(binding) = self.retirement.current() {
+            if let Some(profile) = binding.profile.get() {
+                if profile.withdrawals.ready().await.is_err() {
+                    tracing::warn!("account withdrawal failed during stop");
+                }
+            }
+        }
+        if joined {
+            // A reconnect can start while stop drains. Never certify its interval as clean.
+            let _connect = self.connect_lock.lock().await;
+            if self.live.read().await.is_none() {
+                if let Some((profile, proof)) = stopped {
+                    if self
+                        .retirement
+                        .current()
+                        .and_then(|b| b.profile.get().cloned())
+                        .is_some_and(|current| Arc::ptr_eq(&current, &profile))
+                    {
+                        let _ = profile.finish_runtime(proof).await;
+                    }
+                }
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let _commits = self.checkpoint_save.lock().await;
     }
@@ -5590,7 +5692,7 @@ impl Client {
         visited.extend(cur.offset_id);
         for _ in 0..pages {
             scope.check(true)?;
-            let resp = caller.messages().get_history(cur).await?;
+            let resp = caller.history_users(cur).await?;
             scope.check(true)?;
             let next = crate::services::history_anchor(&cur, &resp)?;
             if next.is_some_and(|id| !visited.insert(id)) || visited.len() > 4096 {
@@ -5725,7 +5827,7 @@ impl Client {
         let mut all_users = Vec::new();
         let mut all_chats = Vec::new();
         for _ in 0..10 {
-            let resp = self.messages().get_history(cur).await?;
+            let resp = self.history_users(cur).await?;
             let more = resp.more_available;
             let offset = resp.offset_id_offset;
             all_users.extend(resp.users);
@@ -5778,7 +5880,8 @@ impl Client {
         self.fetch_dialogs(req, None, None, true, None).await
     }
 
-    /// Fetch one server page under the original account and socket without accessing SQLite.
+    /// Fetch one server page without hydrating the dialog/message cache. User
+    /// sidecars still follow the private directory's original-scope ingress.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn load_dialogs_network_only(
         &self,
@@ -5805,7 +5908,8 @@ impl Client {
         .await
     }
 
-    /// Both policies fence the RPC and publication; only hydration needs a cache proof.
+    /// Both policies fence the RPC and delivery; only body hydration needs a
+    /// dialog-cache proof. The raw RPC owns the separate User-sidecar proof.
     #[cfg(not(target_arch = "wasm32"))]
     async fn fetch_dialogs(
         &self,
@@ -5865,12 +5969,10 @@ impl Client {
             Ok(())
         };
         check()?;
-        let mut resp = self
+        let caller = self
             .for_application_scope(epoch, source_revision)
-            .for_session_generation(generation.clone())
-            .messages()
-            .get_dialogs(req)
-            .await?;
+            .for_session_generation(generation.clone());
+        let mut resp = caller.messages().get_dialogs(req).await?;
         check()?;
         // Scan state is local to this attempt. Reject cycles before any page can hydrate.
         if let Some(scan) = scan {

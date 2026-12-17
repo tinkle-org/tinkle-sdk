@@ -241,6 +241,16 @@ impl Authorization {
             .any(|binding| binding.writing.load(Ordering::Acquire))
     }
 
+    pub(crate) fn store_incarnation(&self, store: &dyn SecureEnrollmentStore) -> Option<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .stores
+            .iter()
+            .find(|binding| binding.owns(store))?
+            .incarnation
+            .clone()
+    }
+
     /// Snapshot the revision captured by this coordinator, never a fresh host value.
     pub(crate) fn store_revision(&self, store: &dyn SecureEnrollmentStore) -> Option<String> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());

@@ -94,11 +94,17 @@ impl Pump {
         }
     }
 
-    pub(super) async fn next(&mut self, conn: &Initiator) -> Option<Vec<u8>> {
+    pub(super) async fn next(
+        &mut self,
+        conn: &Initiator,
+        generation: &crate::liveness::LiveGeneration,
+    ) -> Option<Vec<u8>> {
         loop {
             let (payload, (dropped, _)) = conn.next_notification_with_loss().await;
             if dropped != self.dropped {
                 self.dropped = dropped;
+                generation.invalidate_profile();
+                generation.account_updates.all();
                 let _ = self.sender.send(Invalidation::All);
                 // A loss-only wake isn't EOF; still dispatch any accompanying payload.
                 if payload.is_none() {

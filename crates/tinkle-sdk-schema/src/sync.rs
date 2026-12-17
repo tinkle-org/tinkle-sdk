@@ -44,6 +44,8 @@ pub enum Notification {
     DialogUpdate(Box<crate::proto::Update>),
     /// An obsolete binding does not select a current message type or reconciliation hint.
     UnselectedUpdate,
+    /// Revalidate retained projections and reconciliation targets.
+    ReconciliationRequired,
     /// Refetch both Help configurations; contains no values or authority.
     ConfigurationChanged,
     /// One explicitly modern call-domain update; never decoded from the legacy Any URL.
@@ -113,6 +115,20 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
             .map(|u| Notification::DialogUpdate(Box::new(u)))
             .map_err(|_| SyncError::Malformed("invalid current dialog update".into())),
         "type.googleapis.com/tinkle.v1.DialogChanged" => leaf!(DialogChanged),
+        "type.googleapis.com/tinkle.v1.UserChanged" => leaf!(UserChanged),
+        "type.googleapis.com/tinkle.v1.ContactsChanged" => leaf!(ContactsChanged),
+        "type.googleapis.com/tinkle.v1.PeerBlockChanged" => leaf!(PeerBlockChanged),
+        "type.googleapis.com/tinkle.v1.PrivacyChanged" => leaf!(PrivacyChanged),
+        "type.googleapis.com/tinkle.v1.NotificationSettingsChanged" => {
+            leaf!(NotificationSettingsChanged)
+        }
+        "type.googleapis.com/tinkle.v1.ContentSettingsChanged" => leaf!(ContentSettingsChanged),
+        "type.googleapis.com/tinkle.v1.ProfilePhotosChanged" => leaf!(ProfilePhotosChanged),
+        "type.googleapis.com/tinkle.v1.ReconciliationRequired" => {
+            crate::proto::ReconciliationRequired::decode(any.value.as_slice())
+                .map(|_| Notification::ReconciliationRequired)
+                .map_err(|_| SyncError::Malformed("invalid ReconciliationRequired".into()))
+        }
         "type.googleapis.com/tinkle.v1.DialogRemoved" => leaf!(DialogRemoved),
         "type.googleapis.com/tinkle.v1.DraftChanged" => leaf!(DraftChanged),
         "type.googleapis.com/tinkle.v1.ReadStateChanged" => leaf!(ReadStateChanged),

@@ -91,7 +91,7 @@ impl From<Admission> for E {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.trim().is_empty() && id.chars().count() <= 255 && !id.chars().any(char::is_control)
 }
 
@@ -187,7 +187,7 @@ impl Client {
         let scope = ContactScope::capture(self, owner, method).await?;
         let _flight = Flight::reserve(&scope)?;
         Ok(scope
-            .attempt(request.encode_to_vec(), project)
+            .attempt(request.encode_to_vec(), None, project)
             .await?
             .unwrap_or(unconfirmed))
     }

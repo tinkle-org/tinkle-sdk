@@ -18,6 +18,9 @@ trait Action: prost::Message + Default + Clone {
     fn validate(&self) -> Result<(), SendError>;
     fn query(&self, cancel: bool) -> Vec<u8>;
     fn submitted(&self, bytes: &[u8]) -> Result<Self::Status, SendError>;
+    fn submission_body_bound(&self, _bytes: &[u8], _status: &Self::Status) -> bool {
+        false
+    }
     fn queried(&self, bytes: &[u8], cancel: bool) -> Result<Self::Status, SendError>;
     fn receipt(status: Self::Status) -> Vec<u8>;
     fn bound(&self, status: &Self::Status) -> bool;
@@ -281,8 +284,26 @@ pub(super) fn send_bound(status: &p::SendStatus, target: Option<p::Target>, keys
                 .eq(keys.iter().copied()))
 }
 
+/// Optional original bodies cannot authorize related users unless they match the receipt.
+fn send_bodies_bound(status: &p::SendStatus, messages: &[p::Message]) -> bool {
+    messages.is_empty()
+        || (status.state == 3
+            && messages.len() == status.accepted.len()
+            && messages
+                .iter()
+                .zip(&status.accepted)
+                .all(|(body, receipt)| {
+                    receipt.reference_withheld == Some(false)
+                        && receipt.message_id == Some(body.message_id)
+                        && receipt.album_id == body.album_id
+                        && status.target == body.target
+                        && body.accept_seq.is_some_and(|seq| seq > 0)
+                        && body.scheduled_state != p::MessageScheduledState::Pending as i32
+                }))
+}
+
 macro_rules! send_action {
-    ($request:ty, $response:ty, $method:literal, $keys:expr, $validate:expr) => {
+    ($request:ty, $response:ty, $method:literal, $body:ident, $keys:expr, $validate:expr) => {
         impl Action for $request {
             type Status = p::SendStatus;
             const METHOD: &'static str = concat!("/tinkle.v1.MessagesService/", $method);
@@ -315,6 +336,10 @@ macro_rules! send_action {
                 decode::<$response>(bytes)?
                     .send_status
                     .ok_or(SendError::InvalidRequest)
+            }
+            fn submission_body_bound(&self, bytes: &[u8], status: &Self::Status) -> bool {
+                decode::<$response>(bytes)
+                    .is_ok_and(|reply| send_bodies_bound(status, reply.$body.as_slice()))
             }
             fn queried(&self, bytes: &[u8], cancel: bool) -> Result<Self::Status, SendError> {
                 if cancel {
@@ -351,6 +376,7 @@ send_action!(
     p::SendMediaRequest,
     p::SendMediaResponse,
     "SendMedia",
+    message,
     |r: &p::SendMediaRequest| vec![r.idempotency_key],
     |r: &p::SendMediaRequest| {
         crate::services::validate_send_media(r)?;
@@ -361,6 +387,7 @@ send_action!(
     p::SendAlbumRequest,
     p::SendAlbumResponse,
     "SendAlbum",
+    messages,
     |r: &p::SendAlbumRequest| r
         .items
         .iter()
@@ -1099,26 +1126,41 @@ impl Sending<'_> {
             let caller = receiving_scope
                 .caller()
                 .for_session_generation(generation.clone());
+            let budget = A::SEND.then(|| caller.call_budget(30_000)).transpose()?;
+            let ingress = if let Some(budget) = &budget {
+                let ingress = Box::pin(capture_send_ingress(&caller, budget, &token)).await?;
+                Client::remaining_timeout_ms(budget)?;
+                ingress
+            } else {
+                None
+            };
             scope
                 .transition(&mut job, OutgoingState::ActionDispatching, vec![], None)
                 .await?;
             // Recheck after the SQLite CAS and any InitConnect wait. A denial withdraws
             // Active itself; only the original scope, not Active, fences its settlement.
-            let result = {
-                let mut call = std::pin::pin!(caller.call_raw_cancellable(
-                    A::METHOD,
-                    job.payload.clone(),
-                    30_000,
-                    &token,
-                ));
-                std::future::poll_fn(|cx| {
-                    check_submission()?;
-                    call.as_mut().poll(cx).map(Ok::<_, SendError>)
-                })
-                .await?
+            let timeout = budget
+                .as_ref()
+                .map(Client::remaining_timeout_ms)
+                .transpose();
+            let result = match timeout {
+                Ok(timeout) => {
+                    let mut call = std::pin::pin!(caller.call_raw_cancellable(
+                        A::METHOD,
+                        job.payload.clone(),
+                        timeout.unwrap_or(30_000),
+                        &token,
+                    ));
+                    std::future::poll_fn(|cx| {
+                        check_submission()?;
+                        call.as_mut().poll(cx).map(Ok::<_, SendError>)
+                    })
+                    .await?
+                }
+                Err(error) => Err(error),
             };
-            let status = match result {
-                Ok(bytes) => request.submitted(&bytes),
+            let bytes = match carriers::received(A::METHOD, result, ingress.as_ref()) {
+                Ok(bytes) => bytes,
                 Err(error) => {
                     let (_, mut outcome) = failure_outcome(&error);
                     // Even ResourceExhausted can be a post-admission response-size failure.
@@ -1134,9 +1176,26 @@ impl Sending<'_> {
                         .await?;
                     return Err(error.into());
                 }
-            }?;
+            };
+            let status = request.submitted(&bytes);
+            if let Some(budget) = &budget {
+                Box::pin(finish_send_reply(
+                    &caller,
+                    (A::METHOD, &job.payload),
+                    &bytes,
+                    ingress,
+                    status.as_ref().is_ok_and(|status| {
+                        status.validate().is_ok()
+                            && request.bound(status)
+                            && request.submission_body_bound(&bytes, status)
+                    }),
+                    budget,
+                    &token,
+                ))
+                .await;
+            }
             return self
-                .accept_action(&receiving_scope, job, &request, status, false, token)
+                .accept_action(&receiving_scope, job, &request, status?, false, token)
                 .await;
         }
         let caller = scope.caller();
@@ -1157,21 +1216,46 @@ impl Sending<'_> {
             let caller = receiving_scope.caller();
             let manager = caller.live_mgr().await?;
             let revision = manager.action_hint_revision();
-            let bytes = caller
+            let ingress = if A::SEND && !deciding_cancel {
+                Box::pin(capture_send_ingress(&caller, &budget, &token)).await?
+            } else {
+                None
+            };
+            let (method, selector) = (
+                if deciding_cancel { A::CANCEL } else { A::GET },
+                request.query(deciding_cancel),
+            );
+            let result = caller
                 .call_raw_cancellable(
-                    if deciding_cancel { A::CANCEL } else { A::GET },
-                    request.query(deciding_cancel),
+                    method,
+                    selector.clone(),
                     Client::remaining_timeout_ms(&budget)?,
                     &token,
                 )
-                .await?;
-            let status = request.queried(&bytes, deciding_cancel)?;
+                .await;
+            let bytes = carriers::received(method, result, ingress.as_ref())?;
+            let status = request.queried(&bytes, deciding_cancel);
+            if A::SEND && !deciding_cancel {
+                Box::pin(finish_send_reply(
+                    &caller,
+                    (method, &selector),
+                    &bytes,
+                    ingress,
+                    // GetSendStatus is ID-only in carriers, even for a valid receipt.
+                    status
+                        .as_ref()
+                        .is_ok_and(|status| status.validate().is_ok() && request.bound(status)),
+                    &budget,
+                    &token,
+                ))
+                .await;
+            }
             job = self
                 .accept_action(
                     &receiving_scope,
                     job,
                     &request,
-                    status,
+                    status?,
                     deciding_cancel,
                     token.clone(),
                 )
@@ -1524,8 +1608,8 @@ async fn reconcile_send(
             .await?;
         return Err(SendError::ScopeChanged);
     }
-    let bytes = scope
-        .caller()
+    let caller = scope.caller();
+    let bytes = caller
         .call_raw_cancellable(
             tinkle_sdk_schema::sync::GET_MESSAGES_METHOD,
             p::GetMessagesRequest {
@@ -1687,6 +1771,32 @@ mod tests {
             ..original.clone()
         };
         assert!(!send_bound(&incomplete, original.target, &[i64::MIN, 19]));
+    }
+
+    #[test]
+    fn album_sidecars_require_complete_ordered_disclosed_bodies() {
+        let mut status = status();
+        let mut messages: Vec<_> = status
+            .accepted
+            .iter()
+            .map(|receipt| p::Message {
+                target: status.target,
+                message_id: receipt.message_id.unwrap(),
+                album_id: receipt.album_id,
+                accept_seq: Some(receipt.message_id.unwrap()),
+                ..Default::default()
+            })
+            .collect();
+        assert!(send_bodies_bound(&status, &messages));
+        assert!(send_bodies_bound(&status, &[]));
+        assert!(!send_bodies_bound(&status, &messages[..1]));
+        messages.swap(0, 1);
+        assert!(!send_bodies_bound(&status, &messages));
+        messages.swap(0, 1);
+        status.accepted[1].reference_withheld = Some(true);
+        status.accepted[1].message_id = None;
+        status.accepted[1].album_id = None;
+        assert!(!send_bodies_bound(&status, &messages));
     }
 
     /// Remembered IDs cannot be carried into a different domain key or asset selector.

@@ -33,22 +33,27 @@ pub use search::{SearchCandidate, SearchPosition};
 mod local_reads;
 pub use local_reads::LocalDialogHead;
 
+mod account_runtime;
 pub mod attachment_outbox;
 mod authored_outbox;
 pub use authored_outbox::authored_send_lane;
 pub mod cloud;
 pub mod cloud_config;
 mod community;
+mod deletion;
 pub mod direct_intent;
+pub mod directory;
 pub mod group_membership;
+pub mod preferences;
 pub mod publications;
+pub mod self_profile;
 pub mod thread_messages;
 pub mod transfer_intent;
 pub mod updates;
 pub mod views;
 
-/// Schema v9 separates nonterminal body revision floors from permanent removals.
-const SCHEMA_VERSION: i64 = 9;
+/// Schema v11 prevents v10 builds from reopening caches requiring runtime recovery.
+const SCHEMA_VERSION: i64 = 11;
 
 /// Errors surfaced from storage. Messages are safe for FFI; no SQL text.
 #[derive(Debug, Error, Clone)]
@@ -121,6 +126,23 @@ fn check_principal(principal: &str) -> Result<(), StorageError> {
             "principal id must be positive".into(),
         )),
     }
+}
+
+/// Account APIs use the exact key that sign-out clears, not room keys or aliases.
+fn check_account_principal(principal: &str) -> Result<(), StorageError> {
+    if principal
+        .strip_prefix("user:")
+        .and_then(|id| id.parse::<i64>().ok())
+        .is_some_and(|id| id > 0 && principal == format!("user:{id}"))
+    {
+        Ok(())
+    } else {
+        Err(StorageError::InvalidInput("invalid account owner".into()))
+    }
+}
+
+fn valid_account_scope_key(key: &str) -> bool {
+    (1..=256).contains(&key.len()) && !key.contains('\0')
 }
 
 /// Journal key grammar: `target:user:<id>` or `target:room:<id>` with a
@@ -826,6 +848,12 @@ impl Storage {
                 "cloud_work",
                 "cloud_scan",
                 "cloud_config_v1",
+                "self_profile_v1",
+                "self_details_v1",
+                "directory_v1",
+                "account_preferences_v1",
+                "account_runtime_v1",
+                "account_deletion_v1",
                 "recipient_updates_v1",
                 "recipient_targets_v1",
                 "projection_generations",
@@ -1039,6 +1067,11 @@ impl Storage {
                 |r| r.get(0),
             )
             .optional()?;
+        let migrate_account_runtime = version
+            .as_deref()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(1)
+            < 11;
         match version {
             None => {
                 Self::migrate_1_to_2(&tx)?;
@@ -1058,13 +1091,7 @@ impl Storage {
                     Self::migrate_3_to_4(&tx)?;
                 } else if parsed == 3 {
                     Self::migrate_3_to_4(&tx)?;
-                } else if parsed == 4
-                    || parsed == 5
-                    || parsed == 6
-                    || parsed == 7
-                    || parsed == 8
-                    || parsed == SCHEMA_VERSION
-                {
+                } else if (4..=SCHEMA_VERSION).contains(&parsed) {
                     if !Self::has_column(&tx, "stream_state", "generation")? {
                         tx.execute_batch(
                             "ALTER TABLE stream_state ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
@@ -1121,9 +1148,7 @@ impl Storage {
              CREATE TABLE IF NOT EXISTS message_body_floors(
                  principal TEXT NOT NULL,conversation_key TEXT NOT NULL,message_id INTEGER NOT NULL,
                  minimum_revision INTEGER NOT NULL CHECK(minimum_revision>0),
-                 PRIMARY KEY(principal,conversation_key,message_id));
-             INSERT INTO meta(key,value) VALUES('schema_version','9')
-                 ON CONFLICT(key) DO UPDATE SET value='9';",
+                 PRIMARY KEY(principal,conversation_key,message_id));",
         )?;
         if !Self::has_column(&tx, "outgoing_jobs", "cache_incarnation")? {
             tx.execute_batch("ALTER TABLE outgoing_jobs ADD COLUMN cache_incarnation INTEGER NOT NULL DEFAULT 0;")?;
@@ -1164,6 +1189,11 @@ impl Storage {
         cloud::install(&tx)?;
         tx.execute_batch(publications::SCHEMA)?;
         tx.execute_batch(cloud_config::SCHEMA)?;
+        tx.execute_batch(self_profile::SCHEMA)?;
+        tx.execute_batch(directory::SCHEMA)?;
+        tx.execute_batch(preferences::SCHEMA)?;
+        account_runtime::install(&tx, migrate_account_runtime)?;
+        tx.execute_batch(deletion::SCHEMA)?;
         tx.execute_batch(direct_intent::SCHEMA)?;
         tx.execute_batch(community::SCHEMA)?;
         tx.execute_batch(group_membership::SCHEMA)?;
@@ -1172,6 +1202,11 @@ impl Storage {
             SELECT 1 FROM stream_state s WHERE s.principal=message_files.principal AND s.valid=0 AND s.stream=message_files.conversation_key);
             DELETE FROM messages WHERE EXISTS(SELECT 1 FROM stream_state s WHERE s.principal=messages.principal AND s.valid=0 AND (s.stream=messages.conversation_key OR s.stream=messages.origin_stream));
             DELETE FROM dialogs WHERE EXISTS(SELECT 1 FROM stream_state s WHERE s.principal=dialogs.principal AND s.valid=0 AND (s.stream=dialogs.origin_stream OR s.stream='target:'||dialogs.peer_kind||':'||dialogs.peer_id));")?;
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES('schema_version',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [SCHEMA_VERSION],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1729,7 +1764,7 @@ impl Storage {
     }
 
     /// Remove cached content and work owned by `principal`: checkpoints, stream_state,
-    /// cached messages/dialogs/users/chats, and the v4 file-cache subsystem
+    /// all self profiles, cached messages/dialogs/users/chats, and the v4 file-cache subsystem
     /// (`files`, `file_cache_entries`, `message_files`, `entity_files`,
     /// `file_transfers`, `background_sync_jobs`). Logout-scoped wipe so a
     /// signed-out principal leaves no searchable offline bodies behind. A non-content
@@ -1760,6 +1795,12 @@ impl Storage {
         )?;
         for table in [
             "cloud_config_v1",
+            "self_profile_v1",
+            "self_details_v1",
+            "directory_v1",
+            "account_preferences_v1",
+            "account_runtime_v1",
+            "account_deletion_v1",
             "recipient_targets_v1",
             "recipient_updates_v1",
             "projection_generations",

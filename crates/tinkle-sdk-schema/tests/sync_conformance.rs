@@ -628,6 +628,30 @@ fn notification_dispatch_never_guesses_session_or_connectivity_payloads() {
 }
 
 #[test]
+fn reconciliation_required_checks_the_inner_payload() {
+    use tinkle_sdk_schema::{
+        proto::ReconciliationRequired,
+        sync::{notification, Notification, SyncError},
+    };
+
+    let any = |value| {
+        prost_types::Any {
+            type_url: "type.googleapis.com/tinkle.v1.ReconciliationRequired".into(),
+            value,
+        }
+        .encode_to_vec()
+    };
+    assert!(matches!(
+        notification(&any(ReconciliationRequired {}.encode_to_vec())),
+        Ok(Notification::ReconciliationRequired)
+    ));
+    assert!(matches!(
+        notification(&any(vec![0xff])),
+        Err(SyncError::Malformed(_))
+    ));
+}
+
+#[test]
 fn published_update_tags_and_presence_fields_match_the_new_epoch() {
     let set = prost_types::FileDescriptorSet::decode(tinkle_sdk_schema::proto::FILE_DESCRIPTOR_SET)
         .expect("descriptor set decodes");

@@ -8,6 +8,8 @@ mod settlement;
 pub use settlement::Acceptances;
 mod threads;
 pub use threads::ThreadRefresh;
+mod account;
+pub use account::AccountWithdrawal;
 
 pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
     tx.execute_batch("
@@ -29,6 +31,7 @@ CREATE TABLE IF NOT EXISTS recipient_targets_v1(
     principal TEXT NOT NULL, deployment TEXT NOT NULL, target TEXT NOT NULL,
     PRIMARY KEY(principal,deployment,target));")?;
     tx.execute_batch(reactions::SCHEMA)?;
+    tx.execute_batch(account::SCHEMA)?;
     // Cover legacy upserts, including chat aliases and snapshot revalidation.
     for (table, target) in [
         ("stream_state", "NEW.stream"),
@@ -119,6 +122,8 @@ pub struct Demand {
 /// Ordered projections and bounded work for the following scan. No wire responses retained.
 #[derive(Default)]
 pub struct Applied {
+    /// Negative-only domain changes and durable repair, never replayed account values.
+    pub account: Option<AccountWithdrawal>,
     /// Fresh history heads read after quarantine, never replayed page bodies.
     pub restored: Vec<(String, CacheOps)>,
     /// Sender identities only; independent of any body projection on the page.
@@ -137,6 +142,7 @@ impl Applied {
     /// Any page carrying unresolved work requires a fresh pass, including after restart.
     pub fn needs_refresh(&self) -> bool {
         self.refresh
+            || self.account.is_some()
             || !self.restored.is_empty()
             || !self.targets.is_empty()
             || self.demand.sessions
@@ -149,6 +155,15 @@ impl Applied {
 pub enum Transition<'a> {
     Cut(&'a [u8]),
     Reset(&'a [u8]),
+    /// Bind a domain rebuild to the same initial/reset cut.
+    AccountCut {
+        next: &'a [u8],
+        account: &'a AccountWithdrawal,
+    },
+    AccountReset {
+        next: &'a [u8],
+        account: &'a AccountWithdrawal,
+    },
     Scanned,
     Page {
         next: &'a [u8],
@@ -395,20 +410,40 @@ impl Position {
         let p = &self.pass.principal;
         // A reset withdraws all disclosures, including hydration racing the RPC.
         // Positive application and scan completion still require the exact projection.
-        if !matches!(change, Transition::Reset(_))
-            && Storage::dialog_scope_tx(&tx, p)? != self.proof
+        if !matches!(
+            change,
+            Transition::Reset(_) | Transition::AccountReset { .. }
+        ) && Storage::dialog_scope_tx(&tx, p)? != self.proof
         {
             return Err(StorageError::CacheScopeChanged);
         }
         let mut demand = Demand::default();
+        let rebuild_account = match &change {
+            Transition::AccountCut { account, .. } | Transition::AccountReset { account, .. } => {
+                Some(*account)
+            }
+            _ => None,
+        };
+        if rebuild_account.is_some_and(|a| {
+            !a.contacts || !a.blocked || !a.all_users || !a.profile || a.slots != (1..=12).collect()
+        }) {
+            return Err(StorageError::InvalidInput(
+                "incomplete recipient account rebuild".into(),
+            ));
+        }
         let (next, pending, partial) = match change {
-            Transition::Cut(next) if self.revision == 0 => {
+            Transition::Cut(next) | Transition::AccountCut { next, .. } if self.revision == 0 => {
                 invalidate_projection(&tx, p)?;
                 (next, Pending::Build, false)
             }
-            Transition::Reset(next) if self.checkpoint().is_some() => {
+            Transition::Reset(next) | Transition::AccountReset { next, .. }
+                if self.checkpoint().is_some() =>
+            {
                 invalidate_projection(&tx, p)?;
                 reactions::clear(&tx, self)?;
+                if rebuild_account.is_none() {
+                    account::reset(&tx, self)?;
+                }
                 demand = self.demand;
                 tx.execute(
                     "DELETE FROM recipient_targets_v1 WHERE principal=? AND deployment=?",
@@ -417,6 +452,7 @@ impl Position {
                 (next, Pending::Build, false)
             }
             Transition::Scanned if self.pending != Pending::None => {
+                account::finish(&tx, self)?;
                 let unfinished: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM cloud_work WHERE principal=?1 AND pass=?2 AND due>=0)
                      OR EXISTS(SELECT 1 FROM recipient_targets_v1 t WHERE principal=?1 AND deployment=?3
@@ -436,12 +472,18 @@ impl Position {
                 partial,
                 applied,
             } if self.checkpoint().is_some() => {
+                if partial && next == self.checkpoint {
+                    return Err(StorageError::CacheScopeChanged);
+                }
                 if applied.messages.len() > 100
                     || applied.restored.len() > 100
                     || applied.targets.len() > 100
                     || applied.absent.len() > 100
                 {
                     return Err(StorageError::InvalidInput("oversized update work".into()));
+                }
+                if let Some(account) = &applied.account {
+                    account.apply(&tx, self)?;
                 }
                 for (target, ops) in &applied.restored {
                     Self::restore_head(&tx, p, target, ops)?;
@@ -532,6 +574,9 @@ impl Position {
                 demand.actions
             ],
         )?;
+        if let Some(account) = rebuild_account {
+            account.apply(&tx, self)?;
+        }
         if !current() {
             return Err(StorageError::CacheScopeChanged);
         }
