@@ -119,3 +119,72 @@ fn nested_wire_identity_budget_and_selectors_fail_closed_without_using_roles() {
     assert!(budget(&[0x12, 0].repeat(4097)).is_err());
     assert!(exact_users(m::SEND_VOTE, &[0x12, 0].repeat(513)).is_err());
 }
+
+#[test]
+fn chat_invite_sidecars_require_selected_users_and_missing_invitees() {
+    let create = p::CreateChatRequest {
+        title: "group".into(),
+        user_ids: vec![7, 8, 9],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let add = p::AddChatParticipantRequest {
+        chat_id: 5,
+        user_id: 7,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    for (method, request) in [(m::CREATE_CHAT, create), (m::ADD_CHAT_PARTICIPANT, add)] {
+        let creating = method == m::CREATE_CHAT;
+        for (users, missing, authorized) in [
+            (&[7, 5][..], &[][..], false),
+            (&[7], &[5], false),
+            (&[7], &[7], false),
+            (&[7], &[], true),
+            (&[], &[7], true),
+            (&[8], &[9], creating),
+        ] {
+            let users = users
+                .iter()
+                .map(|&id| p::User {
+                    user_type: Some(p::user::UserType::Data(p::user::UserData {
+                        id,
+                        ..Default::default()
+                    })),
+                })
+                .collect();
+            let missing: Vec<_> = missing
+                .iter()
+                .map(|&user_id| p::MissingInvitee {
+                    user_id,
+                    ..Default::default()
+                })
+                .collect();
+            let bytes = if creating {
+                p::CreateChatResponse {
+                    chat: Some(p::Chat {
+                        owner_id: 5,
+                        ..Default::default()
+                    }),
+                    users,
+                    missing,
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            } else {
+                p::AddChatParticipantResponse {
+                    users,
+                    missing,
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            };
+            exact_users(method, &bytes).unwrap();
+            let rows = related(method, &bytes).unwrap();
+            assert_eq!(bound(method, &request, &rows), authorized, "{method}");
+            if authorized {
+                assert!(!bound(method, &[0], &rows), "{method}: malformed request");
+            }
+        }
+    }
+}

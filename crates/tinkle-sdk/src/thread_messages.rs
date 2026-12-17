@@ -1,6 +1,7 @@
 //! Single-attempt, caller-owned thread reads. No history hydration or read acknowledgement.
 use crate::{
     client::{parse_target_key, target_key_of},
+    directory::{carriers, UserIngress},
     CancelToken, Client, SessionAuthorization, TinkleError, TrustSource,
 };
 use prost::Message;
@@ -49,6 +50,8 @@ pub enum ThreadReadError {
 }
 
 use ThreadReadError as E;
+
+const RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 
 impl Client {
     /// Load 1–100 replies for `target:user:<id>` or `target:room:<id>` on the
@@ -148,7 +151,7 @@ impl Client {
                 limit,
                 ..Default::default()
             };
-            let ingress = Box::pin(crate::directory::UserIngress::capture(&caller)).await?;
+            let ingress = Box::pin(UserIngress::capture(&caller)).await?;
             let call = caller.call_raw_cancellable(
                 LIST_THREAD_MESSAGES,
                 request.encode_to_vec(),
@@ -160,27 +163,36 @@ impl Client {
             // and transport admission waits. Never retain a lock across a poll.
             let bytes = std::future::poll_fn(|cx| {
                 check()?;
-                call.as_mut().poll(cx).map_err(rpc_error)
+                call.as_mut().poll(cx).map(|result| {
+                    carriers::received(LIST_THREAD_MESSAGES, result, ingress.as_ref())
+                        .map_err(rpc_error)
+                })
             })
             .await?;
             check()?;
             if cancel.is_cancelled() {
                 return Err(E::Cancelled);
             }
-            let page = project(owner, target_key, request, &bytes)?;
+            let reject = |_: &E| {
+                let bounded = (bytes.len() <= RESPONSE_LIMIT).then_some(bytes.as_slice());
+                carriers::retain_rejected(LIST_THREAD_MESSAGES, bounded, ingress.as_ref());
+            };
+            let page = project(owner, target_key, request, &bytes).inspect_err(reject)?;
             if let Some((db, scope)) = cache {
                 let rows: Vec<_> = page
                     .replies
                     .iter()
                     .map(|r| (r.message_id, r.accept_seq, r.body_revision))
                     .collect();
-                thread_db(move || db.check_thread_page(&scope, &rows)).await?;
+                thread_db(move || db.check_thread_page(&scope, &rows))
+                    .await
+                    .inspect_err(reject)?;
             }
             check()?;
             if cancel.is_cancelled() {
                 return Err(E::Cancelled);
             }
-            Box::pin(crate::directory::carriers::finish(
+            Box::pin(carriers::finish(
                 &caller,
                 LIST_THREAD_MESSAGES,
                 &request.encode_to_vec(),
@@ -281,7 +293,7 @@ fn inspect_message(bytes: &[u8]) -> Result<(), E> {
 }
 
 fn decode(bytes: &[u8], limit: usize) -> Result<p::ListThreadMessagesResponse, E> {
-    if bytes.len() > 2 * 1024 * 1024 {
+    if bytes.len() > RESPONSE_LIMIT {
         return Err(E::InvalidResponse);
     }
     let mut remaining = [limit, 200, 100, 1, 1, 1];

@@ -7,8 +7,8 @@ use syntra_core::{secure_channel::Mode, ErrorCode};
 use syntra_runtime::HandlerOutcome;
 use tinkle_sdk_schema::{
     methods::{
-        authservice as auth, callsservice, connectionservice, helpservice, messagesservice as m,
-        usersservice,
+        accountservice, authservice as auth, callsservice, connectionservice, contactsservice,
+        helpservice, messagesservice as m, usersservice,
     },
     proto::*,
 };
@@ -222,14 +222,36 @@ pub fn reply(
 ) -> HandlerOutcome {
     let mut event = json!({"rev":rev,"name":tinkle_sdk_schema::methods::ALL_METHODS.iter().find(|e| e.0 == method).map_or("unknown",|e|e.0.rsplit('/').next().unwrap()),"returning":mode == Mode::Returning});
     let result = match method {
+        usersservice::GET_USER_COMPLETE
+            if mode == Mode::Returning
+                && authority.active()
+                && GetUserCompleteRequest::decode(bytes).is_ok_and(|request| {
+                    request.user_id > 0 && request.user_id != authority.account()
+                }) =>
+        {
+            HandlerOutcome::error(ErrorCode::Unimplemented, "outside cloud fixture model")
+        }
         auth::SEND_CODE
         | auth::SIGN_IN
         | auth::RESUME_ENROLLMENT
         | auth::ACTIVATE_ENROLLMENT
         | connectionservice::KEEP_ALIVE
         | usersservice::GET_USER_COMPLETE
-        | tinkle_sdk_schema::methods::accountservice::GET_SESSIONS
+        | accountservice::GET_SESSIONS
         | callsservice::LIST_ACTIVE_CALLS => authority.reply(mode, method, bytes),
+        accountservice::GET_PRIVACY
+        | accountservice::GET_NOTIFICATION_SETTINGS
+        | accountservice::GET_CONTENT_SETTINGS
+        | accountservice::GET_PROFILE_PHOTOS
+        | contactsservice::GET_CONTACTS
+        | contactsservice::GET_BLOCKED
+        | contactsservice::GET_SAVED
+        | usersservice::GET_USERS
+            if mode == Mode::Returning && authority.active() =>
+        {
+            // This fixture models chat state, not account projections. Do not revoke ACTIVE.
+            HandlerOutcome::error(ErrorCode::Unimplemented, "outside cloud fixture model")
+        }
         _ => (mode == Mode::Returning && authority.active())
             .then(|| read(rev, method, bytes, &mut event))
             .flatten()

@@ -1,7 +1,10 @@
 //! Authoring lanes and terminal tombstones share outgoing_jobs, not a second dispatch queue.
 use super::*;
 
-pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS outgoing_authored_dismissed(
+// Save the original database identity before account migration rotates the snapshot fence.
+pub(crate) const SCHEMA: &str = "INSERT OR IGNORE INTO meta(key,value)
+      SELECT 'authored_database_id', value FROM meta WHERE key='search_database_id';
+    CREATE TABLE IF NOT EXISTS outgoing_authored_dismissed(
     principal TEXT NOT NULL, source TEXT NOT NULL, job_id TEXT NOT NULL,
     PRIMARY KEY(principal,source,job_id));
     CREATE TABLE IF NOT EXISTS outgoing_authored_imports(
@@ -100,7 +103,7 @@ impl Storage {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT m.value,i.original,i.retained_state FROM outgoing_authored_imports i
-             JOIN meta m ON m.key='search_database_id'
+             JOIN meta m ON m.key='authored_database_id'
              WHERE i.principal=?1 AND i.source=?2 AND i.operation=?3",
             params![p, source, operation],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -126,8 +129,13 @@ impl Storage {
 
     /// Non-secret database identity for comparing original protected provenance across reopen.
     pub fn authored_cache_identity(&self) -> Result<String, StorageError> {
-        Ok(self.lock()?.query_row(
-            "SELECT value FROM meta WHERE key='search_database_id'",
+        let conn = self.lock()?;
+        Self::authored_database_id(&conn)
+    }
+
+    fn authored_database_id(conn: &Connection) -> Result<String, StorageError> {
+        Ok(conn.query_row(
+            "SELECT value FROM meta WHERE key='authored_database_id'",
             [],
             |r| r.get(0),
         )?)
@@ -209,7 +217,9 @@ impl Storage {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let fence = Self::message_scope_tx(&tx, p, &job.target_key)?;
-        if fence.incarnation != job.cache_incarnation || fence.database_id != database_id {
+        if fence.incarnation != job.cache_incarnation
+            || Self::authored_database_id(&tx)? != database_id
+        {
             return Err(StorageError::CacheScopeChanged);
         }
         let incarnation = fence.incarnation as i64;

@@ -128,6 +128,23 @@ fn check_principal(principal: &str) -> Result<(), StorageError> {
     }
 }
 
+/// Account APIs use the exact key that sign-out clears, not room keys or aliases.
+fn check_account_principal(principal: &str) -> Result<(), StorageError> {
+    if principal
+        .strip_prefix("user:")
+        .and_then(|id| id.parse::<i64>().ok())
+        .is_some_and(|id| id > 0 && principal == format!("user:{id}"))
+    {
+        Ok(())
+    } else {
+        Err(StorageError::InvalidInput("invalid account owner".into()))
+    }
+}
+
+fn valid_account_scope_key(key: &str) -> bool {
+    (1..=256).contains(&key.len()) && !key.contains('\0')
+}
+
 /// Journal key grammar: `target:user:<id>` or `target:room:<id>` with a
 /// positive id. `ChatId` maps to `room`.
 fn check_target_key(target_key: &str) -> Result<(), StorageError> {

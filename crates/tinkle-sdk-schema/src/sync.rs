@@ -125,7 +125,9 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
         "type.googleapis.com/tinkle.v1.ContentSettingsChanged" => leaf!(ContentSettingsChanged),
         "type.googleapis.com/tinkle.v1.ProfilePhotosChanged" => leaf!(ProfilePhotosChanged),
         "type.googleapis.com/tinkle.v1.ReconciliationRequired" => {
-            Ok(Notification::ReconciliationRequired)
+            crate::proto::ReconciliationRequired::decode(any.value.as_slice())
+                .map(|_| Notification::ReconciliationRequired)
+                .map_err(|_| SyncError::Malformed("invalid ReconciliationRequired".into()))
         }
         "type.googleapis.com/tinkle.v1.DialogRemoved" => leaf!(DialogRemoved),
         "type.googleapis.com/tinkle.v1.DraftChanged" => leaf!(DraftChanged),

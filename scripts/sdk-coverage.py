@@ -422,7 +422,9 @@ def direct_owner(sdk, key):
 def durable_owners(sdk, rows):
     actions = compact((sdk / "src/actions.rs").read_text())
     owner_operation(sdk, "actions::run_action", ".call_raw_cancellable(A::METHOD,",
-                    ".call_raw_cancellable(ifdeciding_cancel{A::CANCEL}else{A::GET},")
+                    "let(method,selector)=(ifdeciding_cancel{A::CANCEL}else{A::GET},request.query(deciding_cancel),);"
+                    "letresult=caller.call_raw_cancellable(method,selector.clone(),"
+                    "Client::remaining_timeout_ms(&budget)?,&token,).await;")
     require('constMETHOD:&\'staticstr=concat!("/tinkle.v1.MessagesService/",$method);' in actions
             and 'constMETHOD:&\'staticstr=concat!("/tinkle.v1.",$service,"/",$method);' in actions
             and all(f'const{role.upper()}:&\'staticstr=concat!("/tinkle.v1.",$service,"/",stringify!(${role}))' in actions
@@ -872,7 +874,11 @@ def preference_evidence(sdk, rows, record):
     owner_operation(sdk, 'preferences::decode_response',
                     'letmax=ifmatches!(method,rpc::GET_NOTIFICATION_SETTINGS|rpc::RESET_NOTIFICATION_SETTINGS){3}else{1};',
                     '(1,_)ifsettings<max=>settings+=1', 'decode(wire)', sync=True)
-    owner_operation(sdk, 'preferences::local', 'Scope::capture(client,owner,false)', 'db.check_preference_slot(&snapshot,slot)')
+    owner_operation(sdk, 'preferences::local', 'let(scope,value)=local_preparation(client,owner,slot,parse).await?;',
+                    '.try_check_preference_slot(&scope.snapshot,slot).map_err(|_|retired())?;Ok(value)')
+    owner_operation(sdk, 'preferences::local_preparation', 'letscope=Scope::capture(client,owner,false).await?;',
+                    'letsnapshot=scope.snapshot.clone();read_db(move||db.check_preference_slot(&snapshot,slot)).await?;'
+                    'scope.check().await?;')
     check_function(fixture, 'check_local', 'privacy.fresh,fresh', 'notifications.value.preview,Some(false)',
                    'devices.value[0].current', 'account.local_session_summaries(91).await.is_err()')
     reopen = test_anchor(sdk, ACCOUNT_STATE + 'background_commits_survive_reopen_and_local_reads_never_retrieve',
@@ -1188,7 +1194,9 @@ def mutation_evidence(sdk):
     owner_operation(sdk, module + 'scalar', 'field.r#type==Some(8)&&value>1',
                     'value!=valueasi32asi64asu64', 'ifreceipt&&field.r#type==Some(14)', sync=True)
     owner_operation(sdk, 'services::call_typed',
-                    'mutation_response::validate(method,&out)?;letresponse=Resp::decode(&*out)')
+                    'letresponse=crate::service_catalog::mutation_response::validate(method,&out)'
+                    '.and_then(|()|{Resp::decode(out.as_slice())',
+                    '.inspect_err(|_|carriers::retain_rejected(method,Some(&out),ingress.as_ref()))?;')
     owner_operation(sdk, 'contact_reads::attempt', 'mutation_response::validate(self.method,&bytes)',
                     'preferences::unusable_reply(&self.caller,self.owner)',
                     'preferences::reply_account_hints(&self.caller,self.owner,&updates)')

@@ -13,6 +13,7 @@
 use prost::Message;
 
 use crate::client::Client;
+use crate::directory::{carriers, UserIngress};
 use crate::errors::TinkleError;
 use tinkle_sdk_schema::proto as p;
 
@@ -468,15 +469,13 @@ where
     let mut buf = Vec::with_capacity(req.encoded_len());
     req.encode(&mut buf)
         .map_err(|e| TinkleError::Codec(format!("encode {method}: {e}")))?;
-    let budget = if crate::directory::carriers::owns(method) {
-        Some(client.call_budget(timeout_ms)?)
+    let carrier = carriers::owns(method);
+    let (budget, ingress) = if carrier {
+        let budget = client.call_budget(timeout_ms)?;
+        let ingress = Box::pin(UserIngress::capture(client)).await?;
+        (Some(budget), ingress)
     } else {
-        None
-    };
-    let ingress = if crate::directory::carriers::owns(method) {
-        Box::pin(crate::directory::UserIngress::capture(client)).await?
-    } else {
-        None
+        (None, None)
     };
     let caller = ingress.as_ref().map_or(client, |value| value.caller());
     let remaining = budget
@@ -484,14 +483,18 @@ where
         .map(Client::remaining_timeout_ms)
         .transpose()?
         .unwrap_or(timeout_ms);
-    let out = caller.call_raw(method, buf, remaining).await?;
-    crate::service_catalog::mutation_response::validate(method, &out)?;
-    let response =
-        Resp::decode(&*out).map_err(|e| TinkleError::Codec(format!("decode {method}: {e}")))?;
-    if crate::directory::carriers::owns(method) {
+    let result = caller.call_raw(method, buf, remaining).await;
+    let out = carriers::received(method, result, ingress.as_ref())?;
+    let response = crate::service_catalog::mutation_response::validate(method, &out)
+        .and_then(|()| {
+            Resp::decode(out.as_slice())
+                .map_err(|e| TinkleError::Codec(format!("decode {method}: {e}")))
+        })
+        .inspect_err(|_| carriers::retain_rejected(method, Some(&out), ingress.as_ref()))?;
+    if carrier {
         // Clone only the scoped handle, never the response or a stored receipt.
         let caller = caller.clone();
-        Box::pin(crate::directory::carriers::finish(
+        Box::pin(carriers::finish(
             &caller,
             method,
             &req.encode_to_vec(),

@@ -254,12 +254,8 @@ impl Scope {
         }
         // A snapshot at this exact revision can disprove a contradictory receipt.
         // A miss never triggers a fetch or grants permission to edit.
-        let before = self
-            .caller
-            .account()
-            .local_owner_photo_gallery(self.owner)
+        let before = crate::preferences::gallery_before_change(&self.caller, self.owner)
             .await?
-            .map(|snapshot| snapshot.value)
             .filter(|gallery| gallery.revision == expected_revision);
         // Arm before the SQLite await: withdrawal may commit after cancellation.
         let repair = GalleryRepair {

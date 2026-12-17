@@ -45,9 +45,10 @@ impl AccountWithdrawal {
             .strip_prefix("user:")
             .and_then(|v| v.parse::<i64>().ok())
             .is_some_and(|id| id > 0 && *p == format!("user:{id}"))
-            || [&self.scope, &self.profile_deployment, &self.enrollment]
-                .iter()
-                .any(|s| s.is_empty() || s.len() > 256)
+            || self.scope.is_empty()
+            || self.scope.len() > 256
+            || !crate::valid_account_scope_key(&self.profile_deployment)
+            || !crate::valid_account_scope_key(&self.enrollment)
             || self.users.len() > 32
             || self
                 .users

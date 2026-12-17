@@ -179,59 +179,100 @@ pub(crate) fn filter_snapshot_users(
     Ok(())
 }
 
-/// Sidecars have their own authority and CAS, independent of body hydration.
-/// Inspect only User fields here, before any full application response decoder.
-pub(crate) async fn finish_snapshot(method: &str, bytes: &[u8], ingress: UserIngress) {
+/// Keep the original ingress alive until the waiter observes sidecar completion.
+pub(crate) struct SnapshotSidecars {
+    ingress: UserIngress,
+    users: Vec<p::User>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl SnapshotSidecars {
+    pub(crate) fn prepare(method: &str, bytes: &[u8], ingress: UserIngress) -> Self {
+        let users = snapshot_users(method, bytes).unwrap_or_else(|_| {
+            ingress.retain_negative(None);
+            Vec::new()
+        });
+        Self {
+            ingress,
+            users,
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+
+    /// Sidecar failures never turn a valid message body into a codec error.
+    pub(crate) async fn finish_snapshot(&mut self) {
+        let _ = Box::pin(
+            self.ingress
+                .publish_related_in_scope(&self.users, vec![], true),
+        )
+        .await;
+    }
+
+    pub(crate) fn settle(mut self) {
+        self.users.clear();
+    }
+}
+
+impl Drop for SnapshotSidecars {
+    fn drop(&mut self) {
+        if !self.users.is_empty() {
+            // The retained writer is ordered after any already-started SQLite commit.
+            let ids: Vec<_> = self
+                .users
+                .iter()
+                .map(crate::files::user_entity_id)
+                .collect();
+            self.ingress.retain_negative_on(Some(&ids), &self.runtime);
+        }
+    }
+}
+
+/// Inspect only User fields, independent of the body decoder's limits.
+fn snapshot_users(method: &str, mut wire: &[u8]) -> Result<Vec<p::User>, E> {
     use prost::encoding::{decode_key, decode_varint, skip_field, WireType};
     let selected = if method == m::GET_DIALOGS { 3 } else { 2 };
-    let mut wire = bytes;
     let mut users = Vec::new();
-    let parsed = (|| -> Result<(), E> {
-        while !wire.is_empty() {
-            let (tag, kind) = decode_key(&mut wire).map_err(|_| invalid())?;
-            if tag == selected {
-                if kind != WireType::LengthDelimited || users.len() >= 512 {
-                    return Err(invalid());
-                }
-                let len = usize::try_from(decode_varint(&mut wire).map_err(|_| invalid())?)
-                    .map_err(|_| invalid())?;
-                let (body, rest) = wire.split_at_checked(len).ok_or_else(invalid)?;
-                users.push(p::User::decode(body).map_err(|_| invalid())?);
-                wire = rest;
-            } else {
-                skip_field(kind, tag, &mut wire, Default::default()).map_err(|_| invalid())?;
+    while !wire.is_empty() {
+        let (tag, kind) = decode_key(&mut wire).map_err(|_| invalid())?;
+        if tag == selected {
+            if kind != WireType::LengthDelimited || users.len() >= 512 {
+                return Err(invalid());
             }
+            let len = usize::try_from(decode_varint(&mut wire).map_err(|_| invalid())?)
+                .map_err(|_| invalid())?;
+            let (body, rest) = wire.split_at_checked(len).ok_or_else(invalid)?;
+            users.push(p::User::decode(body).map_err(|_| invalid())?);
+            wire = rest;
+        } else {
+            skip_field(kind, tag, &mut wire, Default::default()).map_err(|_| invalid())?;
         }
-        Ok(())
-    })();
-    if parsed.is_err() {
-        ingress.retain_negative(None);
-        return;
     }
-    let _ = Box::pin(ingress.publish_related(&users, vec![], true)).await;
+    Ok(users)
 }
 
 /// Exact requested user selectors constrain nested user results too. Other
 /// sidecar lists are related entities, not one slot per requested message ID.
 fn bound(method: &str, request: &[u8], rows: &Related) -> bool {
+    // Invite sidecars can describe a subset; room or owner IDs are not selectors.
+    let invitees_bound = |requested: &[i64]| {
+        rows.ids.iter().all(|id| requested.contains(id))
+            && rows.users.iter().all(|user| {
+                let id = crate::files::user_entity_id(user);
+                requested.contains(&id) && !rows.ids.contains(&id)
+            })
+    };
     match method {
         c::GET_PARTICIPANT => p::GetParticipantRequest::decode(request).is_ok_and(|r| {
             rows.users.len() == 1 && crate::files::user_entity_id(&rows.users[0]) == r.user_id
         }),
-        c::INVITE_TO_CHANNEL => p::InviteToChannelRequest::decode(request).is_ok_and(|r| {
-            rows.users
-                .iter()
-                .all(|u| r.user_ids.contains(&crate::files::user_entity_id(u)))
-                && rows.ids.iter().all(|id| r.user_ids.contains(id))
-                && rows
-                    .users
-                    .iter()
-                    .all(|u| !rows.ids.contains(&crate::files::user_entity_id(u)))
-        }),
-        m::CREATE_CHAT | m::ADD_CHAT_PARTICIPANT => rows
-            .users
-            .iter()
-            .all(|u| !rows.ids.contains(&crate::files::user_entity_id(u))),
+        c::INVITE_TO_CHANNEL => {
+            p::InviteToChannelRequest::decode(request).is_ok_and(|r| invitees_bound(&r.user_ids))
+        }
+        m::CREATE_CHAT => {
+            p::CreateChatRequest::decode(request).is_ok_and(|r| invitees_bound(&r.user_ids))
+        }
+        m::ADD_CHAT_PARTICIPANT => p::AddChatParticipantRequest::decode(request)
+            .is_ok_and(|r| invitees_bound(&[r.user_id])),
         _ => true,
     }
 }
@@ -425,6 +466,45 @@ pub(crate) async fn finish(
         let authorized = !rows.id_only && bound(method, request, &rows);
         let _ = Box::pin(ingress.publish_related(&rows.users, rows.ids, authorized)).await;
     }
+}
+
+/// A rejected application reply can withdraw disclosures, but cannot publish them.
+/// Use exact sidecar IDs when recoverable; otherwise retain a directory-wide negative.
+pub(crate) fn retain_rejected(method: &str, bytes: Option<&[u8]>, ingress: Option<&UserIngress>) {
+    let Some(ingress) = ingress.filter(|_| !membership(method)) else {
+        return;
+    };
+    let ids = bytes.and_then(|bytes| {
+        let mut rows = related(method, bytes).ok()?;
+        exact_users(method, bytes).ok()?;
+        rows.ids
+            .extend(rows.users.iter().map(crate::files::user_entity_id));
+        rows.ids.retain(|&id| id > 0);
+        (!rows.ids.is_empty()).then_some(rows.ids)
+    });
+    ingress.retain_negative(ids.as_deref());
+}
+
+/// A terminal size error can replace an already-produced reply. Local admission
+/// failures and ordinary refusals are not evidence of a lost carrier payload.
+pub(crate) fn received(
+    method: &str,
+    result: Result<Vec<u8>, E>,
+    ingress: Option<&UserIngress>,
+) -> Result<Vec<u8>, E> {
+    use syntra_core::{ErrorCode, SyntraError};
+    result.inspect_err(|error| {
+        if matches!(
+            error,
+            E::Codec(_)
+                | E::Syntra(SyntraError::Rpc {
+                    code: ErrorCode::ResourceExhausted | ErrorCode::DataLoss,
+                    ..
+                })
+        ) {
+            retain_rejected(method, None, ingress);
+        }
+    })
 }
 
 // Bound a second, typed sidecar decode. Large parent messages are already

@@ -594,12 +594,12 @@ async fn user_changed_tag_28_fences_held_sidecars_notifies_observer_and_survives
     .await
     .unwrap();
     let calls = fixture.state.lock().unwrap().application_calls;
-    let after = timeout(WAIT, observer.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(after.directory > before);
+    // Startup session review can publish a preference-only revision first.
+    timeout(WAIT, async {
+        while observer.next().await.unwrap().unwrap().directory <= before {}
+    })
+    .await
+    .expect("tag 28 did not advance the directory revision");
     assert!(matches!(
         client.local_user_profile(OWNER, PEER).await.unwrap(),
         LocalUser::Unknown { .. }
@@ -1591,6 +1591,100 @@ async fn security_snapshot_negative_survives_a_later_body_decoder_budget_failure
 }
 
 #[tokio::test]
+async fn snapshot_sidecar_wait_respects_deadline_and_cancellation_and_withdraws() {
+    use tinkle_sdk::{CancelToken, ErrorCode};
+
+    let f = Fixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot-abandon.sqlite");
+    let (client, store) = manual(&f, &path).await;
+    let db = rusqlite::Connection::open(path).unwrap();
+    let request = GetHistoryRequest {
+        target: target(),
+        limit: 10,
+        ..Default::default()
+    }
+    .encode_to_vec();
+
+    for (budget, expected) in [
+        (1000, Some(ErrorCode::DeadlineExceeded)),
+        (30_000, Some(ErrorCode::Cancelled)),
+        (30_000, None),
+    ] {
+        let after_commit = expected == Some(ErrorCode::Cancelled);
+        rows(&f, vec![data("previous disclosure", None)]);
+        client
+            .call_raw(messages::GET_HISTORY, request.clone(), 30_000)
+            .await
+            .unwrap();
+        assert_basic(&client, &f, "previous disclosure").await;
+        rows(
+            &f,
+            vec![if after_commit {
+                data("undelivered disclosure", None)
+            } else {
+                User {
+                    user_type: Some(user::UserType::Empty(user::Empty { id: PEER })),
+                }
+            }],
+        );
+        let gate = arm(&f, messages::GET_HISTORY);
+        let token = CancelToken::new();
+        let mut call = Box::pin(client.call_raw_cancellable(
+            messages::GET_HISTORY,
+            request.clone(),
+            budget,
+            &token,
+        ));
+        tokio::select! {
+            _ = &mut call => panic!("call completed before dispatch"),
+            entered = timeout(WAIT, gate.entered.notified()) => entered.unwrap(),
+        }
+        // Preflight is done. Hold either the merge proof or the post-commit proof.
+        *store.snapshot_skip.lock().unwrap() = if after_commit { 2 } else { 0 };
+        store.snapshot_gate.store(true, Ordering::SeqCst);
+        gate.released.notify_one();
+        tokio::select! {
+            _ = &mut call => panic!("call completed before the sidecar wait"),
+            entered = timeout(WAIT, store.snapshot_entered.notified()) => entered.unwrap(),
+        }
+        if after_commit {
+            let basic: Vec<u8> = db
+                .query_row(
+                    "SELECT basic FROM directory_v1 WHERE user_id=?",
+                    [PEER],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                GetUserCompleteResponse::decode(basic.as_slice())
+                    .unwrap()
+                    .name
+                    .as_deref(),
+                Some("undelivered disclosure")
+            );
+            token.cancel();
+        }
+        if let Some(expected) = expected {
+            let error = timeout(WAIT, call)
+                .await
+                .expect("snapshot waited for the stalled sidecar past its cutoff")
+                .unwrap_err();
+            assert_eq!(error.code(), expected);
+        } else {
+            drop(call);
+        }
+        // No release of the sidecar waiter is needed for the retained write to settle.
+        let slots = timeout(WAIT, client.local_users(OWNER, vec![PEER]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(slots[0], LocalUser::Unknown { user_id: PEER }));
+    }
+    client.stop().await;
+}
+
+#[tokio::test]
 async fn security_legacy_photo_sidecar_never_erases_clock_or_enriches_output() {
     let f = Fixture::new().await;
     let dir = tempfile::tempdir().unwrap();
@@ -2168,3 +2262,9 @@ async fn durable_media_and_album_pending_receipts_survive_invalid_sidecars_and_q
     }
     client.stop().await;
 }
+
+#[path = "carrier_rejection_tests.rs"]
+mod carrier_rejection_tests;
+
+#[path = "send_sidecar_tests.rs"]
+mod send_sidecar_tests;

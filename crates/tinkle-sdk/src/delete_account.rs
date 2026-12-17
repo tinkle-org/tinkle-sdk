@@ -38,6 +38,9 @@ impl Client {
     }
 
     pub(crate) async fn deletion_blocks_logout(&self) -> Result<bool, TinkleError> {
+        if self.logout_cleanup.deletion_blocks_logout() {
+            return Ok(true);
+        }
         let Some(db) = self.sqlite_storage() else {
             return Ok(false);
         };
@@ -61,7 +64,7 @@ impl Account<'_> {
             .for_application_scope(epoch, revision)
             .for_session_generation(generation.clone());
         // No await between reserving this slot and transferring ownership to the task.
-        c.logout_cleanup.reserve_deletion(&principal)?;
+        c.logout_cleanup.reserve_deletion()?;
         tokio::spawn(async move {
             let progress = CallProgress::default();
             let mut reservation = None;

@@ -62,13 +62,13 @@ impl UserIngress {
     /// Negative work must survive both a dropped waiter and a failed transaction.
     /// Unidentifiable/oversized batches conservatively withdraw the directory.
     fn retain_negative(&self, ids: Option<&[i64]>) {
+        self.retain_negative_on(ids, &tokio::runtime::Handle::current());
+    }
+
+    fn retain_negative_on(&self, ids: Option<&[i64]>, runtime: &tokio::runtime::Handle) {
         if let Some(generation) = self.scope.client.bound_transfer_generation() {
             let entries = negative_entries(self.scope.owner, ids);
-            crate::account_sync::retain_directory(
-                generation,
-                &entries,
-                &tokio::runtime::Handle::current(),
-            );
+            crate::account_sync::retain_directory(generation, &entries, runtime);
         }
     }
 
@@ -76,6 +76,15 @@ impl UserIngress {
     /// original CAS even for omissions: a delayed page cannot erase a newer read.
     pub(crate) async fn publish_related(
         mut self,
+        users: &[p::User],
+        ids: Vec<i64>,
+        authorized: bool,
+    ) -> Result<(), E> {
+        self.publish_related_in_scope(users, ids, authorized).await
+    }
+
+    async fn publish_related_in_scope(
+        &mut self,
         users: &[p::User],
         ids: Vec<i64>,
         authorized: bool,

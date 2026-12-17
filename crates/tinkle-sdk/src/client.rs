@@ -1749,9 +1749,8 @@ impl Client {
             sync_mgr.set_signal_tx(tx).await;
         }
 
-        // Dispatch the exact application Any binding. Account hints only demand
-        // a review read. Existing opaque conversation
-        // hints still reconcile, but malformed recognized payloads are discarded.
+        // Dispatch the exact application Any binding. Keep opaque conversation
+        // hints, but never use a rejected typed payload to demand reconciliation.
         let pump_conn = conn.clone();
         let pump_mgr = sync_mgr.clone();
         let pump_ok = self.transport_ok.clone();
@@ -1917,17 +1916,19 @@ impl Client {
                     Ok(tinkle_sdk_schema::sync::Notification::ConfigurationChanged) => {
                         pump_generation.cloud.hint();
                     }
-                    Ok(
-                        hint @ (tinkle_sdk_schema::sync::Notification::Hint
-                        | tinkle_sdk_schema::sync::Notification::ReconciliationRequired),
-                    ) => {
+                    hint @ (Ok(
+                        tinkle_sdk_schema::sync::Notification::Hint
+                        | tinkle_sdk_schema::sync::Notification::ReconciliationRequired,
+                    )
+                    | Err(_)) => {
                         if matches!(
                             hint,
-                            tinkle_sdk_schema::sync::Notification::ReconciliationRequired
+                            Ok(tinkle_sdk_schema::sync::Notification::ReconciliationRequired)
                         ) {
                             pump_generation.invalidate_profile();
                             pump_generation.account_updates.all();
                         }
+                        // Only exact publication/gap bindings can stop viewers on decode failure.
                         if viewer_pump.watched()
                             && current_epoch.load(Ordering::SeqCst) == effect_epoch
                             && effect_retirement.revision() == pump_generation.source_revision
@@ -1935,9 +1936,10 @@ impl Client {
                         {
                             viewer_pump.hint(&payload);
                         }
-                        pump_mgr.handle_hint(&payload).await;
+                        if hint.is_ok() {
+                            pump_mgr.handle_hint(&payload).await;
+                        }
                     }
-                    Err(_) => {}
                 }
             }
             pump_generation.closed.cancel();
@@ -2264,10 +2266,21 @@ impl Client {
             }
         }
         if let (Ok(bytes), Some(ingress)) = (&result, snapshot_ingress) {
-            Box::pin(crate::directory::carriers::finish_snapshot(
-                method, bytes, ingress,
-            ))
-            .await;
+            let mut sidecars =
+                crate::directory::carriers::SnapshotSidecars::prepare(method, bytes, ingress);
+            tokio::select! { biased;
+                _ = budget.expired() => return Err(Self::call_budget_elapsed()),
+                _ = token.cancelled() => return Err(TinkleError::Syntra(syntra_core::SyntraError::Cancelled("call cancelled".into()))),
+                () = Box::pin(sidecars.finish_snapshot()) => {},
+            }
+            // The final poll can finish after the cutoff; keep withdrawals armed until delivery.
+            budget.check().map_err(|_| Self::call_budget_elapsed())?;
+            if token.is_cancelled() {
+                return Err(TinkleError::Syntra(syntra_core::SyntraError::Cancelled(
+                    "call cancelled".into(),
+                )));
+            }
+            sidecars.settle();
         }
         if let (Ok(bytes), Some(g)) = (&result, &self.call_generation) {
             if self.session_state.active_on(g) {
@@ -2430,15 +2443,18 @@ impl Client {
                 .await
                 .map_err(Into::into);
         }
-        if method == tinkle_sdk_schema::methods::accountservice::LOGOUT
-            && self
-                .logout_cleanup
-                .suppress_logout(&self.principal.read().await)
-        {
-            return Err(TinkleError::Configuration(
-                "remote logout suppressed after account deletion attempt".into(),
-            ));
-        }
+        let _raw_logout =
+            if method == tinkle_sdk_schema::methods::accountservice::LOGOUT && !self.logout_only {
+                let admission = self.logout_cleanup.reserve_raw_logout()?;
+                if self.deletion_blocks_logout().await? {
+                    return Err(TinkleError::Configuration(
+                        "remote logout suppressed after account deletion attempt".into(),
+                    ));
+                }
+                Some(admission)
+            } else {
+                None
+            };
         if method == "/tinkle.v1.ConnectionService/InitConnect" {
             return Err(TinkleError::Configuration(
                 "InitConnect is owned by the client snapshot".into(),

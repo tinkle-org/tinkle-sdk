@@ -1,5 +1,5 @@
 //! A reservation blocks another mutation; it never establishes a server outcome.
-use super::{check_principal, Storage, StorageError};
+use super::{check_account_principal, Storage, StorageError};
 use rusqlite::params;
 
 pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS account_deletion_v1(
@@ -13,7 +13,7 @@ impl Storage {
         principal: &str,
         scope: &[u8; 32],
     ) -> Result<Option<u64>, StorageError> {
-        check_principal(principal)?;
+        check_account_principal(principal)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         if tx.execute(
@@ -36,7 +36,7 @@ impl Storage {
         scope: &[u8; 32],
         incarnation: u64,
     ) -> Result<(), StorageError> {
-        check_principal(principal)?;
+        check_account_principal(principal)?;
         let incarnation =
             i64::try_from(incarnation).map_err(|_| StorageError::CacheScopeChanged)?;
         if self.lock()?.execute(
@@ -56,7 +56,7 @@ impl Storage {
         principal: &str,
         scope: &[u8; 32],
     ) -> Result<bool, StorageError> {
-        check_principal(principal)?;
+        check_account_principal(principal)?;
         let conn = self.lock()?;
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM account_deletion_v1 WHERE principal=?1 AND scope=?2)",
@@ -69,6 +69,37 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_reservations_require_canonical_user_keys() {
+        let db = Storage::open_in_memory().unwrap();
+        let key = [1; 32];
+        for principal in [
+            "room:1",
+            "user:01",
+            "user:+1",
+            "user:0",
+            "user:9223372036854775808",
+        ] {
+            assert!(matches!(
+                db.reserve_account_deletion(principal, &key),
+                Err(StorageError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                db.account_deletion_pending(principal, &key),
+                Err(StorageError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                db.release_account_deletion(principal, &key, 0),
+                Err(StorageError::InvalidInput(_))
+            ));
+        }
+        assert_eq!(
+            db.reserve_account_deletion("user:9223372036854775807", &key)
+                .unwrap(),
+            Some(0)
+        );
+    }
 
     #[test]
     fn only_the_reserving_incarnation_can_release() {

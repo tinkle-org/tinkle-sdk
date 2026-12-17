@@ -4,6 +4,7 @@ use crate::{
     Enrollment, InMemoryCursorStore, TrustSource,
 };
 use futures_util::poll;
+use std::sync::atomic::Ordering;
 use syntra_net::tcp::HostHandle;
 use tokio::{net::TcpListener, time::timeout};
 
@@ -40,9 +41,13 @@ async fn fixture(principal: i64, capacity: usize) -> (Client, HostHandle, TcpLis
 }
 
 fn leaf(name: &str, value: impl Message) -> Vec<u8> {
+    leaf_bytes(name, value.encode_to_vec())
+}
+
+fn leaf_bytes(name: &str, value: Vec<u8>) -> Vec<u8> {
     prost_types::Any {
         type_url: format!("type.googleapis.com/tinkle.v1.{name}"),
-        value: value.encode_to_vec(),
+        value,
     }
     .encode_to_vec()
 }
@@ -232,6 +237,9 @@ async fn unrelated_hints_do_not_reach_the_viewer() {
             p::DailyAvailabilityChanged { user_id: ID },
         ),
         leaf("PostLikesChanged", p::PostLikesChanged { post_id: ID }),
+        leaf_bytes("SessionChanged", vec![255]),
+        leaf_bytes("ConfigurationChanged", vec![255]),
+        leaf_bytes("MessageChanged", vec![255]),
         prost_types::Any {
             type_url: "other.example/tinkle.v1.DailyRemoved".into(),
             value: vec![255],
@@ -272,23 +280,16 @@ async fn unrelated_hints_do_not_reach_the_viewer() {
 async fn malformed_recognized_hints_stop_all_armed_viewers_before_first_poll() {
     let (client, host, _) = fixture(42, 256).await;
     let watch = |kind| client.watch_publication_invalidation(42, kind, ID).unwrap();
-    let malformed = |name: &str| {
-        prost_types::Any {
-            type_url: format!("type.googleapis.com/tinkle.v1.{name}"),
-            value: vec![255],
-        }
-        .encode_to_vec()
-    };
+    let malformed = |name| leaf_bytes(name, vec![255]);
     let mut truncated = removed(1);
     truncated.pop();
     let mut trailing_garbage = removed(1);
     trailing_garbage.push(255);
-    for payload in [
+    let publication_losses = [
         malformed("DailyRemoved"),
         malformed("PostRemoved"),
         malformed("DailyChanged"),
         malformed("PostChanged"),
-        malformed("ReconciliationRequired"),
         truncated,
         trailing_garbage,
         removed(-1),
@@ -301,13 +302,27 @@ async fn malformed_recognized_hints_stop_all_armed_viewers_before_first_poll() {
         ),
         leaf("DailyChanged", p::DailyChanged::default()),
         leaf("PostChanged", p::PostChanged::default()),
-    ] {
+    ];
+    for payload in publication_losses {
         let daily = watch(Kind::Daily);
         let post = watch(Kind::Post);
         host.host.notify(payload).await.unwrap();
         timeout(WAIT, daily).await.unwrap();
         timeout(WAIT, post).await.unwrap();
     }
+    let manager = client.live_mgr().await.unwrap();
+    let generation = client.session_generation().unwrap();
+    let hint_revision = manager.cloud_hints.load(Ordering::SeqCst);
+    let daily = watch(Kind::Daily);
+    let post = watch(Kind::Post);
+    host.host
+        .notify(malformed("ReconciliationRequired"))
+        .await
+        .unwrap();
+    timeout(WAIT, daily).await.unwrap();
+    timeout(WAIT, post).await.unwrap();
+    assert!(generation.account_updates.queues_empty());
+    assert_eq!(manager.cloud_hints.load(Ordering::SeqCst), hint_revision);
     assert!(poll!(Box::pin(client.next_event())).is_pending());
     client.close().await;
     host.close().await;

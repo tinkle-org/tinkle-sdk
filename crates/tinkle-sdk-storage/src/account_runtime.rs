@@ -1,5 +1,5 @@
 //! Prearmed crash-recovery markers. Callers own authorization and must supply protected scopes.
-use crate::{Storage, StorageError};
+use crate::{check_account_principal, valid_account_scope_key, Storage, StorageError};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 const SCHEMA: &str = "
@@ -20,9 +20,13 @@ CREATE TRIGGER IF NOT EXISTS account_runtime_clear_update AFTER UPDATE OF incarn
 pub(super) fn install(tx: &Transaction<'_>, migrate: bool) -> Result<(), StorageError> {
     tx.execute_batch(SCHEMA)?;
     if migrate {
+        // Fence legacy revision-zero misses, which have no row to invalidate.
+        // Keep wipe incarnations intact for retained work. The outbox installer has
+        // preserved the original database identity for authored-send provenance.
         // Legacy caches have no proof of a clean stop. Retain repair IDs and gallery floors.
         tx.execute_batch(
-            "UPDATE self_profile_v1 SET revision=revision+1,phone=NULL,display_name=NULL;
+            "UPDATE meta SET value=lower(hex(randomblob(16))) WHERE key='search_database_id';
+             UPDATE self_profile_v1 SET revision=revision+1,phone=NULL,display_name=NULL;
              DELETE FROM self_details_v1;
              INSERT INTO directory_v1(principal,scope,user_id,revision)
                SELECT DISTINCT principal,scope,0,0 FROM directory_v1 WHERE true
@@ -45,21 +49,13 @@ pub(super) fn install(tx: &Transaction<'_>, migrate: bool) -> Result<(), Storage
 }
 
 fn check_key(principal: &str, deployment: &str, enrollment: &str) -> Result<(), StorageError> {
-    if !principal
-        .strip_prefix("user:")
-        .and_then(|id| id.parse::<i64>().ok())
-        .is_some_and(|id| id > 0 && principal == format!("user:{id}"))
-    {
-        return Err(StorageError::InvalidInput(
-            "invalid account runtime owner".into(),
-        ));
-    }
+    check_account_principal(principal)?;
     check_part(deployment)?;
     check_part(enrollment)
 }
 
 fn check_part(value: &str) -> Result<(), StorageError> {
-    if value.is_empty() || value.len() > 256 || value.contains('\0') {
+    if !valid_account_scope_key(value) {
         return Err(StorageError::InvalidInput(
             "invalid account runtime scope or token".into(),
         ));
@@ -242,6 +238,7 @@ mod tests {
         directory::{DirectoryChange, DirectoryPeer},
         preferences::Value,
         self_profile::ProfileRow,
+        OutgoingJob, OutgoingState,
     };
 
     const P: &str = "user:42";
@@ -536,6 +533,13 @@ mod tests {
     fn make_legacy(db: &Storage, version: i64) {
         let conn = db.lock().unwrap();
         conn.execute_batch("DROP TRIGGER account_runtime_clear_insert; DROP TRIGGER account_runtime_clear_update; DROP TABLE account_runtime_v1;").unwrap();
+        // Legacy caches used one identity for both snapshots and retained authored operations.
+        conn.execute_batch(
+            "UPDATE meta SET value=(SELECT value FROM meta WHERE key='authored_database_id')
+               WHERE key='search_database_id';
+             DELETE FROM meta WHERE key='authored_database_id';",
+        )
+        .unwrap();
         conn.execute(
             "UPDATE meta SET value=? WHERE key='schema_version'",
             [version],
@@ -636,6 +640,114 @@ mod tests {
     }
 
     #[test]
+    fn migration_fences_empty_v10_snapshots_without_wiping_other_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let open = || Storage::open(path.to_str().unwrap()).unwrap();
+        let legacy = open();
+        retain_work(&legacy);
+        let authored_identity = legacy.authored_cache_identity().unwrap();
+        let incarnation = legacy.principal_cache_incarnation(P).unwrap();
+        let job = OutgoingJob {
+            job_id: format!("authored:daily-7:legacy.{}", "a".repeat(64)),
+            source: "b".repeat(64),
+            target_key: "target:user:7".into(),
+            method: "/tinkle.v1.MessagesService/SendMessage".into(),
+            payload: vec![1],
+            state: OutgoingState::Unconfirmed,
+            response: vec![],
+            last_outcome: None,
+            revision: 0,
+            cache_generation: 0,
+            cache_incarnation: incarnation,
+        };
+        let adopt = |db: &Storage| {
+            db.adopt_authored_send(
+                P,
+                &job,
+                (&authored_identity, "daily:9", 9),
+                "unconfirmed",
+                |_, _| false,
+                |_, _| true,
+            )
+            .unwrap()
+        };
+        legacy
+            .block_authored_lane(P, &job.source, &job.target_key, "daily-7", incarnation)
+            .unwrap();
+        assert!(adopt(&legacy));
+        make_legacy(&legacy, 10);
+
+        // Include an owner absent from every table; SQL cannot enumerate these scopes.
+        let owner = "user:99";
+        let profile_slot = legacy.profile_slot(owner, D, E).unwrap();
+        let directory = legacy.directory_fence(owner, S).unwrap();
+        let prefs = legacy.preference_snapshot(owner, S).unwrap();
+        assert_eq!(profile_slot.revision, 0);
+        assert_eq!(directory.revision(), 0);
+        assert_eq!(prefs.revision(), 0);
+        let migrated = open();
+
+        assert!(matches!(
+            legacy.commit_profile(profile_slot, Some(profile())),
+            Err(StorageError::CacheScopeChanged)
+        ));
+        assert!(matches!(
+            legacy.try_check_directory(&directory),
+            Err(StorageError::CacheScopeChanged)
+        ));
+        assert!(matches!(
+            legacy.commit_directory(directory, DirectoryChange::Saved(Some(vec![1]))),
+            Err(StorageError::CacheScopeChanged)
+        ));
+        assert!(matches!(
+            legacy.try_check_preference_slot(&prefs, 1),
+            Err(StorageError::CacheScopeChanged)
+        ));
+        let values = [Value {
+            slot: 1,
+            payload: vec![1],
+            gallery_revision: None,
+        }];
+        assert!(matches!(
+            legacy.commit_preferences(&prefs, "late", &values),
+            Err(StorageError::CacheScopeChanged)
+        ));
+        assert!(projections(&migrated).is_empty());
+        assert_eq!(
+            migrated.authored_cache_identity().unwrap(),
+            authored_identity
+        );
+        assert_eq!(
+            migrated.principal_cache_incarnation(P).unwrap(),
+            incarnation
+        );
+        assert_retained(&migrated);
+
+        let fresh_profile = migrated.profile_slot(owner, D, E).unwrap();
+        let fresh_directory = migrated.directory_fence(owner, S).unwrap();
+        let fresh_prefs = migrated.preference_snapshot(owner, S).unwrap();
+        let reopened = open();
+        let (identity, original, state) = reopened
+            .authored_import_origin(P, &job.source, &job.job_id)
+            .unwrap();
+        assert_eq!(
+            (identity.as_str(), original.as_str(), state.as_str()),
+            (authored_identity.as_str(), "daily:9", "unconfirmed")
+        );
+        assert!(adopt(&reopened));
+        reopened
+            .commit_profile(fresh_profile, Some(profile()))
+            .unwrap();
+        reopened
+            .commit_directory(fresh_directory, DirectoryChange::Saved(Some(vec![1])))
+            .unwrap();
+        reopened
+            .commit_preferences(&fresh_prefs, "fresh", &values)
+            .unwrap();
+    }
+
+    #[test]
     fn marker_alone_requires_wire_identity() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
@@ -710,6 +822,7 @@ mod tests {
         make_legacy(&db, 9);
         db.lock().unwrap().execute_batch("CREATE TRIGGER fail_runtime_stamp BEFORE UPDATE ON meta WHEN NEW.key='schema_version' AND NEW.value='11' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
         let before = projections(&db);
+        let miss = db.profile_slot(P, D, "unknown").unwrap();
         assert!(Storage::open(path.to_str().unwrap()).is_err());
         assert_eq!(before, projections(&db));
         assert_retained(&db);
@@ -733,6 +846,8 @@ mod tests {
         conn.execute_batch("DROP TRIGGER fail_runtime_stamp;")
             .unwrap();
         drop(conn);
+        // A failed stamp rolls back the global snapshot fence as well as the withdrawals.
+        db.commit_profile(miss, None).unwrap();
         drop(db);
         let db = Storage::open(path.to_str().unwrap()).unwrap();
         assert_withdrawn(&db, P, D, E, S);

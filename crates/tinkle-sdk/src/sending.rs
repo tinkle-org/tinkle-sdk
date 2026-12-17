@@ -1,4 +1,5 @@
 //! Durable keyed sends and real native attachment preparation. No background mutation replay.
+use crate::directory::{carriers, UserIngress};
 use crate::{Client, TinkleError};
 use prost::Message as _;
 use rand::RngCore as _;
@@ -46,6 +47,89 @@ impl Drop for CancelOnDrop {
         if let Some(token) = &self.0 {
             token.cancel();
         }
+    }
+}
+
+/// A directory storage failure does not decide whether a send can be dispatched.
+/// Keep protected-scope failures fatal and leave the RPC only the original budget.
+async fn capture_send_ingress(
+    caller: &Client,
+    budget: &syntra_runtime::elapsed::ElapsedDeadline,
+    token: &crate::CancelToken,
+) -> Result<Option<UserIngress>, TinkleError> {
+    let result = tokio::select! { biased;
+        _ = budget.expired() => return Err(TinkleError::Syntra(syntra_core::SyntraError::DeadlineExceeded("send preflight budget elapsed".into()))),
+        _ = token.cancelled() => return Err(TinkleError::Syntra(syntra_core::SyntraError::Cancelled("send cancelled before dispatch".into()))),
+        result = Box::pin(UserIngress::capture(caller)) => result,
+    };
+    match result {
+        Err(TinkleError::CursorStore(_)) => {
+            if let Some(generation) = caller.bound_transfer_generation() {
+                retain_send_withdrawal(generation, &tokio::runtime::Handle::current());
+            }
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
+fn retain_send_withdrawal(
+    generation: &crate::liveness::LiveGeneration,
+    runtime: &tokio::runtime::Handle,
+) {
+    crate::account_sync::retain_directory(
+        generation,
+        &[p::Update {
+            change: Some(p::update::Change::UserChanged(p::UserChanged {
+                user_id: 0,
+            })),
+        }],
+        runtime,
+    );
+}
+
+/// Process the live sidecar before an outbox CAS or hydration can fail or suspend.
+/// A rejected envelope still carries negative demand, never positive disclosure.
+async fn finish_send_reply(
+    caller: &Client,
+    (method, request): (&str, &[u8]),
+    bytes: &[u8],
+    ingress: Option<UserIngress>,
+    authorized: bool,
+    budget: &syntra_runtime::elapsed::ElapsedDeadline,
+    token: &crate::CancelToken,
+) {
+    struct WithdrawOnDrop<'a>(
+        Option<&'a crate::liveness::LiveGeneration>,
+        tokio::runtime::Handle,
+    );
+    impl Drop for WithdrawOnDrop<'_> {
+        fn drop(&mut self) {
+            if let Some(generation) = self.0 {
+                retain_send_withdrawal(generation, &self.1);
+            }
+        }
+    }
+    if !authorized {
+        carriers::retain_rejected(method, Some(bytes), ingress.as_ref());
+        // Reply hints are independent of sidecar disclosure.
+        Box::pin(carriers::finish(caller, method, request, bytes, None)).await;
+        return;
+    }
+    let generation = ingress
+        .as_ref()
+        .and_then(|i| i.caller().bound_transfer_generation())
+        .map(Arc::clone);
+    let mut finish = Box::pin(carriers::finish(caller, method, request, bytes, ingress));
+    let mut withdraw = WithdrawOnDrop(generation.as_deref(), tokio::runtime::Handle::current());
+    tokio::select! { biased;
+        // Poll once even at the cutoff so reply hints and synchronous negative
+        // work are not skipped. A stalled optional write cannot delay settlement.
+        () = &mut finish => {
+            withdraw.0 = None;
+        }
+        _ = budget.expired() => {},
+        _ = token.cancelled() => {},
     }
 }
 
@@ -984,18 +1068,36 @@ impl<'a> Sending<'a> {
             .client
             .for_application_scope(scope.epoch, scope.revision)
             .for_session_generation(generation);
-        let ingress = Box::pin(crate::directory::UserIngress::capture(&caller)).await?;
+        let budget = caller.call_budget(30_000)?;
+        let ingress = Box::pin(capture_send_ingress(&caller, &budget, &token)).await?;
+        Client::remaining_timeout_ms(&budget)?;
         scope
             .transition(&mut job, OutgoingState::Dispatching, vec![], None)
             .await?;
         scope.check()?;
-        let result = caller
-            .call_raw_cancellable(&job.method, job.payload.clone(), 30_000, &token)
-            .await;
-        match result {
+        let result = match Client::remaining_timeout_ms(&budget) {
+            Ok(ms) => {
+                caller
+                    .call_raw_cancellable(&job.method, job.payload.clone(), ms, &token)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match carriers::received(&job.method, result, ingress.as_ref()) {
             Ok(response) => {
                 // Malformed/mismatched responses leave execution uncertain, not safe to replay.
-                let (messages, _, _) = match accepted_messages(&job, &response) {
+                let accepted = accepted_messages(&job, &response);
+                Box::pin(finish_send_reply(
+                    &caller,
+                    (&job.method, &job.payload),
+                    &response,
+                    ingress,
+                    accepted.is_ok(),
+                    &budget,
+                    &token,
+                ))
+                .await;
+                let (messages, _, _) = match accepted {
                     Ok(value) => value,
                     Err(error) => {
                         scope
@@ -1029,14 +1131,6 @@ impl<'a> Sending<'a> {
                         None,
                     )
                     .await?;
-                Box::pin(crate::directory::carriers::finish(
-                    &caller,
-                    &job.method,
-                    &job.payload,
-                    &job.response,
-                    ingress,
-                ))
-                .await;
                 if !pending {
                     self.hydrate(&scope, &job).await?;
                 }

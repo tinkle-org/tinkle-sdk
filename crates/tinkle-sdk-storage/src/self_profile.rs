@@ -1,5 +1,5 @@
 //! Private self profile for one account, deployment and enrollment. Never used for peer reads.
-use crate::{check_principal, Storage, StorageError};
+use crate::{check_account_principal, valid_account_scope_key, Storage, StorageError};
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
 // A v9 connection already open during migration still advances the incarnation on logout.
@@ -73,8 +73,8 @@ impl Storage {
         Ok(())
     }
 
-    /// Read one profile and its fences together. `enrollment` must be an opaque,
-    /// non-secret SDK-derived identifier, never credential material.
+    /// Read one profile and its fences together. Deployment and enrollment keys
+    /// must be opaque, non-secret identifiers of 1–256 UTF-8 bytes without NUL.
     pub fn profile_slot(
         &self,
         principal: &str,
@@ -195,14 +195,8 @@ fn check_profile_scope(
     deployment: &str,
     enrollment: &str,
 ) -> Result<(), StorageError> {
-    check_principal(principal)?;
-    // Logout uses the canonical user key; never create aliases it would miss.
-    if !principal.starts_with("user:")
-        || principal.starts_with("user:0")
-        || principal.starts_with("user:+")
-        || deployment.is_empty()
-        || enrollment.is_empty()
-    {
+    check_account_principal(principal)?;
+    if !valid_account_scope_key(deployment) || !valid_account_scope_key(enrollment) {
         return Err(StorageError::InvalidInput("invalid profile scope".into()));
     }
     Ok(())
@@ -346,8 +340,17 @@ mod tests {
         let legacy = Connection::open(path).unwrap();
         legacy.execute_batch(
             "DROP TRIGGER self_profile_clear_insert; DROP TRIGGER self_profile_clear_update;
-             DROP TABLE self_profile_v1;
-             UPDATE meta SET value='9' WHERE key='schema_version';
+              DROP TABLE self_profile_v1;
+              DROP TABLE self_details_v1;
+              DROP TRIGGER directory_clear_insert; DROP TRIGGER directory_clear_update;
+              DROP TABLE directory_v1;
+              DROP TRIGGER preferences_clear_insert; DROP TRIGGER preferences_clear_update;
+              DROP TABLE account_preferences_v1;
+              DROP TRIGGER account_runtime_clear_insert; DROP TRIGGER account_runtime_clear_update;
+              DROP TABLE account_runtime_v1;
+              DROP TABLE account_deletion_v1;
+              DELETE FROM meta WHERE key='authored_database_id';
+              UPDATE meta SET value='9' WHERE key='schema_version';
              INSERT INTO checkpoints VALUES('user:2','target:user:1',7);
              CREATE TRIGGER fail_upgrade BEFORE UPDATE ON meta
               WHEN NEW.key='schema_version' AND NEW.value='11' BEGIN SELECT RAISE(ABORT,'stop'); END;",
@@ -406,11 +409,38 @@ mod tests {
     }
 
     #[test]
-    fn invalid_scope_and_oversized_fields_are_rejected() {
+    fn invalid_profile_scope_keys_are_rejected_before_writing() {
         let db = Storage::open_in_memory().unwrap();
-        assert!(db.profile_slot("user:1", "a", "").is_err());
-        assert!(db.profile_slot("user:1", "", "first").is_err());
-        assert!(db.profile_slot("user:01", "a", "first").is_err());
+        for (principal, deployment, enrollment) in [
+            ("room:1", "a", "first"),
+            ("user:01", "a", "first"),
+            ("user:+1", "a", "first"),
+            ("user:1", "", "first"),
+            ("user:1", "a", ""),
+            ("user:1", "a\0b", "first"),
+            ("user:1", "a", "first\0second"),
+            ("user:1", &"x".repeat(257), "first"),
+            ("user:1", "a", &"é".repeat(129)),
+        ] {
+            assert!(matches!(
+                db.profile_slot(principal, deployment, enrollment),
+                Err(StorageError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                db.invalidate_profile(principal, deployment, enrollment),
+                Err(StorageError::InvalidInput(_))
+            ));
+        }
+        let max_bytes = "é".repeat(128);
+        let valid = db
+            .profile_slot("user:9223372036854775807", &max_bytes, &max_bytes)
+            .unwrap();
+        db.commit_profile(valid, Some(profile("valid"))).unwrap();
+    }
+
+    #[test]
+    fn oversized_fields_are_rejected() {
+        let db = Storage::open_in_memory().unwrap();
         let oversized = profile(&"x".repeat(NAME_BYTES + 1));
         assert!(db.commit_profile(slot(&db), Some(oversized)).is_err());
         db.commit_profile(slot(&db), Some(profile("valid")))

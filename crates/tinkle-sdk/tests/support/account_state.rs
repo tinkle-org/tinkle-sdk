@@ -477,12 +477,13 @@ fn arm(fixture: &Fixture, rpc: &'static str) -> Arc<ProbeControl> {
 async fn dispatched(
     f: &Fixture,
     method: &'static str,
-    command: impl std::future::Future,
+    command: impl std::future::Future<Output = impl std::fmt::Debug>,
 ) -> Arc<ProbeControl> {
     let gate = arm(f, method);
     f.state.lock().unwrap().account_data.tracked = Some((method, 0));
     tokio::select! {
-        _ = command => panic!("{method} completed before reply"),
+        result = command => panic!("{method} completed before reply: {result:?}; dispatches: {:?}",
+            f.state.lock().unwrap().account_data.tracked),
         result = timeout(WAIT, gate.entered.notified()) => result.unwrap(),
     }
     gate
@@ -636,6 +637,15 @@ async fn cancelled_identity_and_gallery_commands_leave_owner_reads_due() {
             method,
             account::SELECT_PROFILE_PHOTO | account::DELETE_PROFILE_PHOTO
         );
+        if gallery {
+            assert!(
+                stable_snapshot(|| account.local_owner_photo_gallery(OWNER))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "gallery was still visible after dispatch, before dropping the command"
+            );
+        }
         let read = {
             let mut state = f.state.lock().unwrap();
             state.profile_name = Some("Authoritative");

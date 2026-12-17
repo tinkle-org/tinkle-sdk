@@ -36,24 +36,29 @@ pub(crate) async fn account_scope(client: &Client, owner: i64) -> Result<String,
     if scope.binding.user_id != owner {
         return Err(retired());
     }
-    let key = scope.key().await?;
+    let (key, cache) = scope.key(None).await?;
     if let Some(profile) = scope.binding.profile.get() {
         if profile.key != key {
             return Err(retired());
         }
-        if let Some(generation) = client.bound_transfer_generation() {
-            if let Some(&expected) = generation.account_incarnation.get() {
-                let db = scope.db.clone();
-                let principal = scope.principal.clone();
-                if read_db(move || db.cache_principal_incarnation(&principal)).await? != expected {
-                    return Err(retired());
-                }
+        if client
+            .bound_transfer_generation()
+            .and_then(|g| g.account_incarnation.get())
+            .is_some_and(|&expected| cache != expected)
+        {
+            return Err(retired());
+        }
+        if !profile.withdrawals.settled() {
+            crate::account_sync::Withdrawals::retry_current(profile);
+            profile.withdrawals.ready().await?;
+            // A wipe or namespace reset during the drain need not alter the in-memory scope.
+            let (current, _) = scope.key(Some(cache)).await?;
+            if current != key || !profile.withdrawals.settled() {
+                return Err(retired());
             }
         }
-        crate::account_sync::Withdrawals::retry_current(profile);
-        profile.withdrawals.ready().await?;
-        scope.check()?;
     }
+    scope.check()?;
     Ok(account_digest(
         &scope.binding.trust.outbox_namespace(),
         &key,
@@ -114,6 +119,10 @@ impl Scope {
             || client.owner_gone().is_cancelled()
             || client.retirement.has_pending_loss()
             || client.session_state.denied()
+            || client.bound_transfer_generation().is_some_and(|g| {
+                g.source_revision != client.retirement.revision()
+                    || !client.session_state.active_on(g)
+            })
             || !client.retirement.permits_push(&self.binding)
             || self.close.has_changed().unwrap_or(true)
             || self
@@ -131,7 +140,7 @@ impl Scope {
     }
 
     // A protected-store reset can replace the same user without a local source change.
-    async fn key(&self) -> Result<String, TinkleError> {
+    async fn key(&self, expected_cache: Option<u64>) -> Result<(String, u64), TinkleError> {
         self.check()?;
         let binding = &self.binding;
         let snapshot =
@@ -172,7 +181,7 @@ impl Scope {
         // A runtime is armed before receiving hints. Unclean reopen withdraws before any local read.
         let guard = self.client.checkpoint_save.clone().lock_owned().await;
         self.check()?;
-        read_db(move || {
+        let cache = read_db(move || {
             let _guard = guard;
             if let Some(proof) = runtime {
                 db.check_account_runtime(
@@ -181,15 +190,20 @@ impl Scope {
                     &enrollment,
                     &proof.token,
                     proof.cache,
-                )
+                )?;
+                Ok(proof.cache)
             } else {
                 let cache = db.cache_principal_incarnation(&principal)?;
-                db.recover_account_runtime(&principal, &deployment, &enrollment, &digest, cache)
+                if expected_cache.is_some_and(|expected| expected != cache) {
+                    return Err(tinkle_sdk_storage::StorageError::CacheScopeChanged);
+                }
+                db.recover_account_runtime(&principal, &deployment, &enrollment, &digest, cache)?;
+                Ok(cache)
             }
         })
         .await?;
         self.check()?;
-        Ok(key)
+        Ok((key, cache))
     }
 
     async fn slot(&self, key: &str) -> Result<ProfileSlot, TinkleError> {
@@ -201,7 +215,7 @@ impl Scope {
     }
 
     async fn read(&self) -> Result<ProfileSlot, TinkleError> {
-        let key = self.key().await?;
+        let (key, cache) = self.key(None).await?;
         let slot = self.slot(&key).await?;
         let mut hints = self.binding.profile.get().map(|p| p.state.subscribe());
         loop {
@@ -211,7 +225,8 @@ impl Scope {
                     .map_err(|_| retired())?;
             }
             let current = self.slot(&key).await?;
-            if self.key().await? != key || current.incarnation != slot.incarnation {
+            let (current_key, _) = self.key(Some(cache)).await?;
+            if current_key != key || current.incarnation != slot.incarnation {
                 return Err(retired());
             }
             if hints
@@ -622,7 +637,7 @@ impl Client {
     ) -> Result<(), TinkleError> {
         let scope = Arc::new(Scope::capture(self).await?);
         self.check_owner_read(Some(owner))?;
-        let key = scope.key().await?;
+        let (key, cache) = scope.key(None).await?;
         let slot = scope.slot(&key).await?;
         let row = match self.account().fetch_owner().await {
             Ok((profile, details)) => Some(ProfileRow {
@@ -636,14 +651,14 @@ impl Client {
             }
             // A withheld or malformed projection cannot preserve a previously visible phone.
             Err(e @ TinkleError::Codec(_)) => {
-                if slot.row.is_some() && scope.key().await? == key {
+                if slot.row.is_some() && scope.key(Some(cache)).await?.0 == key {
                     scope.commit(slot, None, generation, demand).await?;
                 }
                 return Err(e);
             }
             Err(e) => return Err(e),
         };
-        if scope.key().await? != key {
+        if scope.key(Some(cache)).await?.0 != key {
             return Err(retired());
         }
         scope.commit(slot, row, generation, demand).await

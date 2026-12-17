@@ -296,6 +296,43 @@ async fn recipient_fixture(
     .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_scope_rejects_cache_wipe_while_draining_withdrawals() {
+    recipient_fixture(async |client, reader, _, _, observer, scope, _| {
+        let generation = reader.bound_transfer_generation().unwrap();
+        let profile = generation.profile.get().unwrap();
+        assert_eq!(
+            crate::client::self_profile::account_scope(client, 42)
+                .await
+                .unwrap(),
+            scope
+        );
+
+        let checkpoint = client.checkpoint_save.lock().await;
+        let account = crate::client::self_profile::account_scope(client, 42);
+        tokio::pin!(account);
+        assert!(futures_util::poll!(&mut account).is_pending());
+        let after_first_check = client.checkpoint_save.lock();
+        tokio::pin!(after_first_check);
+        assert!(futures_util::poll!(&mut after_first_check).is_pending());
+        drop(checkpoint);
+        let after_first_check = tokio::select! {
+            biased;
+            guard = &mut after_first_check => guard,
+            result = &mut account => panic!("scope returned before withdrawal was queued: {result:?}"),
+        };
+        crate::account_sync::retain_account(generation, &[], &[1], &tokio::runtime::Handle::current());
+        assert!(!profile.withdrawals.settled());
+        assert!(futures_util::poll!(&mut account).is_pending());
+        observer.clear_principal(OWNER).unwrap();
+        drop(after_first_check);
+
+        assert!(account.await.is_err());
+        assert!(profile.withdrawals.settled());
+    })
+    .await;
+}
+
 fn recipient_reply(updates: Vec<p::Update>, next: &[u8], partial: bool) -> Vec<u8> {
     let batch = p::UpdateBatch {
         updates,

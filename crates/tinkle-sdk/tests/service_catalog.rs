@@ -336,13 +336,15 @@ impl tinkle_sdk::SecureEnrollmentStore for Store {
 async fn deletion_confirmation_and_ambiguity_do_not_issue_logout_or_replay() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tinkle_sdk::DeleteAccountOutcome::*;
-    for (expected, owner, drop_waiter) in [
-        (Deleted, 42, false),
-        (NotDeleted, 42, false),
-        (Unconfirmed, 42, false),
-        (Deleted, 42, true),
-        (Deleted, 43, false),
+    for (expected, owner, drop_waiter, race_logout) in [
+        (Deleted, 42, false, false),
+        (NotDeleted, 42, false, false),
+        (Unconfirmed, 42, false, false),
+        (Deleted, 42, true, false),
+        (Deleted, 43, false, false),
+        (Unconfirmed, 42, false, true),
     ] {
+        let raw_first = expected == NotDeleted;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = Client::new(
             support::config(listener.local_addr().unwrap()),
@@ -366,8 +368,9 @@ async fn deletion_confirmation_and_ambiguity_do_not_issue_logout_or_replay() {
                 listener.accept().await.unwrap().0,
                 security,
                 move |req, _| {
-                    let pause =
-                        drop_waiter && req.method == methods::accountservice::DELETE_ACCOUNT;
+                    let pause = ((drop_waiter || race_logout)
+                        && req.method == methods::accountservice::DELETE_ACCOUNT)
+                        || (raw_first && req.method == methods::accountservice::LOGOUT);
                     let (started, proceed) = (started.clone(), proceed.clone());
                     let payload = match req.method.as_str() {
                         methods::accountservice::DELETE_ACCOUNT => {
@@ -425,12 +428,46 @@ async fn deletion_confirmation_and_ambiguity_do_not_issue_logout_or_replay() {
             host.close().await;
             continue;
         }
-        if drop_waiter {
+        if raw_first {
+            let raw = client.call_raw(methods::accountservice::LOGOUT, vec![], 2_000);
+            tokio::pin!(raw);
+            tokio::select! {
+                result = &mut raw => panic!("raw Logout completed before release: {result:?}"),
+                result = tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified()) => {
+                    result.unwrap();
+                    assert_eq!(logouts.load(Ordering::SeqCst), 1);
+                }
+            }
+            assert!(matches!(
+                client.account().delete_account().await,
+                Err(tinkle_sdk::TinkleError::Configuration(_))
+            ));
+            assert_eq!(deletes.load(Ordering::SeqCst), 0);
+            release.notify_one();
+            raw.await.unwrap();
+        }
+        if drop_waiter || race_logout {
             let waiter = client.clone();
             let waiter = tokio::spawn(async move { waiter.account().delete_account().await });
             tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
                 .await
                 .unwrap();
+            if race_logout {
+                assert!(matches!(
+                    client
+                        .call_raw(methods::accountservice::LOGOUT, vec![], 1_000)
+                        .await,
+                    Err(tinkle_sdk::TinkleError::Configuration(_))
+                ));
+                assert!(!client.logout().await.unwrap());
+                assert_eq!(waiter.await.unwrap().unwrap(), Unconfirmed);
+                assert_eq!(store.0.load(Ordering::SeqCst), 1);
+                assert_eq!(deletes.load(Ordering::SeqCst), 1);
+                assert_eq!(logouts.load(Ordering::SeqCst), 0);
+                client.close().await;
+                host.close().await;
+                continue;
+            }
             waiter.abort();
             assert!(waiter.await.unwrap_err().is_cancelled());
             assert!(client.account().delete_account().await.is_err());
@@ -456,7 +493,7 @@ async fn deletion_confirmation_and_ambiguity_do_not_issue_logout_or_replay() {
             assert_eq!(store.0.load(Ordering::SeqCst), 1);
         }
         assert_eq!(deletes.load(Ordering::SeqCst), 1);
-        assert_eq!(logouts.load(Ordering::SeqCst), 0);
+        assert_eq!(logouts.load(Ordering::SeqCst), usize::from(raw_first));
         client.close().await;
         host.close().await;
     }

@@ -359,6 +359,31 @@ impl ContactScope {
         Ok(())
     }
 
+    fn refusal(&self, mut error: TinkleError) -> Option<TinkleError> {
+        let caller = &self.caller;
+        let current = if matches!(
+            error.code(),
+            ErrorCode::PermissionDenied | ErrorCode::Unauthenticated
+        ) {
+            // This reply itself withdraws Active, but cannot settle a successor socket's work.
+            self.authority.check(caller).is_ok()
+                && caller.transfer_application_fence().is_ok()
+                && caller
+                    .bound_transfer_generation()
+                    .zip(caller.session_generation().ok())
+                    .is_some_and(|(bound, current)| Arc::ptr_eq(bound, &current))
+        } else {
+            self.check().is_ok()
+        };
+        if !current {
+            return None;
+        }
+        if let TinkleError::Syntra(SyntraError::Rpc { message, .. }) = &mut error {
+            *message = "contact command refused".into();
+        }
+        Some(error)
+    }
+
     // Poll the same call across initialization waits. After handoff, only a definite
     // refusal or a validated reply on the original scope can settle this attempt.
     async fn attempt<T>(
@@ -427,14 +452,8 @@ impl ContactScope {
                 }
                 Ok(project(&bytes).filter(|_| self.check().is_ok()))
             }
-            Some(Err(mut error)) if definite_refusal(&error) => {
-                if self.caller.transfer_application_fence().is_err() {
-                    return Ok(None);
-                }
-                if let TinkleError::Syntra(SyntraError::Rpc { message, .. }) = &mut error {
-                    *message = "contact command refused".into();
-                }
-                Err(error)
+            Some(Err(error)) if definite_refusal(&error) => {
+                self.refusal(error).map_or(Ok(None), Err)
             }
             _ => Ok(None),
         }
@@ -584,5 +603,56 @@ impl Client {
             },
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{liveness::LiveGeneration, session_review_tests::support, Enrollment};
+
+    #[tokio::test]
+    async fn contact_refusal_does_not_cross_same_account_socket_replacement() {
+        let mut enrollment = Enrollment::new([9; 32], [8; 8], 1).unwrap();
+        enrollment.active_user_id = Some(42);
+        let client = Client::new(
+            support::config(([127, 0, 0, 1], 12345).into()),
+            TrustSource::Returning {
+                trust: support::trust(),
+                enrollment,
+            },
+            crate::InMemoryCursorStore::new(),
+        );
+        client.set_principal_user_id(42).await;
+        let fence = client.transfer_application_fence().unwrap();
+        let original = LiveGeneration::new(true, fence.1);
+        client.session_state.network(original.clone(), true);
+        client.session_state.authentication(true);
+        let scope = ContactScope::capture(&client, 42, rpc::BLOCK)
+            .await
+            .map_err(ContactBlockError::from)
+            .unwrap();
+        let refusal = |code| {
+            TinkleError::Syntra(SyntraError::Rpc {
+                code,
+                raw_code: None,
+                message: "private diagnostic".into(),
+            })
+        };
+        assert!(scope.refusal(refusal(ErrorCode::NotFound)).is_some());
+        client.session_state.denial(original);
+        // Its own authorization denial is reportable on the same open socket.
+        assert!(scope
+            .refusal(refusal(ErrorCode::PermissionDenied))
+            .is_some());
+
+        client
+            .session_state
+            .network(LiveGeneration::new(true, fence.1), true);
+        client.session_state.authentication(true);
+        assert_eq!(scope.caller.transfer_application_fence().unwrap(), fence);
+        for code in [ErrorCode::NotFound, ErrorCode::PermissionDenied] {
+            assert!(scope.refusal(refusal(code)).is_none());
+        }
     }
 }

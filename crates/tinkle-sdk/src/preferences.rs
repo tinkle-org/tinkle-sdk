@@ -247,6 +247,22 @@ async fn local<T>(
     slot: u8,
     parse: impl FnOnce(&[u8]) -> Result<T, TinkleError>,
 ) -> Result<Option<LocalPreference<T>>, TinkleError> {
+    let (scope, value) = local_preparation(client, owner, slot, parse).await?;
+    // Final public delivery must not wait behind a writer after the last await.
+    client
+        .sqlite_storage()
+        .ok_or_else(retired)?
+        .try_check_preference_slot(&scope.snapshot, slot)
+        .map_err(|_| retired())?;
+    Ok(value)
+}
+
+async fn local_preparation<T>(
+    client: &Client,
+    owner: i64,
+    slot: u8,
+    parse: impl FnOnce(&[u8]) -> Result<T, TinkleError>,
+) -> Result<(Scope, Option<LocalPreference<T>>), TinkleError> {
     let scope = Scope::capture(client, owner, false).await?;
     let entry = scope.snapshot.entry(slot).ok_or_else(invalid)?;
     let value = entry
@@ -270,12 +286,21 @@ async fn local<T>(
             "preference withdrawal pending".into(),
         ));
     }
-    client
-        .sqlite_storage()
-        .ok_or_else(retired)?
-        .try_check_preference_slot(&scope.snapshot, slot)
-        .map_err(|_| retired())?;
-    Ok(value.map(|value| LocalPreference { value, fresh }))
+    Ok((scope, value.map(|value| LocalPreference { value, fresh })))
+}
+
+fn decode_gallery(bytes: &[u8]) -> Result<PrivateGallery, TinkleError> {
+    let row: GalleryRow = decode(bytes)?;
+    gallery(row.revision, row.selected, row.ids)
+}
+
+pub(crate) async fn gallery_before_change(
+    client: &Client,
+    owner: i64,
+) -> Result<Option<PrivateGallery>, TinkleError> {
+    // Internal receipt evidence is not a public delivery. Withdrawal still fences the write.
+    let (_, value) = local_preparation(client, owner, GALLERY, decode_gallery).await?;
+    Ok(value.map(|row| row.value))
 }
 
 impl Account<'_> {
@@ -318,11 +343,7 @@ impl Account<'_> {
         &self,
         owner: i64,
     ) -> Result<Option<LocalPreference<PrivateGallery>>, TinkleError> {
-        local(self.client, owner, GALLERY, |bytes| {
-            let row: GalleryRow = decode(bytes)?;
-            gallery(row.revision, row.selected, row.ids)
-        })
-        .await
+        local(self.client, owner, GALLERY, decode_gallery).await
     }
     /// Historical device labels, not a list of currently authorized devices.
     pub async fn local_session_summaries(

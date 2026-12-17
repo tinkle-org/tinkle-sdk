@@ -31,12 +31,32 @@ enum CleanupCause {
 /// A joinable attempt and progress retained across local-storage retries.
 #[derive(Default)]
 pub(crate) struct LogoutCleanup {
-    // One destructive attempt per client until a definite negative or pre-dispatch failure.
-    deleting: Mutex<Option<String>>,
+    admission: Mutex<Admission>,
     status: Mutex<crate::SessionCleanup>,
     attempt: Mutex<Option<CleanupAttempt>>,
     cause: Mutex<Option<CleanupCause>>,
     progress: tokio::sync::Mutex<CleanupProgress>,
+}
+
+#[derive(Default)]
+enum Admission {
+    #[default]
+    Idle,
+    Deleting,
+    RawLogout,
+    // Latch the deletion state before sign-out can cancel the attempt.
+    Cleanup(bool),
+}
+
+pub(crate) struct RawLogout<'a>(&'a LogoutCleanup);
+
+impl Drop for RawLogout<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.admission();
+        if matches!(*state, Admission::RawLogout) {
+            *state = Admission::Idle;
+        }
+    }
 }
 
 /// Preserve the original cache scope and never repeat the remote mutation.
@@ -50,28 +70,47 @@ struct CleanupProgress {
 }
 
 impl LogoutCleanup {
-    pub(crate) fn reserve_deletion(&self, principal: &str) -> Result<(), TinkleError> {
-        let mut slot = self.deleting.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
-            return Err(TinkleError::Configuration(
-                "account deletion pending or unconfirmed".into(),
-            ));
+    fn admission(&self) -> std::sync::MutexGuard<'_, Admission> {
+        self.admission.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reserve before spawning; once sign-out has claimed admission, deletion cannot start.
+    pub(crate) fn reserve_deletion(&self) -> Result<(), TinkleError> {
+        self.reserve(Admission::Deleting)
+    }
+
+    fn reserve(&self, requested: Admission) -> Result<(), TinkleError> {
+        let mut state = self.admission();
+        match *state {
+            Admission::Idle => {
+                *state = requested;
+                Ok(())
+            }
+            Admission::Cleanup(_) => Err(TinkleError::SignedOut),
+            Admission::Deleting | Admission::RawLogout => Err(TinkleError::Configuration(
+                "account deletion or logout pending or unconfirmed".into(),
+            )),
         }
-        *slot = Some(principal.into());
-        Ok(())
     }
+
     pub(crate) fn release_deletion(&self) {
-        self.deleting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let mut state = self.admission();
+        if matches!(*state, Admission::Deleting) {
+            *state = Admission::Idle;
+        }
     }
-    pub(crate) fn suppress_logout(&self, principal: &str) -> bool {
-        self.deleting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_deref()
-            == Some(principal)
+
+    /// Raw Logout skips local cleanup, but still conflicts with deletion admission.
+    pub(crate) fn reserve_raw_logout(&self) -> Result<RawLogout<'_>, TinkleError> {
+        self.reserve(Admission::RawLogout)?;
+        Ok(RawLogout(self))
+    }
+
+    pub(crate) fn deletion_blocks_logout(&self) -> bool {
+        matches!(
+            *self.admission(),
+            Admission::Deleting | Admission::Cleanup(true)
+        )
     }
     pub(crate) fn join_deleted(&self, client: Client, principal: String) -> CleanupAttempt {
         self.join_cause(client, CleanupCause::AccountDeleted { principal })
@@ -95,7 +134,7 @@ impl LogoutCleanup {
     }
 
     /// Schedule or rejoin with the original operation's immutable cause.
-    fn join_cause(&self, client: Client, requested: CleanupCause) -> CleanupAttempt {
+    fn join_cause(&self, client: Client, mut requested: CleanupCause) -> CleanupAttempt {
         let mut attempt = self.attempt.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(current) = attempt.as_ref() {
             // A detached task can finish without anyone polling the shared join
@@ -104,6 +143,17 @@ impl LogoutCleanup {
                 && !matches!(current.peek(), Some(Err(_)))
             {
                 return current.clone();
+            }
+        }
+        {
+            let mut state = self.admission();
+            if matches!(*state, Admission::RawLogout) {
+                if let CleanupCause::Logout { budget } = &mut requested {
+                    *budget = None;
+                }
+            }
+            if !matches!(*state, Admission::Cleanup(_)) {
+                *state = Admission::Cleanup(matches!(*state, Admission::Deleting));
             }
         }
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = crate::SessionCleanup::Pending;
@@ -306,6 +356,25 @@ mod review_tests {
     use super::*;
     use crate::enrollment::review_tests::{client, ReviewStore};
     use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn logout_latches_in_memory_deletion_before_cleanup_runs() {
+        let client = client(false);
+        let admission = &client.logout_cleanup;
+        admission.reserve_deletion().unwrap();
+        assert!(client.deletion_blocks_logout().await.unwrap());
+        assert!(admission.reserve_raw_logout().is_err());
+
+        let cleanup = admission.join(client.background_clone());
+        // The sign-out fence can cause the deletion task to release a pre-dispatch slot.
+        admission.release_deletion();
+        assert!(client.deletion_blocks_logout().await.unwrap());
+        assert!(matches!(
+            admission.reserve_deletion(),
+            Err(TinkleError::SignedOut)
+        ));
+        assert!(!cleanup.await.unwrap());
+    }
 
     #[tokio::test]
     /// An unresolved credential write must defer store clearing without deferring cache cleanup.

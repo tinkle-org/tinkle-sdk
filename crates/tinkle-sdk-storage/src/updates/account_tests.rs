@@ -322,6 +322,25 @@ fn recipient_account_failures_and_stale_workers_cannot_publish_or_change_binding
 }
 
 #[test]
+fn recipient_withdrawal_rejects_nul_in_profile_scope_keys() {
+    let db = Storage::open_in_memory().unwrap();
+    let pass = pass(&db, P, 1);
+    cut(&db, &pass, "a");
+    for (deployment, enrollment) in [("bad\0trust", "scope-a"), ("trust", "bad\0scope")] {
+        let mut withdrawal = work("scope-a");
+        withdrawal.profile_deployment = deployment.into();
+        withdrawal.enrollment = enrollment.into();
+        assert!(matches!(
+            pass.position(&db, "a")
+                .unwrap()
+                .withdraw_account(&db, &withdrawal, || true),
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+    assert_eq!(db.directory_revision(P, "scope-a").unwrap(), 0);
+}
+
+#[test]
 fn recipient_account_blocked_page_retry_survives_reopen_and_completed_repair() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
