@@ -23,7 +23,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: 1.99.1
       - name: Run release-plz (publish=false policy in workspace manifests)
-        uses: release-plz/action@8b5bf233ecb5779f63508db7cd050e948ee77cc2 # v0.5.144
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         env:
           RUSTUP_TOOLCHAIN: 1.99.1
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
