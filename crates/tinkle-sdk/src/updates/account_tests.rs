@@ -308,24 +308,30 @@ async fn account_scope_rejects_cache_wipe_while_draining_withdrawals() {
             scope
         );
 
-        let checkpoint = client.checkpoint_save.lock().await;
-        let account = crate::client::self_profile::account_scope(client, 42);
+        // Only pause this read, not the session review sharing the same checkpoint gate.
+        let checked = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let account = crate::client::self_profile::ACCOUNT_SCOPE_HOLD.scope(
+            (checked.clone(), resume.clone()),
+            crate::client::self_profile::account_scope(client, 42),
+        );
         tokio::pin!(account);
-        assert!(futures_util::poll!(&mut account).is_pending());
-        let after_first_check = client.checkpoint_save.lock();
-        tokio::pin!(after_first_check);
-        assert!(futures_util::poll!(&mut after_first_check).is_pending());
-        drop(checkpoint);
-        let after_first_check = tokio::select! {
-            biased;
-            guard = &mut after_first_check => guard,
-            result = &mut account => panic!("scope returned before withdrawal was queued: {result:?}"),
-        };
-        crate::account_sync::retain_account(generation, &[], &[1], &tokio::runtime::Handle::current());
+        tokio::select! {
+            _ = checked.notified() => {},
+            _ = &mut account => panic!("scope returned before the first cache check"),
+        }
+        let checkpoint = client.checkpoint_save.lock().await;
+        crate::account_sync::retain_account(
+            generation,
+            &[],
+            &[1],
+            &tokio::runtime::Handle::current(),
+        );
         assert!(!profile.withdrawals.settled());
+        resume.notify_one();
         assert!(futures_util::poll!(&mut account).is_pending());
         observer.clear_principal(OWNER).unwrap();
-        drop(after_first_check);
+        drop(checkpoint);
 
         assert!(account.await.is_err());
         assert!(profile.withdrawals.settled());

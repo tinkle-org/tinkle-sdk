@@ -722,6 +722,11 @@ async fn continuation_budgets_and_cycles_are_fenced_before_commit() {
 async fn denial_stops_pending_reads_without_echoing_peer_text() {
     let db = Arc::new(Storage::open_in_memory().unwrap());
     let (c, host, mut calls) = connect_with_store(db, Some(1)).await;
+    // Finish InitConnect before holding history open, even if session review hasn't run.
+    timeout(WAIT, c.account().get_sessions())
+        .await
+        .unwrap()
+        .unwrap();
     let gate = c.connect_lock.lock().await;
     let chat = c.chat(ChatId::User(7)).unwrap();
     let mut load = Box::pin(chat.load_messages(None, 2));

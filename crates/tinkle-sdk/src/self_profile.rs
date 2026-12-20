@@ -7,6 +7,11 @@ pub(crate) use local::AccountProducer;
 pub(crate) use local::ProfileDemand;
 pub use local::SelfProfileSubscription;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static ACCOUNT_SCOPE_HOLD: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 use super::{CallProgress, Client};
 use crate::{Account, CancelToken, TinkleError, TrustSource};
 use prost::Message;

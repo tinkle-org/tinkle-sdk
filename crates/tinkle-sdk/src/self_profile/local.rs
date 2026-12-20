@@ -39,6 +39,11 @@ pub(crate) async fn account_scope(client: &Client, owner: i64) -> Result<String,
         return Err(retired());
     }
     let (key, cache) = scope.key(None).await?;
+    #[cfg(test)]
+    if let Ok((checked, resume)) = super::ACCOUNT_SCOPE_HOLD.try_with(Clone::clone) {
+        checked.notify_one();
+        resume.notified().await;
+    }
     if let Some(profile) = scope.binding.profile.get() {
         if profile.key != key {
             return Err(retired());
