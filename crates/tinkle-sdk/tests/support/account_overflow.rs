@@ -338,7 +338,7 @@ fn committed(db: &rusqlite::Connection) -> Option<(i64, AccountRevision, bool, i
 }
 
 async fn populate(client: &Client, db: &rusqlite::Connection) -> (i64, AccountRevision) {
-    let mut wakes = client.sqlite_storage().unwrap().view_wakes();
+    let mut wakes = client.sqlite_storage().unwrap().chat_wakes();
     client.start_foreground_sync().await.unwrap();
     timeout(WAIT, async {
         loop {

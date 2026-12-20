@@ -2,12 +2,12 @@
 use crate::{FfiError, TinkleClient};
 use tinkle_sdk::recent_reactions::RecentReaction as Core;
 
-/// A display choice in the authenticated owner's recents.
+/// A reaction in the authenticated owner's recents.
 #[derive(uniffi::Enum)]
 pub enum RecentReaction {
     /// Exact text reaction.
     Plain { emoticon: String },
-    /// Render the retained fallback when this exact version is unavailable.
+    /// The retained fallback applies when this exact version is unavailable.
     Custom {
         custom_emoji_id: i64,
         asset_version: u64,
@@ -34,7 +34,7 @@ impl From<Core> for RecentReaction {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl TinkleClient {
-    /// Read only the displayed account's choices, most recent first.
+    /// Read only the admitted account's choices, most recent first.
     pub async fn load_recent_reactions(&self, owner: i64) -> Result<Vec<RecentReaction>, FfiError> {
         Ok(self
             .core_client()

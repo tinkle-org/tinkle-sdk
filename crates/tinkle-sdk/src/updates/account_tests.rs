@@ -111,6 +111,19 @@ async fn seed_recipient_scope(reader: &Client, db: &Storage, scope: &str) {
     seed_scope(db, scope);
 }
 
+// The automatic reviewer can advance the account-wide clock independently of a page.
+async fn wait_for_session_summary(db: &Storage, scope: &str) {
+    let mut wake = db.chat_wakes();
+    loop {
+        wake.borrow_and_update();
+        let snapshot = db.preference_snapshot(OWNER, scope).unwrap();
+        if snapshot.entry(12).unwrap().payload().is_some() {
+            return;
+        }
+        wake.changed().await.unwrap();
+    }
+}
+
 // Synthetic private-store adapter, not a native storage or restore qualification.
 struct Store(Vec<u8>);
 #[async_trait::async_trait]
@@ -286,6 +299,7 @@ async fn recipient_fixture(
         let scope = crate::client::self_profile::account_scope(&reader, 42)
             .await
             .unwrap();
+        wait_for_session_summary(&db, &scope).await;
         seed_recipient_scope(&reader, &db, &scope).await;
         test(&client, &reader, &pass, &db, &observer, &scope, &mut calls).await;
         assert!(calls.is_empty());
@@ -293,7 +307,32 @@ async fn recipient_fixture(
         host.close().await;
     })
     .await
-    .unwrap();
+    .expect("recipient fixture timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_and_active_enrollment_writers_fence_recipient_reads() {
+    recipient_fixture(async |client, reader, pass, _, _, _, calls| {
+        let review = client.enrollment_lock.read().await;
+        assert_eq!(reader.check_owner_read(None).unwrap(), 42);
+        let install = client.enrollment_lock.write();
+        tokio::pin!(install);
+        assert!(futures_util::poll!(&mut install).is_pending());
+        assert!(matches!(
+            reader.check_owner_read(None),
+            Err(TinkleError::SecureStore)
+        ));
+        drop(review);
+        let writer = install.await;
+        assert!(matches!(
+            reader.update_step(pass, true).await,
+            Err(TinkleError::SecureStore)
+        ));
+        assert!(calls.is_empty());
+        drop(writer);
+        assert_eq!(reader.check_owner_read(None).unwrap(), 42);
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -308,24 +347,30 @@ async fn account_scope_rejects_cache_wipe_while_draining_withdrawals() {
             scope
         );
 
-        let checkpoint = client.checkpoint_save.lock().await;
-        let account = crate::client::self_profile::account_scope(client, 42);
+        // Only pause this read, not the session review sharing the same checkpoint gate.
+        let checked = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let account = crate::client::self_profile::ACCOUNT_SCOPE_HOLD.scope(
+            (checked.clone(), resume.clone()),
+            crate::client::self_profile::account_scope(client, 42),
+        );
         tokio::pin!(account);
-        assert!(futures_util::poll!(&mut account).is_pending());
-        let after_first_check = client.checkpoint_save.lock();
-        tokio::pin!(after_first_check);
-        assert!(futures_util::poll!(&mut after_first_check).is_pending());
-        drop(checkpoint);
-        let after_first_check = tokio::select! {
-            biased;
-            guard = &mut after_first_check => guard,
-            result = &mut account => panic!("scope returned before withdrawal was queued: {result:?}"),
-        };
-        crate::account_sync::retain_account(generation, &[], &[1], &tokio::runtime::Handle::current());
+        tokio::select! {
+            _ = checked.notified() => {},
+            _ = &mut account => panic!("scope returned before the first cache check"),
+        }
+        let checkpoint = client.checkpoint_save.lock().await;
+        crate::account_sync::retain_account(
+            generation,
+            &[],
+            &[1],
+            &tokio::runtime::Handle::current(),
+        );
         assert!(!profile.withdrawals.settled());
+        resume.notify_one();
         assert!(futures_util::poll!(&mut account).is_pending());
         observer.clear_principal(OWNER).unwrap();
-        drop(after_first_check);
+        drop(checkpoint);
 
         assert!(account.await.is_err());
         assert!(profile.withdrawals.settled());
@@ -350,13 +395,25 @@ fn recipient_reply(updates: Vec<p::Update>, next: &[u8], partial: bool) -> Vec<u
     .encode_to_vec()
 }
 
+// A refused preflight won't send a request. Report it instead of waiting for the fixture timeout.
+async fn exchange(
+    step: impl std::future::Future<Output = Result<Step, TinkleError>>,
+    reply: impl std::future::Future<Output = ()>,
+) -> Result<Step, TinkleError> {
+    tokio::pin!(step);
+    tokio::select! {
+        result = &mut step => panic!("ListUpdates finished before reply: {:?}", result.err()),
+        () = reply => step.await,
+    }
+}
+
 async fn caught_up_after_repair(
     reader: &Client,
     pass: &Pass,
     calls: &mut Calls,
     checkpoint: &[u8],
 ) {
-    let (step, ()) = tokio::join!(reader.update_step(pass, true), async {
+    let step = exchange(reader.update_step(pass, true), async {
         let (req, reply) = timeout(Duration::from_secs(1), calls.recv())
             .await
             .expect("repaired blocked page must retry ListUpdates")
@@ -378,7 +435,8 @@ async fn caught_up_after_repair(
                 .encode_to_vec(),
             )
             .unwrap();
-    });
+    })
+    .await;
     assert!(matches!(step, Ok(Step::Done)));
 }
 
@@ -400,7 +458,7 @@ async fn recipient_rpc_page_routes_all_eight_policies_and_mixed_safety_without_p
             }
             .encode_to_vec()
         };
-        let (step, ()) = tokio::join!(reader.update_step(pass, true), async {
+        let step = exchange(reader.update_step(pass, true), async {
             let (req, send) = calls.recv().await.unwrap();
             assert_eq!(
                 p::ListUpdatesRequest::decode(&*req.payload)
@@ -415,7 +473,8 @@ async fn recipient_rpc_page_routes_all_eight_policies_and_mixed_safety_without_p
             );
             send.send(reply([hints(), hints()].concat(), b"next"))
                 .unwrap();
-        });
+        })
+        .await;
         assert!(matches!(step, Ok(Step::Rescan)));
         let revision = stream.next().await.unwrap().unwrap();
         assert_eq!(revision.directory, before.directory + 1);
@@ -431,7 +490,9 @@ async fn recipient_rpc_page_routes_all_eight_policies_and_mixed_safety_without_p
             .unwrap()
             .payload()
             .is_none());
-        let (step, ()) = tokio::join!(reader.update_step(pass, false), async {
+        // Keep the session review's read-side admission live across the next page.
+        let review = client.enrollment_lock.read().await;
+        let step = exchange(reader.update_step(pass, false), async {
             let (req, send) = calls.recv().await.unwrap();
             assert_eq!(
                 p::ListUpdatesRequest::decode(&*req.payload)
@@ -450,13 +511,18 @@ async fn recipient_rpc_page_routes_all_eight_policies_and_mixed_safety_without_p
                 b"blocked",
             ))
             .unwrap();
-        });
-        assert!(step.is_err());
-        let (step, ()) = tokio::join!(reader.update_step(pass, false), async {
+        })
+        .await;
+        drop(review);
+        assert!(matches!(step, Err(TinkleError::Codec(_))));
+        let step = exchange(reader.update_step(pass, false), async {
             let (_, send) = calls.recv().await.unwrap();
             send.send(raw_page(33, &[8, 1])).unwrap();
-        });
-        assert!(step.is_err());
+        })
+        .await;
+        assert!(matches!(step, Err(TinkleError::Codec(_))));
+        // Let the first page's SessionChanged repair commit before measuring the gallery.
+        wait_for_session_summary(db, scope).await;
         // A foreign owner-only hint is not a peer-photo hint or an owner withdrawal.
         db.commit_preferences(
             &db.preference_snapshot(OWNER, scope).unwrap(),
@@ -469,7 +535,7 @@ async fn recipient_rpc_page_routes_all_eight_policies_and_mixed_safety_without_p
         )
         .unwrap();
         let gallery_revision = observer.preference_revision(OWNER, scope).unwrap();
-        let (step, ()) = tokio::join!(reader.update_step(pass, false), async {
+        let step = exchange(reader.update_step(pass, false), async {
             let (_, send) = calls.recv().await.unwrap();
             send.send(reply(
                 vec![p::Update {
@@ -480,8 +546,9 @@ async fn recipient_rpc_page_routes_all_eight_policies_and_mixed_safety_without_p
                 b"wrong-owner",
             ))
             .unwrap();
-        });
-        assert!(step.is_err());
+        })
+        .await;
+        assert!(matches!(step, Err(TinkleError::Codec(_))));
         assert_eq!(
             observer.preference_revision(OWNER, scope).unwrap(),
             gallery_revision
@@ -519,7 +586,7 @@ async fn recipient_rpc_page_routes_all_eight_policies_and_mixed_safety_without_p
 fn positive_message(target: &str, id: i64) -> p::Message {
     p::Message {
         target: Some(parse_target_key(target).unwrap()),
-        from_id: 7,
+        from_id: 42,
         message_id: id,
         accept_seq: Some(id),
         body_revision: Some(1),
@@ -535,7 +602,7 @@ async fn recipient_account_negatives_survive_quarantine_hydration_race_before_re
         let positive = "target:user:55";
         db.save_journal(OWNER, denied, 91).unwrap();
         let before = db.capture_dialog_scope(OWNER).unwrap();
-        let (step, ()) = tokio::join!(reader.update_step(pass, true), async {
+        let step = exchange(reader.update_step(pass, true), async {
             let (req, send) = calls.recv().await.unwrap();
             assert_eq!(
                 p::ListUpdatesRequest::decode(&*req.payload)
@@ -566,7 +633,8 @@ async fn recipient_account_negatives_survive_quarantine_hydration_race_before_re
             });
             send.send(recipient_reply(updates, b"must-not-advance", false))
                 .unwrap();
-        });
+        })
+        .await;
         assert!(matches!(step, Err(TinkleError::Codec(_))));
         assert!(!db.stream_state(OWNER, denied).unwrap().valid);
         assert_eq!(db.load_journal(OWNER, denied).unwrap(), Some(91));
@@ -600,7 +668,7 @@ async fn recipient_account_negatives_survive_nonadvancing_partial_before_repair_
     recipient_fixture(async |client, reader, pass, db, observer, scope, calls| {
         let positive = "target:user:55";
         db.save_journal(OWNER, positive, 91).unwrap();
-        let (step, ()) = tokio::join!(reader.update_step(pass, true), async {
+        let step = exchange(reader.update_step(pass, true), async {
             let (_, send) = calls.recv().await.unwrap();
             let mut updates = hints();
             updates.push(p::Update {
@@ -609,7 +677,8 @@ async fn recipient_account_negatives_survive_nonadvancing_partial_before_repair_
                 })),
             });
             send.send(recipient_reply(updates, b"cut", true)).unwrap();
-        });
+        })
+        .await;
         assert!(matches!(step, Err(TinkleError::Codec(_))));
         assert!(db.cached_message_ids(OWNER, positive).unwrap().is_empty());
         assert_eq!(db.load_journal(OWNER, positive).unwrap(), Some(91));
@@ -655,7 +724,7 @@ fn all_eight_recipient_dispositions_are_negative_scoped_and_coalesced() {
         assert_eq!(work.blocked, blocked);
         assert_eq!(work.users.into_iter().collect::<Vec<_>>(), users);
         assert_eq!(work.slots.into_iter().collect::<Vec<_>>(), slots);
-        let mut page = Page::default();
+        let mut page = Page::new(OWNER.into());
         page.project(hint.change.unwrap(), "source").unwrap();
         assert!(page.applied.messages.is_empty() && page.applied.accepted.is_none());
     }
@@ -686,7 +755,7 @@ fn recipient_account_progress_withdrawal_and_repair_roll_back_and_publish_after_
         ..Default::default()
     };
     let pos = pass.position(&db, "recipient").unwrap();
-    let mut wake = db.view_wakes();
+    let mut wake = db.chat_wakes();
     let page = || Transition::Page {
         next: b"next",
         partial: true,

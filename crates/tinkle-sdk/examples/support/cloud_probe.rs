@@ -1,4 +1,4 @@
-//! Exercises the mobile fixture and its external oracle without building or staging Apple code.
+//! Checks encrypted reads against the fixture's request log.
 #[path = "../../tests/support/retirement_store.rs"]
 #[allow(dead_code)]
 mod retirement_store;
@@ -135,8 +135,23 @@ pub(super) async fn enroll_as(
     Ok(())
 }
 
+// Synchronization can commit again between a wake and the local snapshot. Retry only
+// local reads in this single-enrollment fixture, under the probe's outer timeout.
+async fn local<T>(read: impl AsyncFn() -> Result<T, tinkle_sdk::TinkleError>) -> anyhow::Result<T> {
+    use tinkle_sdk::TinkleError;
+    loop {
+        match read().await {
+            Err(TinkleError::SecureStore) => (),
+            Err(TinkleError::Sync(reason)) if reason == "read scope changed" => (),
+            result => return Ok(result?),
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
-async fn messages_display_encrypted_history_window() -> anyhow::Result<()> {
+async fn encrypted_history_page_returns_message_kinds() -> anyhow::Result<()> {
+    use tinkle_sdk::chats::ChatMessageKind as Kind;
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
     let addr = tcp.local_addr()?;
     let server = tokio::spawn(serve_control(tcp));
@@ -149,34 +164,36 @@ async fn messages_display_encrypted_history_window() -> anyhow::Result<()> {
     let client = sqlite_client(&f, &dir.path().join("cache.sqlite"))?;
     let result = timeout(Duration::from_secs(25), async {
         enroll(&client, dir.path()).await?;
-        let dialogs = client.open_dialogs_view("user:42".into(), 20).await?;
-        dialogs.refresh().await?;
-        let view = client
-            .open_conversation_view("user:42".into(), "target:user:71".into(), 30)
-            .await?;
-        view.refresh().await?;
-        let window = view
-            .next()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("conversation closed"))?;
-        let bodies: Vec<_> = window
+        let revisions = local(async || client.subscribe_chat_revisions(42).await).await?;
+        let chat = local(async || client.chat(tinkle_sdk::ChatId::User(71))).await?;
+        client.start_foreground_sync().await?;
+        let snapshot = loop {
+            local(async || revisions.next().await)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("chat subscription closed"))?;
+            let page = local(async || chat.local_messages(30).await).await?;
+            if page.messages.len() >= 8 {
+                break page;
+            }
+        };
+        let bodies: Vec<_> = snapshot
             .messages
             .iter()
-            .map(|m| (m.message_id, m.kind.as_str(), m.text.as_str()))
+            .map(|m| (m.message_id, m.kind, m.text.as_str()))
             .collect();
         anyhow::ensure!(
             bodies
                 == [
-                    (94, "poll", "Which trail should we take?"),
-                    (95, "document", ""),
-                    (96, "audio", ""),
-                    (97, "voice", ""),
-                    (98, "contact", ""),
-                    (99, "location", ""),
-                    (100, "call", ""),
-                    (101, "unknown", ""),
+                    (94, Kind::Poll, "Which trail should we take?"),
+                    (95, Kind::Document, ""),
+                    (96, Kind::Audio, ""),
+                    (97, Kind::Voice, ""),
+                    (98, Kind::Contact, ""),
+                    (99, Kind::Location, ""),
+                    (100, Kind::Call, ""),
+                    (101, Kind::Unknown, ""),
                 ],
-            "unexpected bodies in the persisted conversation window"
+            "unexpected bodies in the cached history page"
         );
         let trace = control(addr, json!({"op":"requests","id":f["id"]})).await;
         anyhow::ensure!(
@@ -228,30 +245,39 @@ async fn list_probe(pin: bool) -> anyhow::Result<()> {
         while client.cloud_sync_status().await != tinkle_sdk::CloudSyncStatus::CaughtUp {
             sleep(Duration::from_millis(35)).await;
         }
-        let view = client.open_dialogs_view("user:42".into(), 20).await?;
-        view.refresh().await?; // Initial visible page, as on iOS; never refreshed by the probe again.
+        let revisions = local(async || client.subscribe_chat_revisions(42).await).await?;
         for after in [false, true] {
             let sent = after && !pin;
             loop {
-                let w = view
-                    .next()
+                local(async || revisions.next().await)
                     .await?
-                    .ok_or_else(|| anyhow::anyhow!("mounted dialog subscription terminated"))?;
-                let order: Vec<_> = w.dialogs.iter().map(|d| d.peer_kind.as_str()).collect();
+                    .ok_or_else(|| anyhow::anyhow!("chat subscription terminated"))?;
+                // Exercise the pin after foreground discovery, even on a fast host.
+                if pin
+                    && !after
+                    && local(async || client.local_recent_reactions().await)
+                        .await?
+                        .choices
+                        .is_none()
+                {
+                    continue;
+                }
+                let page = local(async || client.local_chats(20).await).await?;
+                let order: Vec<_> = page.chats.iter().map(|d| d.target_key.as_str()).collect();
                 let expected = if after {
-                    ["user", "room"]
+                    ["target:user:71", "target:room:71"]
                 } else {
-                    ["room", "user"]
+                    ["target:room:71", "target:user:71"]
                 };
                 if order == expected
-                    && w.dialogs.iter().all(|d| {
-                        let dm = d.peer_kind == "user";
+                    && page.chats.iter().all(|d| {
+                        let dm = d.kind == tinkle_sdk::chats::ChatKind::User;
                         d.peer_id == 71
                             && d.pinned == (dm && pin && after)
                             && d.unread_count == (if dm { 4 + i32::from(sent) } else { 2 })
                             && d.read_inbox_max_id == 0
-                            && w.messages.iter().any(|m| {
-                                m.target_key == format!("target:{}:71", d.peer_kind)
+                            && d.preview.as_ref().is_some_and(|m| {
+                                m.target_key == d.target_key
                                     && m.message_id == d.top_message
                                     && m.text
                                         == if !dm {
@@ -309,9 +335,10 @@ async fn list_probe(pin: bool) -> anyhow::Result<()> {
         .iter()
         .filter_map(|e| e["rpc"].as_str())
         .filter(|m| {
-            !["List", "Query", "Observe", "Get"]
-                .iter()
-                .any(|p| m.starts_with(p))
+            *m != "BatchGetMessageReactions"
+                && !["List", "Query", "Observe", "Get"]
+                    .iter()
+                    .any(|p| m.starts_with(p))
         })
         .collect();
     anyhow::ensure!(

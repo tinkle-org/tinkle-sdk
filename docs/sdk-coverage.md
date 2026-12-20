@@ -6,7 +6,9 @@ check also needs the locked dependencies in the local Cargo cache.
 ```sh
 python3 -B scripts/sdk-coverage.py
 python3 -B scripts/sdk-coverage.py --json
-python3 -B -m unittest discover -s tests -p 'test_sdk_coverage.py' -v
+python3 -B scripts/native-coverage.py --source-only --json
+python3 -B scripts/native-coverage.py --source-only --mobile-ledger "$CURRENT_METHOD_LEDGER"
+python3 -B -m unittest discover -s tests -p 'test_*coverage.py' -v
 cargo test --offline --locked -p tinkle-sdk-schema --test rpc_catalog
 ```
 
@@ -17,25 +19,62 @@ exposure. `open` means the audit lacks evidence for that claim.
 
 ## Native source comparison
 
-From the SDK root, use a fresh unformatted host generation from the same library
-as [check-host.py](../bindings/check-host.py). Set `TINKLE_HOST_BINDINGS` to its
-output directory and `TINKLE_METHOD_LEDGER` to the mobile `docs/contract/methods.md`
-verified with `node scripts/contract/ledger.mjs` in the mobile checkout.
+`--source-only` lists **90 typed candidates**: 77 retained mappings, `openPush`, eight
+[chat commands](native-workflows.md#chat-commands-and-repair) and four
+[channel and activity commands](#channel-history-and-live-activity). It checks the
+new Rust FFI delegates against focused SDK owners. With 228 Mobile
+triggers, that leaves 137 compatibility-only (13 focused execution, 90 dispatch-only,
+34 open) and one mixed-only (`GetMessages`). Of 14 Mobile encoded examples,
+13 overlap typed rows. No generated graph is required. Set
+`CURRENT_METHOD_LEDGER` to the current `docs/contract/methods.md` for the optional
+source join. Without it the audit uses the fixed scope inventory. The ledger's
+43 Managed rows include two bot session methods. Separating protected operations
+leaves 41 Managed, three Bot host, two Desktop, two Sync, eight Gap and one Local
+alongside the 228 Mobile rows. The 186 `+RN` labels do not establish access.
+
+`Messages/Search` is the Local replacement (`searchLocalMessages`). Its local
+fixture does not qualify the remote RPC. `Channels/GetChannels` has a separate
+Mobile settings trigger with no typed candidate, despite the photo refresh path.
+`workers` records Rust retrieval owners for eleven Managed rows: `Channels/GetChannelMessages`
+and `Messages` methods `GetHistory`, `ListThreadMessages`, `GetRecentReactions`, `GetRoomOnlineCount`,
+`GetUnreadMentions`, `GetUnreadReactions`, `BatchGetMessageReactions`,
+`ListMessageReactions`, `GetPollVotes` and `GetPollResults`. Thread summary repair
+and collection refresh are independent of `MessageThread.localMessages` and
+`localRecentReactions`. Neither the old `loadRecentReactions` mapping nor the
+local readers count as current typed RPC triggers.
+
+The reported **609** and **641**
+checksum counts come from separate Swift-only generations. Neither establishes
+agreement between generated languages.
+
+To reproduce the **historical paired mapping**, use the unformatted sources
+matching `REVIEW` from one host library (see [check-host.py](../bindings/check-host.py)).
+Set `TINKLE_HOST_BINDINGS` to that
+output directory and `TINKLE_METHOD_LEDGER` to the archived 238-Mobile ledger.
+The current and archived joins reject each other's scopes.
 
 ```sh
 python3 -B scripts/native-coverage.py "$TINKLE_HOST_BINDINGS" "$TINKLE_METHOD_LEDGER" --json
 python3 -B -m unittest discover -s tests -p 'test_native_coverage.py'
 ```
 
-The comparison joins canonical paths with trigger and reference labels, preserving
-the Rust evidence fields. `scope` separates mobile triggers, managed workflows,
+The comparison joins pinned catalog routes with archived trigger and reference
+labels independently of the current Rust fixtures. `scope` separates mobile triggers, managed workflows,
 internal sync, Rust-only bot and desktop operations, and policy gaps. The
 audit checks both source digests, the contract and checksum tables before parsing.
 On regeneration review the full changes before updating `REVIEW` or the mappings.
 Review hashes are not installed artifact approvals or proof of source freshness.
 
-The comparison maps **82 typed candidates**. Fifteen of those RPCs also have
-reviewed encoded alternatives, leaving 157 compatibility-only paths. `Auth/SendCode` and
+The archived pair pinned by `REVIEW` has **600 checksums and 453 client methods**.
+The original mapping covered 82 of 239 Mobile triggers. With the archived scope labels,
+81 of 238 Mobile triggers have archived typed paths and 157 are compatibility-only.
+The other archived path, `MessageThread.loadMessages`, appears as `historical_remote`
+on the Local `ListThreadMessages` row. Its `native_path` is null. The comparison
+does not look for the newer `MessageThread.localMessages` in the archive.
+
+Only the historical join translates exact operation names to `composer*` and
+`GroupManagementView.confirm`, preserving command cases. The SDK-only report uses
+current names. Fifteen archived typed paths also have encoded alternatives. `Auth/SendCode` and
 `Auth/SignIn` map to `sendCode` and `verifySignIn` with `native_scope` set to
 `protected-host`. The mapping does not authorize JS access to enrollment metadata.
 
@@ -58,7 +97,7 @@ is specific to the pinned generator's unformatted output. It does not check
 serialization code, runtime exceptions, default arguments, or the meaning of
 opaque data.
 
-In `--json`, start at `graph.operations["TinkleClient.loadChats"]`. Follow
+In historical `--json`, start at `graph.operations["TinkleClient.loadChats"]`. Follow
 `inputs`, `result` and `error` into `graph.records` and `graph.enums` using Swift
 type names. Object and callback references stop at a named handle; inspect
 their operations separately.
@@ -73,11 +112,12 @@ An RPC's `surface` narrows only explicitly selected input cases. For example,
 `directIntent:Answer` excludes `importLegacy.dial` without hiding it from the
 full graph. `publicationCommand:Daily:Submit` still carries `action.submit.audience`.
 Only the two reviewed user JPEG preview paths may carry bytes in a typed example.
-The [three remote chat reads](native-chat-reads.md) return typed pages or lookup
-results. `mixed_surface` and `chat_read` retain the encoded path's field and
-fixture evidence separately from the typed `surface` and `application_test`.
+Only the archive maps `loadChats`, `Chat.loadMessages` and `Chat.lookupMessages`.
+`mixed_surface` describes the archived encoded signatures. `chat_read` retains
+historical fixture references only. The current audit checks the remaining
+encoded delegates separately from the [local readers](native-chat-reads.md).
 
-The 31 managed triggers have `managed_entry` examples, separate from typed
+The 31 archived managed triggers have `managed_entry` examples, separate from typed
 mobile paths. `managed_owner` distinguishes 27 Rust workflows, three host
 workflows using byte adapters (group negotiation, presentation listing and store
 verification), and one adapter alone (`Files/AbortUpload`). Local cancellation
@@ -105,6 +145,32 @@ five encoded job alternatives, `dispatch_surface` records the separate resume
 step; enqueue is local. The audit rejects changes to
 the selected byte paths even when an operation still carries other bytes.
 
+## Service counts
+
+Exec and App count focused evidence. Open, Cache and Blocked refer to application.
+Replies counts direct update fields. Mobile and Typed paths use current source scope.
+
+| Service | RPCs | Exec | App | Open | Cache | Blocked | Replies | Reply gaps | Mobile | Typed paths |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Account | 26 | 26 | 21 | 5 | 0 | 0 | 14 | 2 | 26 | 22 |
+| Analytics | 8 | 0 | 0 | 8 | 0 | 0 | 0 | 0 | 8 | 0 |
+| Auth | 7 | 6 | 6 | 0 | 0 | 1 | 0 | 0 | 2 | 2 |
+| Boosts | 6 | 1 | 1 | 5 | 0 | 0 | 1 | 0 | 6 | 1 |
+| Bots | 16 | 2 | 2 | 14 | 0 | 0 | 9 | 0 | 14 | 0 |
+| Calls | 47 | 7 | 4 | 43 | 0 | 0 | 28 | 0 | 32 | 13 |
+| Channels | 30 | 7 | 4 | 26 | 0 | 0 | 22 | 2 | 27 | 4 |
+| Connection | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Contacts | 10 | 10 | 10 | 0 | 0 | 0 | 7 | 0 | 10 | 10 |
+| Files | 7 | 7 | 0 | 7 | 0 | 0 | 0 | 0 | 2 | 0 |
+| Help | 12 | 3 | 3 | 9 | 0 | 0 | 1 | 0 | 6 | 0 |
+| Messages | 52 | 40 | 33 | 19 | 0 | 0 | 31 | 3 | 40 | 25 |
+| Payments | 13 | 0 | 0 | 13 | 0 | 0 | 5 | 0 | 9 | 0 |
+| Social | 17 | 9 | 9 | 8 | 0 | 0 | 9 | 0 | 17 | 9 |
+| Stickers | 28 | 6 | 1 | 27 | 0 | 0 | 18 | 3 | 27 | 2 |
+| Updates | 2 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |
+| Users | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |
+| **Total** | 285 | 128 | 98 | 184 | 0 | 3 | 145 | 10 | 228 | 90 |
+
 ## RPC ownership and execution
 
 | Route | Paths | Direct `updates` field |
@@ -125,8 +191,11 @@ routes use `sending::resume_scoped` or `actions::run_action` with the submitting
 type's method, lookup and cancellation bindings. `client::call_initialized` owns
 the three refusals. A refusal is not an implementation.
 
-Use the audit's `rpcs … execution` and `rpcs … application` summaries for current
-totals. Several rows can share an `execution_test`, and `execution_owner` may be
+Execution: **128 focused** (74 distinct primary fixtures), 120 dispatch-only,
+34 open, two test-only and one unavailable. Application: **98 focused** (67 distinct
+primary fixtures), 184 open and three blocked. Of the open applications, 30 have
+focused execution, 120 have dispatch only and 34 lack both. Several rows can
+share an `execution_test`, and `execution_owner` may be
 a trigger such as `connect` for the heartbeat fixture. Raw denial and dispatch
 tests alone do not qualify a row as focused.
 
@@ -244,14 +313,17 @@ negative work, and original-scope CAS. Roles, IDs, cached search entities, and
 stored receipts cannot grant profile disclosure. This closes the reviewed host
 source item, not actual-screen zero-retrieval or native acceptance.
 
-`Messages/GetMessages` links the [Rust lookup checks](native-chat-reads.md) to
-the encrypted batching fixture and five supporting tests. Run `cargo test
---offline --locked -p tinkle-sdk --lib --test client_integration -- lookup
-get_messages_chunks_to_100`. The tests cover exact chat and batch membership,
-omissions and duplicates, denial, cancellation, account switches and reconnect.
-`Chat.lookupMessages` and the two typed page readers have separate application
-fixtures. Run `cargo test --offline --locked -p tinkle-sdk --lib views::remote::`
-to check committed results, withdrawal, invalid pages and stale continuations.
+The [hydration fixture](../crates/tinkle-sdk/tests/chat_pages.rs) checks stored
+winners, local dialog previews and a history revision after `load_history_page`.
+`test_only_pages` keeps regression anchors for the removed readers outside
+focused execution and application claims.
+
+| RPC | Typed trigger | Current scope and evidence |
+|---|---|---|
+| `Messages/GetDialogs` | `openPush` | Mobile: [push tap](../crates/tinkle-sdk/tests/support/mobile_push.rs) checks membership and consent, returning a route, not a page. `loadDialogs` returns bytes. |
+| `Messages/GetHistory` | — | Managed: [cloud_history](../crates/tinkle-sdk/src/cloud.rs) repairs queued history. The [worker fixture](../crates/tinkle-sdk/src/chats/remote/tests.rs) checks withdrawal and local visibility. `loadHistory` is a separate encoded adapter. |
+| `Messages/GetMessages` | — | Mobile: `getMessages` returns bytes. [Batching](../crates/tinkle-sdk/tests/client_integration.rs) covers execution. Only [reaction repair](../crates/tinkle-sdk/src/updates/engagement_repair_tests.rs) links an exact request to `local_reactions`, not media delivery. |
+| `Messages/ListThreadMessages` | — | Managed: [unread repair](../crates/tinkle-sdk/src/updates/unread_tests.rs) requests the selected root and commits the inbox marker read by `local_read_state`. |
 
 `Users/GetUsers` links `load_users` to the 104-slot fixture, which checks both
 request batches, duplicate IDs and presence. `secondary_reader` links additional
@@ -259,9 +331,66 @@ operations to existing rows without changing counts or primary evidence:
 
 - `Users/GetUserComplete` keeps `get_self_profile` and adds `load_user_profile`
   for viewer-filtered disclosures and `NotFound`.
-- `local_chats` and `local_messages` use cache-only snapshots. The scoped thread
-  reader `MessageThread::load_messages` requests one chat and root without
-  acknowledging reads. The fixtures also check stale chat references.
+- `local_chats` and `local_messages` have separate cache-only fixtures that check
+  stale chat references. The old remote thread reader is test-only.
+
+### Chat workflows
+
+The following 14 `Messages` rows have focused execution and application anchors. The two
+dialog commands previously had only the unary sweep; the other twelve were open
+facades. These checks do not add response Verify cells or change routing.
+
+| RPCs | Primary Rust test | Evidence |
+|---|---|---|
+| `SetDialogPin`, `MoveDialogToSpace` | [desired_pin_and_space_repair_unfiltered_without_replaying_uncertain_writes](../crates/tinkle-sdk/src/updates/own_dialog_tests.rs) | Exact desired state and encoded request; confirmed vs unconfirmed even after fresh readback. |
+| `EditMessage` | [edit_preserves_presence_and_applies_exact_disclosure_only](../crates/tinkle-sdk/src/chats/mutations/tests.rs) | Omission vs empty text, returned revision and stored body. |
+| `DeleteMessages` | [selected_counts_never_identify_removals](../crates/tinkle-sdk/src/chats/mutations/tests.rs) | Exact IDs, revoke mode, bounded count and explicit removal effects. |
+| `SetMessagePin`, `UnpinAllMessages` | [pins_are_independent_and_clear_uses_exact_chat_or_root](../crates/tinkle-sdk/src/chats/mutations/tests.rs) | Personal vs shared fields, chat vs thread clear and returned count. |
+| `SendVote`, `ClosePoll` | [opaque_multivote_retract_and_sender_close_are_fenced_and_local](../crates/tinkle-sdk/src/updates/engagement_tests.rs) | Option bytes, retraction, matching message and closed state. |
+| `GetUnreadMentions` | [cold_foreground_discovers_positive_chat_membership_without_an_observer](../crates/tinkle-sdk/src/updates/unread_tests.rs) | Foreground discovery, exact page and local membership. |
+| `GetUnreadReactions` | [dialog_repair_uses_absolute_counts_and_known_empty_outbox](../crates/tinkle-sdk/src/updates/unread_tests.rs) | Restart with outstanding demand; known zero vs unknown. |
+| `GetPollResults` | [production_supervisor_fills_missing_poll_and_repairs_changed_aggregate](../crates/tinkle-sdk/src/updates/engagement_refresh_tests.rs) | Two exact reads, quiz disclosure and changed total. |
+| `BatchGetMessageReactions` | [participants_batch_supplements_only_absent_summaries_and_caps_prefix](../crates/tinkle-sdk/src/updates/participants_tests.rs) | Direct worker with discovery enabled, exact batch and supplemental summary. |
+| `ListMessageReactions`, `GetPollVotes` | [participants_repair_without_browsing_then_page_filter_and_invalidate_locally](../crates/tinkle-sdk/src/updates/participants_tests.rs) | Worker paging, unfiltered requests, ordered local identities and invalidation. |
+
+The last six use `application_scope=repair-to-local`. Execution belongs to a
+worker and application to a separate committed reader in the same test. Neither
+a local miss nor a cache admission constant demonstrates an RPC. Additional
+fixtures for `SetDraft`, four read acknowledgments, `DeleteHistory` and
+`SendReaction` keep the original primary claims. For example, `legacy_read`
+delegates to `dispatch_read`; it no longer calls the four facades directly.
+
+### Channel history and live activity
+
+All six rows have focused execution and application evidence. Only four have a
+typed RPC trigger. `chat_exports` lists the other checked FFI paths separately.
+
+| RPC | Typed trigger | Primary fixture and evidence |
+|---|---|---|
+| `Channels/GetChannelMessages` | — | [ambiguous_delete_reopens_as_exact_reads_not_command_replay](../crates/tinkle-sdk/src/chats/mutations/channel_tests.rs): after reopen, the supervisor requests the exact channel and IDs. The local lookup shows the newer body and withholds omitted and expiring bodies. |
+| `Channels/ReadChannelHistory` | `Chat.readChannelThrough` | [only_visible_channel_anchors_and_bounded_selections_dispatch](../crates/tinkle-sdk/src/chats/mutations/channel_tests.rs): visible wide ID, both acknowledgments and repair demand without an inferred read marker. |
+| `Channels/DeleteChannelMessages` | `Chat.deleteChannelMessages` | [affected_count_is_not_identity_and_withdrawals_survive_invalid_receipts](../crates/tinkle-sdk/src/chats/mutations/channel_tests.rs): bounded count, missing or invalid receipt, separate outer and nested withdrawals. Counts alone identify no removed messages. |
+| `Channels/DeleteChannelHistory` | `Chat.clearChannelHistory` | [only_visible_channel_anchors_and_bounded_selections_dispatch](../crates/tinkle-sdk/src/chats/mutations/channel_tests.rs): explicit `ForMe` vs `ForEveryone`, false vs true, no inferred removals. |
+| `Messages/SetTyping` | `Chat.sendActivity` | [exact_chat_and_thread_commands_preserve_false_and_cancel](../crates/tinkle-sdk/src/chats/activity/send_tests.rs): chat vs thread root, false acknowledgment and explicit cancellation. `MessageThread.sendActivity` is a second entry for the same RPC. |
+| `Messages/GetRoomOnlineCount` | — | [sampled_zero_expires_at_observation_time_and_invalid_replies_are_ignored](../crates/tinkle-sdk/src/updates/activity_tests.rs): supervised group requests, malformed and withheld samples, observed zero and expiry. A separate channel fixture checks a late reply cannot replace a live sample. |
+
+`GetChannelMessages` retains the catalog route `Unary`. The [unary sweep](../crates/tinkle-sdk/tests/service_catalog.rs)
+checks 163 dispatches and one configuration refusal (`unary_denial_test`). Both
+raw entry points refuse it too. Only [refresh_channel](../crates/tinkle-sdk/src/updates/channel.rs)
+uses `update_rpc` for this repair. `Chat.localMessagesById` reads committed slots;
+it does not start repair. Both this repair and `GetRoomOnlineCount` are Managed.
+Sampling waits for foreground sync and yields after a page of eight, even without observers.
+
+The [channel exports](../bindings/tinkle-sdk-ffi/src/chats/channel.rs) preserve
+64-bit IDs, optional mutation controls and the two scopes checked by
+`channel_history_scopes_are_distinct_and_round_trip`. The [activity exports](../bindings/tinkle-sdk-ffi/src/chats/activity.rs)
+provide `Chat.observeActivity`, `MessageThread.observeActivity` and
+`Chat.observeOnlineCount`. `ChatActivitySubscription` and `ChatOnlineCountSubscription`
+each expose `next`, `isCurrent` and `stop`. The synchronous check compares a held
+snapshot with its original delivery proof and current projection. Expiry, withdrawal
+or stop can invalidate it without another pull. The FFI fixture checks owned snapshot
+round trips, including absent and zero samples. An absent sample means unknown; an absent snapshot
+ends observation. Observation does not trigger [sampling](../crates/tinkle-sdk/src/chats/activity/sampling.rs).
 
 ### Contact writes
 
@@ -361,8 +490,8 @@ through `tinkle_response_updates!`. This tests extraction, not domain behavior.
 
 `response_handling` describes the reviewed route, not every way to call a method:
 
-- `typed-hints` (131): 87 named unaries and 41 facades pass the extractor to
-  `service_catalog::invoke`; three managed session commands use
+- `typed-hints` (131): 87 named unaries use `service_catalog::invoke_with_updates`;
+  41 facades reach it through `service_catalog::invoke`. Three managed session commands use
   `service_catalog::session_command`. Selected changes can request reads or
   invalidate state. This does not establish projection or settlement.
 - `call-hint` (1): `EndGroupCall` passes decoded updates to the current call inbox
@@ -376,7 +505,22 @@ through `tinkle_response_updates!`. This tests extraction, not domain behavior.
 `typed_extractor` records **137 update-bearing typed adapters**. The six direct
 alternatives for durable methods do not close gaps on the durable routes.
 `response_test` links the session commands, mixed `SetDraft` reducer fixture,
-`EndCall` inbox fixture, and `EndGroupCall` paired-room host probe.
+`EndCall` inbox fixture, `EndGroupCall` paired-room host probe and the channel
+deletion compatibility fixture. `response_entries!` chains `updates` with
+`affected.updates` for `DeleteChannelMessages` only.
+`compatibility_reply_routes_both_lists_without_rewriting_the_receipt` checks the
+unchanged reply and both removals. The scoped command instead appends the nested
+entries in [channel.rs](../crates/tinkle-sdk/src/chats/mutations/channel.rs).
+`mutation_validation.channel_methods` records field 2 for the three channel
+commands separately from the 19 sampled workflows below. The contradictory-wire
+fixture covers selected deletion and read-through, not history clearing.
+
+`services::call_with_withdrawals` returns an error on malformed receipts. Only
+independently validated negative frames can survive, never a merged positive
+receipt. The [repair fixtures](../crates/tinkle-sdk/src/chats/mutations/channel_repair_tests.rs)
+check both call paths, ambiguous nested selectors, activity withdrawal on the
+original generation and a history clear rechecked in batches of 100 and five
+across reopen. No additional response workflow is signed off.
 
 `ConfirmSession`, `RevokeSession`, and `RevokeSessions` share the
 [mixed-reply fixture](../crates/tinkle-sdk/src/session_review_tests.rs)
@@ -468,13 +612,42 @@ mobile acceptance or recipient replay.
   Reread demand is not completion. Unsupported and ephemeral changes block the
   page. `test-only` links a focused fixture; `source-only` records a branch, not
   positive verification. The shared empty-input test is not 78 success cases.
-  Seventeen cases link test-only fixtures; 61 have source evidence only. Of all 78,
-  21 are reread policies, 48 are unsupported, and two reject ephemeral data. `ConversationAccessChanged`
+  **26 test-only** (24 non-ephemeral and two rejection cases), 52 source-only.
+  Of all 78, 22 request rereads, five project,
+  one settles receipts, one quarantines, 47 are unsupported and two reject ephemeral data.
+  `ConversationAccessChanged`
   also links mixed-page withdrawal and SQLite tests
   for quarantine across reset and fresh-head restoration with checkpoint commit.
   These support the same test-only case. Live notifications and mutation-response
   hints are separate. `publication_viewer` records one-shot live invalidation
   outside both inventories. It proves neither `GetDaily`/`GetPost` reads nor replay.
+
+### Chat recipient fixtures
+
+- **52 `TypingChanged`** and **53 `RoomOnlineCountChanged`** stay `ephemeral-reject`.
+  [recipient_rejects_both_live_cases_and_restart_has_no_activity](../crates/tinkle-sdk/src/updates/activity_tests.rs)
+  checks each rejected page at the old checkpoint, delivers the same changes live,
+  then reopens with neither activity nor a sample. `live_test` links separate
+  expiry, cancellation, ordering and withdrawal checks. The two recipient fixtures
+  count rejection only, never successful replay or production qualification.
+- **6 `MessagePinsChanged`** remains test-only but now requests rereads for
+  both scopes. [Thread list tests](../crates/tinkle-sdk/src/updates/thread_lists_tests.rs)
+  keep the scoped test and add `unscoped_pins_commit_exact_bodies_and_empty_selector_repair_with_checkpoint`.
+  Invalid selectors and foreign replies retain the cut. Empty selectors queue
+  repair, while eligible named IDs can also fetch exact bodies.
+- **7 `MessageReactionsChanged`** and **8 `PollChanged`** each move from source-only
+  to test-only projection. The [shared page](../crates/tinkle-sdk/src/updates/engagement_tests.rs)
+  `recipient_tags_7_8_and_11_commit_once_preserving_order_and_quiz_privacy` checks
+  rollback, checkpoint advance, reaction choices and withheld quiz answers. Tag 11
+  remains a separate reread, with its own primary fixture. `GetRecentReactions.live_refresh_test`
+  covers [session refresh without recipient progress](../crates/tinkle-sdk/src/updates/engagement_refresh_tests.rs).
+- **17 `DraftChanged`** moves to test-only reread. [The draft fixture](../crates/tinkle-sdk/src/updates/own_dialog_tests.rs)
+  `recipient_draft_changed_17_commits_only_refresh_then_rereads_recreated_source`
+  checks the old cut on malformed input and durable refresh demand on success.
+  The prior draft stays visible until a separate dialog read after reopen.
+- Tags 16, 18 and 19 (`ReadStateChanged`, `UnreadMentionsChanged` and `UnreadReactionsChanged`) retain
+  their thread tests and add [chat demand and repair checks](../crates/tinkle-sdk/src/updates/unread_tests.rs).
+  The page requests repair; it does not supply the repaired list or absolute counts.
 
 ### Account recipient fixtures, tags 28–35
 
@@ -508,8 +681,7 @@ in [`preferences.rs`](../crates/tinkle-sdk/src/preferences.rs),
 [`client.rs`](../crates/tinkle-sdk/src/client.rs), and the test-only recipient
 repair path in [`updates.rs`](../crates/tinkle-sdk/src/updates.rs). Production
 committed recipient processing is still `cfg(test)`-gated: `GetUpdateState` and
-`ListUpdates` remain unavailable in production. The source audit remains 17
-test-only / 61 source-only, 21 reread / 48 unsupported; all 78 Qualified cells
+`ListUpdates` remain unavailable in production. All 78 Qualified cells
 stay unchecked. Stronger host fixtures do not add variants or production policy
 qualification. Keep live notifications, reply hints, and recipient processing
 separate.

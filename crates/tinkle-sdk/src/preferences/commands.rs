@@ -252,7 +252,7 @@ impl Account<'_> {
             .await
             .map_err(sanitized)?;
         match result {
-            // A recovery read supplies display state, never confirmation of the toggle.
+            // A recovery read supplies preference state, never confirmation of the toggle.
             SensitiveContentOutcome::Unconfirmed {
                 observed: Some(state),
             } => scope.commit(vec![content(state)]).await?,

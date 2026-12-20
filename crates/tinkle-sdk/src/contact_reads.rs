@@ -313,7 +313,7 @@ impl ContactScope {
         self.authority.check(caller)?;
         let _install = caller
             .enrollment_lock
-            .try_lock()
+            .try_read()
             .map_err(|_| Admission::ScopeChanged)?;
         let (_, revision) = caller
             .transfer_application_fence()

@@ -4,7 +4,7 @@ use prost::Message;
 use tinkle_sdk::sending::{TextOutcome, TextResult};
 
 #[derive(uniffi::Enum)]
-pub enum ComposerTextState {
+pub enum TextSendState {
     Prepared,
     Unconfirmed,
     Transient,
@@ -14,18 +14,18 @@ pub enum ComposerTextState {
 }
 
 #[derive(uniffi::Record)]
-pub struct ComposerTextResult {
+pub struct TextSendResult {
     pub operation_id: String,
-    pub state: ComposerTextState,
+    pub state: TextSendState,
     /// Accepted identity only when the server disclosed it, independently of body disclosure.
     pub message_id: Option<i64>,
     /// A disclosed SendMessageResponse only; never the retained request.
     pub response: Option<Vec<u8>>,
 }
 
-impl From<TextResult> for ComposerTextResult {
+impl From<TextResult> for TextSendResult {
     fn from(result: TextResult) -> Self {
-        use ComposerTextState as S;
+        use TextSendState as S;
         let (state, message_id, response) = match result.outcome {
             TextOutcome::Accepted(r) => (
                 S::Accepted,
@@ -54,11 +54,11 @@ fn peer(target: TargetSub) -> Result<tinkle_sdk_schema::proto::Target, FfiSendEr
 
 #[uniffi::export(async_runtime = "tokio")]
 impl TinkleClient {
-    pub async fn composer_send_text(
+    pub async fn send_text(
         &self,
         target: TargetSub,
         text: String,
-    ) -> Result<ComposerTextResult, FfiSendError> {
+    ) -> Result<TextSendResult, FfiSendError> {
         Ok(self
             .core_client()
             .sending()
@@ -66,21 +66,18 @@ impl TinkleClient {
             .await?
             .into())
     }
-    pub async fn composer_pending_text(
-        &self,
-        target: TargetSub,
-    ) -> Result<Vec<String>, FfiSendError> {
+    pub async fn pending_text(&self, target: TargetSub) -> Result<Vec<String>, FfiSendError> {
         Ok(self
             .core_client()
             .sending()
             .pending_text(peer(target)?)
             .await?)
     }
-    pub async fn composer_resume_text(
+    pub async fn resume_text(
         &self,
         target: TargetSub,
         operation_id: String,
-    ) -> Result<ComposerTextResult, FfiSendError> {
+    ) -> Result<TextSendResult, FfiSendError> {
         Ok(self
             .core_client()
             .sending()

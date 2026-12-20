@@ -347,7 +347,7 @@ async fn pending_observer_recovers_a_missed_wake_from_another_sqlite_handle() {
     let account = reader.account();
     let stream = account.subscribe_self_profile().await.unwrap();
     assert_eq!(revision(stream.next()).await, Some(1));
-    let reader_wakes = reader.sqlite_storage().unwrap().view_wakes();
+    let reader_wakes = reader.sqlite_storage().unwrap().chat_wakes();
     store.snapshot_gate.store(true, Ordering::SeqCst);
     let waiting = stream.next();
     tokio::pin!(waiting);

@@ -1,4 +1,4 @@
-//! Two foreground composer lanes per target. Status projection and legacy adoption do not dial.
+//! Two foreground attachment send lanes per target. Status projection and legacy adoption do not dial.
 use super::*;
 use crate::liveness::LiveGeneration;
 use actions::Status;
@@ -276,7 +276,7 @@ impl Sending<'_> {
             .caller()
             .for_session_generation(self.client.session_generation()?);
         let lookup = SEND_ATTEMPTS.try_acquire().map_err(|_| SendError::Busy)?;
-        let mut views = caller
+        let mut assets = caller
             .stickers()
             .get_sticker_assets(p::GetStickerAssetsRequest {
                 kind: 1,
@@ -289,10 +289,10 @@ impl Sending<'_> {
             .await?
             .assets;
         drop(lookup);
-        let v = views
+        let v = assets
             .pop()
             .filter(|v| {
-                views.is_empty()
+                assets.is_empty()
                     && v.id == asset
                     && v.asset_version == version
                     && v.kind == 1

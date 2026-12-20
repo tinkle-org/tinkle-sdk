@@ -193,6 +193,7 @@ async fn one_scoped_page_preserves_source_order_optional_markers_and_opaque_ids(
         (Some(0), Some(i64::MAX))
     );
     assert_eq!(result.replies[0].message_id, 3);
+    assert_eq!(result.replies[0].from_id, 7);
     assert_eq!(result.replies[0].plain_text.as_deref(), Some("  你好  "));
     assert_eq!(result.replies[1].plain_text, None);
     assert_eq!(result.older_before_id, Some(i64::MAX));
@@ -209,6 +210,37 @@ async fn one_scoped_page_preserves_source_order_optional_markers_and_opaque_ids(
     assert!(db.cached_message_ids("user:42", KEY).unwrap().is_empty());
     assert_eq!(db.load_checkpoint("user:42", KEY).unwrap(), None);
     assert!(calls.is_empty());
+    c.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn rejected_thread_pages_leave_history_and_progress_unchanged() {
+    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (c, host, mut calls) = connect(returning(Some(42)), 42, Some(db.clone())).await;
+    let room = "target:room:7";
+    for (key, inbox, outbox) in [
+        (KEY, Some(ROOT), None),
+        (KEY, None, Some(ROOT)),
+        (room, None, Some(0)),
+        (room, Some(0), Some(9)),
+    ] {
+        let mut reply = row(9, 4);
+        reply.target = Some(parse_target_key(key).unwrap());
+        let mut response = page(vec![reply]);
+        response.read_inbox_max_id = inbox;
+        response.read_outbox_max_id = outbox;
+        let mut work = Box::pin(c.load_thread_messages(42, key.into(), ROOT, None, 20, None));
+        held(&mut calls, &mut work, key, None)
+            .await
+            .send(Outcome::Payload(response.encode_to_vec()))
+            .unwrap();
+        assert!(matches!(work.await, Err(E::InvalidResponse)));
+        assert!(db.cached_message_ids("user:42", key).unwrap().is_empty());
+        assert_eq!(db.load_journal("user:42", key).unwrap(), None);
+        assert_eq!(db.load_checkpoint("user:42", key).unwrap(), None);
+        assert!(calls.is_empty());
+    }
     c.close().await;
     host.close().await;
 }
@@ -346,8 +378,9 @@ async fn cancelled_and_dropped_reads_release_correlation_without_affecting_anoth
         let mut m = row(21, 10);
         m.target = Some(parse_target_key(key).unwrap());
         m.from_id = 99;
-        tx.send(Outcome::Payload(page(vec![m]).encode_to_vec()))
-            .unwrap();
+        let mut response = page(vec![m]);
+        response.read_outbox_max_id = None;
+        tx.send(Outcome::Payload(response.encode_to_vec())).unwrap();
         let result = timeout(WAIT, other).await.unwrap().unwrap();
         assert_eq!(result.replies[0].message_id, 21);
         assert_eq!(c.pending_len().await, 0);

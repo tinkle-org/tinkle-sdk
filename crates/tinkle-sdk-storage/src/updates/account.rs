@@ -162,7 +162,7 @@ impl Position {
     }
 
     /// On a blocked mixed page, commit only negative evidence and repair work at the OLD token.
-    /// The revision fences every already-captured page, even if no display row existed.
+    /// The revision fences every already-captured page, even if no cached row existed.
     pub fn withdraw_account(
         mut self,
         db: &Storage,

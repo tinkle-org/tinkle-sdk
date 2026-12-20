@@ -11,7 +11,7 @@ mod support;
 /// Old iOS job names use the unsigned bit pattern of a signed wire key. Discovery must not
 /// allocate, and a successful reply with no disclosable body must never reopen the intent.
 #[tokio::test]
-async fn composer_recovers_legacy_text_and_settles_withheld() {
+async fn outbox_recovers_legacy_text_and_settles_withheld() {
     use tinkle_sdk::sending::TextOutcome;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = support::config(listener.local_addr().unwrap());

@@ -433,7 +433,7 @@ mod tests {
     /// Fixed nonzero signed send keys are opaque identities, not positive IDs or regenerated values.
     #[cfg(tinkle_async_actions)]
     #[tokio::test]
-    async fn frontend_send_adapters_preserve_signed_extremes_and_typed_domain_selectors() {
+    async fn send_adapters_preserve_signed_extremes_and_typed_domain_selectors() {
         use tinkle_sdk_schema::proto as p;
         let client = client();
         client.set_principal_user_id(42).await.unwrap();

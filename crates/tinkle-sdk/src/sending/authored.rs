@@ -220,7 +220,7 @@ impl Sending<'_> {
         Ok(job)
     }
 
-    /// `gesture_id` is retained by the caller across duplicate submissions of one compose gesture.
+    /// `gesture_id` is retained by the caller across duplicate submissions of one send operation.
     /// This API does not adopt legacy platform records; hosts must complete that handoff first.
     pub async fn prepare_authored_send(
         &self,

@@ -21,7 +21,7 @@ pub struct PrivacyException {
     pub user_id: i64,
     pub decision: PrivacyDecision,
 }
-/// Owner-only display data, not a disclosure decision for any peer. Never use a
+/// Owner-only preference data, not a disclosure decision for any peer. Never use a
 /// cached exception list to fill an omitted list on a write.
 #[derive(PartialEq, Eq, Clone)]
 pub struct PrivacyPreference {
@@ -57,7 +57,7 @@ pub struct PrivateGallery {
     pub ids: Vec<i64>,
 }
 
-/// None means unknown or withdrawn. Stale values are historical display data only.
+/// None means unknown or withdrawn. Stale values are historical data only.
 /// Even a fresh observation is neither permission nor evidence of a prior write.
 pub struct LocalPreference<T> {
     pub fresh: bool,

@@ -7,6 +7,11 @@ pub(crate) use local::AccountProducer;
 pub(crate) use local::ProfileDemand;
 pub use local::SelfProfileSubscription;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static ACCOUNT_SCOPE_HOLD: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 use super::{CallProgress, Client};
 use crate::{Account, CancelToken, TinkleError, TrustSource};
 use prost::Message;
@@ -88,7 +93,7 @@ impl Client {
     pub(super) fn check_owner_read(&self, expected: Option<i64>) -> Result<i64, TinkleError> {
         let _install = self
             .enrollment_lock
-            .try_lock()
+            .try_read()
             .map_err(|_| TinkleError::SecureStore)?;
         let source = self.trust_source.try_read().map_err(|_| retired())?;
         let principal = self.principal.try_read().map_err(|_| retired())?;

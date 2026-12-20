@@ -11,6 +11,9 @@ use tokio::sync::{mpsc, oneshot};
 
 const USER: &str = "user:42";
 
+#[path = "engagement_tests.rs"]
+mod engagement_tests;
+
 struct Keys;
 impl secure_channel::KeyStore for Keys {
     fn lookup(&self, _: &secure_channel::Context) -> Result<Secret32, secure_channel::Error> {
@@ -195,6 +198,8 @@ fn recent_reactions_nonempty_hint_blocks_page_without_hiding_access_sibling() {
 async fn recent_reactions_changed_coalesces_and_commits_exact_private_order() {
     run(async |client, reader, pass, db, sql, calls| {
         let old = db.capture_dialog_scope(USER).unwrap();
+        let search = db.capture_search_snapshot(USER).unwrap();
+        let before = client.local_chats(1).await.unwrap().revision;
         assert!(client.load_recent_reactions(0).await.is_err());
         assert!(client.load_recent_reactions(7).await.is_err());
         let (result, ()) = tokio::join!(client.load_recent_reactions(42), async {
@@ -206,6 +211,7 @@ async fn recent_reactions_changed_coalesces_and_commits_exact_private_order() {
             RecentReaction::Custom { custom_emoji_id: i64::MAX, asset_version: 1, .. },
         ] if emoticon == "⭐" && plain == emoticon));
         assert_eq!(count(sql, "recipient_recent_reactions_v1"), 0);
+        assert_eq!(db.capture_dialog_scope(USER).unwrap(), old);
         let (step, ()) = tokio::join!(reader.update_step(pass, true), async {
             calls.page(vec![hint(), hint()]).await;
             calls.recent().await.send(choices()).unwrap();
@@ -239,7 +245,10 @@ async fn recent_reactions_changed_coalesces_and_commits_exact_private_order() {
                 ("⭐".into(), Some(i64::MAX), Some(1u64.to_be_bytes())),
             ]
         );
-        assert_eq!(db.capture_dialog_scope(USER).unwrap(), old);
+        let current = db.capture_dialog_scope(USER).unwrap();
+        assert_eq!(current.incarnation(), old.incarnation());
+        assert_eq!(db.capture_search_snapshot(USER).unwrap(), search);
+        assert!(client.local_chats(1).await.unwrap().revision > before);
         for table in [
             "files",
             "entity_files",

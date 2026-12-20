@@ -707,6 +707,10 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
             GetDialogsRequest::decode(bytes).ok()?;
             payload(GetDialogsResponse::default())
         }
+        m::GET_RECENT_REACTIONS => {
+            GetRecentReactionsRequest::decode(bytes).ok()?;
+            payload(GetRecentReactionsResponse::default())
+        }
         tinkle_sdk_schema::methods::callsservice::LIST_ACTIVE_CALLS => {
             ListActiveCallsRequest::decode(bytes).ok()?;
             payload(ListActiveCallsResponse::default())

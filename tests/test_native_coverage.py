@@ -54,6 +54,199 @@ data class Detail (var `diagnostic`: kotlin.String)
 
 
 class NativeCoverageTests(unittest.TestCase):
+    def test_archived_exports_are_exact_and_preserve_selected_cases(self):
+        archived = audit['archived_path']
+        for current, original in [
+            ('sendAlbum', 'composerSendAlbum'), ('sendSticker', 'composerSendSticker'),
+            ('queryAttachment', 'composerQueryAttachment'), ('cancelAttachment', 'composerCancelAttachment'),
+            ('sendMedia', 'composerSendMedia'), ('retryAttachment:Media', 'composerRetryAttachment:Media'),
+            ('GroupManagement.confirm:ConfirmCancel', 'GroupManagementView.confirm:ConfirmCancel'),
+            ('sendMediaPreview', 'sendMediaPreview'), ('Chat.sendAlbum', 'Chat.sendAlbum'),
+        ]:
+            self.assertEqual(archived(current), original)
+        graph = {'records': {}, 'handles': [], 'enums': {'Lane': {'media': {}}}, 'operations': {
+            'TinkleClient.composerRetryAttachment': {'inputs': {'lane': 'Lane'}, 'result': None, 'error': None},
+        }}
+        key = 'Messages/SendAlbum'
+        row = {'mixed_path': archived(audit['MIXED'][key]), 'mixed_surface': {'bytes': ['sources[]']}}
+        audit['review_mixed'](graph, key, row)
+        self.assertEqual(row['retry_only'], 'composerRetryAttachment:Media')
+        self.assertEqual(row['retry_surface']['selected'], {'lane': 'media'})
+
+    def test_current_source_candidates_are_not_the_historical_pair(self):
+        ledger = audit['SDK']['check']()
+        result = audit['source_audit'](ledger)
+        paths = result['candidates']
+        self.assertEqual((result['mobile'], result['managed'], result['local'], result['compatibility_only']), (228, 41, 1, 137))
+        self.assertEqual(result['local_query'], 'Messages/Search')
+        self.assertFalse(result['ledger_joined'])
+        self.assertEqual(result['compatibility_execution'], {'dispatch-only': 90, 'open': 34, 'focused': 13})
+        self.assertEqual((result['typed'], result['encoded_alternatives'], result['typed_with_encoded'], result['mixed_only']),
+                         (90, 14, 13, 1))
+        self.assertEqual(result['encoded_reads'], {'Messages/GetDialogs': 'loadDialogs', 'Messages/GetHistory': 'loadHistory',
+                                                  'Messages/GetMessages': 'getMessages'})
+        self.assertNotIn('checksums', result)
+        self.assertNotIn('graph', result)
+        base = {f'{s}/{m}': path for s, group in audit['BASE_CANDIDATES'].items() for m, path in group.items()}
+        self.assertEqual((len(base), len(paths), len(audit['MIXED'])), (81, 90, 15))
+        self.assertTrue(audit['MIXED'].keys() <= base.keys())
+        self.assertEqual(base.pop('Messages/GetDialogs'), 'loadChats')
+        self.assertEqual(base.pop('Messages/GetHistory'), 'Chat.loadMessages')
+        self.assertEqual(base.pop('Messages/GetMessages'), 'Chat.lookupMessages')
+        self.assertEqual(base.pop('Messages/GetRecentReactions'), 'loadRecentReactions')
+        self.assertEqual(paths['Messages/SendAlbum'], 'sendAlbum')
+        self.assertEqual(paths['Calls/CreateGroupCall'], 'GroupManagement.confirm:Create')
+        self.assertEqual(paths, {**base,
+            'Messages/GetDialogs': 'openPush',
+            'Messages/SetDialogPin': 'ownDialog:Pin', 'Messages/MoveDialogToSpace': 'ownDialog:MoveToSpace',
+            'Messages/EditMessage': 'Chat.editMessage', 'Messages/DeleteMessages': 'Chat.deleteMessages',
+            'Messages/SetMessagePin': 'Chat.setMessagePin', 'Messages/UnpinAllMessages': 'Chat.clearSharedPins',
+            'Messages/SendVote': 'Chat.votePoll', 'Messages/ClosePoll': 'Chat.closePoll',
+            'Messages/SetTyping': 'Chat.sendActivity',
+            'Channels/ReadChannelHistory': 'Chat.readChannelThrough',
+            'Channels/DeleteChannelMessages': 'Chat.deleteChannelMessages',
+            'Channels/DeleteChannelHistory': 'Chat.clearChannelHistory',
+        })
+        self.assertEqual(result['chat_exports'], {
+            'thread_command': 'MessageThread.sendActivity', 'local_lookup': 'Chat.localMessagesById',
+            'observers': ['Chat.observeActivity', 'MessageThread.observeActivity', 'Chat.observeOnlineCount'],
+            'scope_test': 'src/chats/channel.rs::channel_history_scopes_are_distinct_and_round_trip',
+            'delivery_test': 'src/chats/activity.rs::activity_delivery_checks_accept_owned_snapshots_synchronously',
+            'delivery_checks': ['ChatActivitySubscription.isCurrent', 'ChatOnlineCountSubscription.isCurrent'],
+            'local_search': 'searchLocalMessages', 'local_thread': 'MessageThread.localMessages', 'recents': 'localRecentReactions',
+        })
+        self.assertNotIn('Channels/GetChannelMessages', paths)
+        self.assertNotIn('Messages/GetRoomOnlineCount', paths)
+        self.assertEqual(audit['MIXED'].keys() - paths.keys(), {'Messages/GetHistory', 'Messages/GetMessages'})
+        for key in paths:
+            self.assertIn('/tinkle.v1.' + key.replace('/', 'Service/'), ledger['rpcs'])
+        for method in ('GetUnreadMentions', 'GetUnreadReactions', 'BatchGetMessageReactions',
+                       'ListMessageReactions', 'GetPollVotes', 'GetPollResults', 'ListThreadMessages'):
+            self.assertNotIn('Messages/' + method, paths)
+
+        read = Path.read_text
+        for file, old in [('own_dialog', 'Command::MoveToSpace { space_id }'),
+                          ('mobile_push', '.mobile_open(owner, &hint.0, &Platform(platform))'),
+                          ('client', '.load_dialogs_network_only(req)'), ('client', '.load_history(req)'),
+                          ('client', '.get_messages(target, message_ids)'),
+                          ('own_dialog', 'OwnDialogAction::Pin { pinned }'),
+                          ('chats/mutations', 'pub async fn edit_message('),
+                          ('chats/mutations', '.clear_shared_pins(token(control)?)'),
+                          ('chats/engagement', '.vote_poll(message_id, handles)'),
+                          ('chats/mutations', 'mod channel;'), ('chats', 'pub mod activity;'),
+                          ('chats/channel', 'ForEveryone,'), ('chats/channel', 'assert_eq!(lifted, scope)'),
+                          ('chats/channel', 'self.inner.read_channel_through(message_id)'),
+                          ('chats/channel', 'delete_channel_messages(message_ids, token(control)?)'),
+                          ('chats/channel', 'clear_channel_history(max_id, scope, token(control)?)'),
+                          ('chats/local', 'self.inner.local_messages_by_id(ids)'),
+                          ('chats/local', '.search_local_messages(query, cursor, limit)'),
+                          ('chats/local', 'self.inner.local_messages(cursor, limit)'),
+                          ('chats/engagement', 'self.core_client().local_recent_reactions()'),
+                          ('chats/activity', 'self.0.is_current(&snapshot)'),
+                          ('chats/activity', 'snapshot: ChatOnlineCountSnapshot) -> bool'),
+                          ('chats/activity', 'assert_eq!(lifted, row)'),
+                          ('chats/activity', 'impl MessageThread {'), ('chats/activity', 'impl Chat {'),
+                          ('chats/activity', 'self.inner.send_activity(action)'),
+                          ('chats/activity', 'self.inner.observe_online_count()'),
+                          ('chats/activity', 'self.inner.observe_activity()'),
+                          ('chats/activity', 'sample: Option<ChatOnlineCountSample>'),
+                          ('chats/activity', 'thread_root_id: Option<i64>'),
+                          ('chats/activity', 'Result<Option<ChatOnlineCountSnapshot>, FfiError>'),
+                          ('chats/activity', 'self.0.stop();'), ('chats/activity', 'self.0.next().await?')]:
+            target = ROOT / f'bindings/tinkle-sdk-ffi/src/{file}.rs'
+            self.assertIn(old, read(target))
+
+            def changed(path):
+                text = read(path)
+                return text.replace(old, f'/* {old} */ other', 1) if path == target else text
+
+            with self.subTest(file=file, old=old), patch.object(Path, 'read_text', changed):
+                with self.assertRaises(ValueError):
+                    audit['source_audit'](ledger)
+
+    def test_retired_page_exports_and_historical_graph_are_independent(self):
+        read = Path.read_text
+        target = ROOT / 'bindings/tinkle-sdk-ffi/src/chats.rs'
+        for operation in ('load_chats', 'load_messages', 'lookup_messages', 'load_thread_messages'):
+            def changed(path):
+                return read(path) + (f'\npub async fn {operation}() {{}}' if path == target else '')
+
+            with self.subTest(operation=operation), patch.object(Path, 'read_text', changed):
+                with self.assertRaisesRegex(ValueError, 'retired page exports'):
+                    audit['check_encoded_reads']()
+        with patch.object(Path, 'read_text', side_effect=AssertionError('current Rust source')):
+            for key in audit['ENCODED_READS']:
+                surface = {'bytes': ['$result'], 'strings': ['$error.Rpc.diagnostic']}
+                self.assertEqual(audit['chat_evidence'](key, surface)['scope'], 'historical reference')
+                with self.assertRaisesRegex(ValueError, 'chat payload'):
+                    audit['chat_evidence'](key, dict(surface, bytes=[]))
+
+    def test_service_rows_match_current_source_scope(self):
+        checker = runpy.run_path(str(ROOT / 'scripts/check-plan.py'))
+        ledger = audit['SDK']['check']()
+        rows = {path.removeprefix('/tinkle.v1.').replace('Service/', '/'): row
+                for path, row in ledger['rpcs'].items()}
+        mobile = audit['mobile_keys'](rows)
+        scoped = {key: dict(row, scope='Mobile' if key in mobile else '') for key, row in rows.items()}
+        document = (ROOT / 'docs/sdk-coverage.md').read_text()
+        checker['service_counts'](document.split('## RPC ownership and execution')[0], scoped)
+        paths = audit['source_audit'](ledger)['candidates']
+        for key in ('Channels/GetChannelMessages', 'Channels/ReadChannelHistory', 'Channels/DeleteChannelMessages',
+                    'Channels/DeleteChannelHistory', 'Messages/SetTyping', 'Messages/GetRoomOnlineCount'):
+            self.assertEqual(key in mobile, key not in ('Channels/GetChannelMessages', 'Messages/GetRoomOnlineCount'))
+            trigger = f'`{paths[key]}`' if key in paths else '—'
+            self.assertIn(f'| `{key}` | {trigger} |', document)
+        for service, method, wrong in [('Channels', 'GetChannelMessages', 'Chat.localMessagesById'),
+                                       ('Messages', 'GetDialogs', 'loadChats'), ('Messages', 'GetHistory', 'Chat.loadMessages'),
+                                       ('Messages', 'GetMessages', 'Chat.lookupMessages'),
+                                       ('Messages', 'GetRoomOnlineCount', 'Chat.observeOnlineCount'),
+                                       ('Messages', 'SetTyping', 'MessageThread.sendActivity')]:
+            with self.subTest(method=method), patch.dict(audit['CANDIDATES'][service], {method: wrong}), self.assertRaises(ValueError):
+                audit['source_audit'](ledger)
+
+    def test_trigger_join_preserves_distinct_current_and_archived_scopes(self):
+        ledger = audit['SDK']['check']()
+        rpcs = ledger['rpcs']
+        workers = {'Channels/GetChannelMessages'} | {'Messages/' + method for method in (
+            'GetHistory', 'GetRoomOnlineCount', 'GetRecentReactions', 'ListThreadMessages', 'GetPollVotes', 'GetPollResults',
+            'BatchGetMessageReactions', 'ListMessageReactions', 'GetUnreadMentions', 'GetUnreadReactions')}
+        self.assertEqual(set(audit['WORKERS']), workers)
+        self.assertEqual(set(audit['MANAGED']) - set(audit['ARCHIVED_MANAGED']), workers)
+        self.assertEqual(set(audit['ARCHIVED_MANAGED']) - set(audit['MANAGED']), {'Channels/GetChannels'})
+        self.assertEqual(audit['ARCHIVED_MANAGED']['Channels/GetChannels'], 'mediaRefreshRepresentation')
+
+        def fixture(historical):
+            managed = audit['ARCHIVED_MANAGED' if historical else 'MANAGED'].keys() | audit['HOST_MANAGED'] | audit['ADAPTER_ONLY']
+            local = 'Messages/ListThreadMessages' if historical else 'Messages/Search'
+            lines = ['# Method coverage at BSR `95f17503ad84`']
+            remaining = 186
+            for path, row in rpcs.items():
+                key = path.removeprefix('/tinkle.v1.').replace('Service/', '/')
+                scope = 'Local' if key == local else 'Managed' if key in managed else 'Mobile'
+                if key in audit['PROTECTED']:
+                    scope = audit['PROTECTED'][key][0]
+                elif key in audit['GAPS']:
+                    scope = 'Gap'
+                rn = remaining > 0 and key not in audit['PROTECTED'] and key not in audit['GAPS']
+                remaining -= rn
+                lines.append(f"| {path} | {row['route']}{'+RN' if rn else ''} | {scope}: {key} | [ref] |")
+            return '\n'.join(lines)
+
+        current, old = fixture(False), fixture(True)
+        self.assertTrue(audit['source_audit'](ledger, current)['ledger_joined'])
+        archived = audit['mobile_rows'](rpcs, old, historical=True)
+        self.assertEqual(sum(r['scope'] == 'Mobile' for r in archived.values()), 238)
+        self.assertEqual(sum(r['scope'] == 'Managed' for r in archived.values()), 31)
+        with self.assertRaises(ValueError):
+            audit['mobile_rows'](rpcs, current, historical=True)
+        with self.assertRaises(ValueError):
+            audit['mobile_rows'](rpcs, old)
+        for key in workers:
+            swapped = current.replace('Managed: ' + key, 'Mobile: ' + key).replace(
+                'Mobile: Channels/GetChannels', 'Managed: Channels/GetChannels')
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'managed scope drift'):
+                audit['mobile_rows'](rpcs, swapped)
+
     def test_exception_suffix_alone_does_not_make_a_record_an_error(self):
         self.assertEqual(graph['kotlin_type']('List<PrivacyException>?', {'PrivacyException'}),
                          '[PrivacyException]?')
@@ -139,8 +332,9 @@ class NativeCoverageTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv('TINKLE_HOST_BINDINGS') and os.getenv('TINKLE_METHOD_LEDGER'),
                          'requires generated host sources and the mobile method ledger')
     def test_full_join(self):
-        result = audit['audit'](audit['SDK']['check'](), Path(os.environ['TINKLE_METHOD_LEDGER']).read_text(),
+        result = audit['audit'](Path(os.environ['TINKLE_METHOD_LEDGER']).read_text(),
                                 Path(os.environ['TINKLE_HOST_BINDINGS']))
+        self.assertEqual(result['mapping'], 'historical-pair')
         self.assertEqual([result[k] for k in ('checksums', 'client_methods', 'wire_methods', 'refusals')],
                          [600, 453, 261, 19])
         rows = result['rpcs']
@@ -177,6 +371,10 @@ class NativeCoverageTests(unittest.TestCase):
         self.assertEqual(sum('dispatch_surface' in row for row in rows.values()), 5)
         album = rows['/tinkle.v1.MessagesService/SendAlbum']
         self.assertEqual(album['native_path'], 'composerSendAlbum')
+        self.assertEqual(album['mixed_path'], 'composerSendMedia')
+        self.assertEqual(album['retry_only'], 'composerRetryAttachment:Media')
+        self.assertEqual(rows['/tinkle.v1.StickersService/SaveRecentSticker']['managed_entry'], 'composerSendSticker')
+        self.assertEqual(rows['/tinkle.v1.CallsService/CreateGroupCall']['native_path'], 'GroupManagementView.confirm:Create')
         self.assertEqual(album['retry_surface']['selected'], {'lane': 'media'})
         self.assertEqual(album['retry_surface']['bytes'], [])
         with self.assertRaisesRegex(ValueError, 'mixed path'):
@@ -189,6 +387,7 @@ class NativeCoverageTests(unittest.TestCase):
             self.assertIn('$error.Rpc.diagnostic', row['surface']['strings'])
             self.assertEqual(row['native_path'], entry)
             self.assertTrue(row['chat_read']['boundary_test'])
+            self.assertNotIn('application_owner', row)
         managed = [r for r in rows.values() if r['scope'] == 'Managed']
         self.assertEqual(len(managed), 31)
         self.assertTrue(all(r['surface']['operation'] in exports and not r['native_path'] for r in managed))
@@ -198,7 +397,7 @@ class NativeCoverageTests(unittest.TestCase):
         self.assertEqual(rows['/tinkle.v1.FilesService/AbortUpload']['managed_owner'], 'adapter-only')
         self.assertEqual(rows['/tinkle.v1.PaymentsService/VerifyStorePurchase']['managed_owner'], 'host')
         self.assertEqual(len(rows), 285)
-        self.assertEqual(sum(bool(r['native_path']) for r in rows.values()), 82)
+        self.assertEqual(sum(bool(r['native_path']) for r in rows.values()), 81)
         self.assertEqual(sum(bool(r['mixed_path']) for r in rows.values()), 15)
         sign_in = rows['/tinkle.v1.AuthService/SignIn']
         self.assertEqual((sign_in['native_path'], sign_in['native_scope'], sign_in['nested_bytes']),
@@ -211,5 +410,9 @@ class NativeCoverageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'receipt'):
             audit['check_sign_in'](swift, kotlin.replace('var `userId`: kotlin.Long', 'var `userId`: kotlin.Double'))
         self.assertTrue(rows['/tinkle.v1.CallsService/JoinGroupCall']['refused'])
-        self.assertEqual(rows['/tinkle.v1.MessagesService/ListThreadMessages']['native_path'], 'MessageThread.loadMessages')
+        thread = rows['/tinkle.v1.MessagesService/ListThreadMessages']
+        self.assertEqual(thread['scope'], 'Local')
+        self.assertIsNone(thread['native_path'])
+        self.assertNotIn('local_query', thread)
+        self.assertEqual(thread['historical_remote']['operation'], 'MessageThread.loadMessages')
         self.assertIsNone(rows['/tinkle.v1.UpdatesService/ListUpdates']['byte_adapter'])

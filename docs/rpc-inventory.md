@@ -11,14 +11,14 @@ direct `repeated tinkle.v1.Update updates` field.
 
 | Route | RPCs | Responses with updates | Client entry point |
 | --- | ---: | ---: | --- |
-| Unary | 164 | 87 | Named, single-attempt Rust and UniFFI adapters for Returning sessions |
-| Facade | 73 | 41 | Specialized service methods |
+| Unary | 164 | 87 | Named Returning calls and [supervised channel repair](#chat-reads) |
+| Facade | 73 | 41 | Specialized service methods and SDK-owned reads |
 | Managed | 27 | 4 | Connection, enrollment, account, session, push, file, bot session, and restricted desktop workflows |
 | Durable | 18 | 13 | Submission, status, and cancellation workflows |
 | Unavailable | 3 | 0 | `SignInBot`, `GetUpdateState`, and `ListUpdates` have no production dispatch |
 | **Total** | **285** | **145** | |
 
-The 186-route mobile compatibility catalog is a separate allowlist. Neither its
+The mobile compatibility catalog is a separate allowlist. Neither its
 size nor the Rust route count measures application coverage. Use the [source
 audit](sdk-coverage.md) to distinguish focused fixtures, dispatch checks, and
 open work. The audit does not run tests or qualify a platform.
@@ -33,6 +33,16 @@ not proof that a mutation did not take effect. The billing methods do not
 launch store UI, and the calling methods do not implement media capture or ICE.
 
 ## Client workflows
+
+### Chat reads
+
+Use [local queries](chat-queries.md#sqlite-only-queries) and
+[native subscriptions](native-chat-reads.md) for application reads. The
+[session supervisor](reconnect-sync.md#session-owned-chat-synchronization)
+handles dialog discovery, history, and message repair. A catalog route does
+not imply a public fetch method. For example, `Channels/GetChannelMessages`
+is a unary RPC that only [channel repair](native-adapters.md#managed-exact-channel-repair)
+dispatches.
 
 ### Bot settings and sessions
 
@@ -83,8 +93,8 @@ a fresh review.
 
 Only [`start_committed_sync`](../crates/tinkle-sdk/src/cloud.rs), compiled with
 `#[cfg(test)]`, selects this supervisor mode. `start_foreground_sync()` selects
-the ordinary scan. Both public raw paths reject `UpdatesService`. No mobile
-adapter enables recipient catch-up. It does not replace authoritative reads,
+the [ordinary scan](reconnect-sync.md#foreground-scan). Both public raw paths
+reject `UpdatesService`. Recipient catch-up does not replace authoritative reads,
 keyed command recovery, or negotiated incoming DM recovery. The latter has a
 separate stream and checkpoint. This SDK does not negotiate that stream.
 
@@ -93,7 +103,7 @@ separate stream and checkpoint. This SDK does not negotiate that stream.
 | `GetUpdateState` | `src/updates.rs::begin_updates` on an ACTIVE Returning owner without a durable position. `src/cloud_bootstrap.rs` checks cut-before-discovery and restart during unfinished history. |
 | `ListUpdates` | `src/updates.rs::update_step` after the initial build, on partial continuation and subsequent polls. The encrypted fixture exercises empty partial, complete, reset, caught-up, overlap, no subscriber, late attachment, failed targets, mixed-page quarantine and an in-flight wipe. |
 
-The initial view covers disclosed dialogs and history. Each installation keeps
+The initial sync covers disclosed dialogs and history. Each installation keeps
 its own progress. SQLite stores the opaque starting position (cut) with the
 pending build, including on reset. Only a fresh unfiltered scan and explicit
 history and journal boundaries can release that work.
@@ -140,12 +150,10 @@ with the checkpoint without replaying the command or replacing a newer body.
 Conflicting identities block the page. This receipt path does not cover
 scheduled sends, file-backed operations or albums.
 
-[`Page::project`](../crates/tinkle-sdk/src/updates.rs) matches all 78 pinned
-`Update.change` variants. The audit classifies five as projections, 14 as
-rereads, one as settlement, and one as quarantine. The remaining 55 unsupported
-variants and two ephemeral cases (`TypingChanged` and `RoomOnlineCountChanged`)
-reject the page. A supported branch can still reject an invalid or unsupported
-selector.
+[`Page::project`](../crates/tinkle-sdk/src/updates.rs) checks each `Update.change`.
+Unsupported changes, invalid selectors, and the [live activity](chat-queries.md#live-activity-and-online-counts)
+cases `TypingChanged` and `RoomOnlineCountChanged` reject the page. See the
+[source audit](sdk-coverage.md) for the breakdown by handler.
 
 Message bodies, edits, polls, and reactions follow freshness and terminal-removal rules.
 Dialog, draft and dialog-wide read/count changes request authoritative reads;
@@ -155,24 +163,49 @@ status, and reconciliation hints go to their respective readers. Requesting a
 reread does not establish a keyed outcome or another domain's freshness.
 No effect, credential or raw update batch is replayed to subscribers.
 
-Thread changes and thread read hints request a bounded current thread page and
-explicit root and reply bodies. Scoped counts and watermarks commit separately
-from dialog state. A missing root withholds disclosures without a tombstone or
-checkpoint advance. Threads overlapping same-target quarantine block the page.
+In recipient replay, multiple `RecentReactionsChanged` hints on one page
+trigger one `GetRecentReactions` reread. The ordered replacement and checkpoint
+commit together or roll back together. In the running session, [engagement
+refresh](../crates/tinkle-sdk/src/updates/engagement.rs) maintains the owner's
+collection independently of [`local_recent_reactions()`](chat-queries.md#reactions-and-polls).
+A custom emoji version does not grant file access.
 
-`RecentReactionsChanged` is implemented in test-only replay. Multiple hints on
-one page trigger one `GetRecentReactions` reread. The ordered replacement and
-checkpoint commit together or roll back together. Non-test projection rejects
-this hint. Separately, Rust and UniFFI `load_recent_reactions(owner)` return
-the ACTIVE owner's choices, most recent first, without writing the collection
-or advancing replay. The owner assertion stays local. A custom emoji version
-does not grant file access. This is distinct from `MessageReactionsChanged`.
+`CaughtUp` in this mode describes the scan and last finished recipient round
+only. The experiment does not establish media revocation or deployment support.
 
-Thread-specific unread hints and scoped pin changes block progress rather
-than being treated as filtered updates. The experiment does not establish
-media revocation or deployment support. `CaughtUp` in this mode
-describes the scan and last finished recipient round only. Classic callers
-retain their existing scan status and pull-driven dialog behavior.
+#### Resumable thread recovery (test only)
+
+Only the test build routes `ThreadChanged` and thread-scoped `ReadStateChanged`
+to [recipient thread recovery](../crates/tinkle-sdk/src/updates/threads.rs).
+[Local thread queries](chat-queries.md#thread-summary-and-replies) read committed
+state without starting this work.
+
+1. Coalesce requests by target and root, retaining required read directions.
+   [Discovery](../crates/tinkle-sdk/src/updates/threads/scan.rs) follows
+   `ListThreadMessages` in descending acceptance order until an **empty**
+   page, even after a short page or exactly the reported count. Counts and
+   markers must stay consistent across pages.
+2. Recheck the root, listed replies, cached members, relevant bodies from the
+   update batch, and positive marker IDs with bounded `GetMessages` batches.
+   List omission alone cannot withdraw a body. Exact omissions can withhold
+   cached bodies without tombstoning them. A missing root withholds the known
+   thread, and any missing required body blocks checkpoint advancement.
+3. [SQLite](../crates/tinkle-sdk-storage/src/updates/threads/work.rs) saves the
+   scan position and private body batches together. After interruption, a new
+   pass can resume only for the same recipient page bytes, checkpoint revision,
+   owner, deployment, database incarnation, and cache revisions. Changed evidence
+   discards stale work. Positive bodies and thread summaries become visible only
+   with the whole recipient page and checkpoint. Withholding can survive a later
+   failure.
+
+Work rotates among roots. Each turn has a five-second timeout, at most 32 RPCs,
+and a 2 MiB response budget. `ResourceExhausted` can reduce the request size,
+but failure at one selector still blocks progress. The recovery round is bounded
+to 8,192 selectors and 32 MiB of staged bodies. Exceeding those limits, cyclic
+pages, inconsistent evidence, or an access change for the same target can stall
+the page. [Recovery tests](../crates/tinkle-sdk/src/updates/thread_tests.rs)
+cover restart, rotation, withholding, and rollback. Completion does not establish
+`LocalCoverage::Complete` for a thread.
 
 ### Account deletion
 
@@ -194,23 +227,22 @@ in exhaustive sign-out switches.
 
 ### Mutation response updates
 
-Of the 145 update-bearing responses, 128 use typed hints on the reviewed
-route, one uses the desktop End call inbox, three use live send hints, and
-13 have no reviewed general handling. The other 140 RPCs lack the direct
-field. `ListUpdates` carries a nested `UpdateBatch`, so it is not one of the
-145. See [response evidence](sdk-coverage.md#response-updates) for overlapping
-adapter sites and the descriptor check.
+See [response evidence](sdk-coverage.md#response-updates) for the counts by
+handler, overlapping adapter sites, and the descriptor check. `ListUpdates`
+carries a nested `UpdateBatch`, so it does not count as a response with a
+direct `updates` field.
 
 On a current Returning connection, [`service_catalog::invoke`](../crates/tinkle-sdk/src/service_catalog.rs)
-returns the typed response and related users and chats unchanged. It passes
-entries to the scoped call inbox and [hint reducer](../crates/tinkle-sdk/src/response_updates.rs).
-Validated hints can request configuration, session, action, [dialog](app-views.md#connected-list-invalidation),
+returns the typed response and related users and chats unchanged. With SQLite,
+it can also [apply message disclosures and queue repairs](reconnect-sync.md#message-updates-and-repair)
+before routing entries to the scoped call inbox and [hint reducer](../crates/tinkle-sdk/src/response_updates.rs).
+Validated hints can request configuration, session, action, [dialog](chat-queries.md#connected-list-invalidation),
 or tracked journal reads. Unknown oneofs and `ReconciliationRequired` request
 broader tracked reads. Live text, media, and album replies have a separate
 dialog hint path. Stored receipts and status reads do not replay those hints.
 
-Hints do not install bodies, erase files, settle payments or sends, replay
-effects, or advance a cursor. Empty updates do not prove success, deletion, or
+Read hints alone do not install bodies, erase files, settle payments or sends,
+replay effects, or advance a cursor. Empty updates do not prove success, deletion, or
 unchanged state. Check the actual owner for each dedicated or raw path. Test
 live notifications and recipient replay separately from response handling.
 

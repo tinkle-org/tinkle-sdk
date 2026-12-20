@@ -461,6 +461,18 @@ where
     Req: Message,
     Resp: Message + Default,
 {
+    call_with_withdrawals(client, method, req, timeout_ms, &mut Vec::new()).await
+}
+
+/// Keep independently framed negatives available to the original fenced reply owner
+/// even when protobuf receipt validation fails. Never return an unvalidated response.
+pub(crate) async fn call_with_withdrawals<Req: Message, Resp: Message + Default>(
+    client: &Client,
+    method: &str,
+    req: &Req,
+    timeout_ms: u32,
+    withdrawals: &mut Vec<p::Update>,
+) -> Result<Resp, TinkleError> {
     if method.starts_with("/tinkle.v1.MessagesService/") && req.encoded_len() > 262144 {
         return Err(TinkleError::Codec(
             "Messages request exceeds payload budget".into(),
@@ -490,7 +502,11 @@ where
             Resp::decode(out.as_slice())
                 .map_err(|e| TinkleError::Codec(format!("decode {method}: {e}")))
         })
-        .inspect_err(|_| carriers::retain_rejected(method, Some(&out), ingress.as_ref()))?;
+        .inspect_err(|_| {
+            carriers::retain_rejected(method, Some(&out), ingress.as_ref());
+            *withdrawals =
+                crate::service_catalog::mutation_response::channel_negatives(method, &out);
+        })?;
     if carrier {
         // Clone only the scoped handle, never the response or a stored receipt.
         let caller = caller.clone();
@@ -504,6 +520,14 @@ where
         .await;
     }
     Ok(response)
+}
+
+// The public facade reports this local validation failure as Codec. Only this
+// rejection invalidates a saved continuation, not a malformed response body.
+const INVALID_HISTORY_CONTINUATION: &str = "invalid history continuation";
+
+pub(crate) fn rejected_history_continuation(error: &TinkleError) -> bool {
+    matches!(error, TinkleError::Codec(reason) if reason == INVALID_HISTORY_CONTINUATION)
 }
 
 /// An explicit server anchor takes precedence. With incomplete acceptance data,
@@ -536,7 +560,7 @@ pub(crate) fn history_anchor(
             Some(id) => id > 0 && Some(id) != req.offset_id,
             None => page.more_available.is_none(),
         },
-        "invalid history continuation",
+        INVALID_HISTORY_CONTINUATION,
     )?;
     Ok(next)
 }
@@ -1161,7 +1185,7 @@ impl<'a> Auth<'a> {
         operation: &crate::DurableOperation,
     ) -> Result<crate::SignInOutcome, TinkleError> {
         operation.epoch.check(self.client)?;
-        let _flow = self.client.enrollment_lock.lock().await;
+        let _flow = self.client.enrollment_lock.write().await;
         self.stage_sign_in(details, operation).await
     }
 
@@ -1227,7 +1251,7 @@ impl<'a> Auth<'a> {
         operation: &crate::DurableOperation,
     ) -> Result<crate::PersistedEnrollment, TinkleError> {
         operation.epoch.check(self.client)?;
-        let _flow = self.client.enrollment_lock.lock().await;
+        let _flow = self.client.enrollment_lock.write().await;
         operation.epoch.check(self.client)?;
         let provisioning = self
             .client
@@ -1266,7 +1290,7 @@ impl<'a> Auth<'a> {
         operation: &crate::DurableOperation,
     ) -> Result<crate::PersistedEnrollment, TinkleError> {
         operation.epoch.check(self.client)?;
-        let _flow = self.client.enrollment_lock.lock().await;
+        let _flow = self.client.enrollment_lock.write().await;
         operation.epoch.check(self.client)?;
         if !self.client.has_returning_source().await {
             return Err(TinkleError::Configuration(
@@ -1300,7 +1324,7 @@ impl<'a> Auth<'a> {
         persisted: &crate::PersistedEnrollment,
     ) -> Result<tinkle_sdk_schema::proto::DeviceEnrollmentStatus, TinkleError> {
         persisted.epoch.check(self.client)?;
-        let _flow = self.client.enrollment_lock.lock().await;
+        let _flow = self.client.enrollment_lock.write().await;
         persisted.epoch.check(self.client)?;
         self.client.activate_persisted(persisted).await
     }

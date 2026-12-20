@@ -45,9 +45,9 @@ impl SelfProfileSubscription {
     }
 }
 
-/// Copied gallery view. Internal file IDs and file-access references stay in Rust.
+/// Internal file IDs and file-access references stay in Rust.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct OwnerPhotoGalleryView {
+pub struct OwnerPhotoGallery {
     pub revision: u64,
     pub selected: i64,
     pub ids: Vec<i64>,
@@ -119,7 +119,7 @@ impl From<tinkle_sdk::SensitiveContentOutcome> for SensitiveContentOutcome {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl TinkleClient {
-    /// Read only if the displayed owner matches the authenticated account.
+    /// Read only if the expected owner matches the authenticated account.
     pub async fn load_sensitive_content(
         &self,
         owner: i64,
@@ -179,14 +179,14 @@ impl TinkleClient {
         Ok(profile.into())
     }
 
-    /// Read the owner gallery for the displayed account without returning download metadata.
-    pub async fn owner_photo_gallery(&self, owner: i64) -> Result<OwnerPhotoGalleryView, FfiError> {
+    /// Read the owner gallery for the expected account without returning download metadata.
+    pub async fn owner_photo_gallery(&self, owner: i64) -> Result<OwnerPhotoGallery, FfiError> {
         let gallery = self
             .core_client()
             .account()
             .get_owner_photo_gallery_for(owner)
             .await?;
-        Ok(OwnerPhotoGalleryView {
+        Ok(OwnerPhotoGallery {
             revision: gallery.gallery_revision,
             selected: gallery.selected_photo_id,
             ids: gallery
@@ -212,7 +212,7 @@ impl TinkleClient {
 pub struct AccountState {
     /// Monotonic local revision, not a server checkpoint.
     pub revision: u64,
-    /// The authoritative lifecycle view also returned by session_status.
+    /// The authoritative lifecycle state also returned by session_status.
     pub status: AccountStatus,
     /// Immutable sign-out cause when known.
     pub reason: Option<AccountSignOutReason>,

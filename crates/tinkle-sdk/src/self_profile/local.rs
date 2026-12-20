@@ -2,7 +2,9 @@ use super::{
     checked_profile, retired, Account, CancelToken, Client, Message, SelfProfile, TinkleError,
     TrustSource, GET_USER_COMPLETE,
 };
-use crate::{liveness::LiveGeneration, retirement::RetainedEnrollment, views::read_db, Storage};
+use crate::{
+    cache_read::read_db, liveness::LiveGeneration, retirement::RetainedEnrollment, Storage,
+};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tinkle_sdk_schema::proto::{update::Change, Update};
@@ -37,6 +39,11 @@ pub(crate) async fn account_scope(client: &Client, owner: i64) -> Result<String,
         return Err(retired());
     }
     let (key, cache) = scope.key(None).await?;
+    #[cfg(test)]
+    if let Ok((checked, resume)) = super::ACCOUNT_SCOPE_HOLD.try_with(Clone::clone) {
+        checked.notify_one();
+        resume.notified().await;
+    }
     if let Some(profile) = scope.binding.profile.get() {
         if profile.key != key {
             return Err(retired());
@@ -75,9 +82,9 @@ fn account_digest(deployment: &str, key: &str) -> String {
 impl Scope {
     async fn capture(client: &Client) -> Result<Self, TinkleError> {
         let (epoch, revision) = client.transfer_application_fence()?;
-        let close = client.view_close.subscribe();
+        let close = client.read_scope_closed.subscribe();
         // Do not observe a new installation until its host permit has been released.
-        let _install = client.enrollment_lock.lock().await;
+        let _install = client.enrollment_lock.read().await;
         let source = client.trust_source.try_read().map_err(|_| retired())?;
         let TrustSource::Returning { trust, enrollment } = &*source else {
             return Err(retired());
@@ -101,7 +108,7 @@ impl Scope {
             .transpose()?
             .flatten();
         Ok(Self {
-            client: client.for_view_scope(epoch, revision),
+            client: client.for_read_scope(epoch, revision),
             principal: format!("user:{owner}"),
             binding,
             db: client
@@ -317,7 +324,7 @@ impl SelfProfileSubscription {
             .delivered
             .try_lock()
             .map_err(|_| TinkleError::Subscription("profile pull already pending".into()))?;
-        let mut wake = self.scope.db.view_wakes();
+        let mut wake = self.scope.db.chat_wakes();
         let mut close = self.scope.close.clone();
         let client = &self.scope.client;
         let changed = client.retirement.source_changed();
@@ -477,6 +484,7 @@ impl Client {
 
 impl LiveGeneration {
     pub(crate) fn profile_hint(&self, entries: &[Update]) {
+        self.activity.withdraw(entries);
         let Some(profile) = self.profile.get() else {
             return;
         };
@@ -599,6 +607,12 @@ impl Client {
         let Some(profile) = generation.profile.get() else {
             return;
         };
+        // A slow background profile repair must not own InitConnect ahead of
+        // startup session review. Its parent cancels this wait on disconnect.
+        let Ok((_, initialized)) = self.live_conn().await else {
+            return;
+        };
+        initialized.first_dispatch.notified().await;
         let mut hints = profile.state.subscribe();
         let mut retry = Duration::from_secs(1);
         loop {

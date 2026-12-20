@@ -1,4 +1,4 @@
-//! Native-only composer inputs. JS never gets retained bytes or the legacy operation keys.
+//! Attachment sends retain request bytes and legacy operation keys in Rust.
 use crate::{FfiOutgoingState, FfiSendError, FfiThumbnailSource, TargetSub, TinkleClient};
 use prost::Message;
 use tinkle_sdk::sending::attachments::{Command, Lane, LegacySelector};
@@ -68,7 +68,7 @@ pub(crate) fn prepared_sources(
     items.into_iter().map(TryInto::try_into).collect()
 }
 
-/// Destination of an immediate album in the displayed owner's media lane.
+/// Destination of an immediate album in the admitted owner's media lane.
 #[derive(uniffi::Enum)]
 pub enum AlbumTarget {
     User { user_id: i64 },
@@ -134,7 +134,7 @@ impl TinkleClient {
 #[uniffi::export(async_runtime = "tokio")]
 impl TinkleClient {
     /// Import is a local transaction; success permits removing exactly this legacy account.
-    pub async fn composer_import_attachment(
+    pub async fn import_attachment(
         &self,
         owner: i64,
         target: TargetSub,
@@ -157,7 +157,7 @@ impl TinkleClient {
             .await?)
     }
     /// Accept canonical ordered MediaSource descriptors from native preparation, not file contents.
-    pub async fn composer_send_media(
+    pub async fn send_media(
         &self,
         owner: i64,
         target: TargetSub,
@@ -190,8 +190,8 @@ impl TinkleClient {
             .into())
     }
     /// Submit 2–10 ordered uploads. An occupied lane returns its retained state;
-    /// use composer_retry_attachment only for prepared work, never to replace it.
-    pub async fn composer_send_album(
+    /// use retry_attachment only for prepared work, never to replace it.
+    pub async fn send_album(
         &self,
         owner: i64,
         target: AlbumTarget,
@@ -205,7 +205,7 @@ impl TinkleClient {
             .into())
     }
     /// Resolve an exact authored asset version in the authenticated scope.
-    pub async fn composer_send_sticker(
+    pub async fn send_sticker(
         &self,
         owner: i64,
         target: TargetSub,
@@ -220,7 +220,7 @@ impl TinkleClient {
             .into())
     }
     /// Offline snapshot, including prepared work after process loss.
-    pub async fn composer_inspect_attachment(
+    pub async fn inspect_attachment(
         &self,
         owner: i64,
         target: TargetSub,
@@ -230,7 +230,7 @@ impl TinkleClient {
             .await
     }
     /// Only queries original keys; never dispatches prepared work.
-    pub async fn composer_query_attachment(
+    pub async fn query_attachment(
         &self,
         owner: i64,
         target: TargetSub,
@@ -240,7 +240,7 @@ impl TinkleClient {
             .await
     }
     /// Explicitly dispatch only a prepared, retained request.
-    pub async fn composer_retry_attachment(
+    pub async fn retry_attachment(
         &self,
         owner: i64,
         target: TargetSub,
@@ -250,7 +250,7 @@ impl TinkleClient {
             .await
     }
     /// Local prepared cancel or remote cancellation decision.
-    pub async fn composer_cancel_attachment(
+    pub async fn cancel_attachment(
         &self,
         owner: i64,
         target: TargetSub,

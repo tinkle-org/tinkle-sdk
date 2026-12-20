@@ -127,7 +127,7 @@ pub struct FfiDialogsRequest {
 /// `target_cursor`/`target_status` instead of inferring it from events.
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiSyncEvent {
-    /// Source-fenced send status hint; query before resolving pending UI.
+    /// Source-fenced send status hint; query before resolving a pending send.
     #[cfg(tinkle_async_actions)]
     SendStatusChanged { payload: Vec<u8> },
     /// Exact owner-scoped photo hint, never a receipt.
@@ -170,7 +170,7 @@ pub enum FfiSyncEvent {
         error: String,
     },
     /// Validated ephemeral `tinkle.v1.MessageChanged` protobuf, including original effect expiry.
-    /// Check that deadline again at display time. Never hydrate, persist or replay from this event.
+    /// Recheck that deadline at delivery. Never hydrate, persist or replay from this event.
     ReactionEffect { payload: Vec<u8> },
 }
 
@@ -305,7 +305,7 @@ impl TinkleClient {
 }
 
 #[cfg(test)]
-pub(crate) fn disconnected_test_client() -> TinkleClient {
+fn test_config() -> tinkle_sdk::ClientConfig {
     let info = tinkle_sdk::ClientInfo::new(
         "test".into(),
         "test".into(),
@@ -315,14 +315,24 @@ pub(crate) fn disconnected_test_client() -> TinkleClient {
         Default::default(),
     )
     .unwrap();
+    tinkle_sdk::ClientConfig::new("127.0.0.1", info)
+}
+
+#[cfg(test)]
+fn test_trust() -> tinkle_sdk::ServerTrust {
+    tinkle_sdk::ServerTrust {
+        server_public_key: [7; 32],
+        server_key_id: 1,
+        scope: "test".into(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn disconnected_test_client() -> TinkleClient {
     TinkleClient {
         inner: tinkle_sdk::Client::new(
-            tinkle_sdk::ClientConfig::new("127.0.0.1", info),
-            tinkle_sdk::TrustSource::Bootstrap(tinkle_sdk::ServerTrust {
-                server_public_key: [7; 32],
-                server_key_id: 1,
-                scope: "test".into(),
-            }),
+            test_config(),
+            tinkle_sdk::TrustSource::Bootstrap(test_trust()),
             tinkle_sdk::InMemoryCursorStore::new(),
         ),
     }
@@ -396,7 +406,7 @@ impl TinkleClient {
 
     /// Create a client sharing one native SQLite file. Rust reconciles
     /// journals and commits cache + accept positions atomically, then emits
-    /// `ConversationChanged`/`MessagesChanged`; UI reads the shared cache.
+    /// `ConversationChanged`/`MessagesChanged` for consumers of the shared cache.
     ///
     /// Consumes a one-use Bootstrap trust source like [`Self::new`]. Returning
     /// requires activation or validated ACTIVE secure-store restoration.
@@ -866,7 +876,7 @@ impl TinkleClient {
 
     /// Last applied accept position for a tracked conversation
     /// (`target:user:<id>` / `target:room:<id>`). `None` when untracked.
-    /// Authoritative for UI progress: informational events may drop under
+    /// Authoritative for progress: informational events may drop under
     /// pressure, positions do not.
     pub async fn target_cursor(&self, target_key: String) -> Option<i64> {
         self.inner.target_cursor(&target_key).await
@@ -1027,6 +1037,74 @@ fn build_dialogs_request(
 #[cfg(test)]
 mod chat_read_tests {
     use super::*;
+
+    async fn offline_owner() -> TinkleClient {
+        use tinkle_sdk_schema::proto as p;
+
+        let mut active = p::DeviceEnrollmentStatus {
+            operation_id: "11111111-1111-4111-8111-111111111111".into(),
+            session_id: "22222222-2222-4222-8222-222222222222".into(),
+            handle: vec![8; 8].into(),
+            enrollment_epoch: 1,
+            account_auth_epoch: 1,
+            user_id: 42,
+            scope: p::DeviceKeyScope::Account as i32,
+            state: p::DeviceEnrollmentState::Active as i32,
+            expires_at: Some(Default::default()),
+        };
+        active.expires_at.as_mut().unwrap().seconds = 253_402_300_799;
+        let source = tinkle_sdk::TrustSource::Returning {
+            trust: test_trust(),
+            enrollment: tinkle_sdk::Enrollment::from_active_status([9; 32], &active).unwrap(),
+        };
+        let db = Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap());
+        let client = TinkleClient {
+            inner: tinkle_sdk::Client::new_sqlite(test_config(), source, db),
+        };
+        client.set_principal_user_id(42).await.unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn offline_chat_and_thread_misses_share_the_observed_revision_without_tracking() {
+        use tokio::time::{timeout, Duration};
+
+        let client = offline_owner().await;
+        let revisions = client.subscribe_chat_revisions(42).await.unwrap();
+        let initial = timeout(Duration::from_secs(5), revisions.next())
+            .await
+            .unwrap();
+        let revision = initial.unwrap().unwrap().revision;
+        let chat = client.chat(tinkle_sdk::ChatId::Room(7)).unwrap();
+        assert!(chat.thread(0).is_err());
+        let thread = chat.thread(i64::MAX).unwrap();
+        let list = client.local_chat_page(None, None, 10).await.unwrap();
+        let history = chat.local_message_page(None, 10).await.unwrap();
+        let lookup = chat.local_messages_by_id(vec![7, 7]).await.unwrap();
+        let replies = thread.local_messages(None, 10).await.unwrap();
+        assert!(list.chats.is_empty() && history.messages.is_empty());
+        assert!(matches!(lookup.messages.as_slice(), [None, None]));
+        assert!(replies.root.is_none() && replies.replies.is_empty());
+        assert_eq!(replies.coverage, crate::LocalCoverage::Unknown);
+        assert!(replies.total_count.is_none() && replies.older.is_none());
+        for observed in [
+            list.revision,
+            history.revision,
+            lookup.revision,
+            replies.revision,
+            client.local_chats(10).await.unwrap().revision,
+            chat.local_messages(10).await.unwrap().revision,
+        ] {
+            assert_eq!(observed, revision);
+        }
+        assert!(!client.is_connected().await);
+        assert!(client.tracked_targets().await.is_empty());
+        revisions.stop();
+        let terminal = timeout(Duration::from_secs(5), revisions.next())
+            .await
+            .unwrap();
+        assert!(terminal.unwrap().is_none());
+    }
 
     #[test]
     fn dialog_cursor_preserves_space_and_excludes_legacy_offsets() {

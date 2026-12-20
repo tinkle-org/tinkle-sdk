@@ -1,6 +1,6 @@
 //! Local invalidations for the installed account's directory and preferences.
 use crate::{
-    authorization::EnrollmentEpoch, client::self_profile::account_scope, views::read_db,
+    authorization::EnrollmentEpoch, cache_read::read_db, client::self_profile::account_scope,
     CancelToken, Client, Storage, TinkleError,
 };
 use std::{sync::Arc, time::Duration};
@@ -37,10 +37,10 @@ impl Client {
         &self,
         owner: i64,
     ) -> Result<AccountRevisionSubscription, TinkleError> {
-        let close = self.view_close.subscribe();
+        let close = self.read_scope_closed.subscribe();
         let authority = self.authorization.generation()?;
         let (epoch, revision) = self.transfer_application_fence()?;
-        let client = self.for_view_scope(epoch, revision);
+        let client = self.for_read_scope(epoch, revision);
         let scope = account_scope(&client, owner).await?;
         let db = client
             .sqlite_storage()
@@ -139,7 +139,7 @@ impl AccountRevisionSubscription {
         let mut last = self.delivered.try_lock().map_err(|_| {
             TinkleError::Subscription("account revision pull already pending".into())
         })?;
-        let mut wake = self.db.view_wakes();
+        let mut wake = self.db.chat_wakes();
         loop {
             self.check_scope().await?;
             wake.borrow_and_update();

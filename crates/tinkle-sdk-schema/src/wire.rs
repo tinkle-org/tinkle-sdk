@@ -4,14 +4,22 @@ use prost::Message;
 use prost_types::{
     field_descriptor_proto::Type, DescriptorProto, FieldDescriptorProto, FileDescriptorSet,
 };
+use std::{collections::HashMap, sync::OnceLock};
+
+fn descriptors() -> Result<&'static FileDescriptorSet, SyncError> {
+    static DESCRIPTORS: OnceLock<Result<FileDescriptorSet, prost::DecodeError>> = OnceLock::new();
+    DESCRIPTORS
+        .get_or_init(|| FileDescriptorSet::decode(proto::FILE_DESCRIPTOR_SET))
+        .as_ref()
+        .map_err(|_| invalid())
+}
 
 /// Validate recursive known field numbers/types while preserving byte-order and explicit presence.
 pub fn validate_request(method: &str, bytes: &[u8]) -> Result<(), SyncError> {
     if bytes.len() > 262144 {
         return Err(invalid());
     }
-    let descriptors =
-        FileDescriptorSet::decode(proto::FILE_DESCRIPTOR_SET).map_err(|_| invalid())?;
+    let descriptors = descriptors()?;
     let method = method.strip_prefix('/').ok_or_else(invalid)?;
     let (service, name) = method.split_once('/').ok_or_else(invalid)?;
     let input = descriptors
@@ -42,9 +50,16 @@ pub fn validate_message(name: &str, bytes: &[u8]) -> Result<(), SyncError> {
     if bytes.len() > 262144 {
         return Err(invalid());
     }
-    let descriptors =
-        FileDescriptorSet::decode(proto::FILE_DESCRIPTOR_SET).map_err(|_| invalid())?;
-    let mut types = std::collections::HashMap::new();
+    // Sidecars validate once per user. Share only the pinned schema, never the field budget.
+    static TYPES: OnceLock<HashMap<String, &'static DescriptorProto>> = OnceLock::new();
+    let descriptors = descriptors()?;
+    let types = TYPES.get_or_init(|| message_types(descriptors));
+    let mut fields = 0usize;
+    validate(types, name, bytes, 0, &mut fields)
+}
+
+fn message_types(descriptors: &FileDescriptorSet) -> HashMap<String, &DescriptorProto> {
+    let mut types = HashMap::new();
     for file in &descriptors.file {
         for message in &file.message_type {
             register(
@@ -56,7 +71,8 @@ pub fn validate_message(name: &str, bytes: &[u8]) -> Result<(), SyncError> {
     }
     // The registry descriptor can omit imported well-known types. Keep Timestamp
     // validation strict even when its descriptor is not embedded (e.g. PollSource.close_date).
-    let timestamp = DescriptorProto {
+    static TIMESTAMP: OnceLock<DescriptorProto> = OnceLock::new();
+    let timestamp = TIMESTAMP.get_or_init(|| DescriptorProto {
         field: [(1, Type::Int64), (2, Type::Int32)]
             .into_iter()
             .map(|(number, ty)| FieldDescriptorProto {
@@ -66,17 +82,16 @@ pub fn validate_message(name: &str, bytes: &[u8]) -> Result<(), SyncError> {
             })
             .collect(),
         ..Default::default()
-    };
+    });
     types
         .entry(".google.protobuf.Timestamp".into())
-        .or_insert(&timestamp);
-    let mut fields = 0usize;
-    validate(&types, name, bytes, 0, &mut fields)
+        .or_insert(timestamp);
+    types
 }
 
 /// Include nested messages so unknown fields cannot hide inside a source, preview or CAS record.
 fn register<'a>(
-    types: &mut std::collections::HashMap<String, &'a DescriptorProto>,
+    types: &mut HashMap<String, &'a DescriptorProto>,
     prefix: &str,
     message: &'a DescriptorProto,
 ) {
@@ -89,7 +104,7 @@ fn register<'a>(
 
 /// Traverse bounded wire fields, allowing protobuf's legal packed/unpacked numeric encodings.
 fn validate(
-    types: &std::collections::HashMap<String, &DescriptorProto>,
+    types: &HashMap<String, &DescriptorProto>,
     name: &str,
     mut bytes: &[u8],
     depth: usize,

@@ -89,7 +89,7 @@ impl SqliteStorage {
 #[uniffi::export(async_runtime = "tokio")]
 impl SqliteStorage {
     /// Blocking open: does FS I/O + PRAGMAs + schema sync on the calling
-    /// thread. Do NOT call on the UI/main thread; call from a background
+    /// thread. Do not block the main thread; call from a background
     /// queue, or prefer [`Self::open_async`] which moves the work to
     /// `spawn_blocking`.
     #[uniffi::constructor]
@@ -101,7 +101,7 @@ impl SqliteStorage {
         Ok(Arc::new(Self { inner }))
     }
 
-    /// Non-blocking open for UI callers: runs [`tinkle_sdk_storage::Storage::open`]
+    /// Non-blocking open: runs [`tinkle_sdk_storage::Storage::open`]
     /// on Tokio's blocking pool.
     #[uniffi::constructor]
     pub async fn open_async(path: String) -> Result<Arc<Self>, FfiError> {

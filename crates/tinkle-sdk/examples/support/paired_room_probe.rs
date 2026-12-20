@@ -63,7 +63,7 @@ async fn paired_room_encrypted_end_and_lost_reply_notify_the_original_participan
                     Ok(Some(summary)) if summary.fresh => break,
                     Ok(_) => {},
                     Err(tinkle_sdk::TinkleError::Sync(reason))
-                        if matches!(reason.as_str(), "account preference scope changed" | "view scope changed") => {},
+                        if matches!(reason.as_str(), "account preference scope changed" | "read scope changed") => {},
                     Err(error) => return Err(error.into()),
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;

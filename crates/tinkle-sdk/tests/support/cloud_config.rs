@@ -4,7 +4,7 @@ use tokio::{
     time::{sleep, timeout, Duration},
 };
 
-// Drive actual socket installation/notification/retirement; no Help screen or push registration.
+// Drive actual socket installation/notification/retirement without a Help read or push registration.
 #[tokio::test]
 async fn startup_hint_ttl_and_reconnect_use_only_the_current_owners_durable_body() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

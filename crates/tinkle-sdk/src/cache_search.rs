@@ -232,6 +232,10 @@ pub(crate) async fn search(
                         || !matches!(page.coverage, 0 | 1)
                         || page.messages.len() > req.limit as usize
                         || page
+                            .messages
+                            .iter()
+                            .any(|m| !crate::chats::valid_dm_sender(&fence.principal, m))
+                        || page
                             .next_cursor
                             .as_ref()
                             .is_some_and(|s| s.is_empty() || s.len() > 2048)
@@ -361,6 +365,7 @@ async fn cache_page(
 fn reference(
     storage: &Storage,
     snapshot: &MessageSearchSnapshot,
+    principal: &str,
     target: &str,
     id: i64,
 ) -> Result<i64, TinkleError> {
@@ -371,6 +376,7 @@ fn reference(
     let m = p::Message::decode(bytes.as_slice())
         .map_err(|_| TinkleError::Sync("corrupt search boundary".into()))?;
     if m.message_id != id
+        || !crate::chats::valid_dm_sender(principal, &m)
         || m.target
             .as_ref()
             .and_then(|t| t.kind.as_ref())
@@ -407,6 +413,7 @@ fn scan_cache(
                     reference(
                         storage,
                         &snapshot,
+                        principal,
                         target.as_deref().unwrap_or_default(),
                         id,
                     )
@@ -422,14 +429,7 @@ fn scan_cache(
                 req.offset_message_id
                     .or_else(|| (req.offset_id > 0).then_some(i64::from(req.offset_id))),
             )?;
-            if let Some(id) = req.thread_root_id {
-                reference(
-                    storage,
-                    &snapshot,
-                    target.as_deref().unwrap_or_default(),
-                    id,
-                )?;
-            }
+            resolve(req.thread_root_id)?;
             LocalScan {
                 snapshot,
                 after: None,
@@ -587,7 +587,9 @@ fn content_kind(media: Option<&p::Media>) -> ContentKind {
 /// Literal substring matches over the full cached body. No query operators, stemming,
 /// semantic ranking or remote-equivalent recall is claimed for this cached subset.
 fn matches(m: &p::Message, req: &p::SearchRequest, principal: &str) -> bool {
-    if m.scheduled_state == p::MessageScheduledState::Pending as i32 {
+    if !crate::chats::valid_dm_sender(principal, m)
+        || m.scheduled_state == p::MessageScheduledState::Pending as i32
+    {
         return false;
     }
     if m.ttl_period > 0 {

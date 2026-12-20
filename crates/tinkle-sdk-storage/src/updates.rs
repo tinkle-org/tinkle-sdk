@@ -2,12 +2,17 @@
 use super::*;
 use crate::cloud::Pass;
 
+mod channel;
+pub use channel::{ChannelReads, ChannelRepair};
+mod engagement;
+pub use engagement::{EngagementRead, EngagementRefresh, ReactionIntent};
+mod messages;
 mod reactions;
 pub use reactions::{ReactionScope, RecentReaction, RecentReactions};
 mod settlement;
 pub use settlement::Acceptances;
 mod threads;
-pub use threads::ThreadRefresh;
+pub use threads::{ThreadAdvance, ThreadCipher, ThreadRefresh, ThreadWork};
 mod account;
 pub use account::AccountWithdrawal;
 
@@ -30,7 +35,10 @@ CREATE TABLE IF NOT EXISTS recipient_updates_v1(
 CREATE TABLE IF NOT EXISTS recipient_targets_v1(
     principal TEXT NOT NULL, deployment TEXT NOT NULL, target TEXT NOT NULL,
     PRIMARY KEY(principal,deployment,target));")?;
-    tx.execute_batch(reactions::SCHEMA)?;
+    engagement::install(tx)?;
+    tx.execute_batch(messages::SCHEMA)?;
+    tx.execute_batch(channel::SCHEMA)?;
+    tx.execute_batch(threads::SCHEMA)?;
     tx.execute_batch(account::SCHEMA)?;
     // Cover legacy upserts, including chat aliases and snapshot revalidation.
     for (table, target) in [
@@ -72,6 +80,9 @@ fn invalidate_projection(tx: &Transaction<'_>, p: &str) -> Result<(), StorageErr
         [p],
     )?;
     for table in [
+        "history_pages",
+        "engagement_refresh_v1",
+        "chat_unread",
         "message_files",
         "messages",
         "dialogs",
@@ -101,6 +112,7 @@ pub enum Pending {
 
 /// Sealed request proof. Do not format or log the opaque recipient token.
 pub struct Position {
+    thread_stage: Option<threads::Stage>,
     pass: Pass,
     deployment: String,
     proof: DialogCacheFence,
@@ -131,8 +143,11 @@ pub struct Applied {
     /// None leaves this installation's collection alone. Some replaces it, even if empty.
     pub recent_reactions: Option<RecentReactions>,
     pub threads: Vec<ThreadRefresh>,
+    pub unread: Vec<unread::Request>,
     pub messages: Vec<(String, CacheOps)>,
     pub targets: Vec<String>,
+    /// Room identities to recheck if local metadata identifies a channel.
+    pub exact: Vec<(String, i64)>,
     pub absent: Vec<(String, i64)>,
     pub refresh: bool,
     pub demand: Demand,
@@ -211,6 +226,7 @@ impl Pass {
             _ => return Err(StorageError::Corrupt("invalid recipient work".into())),
         };
         Ok(Position {
+            thread_stage: None,
             pass: self.clone(),
             deployment: deployment.into(),
             proof,
@@ -275,9 +291,21 @@ impl Position {
     /// Negative evidence is independent of the page commit. Concurrent hydration
     /// must be purged, not used to reject the quarantine as a stale projection.
     pub fn quarantine(
+        self,
+        db: &Storage,
+        targets: &[String],
+        current: impl FnOnce() -> bool,
+    ) -> Result<Option<Self>, StorageError> {
+        self.quarantine_page(db, targets, None, current)
+    }
+
+    /// Only a byte-identical replay can carry unrelated thread work through
+    /// the new withdrawal fence. Every withdrawal still retires prior readers.
+    pub fn quarantine_page(
         mut self,
         db: &Storage,
         targets: &[String],
+        page: Option<&[u8; 32]>,
         current: impl FnOnce() -> bool,
     ) -> Result<Option<Self>, StorageError> {
         let mut conn = db.lock()?;
@@ -288,13 +316,14 @@ impl Position {
             return Err(StorageError::CacheScopeChanged);
         }
         let unchanged = Storage::dialog_scope_tx(&tx, p)? == self.proof;
+        let mut replay = unchanged;
         for target in targets {
             check_target_key(target)?;
             // Another withdrawal while already hidden must invalidate a pending read too.
-            tx.execute(
+            replay &= tx.execute(
                 "INSERT OR IGNORE INTO conversation_quarantine VALUES(?,?)",
                 params![p, target],
-            )?;
+            )? == 0;
             let floor = Storage::generation_floor(&tx, p)?;
             tx.execute("INSERT INTO stream_state(principal,stream,valid,generation) VALUES(?1,?2,0,?3+1)
                 ON CONFLICT(principal,stream) DO UPDATE SET valid=0,generation=max(COALESCE(generation,0),?3)+1",params![p,target,floor as i64])?;
@@ -332,7 +361,9 @@ impl Position {
             SELECT 1 FROM entity_provenance e WHERE e.principal=?1 AND e.kind=entity_files.kind AND e.entity_id=entity_files.entity_id)",[p])?;
         // Eviction must win a race with hydration, but that race still prevents
         // us from applying unrelated positive data from the original page.
-        self.proof = Storage::dialog_scope_tx(&tx, p)?;
+        let proof = Storage::dialog_scope_tx(&tx, p)?;
+        self.quarantine_threads(&tx, page.filter(|_| replay), &proof)?;
+        self.proof = proof;
         if !current() {
             return Err(StorageError::CacheScopeChanged);
         }
@@ -388,7 +419,7 @@ impl Position {
         if visible != [head.message_id] {
             return Err(StorageError::CacheScopeChanged);
         }
-        // Old history offsets describe the withdrawn view, not today's visibility.
+        // Old history offsets describe the withdrawn snapshot, not today's visibility.
         tx.execute(
             "DELETE FROM cloud_work WHERE principal=? AND target=?",
             params![p, target],
@@ -508,6 +539,8 @@ impl Position {
                     accepted.settle(&tx, &self.pass)?;
                 }
                 threads::commit(&tx, self, &applied.threads)?;
+                channel::enqueue(&tx, p, &self.deployment, &applied.exact)?;
+                unread::enqueue(&tx, &self.pass.principal, &self.deployment, &applied.unread)?;
                 if let Some(reactions) = &applied.recent_reactions {
                     reactions.replace(&tx, self)?;
                 }
@@ -764,7 +797,7 @@ mod tests {
             .unwrap();
         assert!(db.cached_message_ids(USER, target).unwrap().is_empty());
         assert!(!db
-            .view_still_current(USER, proof.incarnation, Some(proof.revision))
+            .chat_still_current(USER, proof.incarnation, Some(proof.revision))
             .unwrap());
         drop(db);
         let db = open();
@@ -836,7 +869,7 @@ mod tests {
         read().quarantine(&db, &targets, || true).unwrap().unwrap();
         assert!(db.check_search_snapshot(&proof.snapshot).is_err());
         assert!(!db
-            .view_still_current(USER, proof.incarnation, Some(proof.revision))
+            .chat_still_current(USER, proof.incarnation, Some(proof.revision))
             .unwrap());
         assert_eq!(read().checkpoint(), Some(b"cut".as_slice()));
         assert!(db.list_dialogs(USER, 10).unwrap().is_empty());

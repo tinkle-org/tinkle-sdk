@@ -64,7 +64,7 @@ from [publishing a Daily or Post](../crates/tinkle-sdk/src/publications.rs).
 The mobile package's `scripts/authored_send_projection.py` generates TypeScript
 types and Swift conversion only. It checks source drift, not binary compatibility.
 Generate and verify forwarding against matched bindings before switching callers.
-Neither a [chat snapshot](app-views.md#scoped-chat-references) nor a media URI
+Neither a [chat snapshot](chat-queries.md#scoped-chat-references) nor a media URI
 authorizes a send. Keep file uploads, album status, and original publication
 recovery in their own workflows.
 

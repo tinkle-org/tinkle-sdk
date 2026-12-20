@@ -2,7 +2,7 @@
 //! Opening it never sends a command; only an explicit confirmation or recovery can do so.
 //! The host must drain v1 writers and check the original protected slots. A present item
 //! has no deployment provenance: keep it intact and use `LegacyCheck::Unknown`, including
-//! on read errors. Never reconstruct a retry from displayed arguments or a room list.
+//! on read errors. Never reconstruct a retry from caller arguments or a room list.
 use super::{valid_key, Coordinator};
 use crate::TinkleError;
 use prost::Message;
@@ -135,7 +135,7 @@ impl Evidence {
     }
 }
 
-/// Immutable display/confirmation handle. Do not reopen inside a retry callback.
+/// Immutable confirmation handle. Do not reopen inside a retry callback.
 pub struct Management {
     membership: Coordinator,
     room: Room,
@@ -284,7 +284,7 @@ impl Management {
             c.revision,
         ))
     }
-    /// Dispatch only against the room version the caller displayed. No implicit retry.
+    /// Dispatch only against the room version the caller reviewed. No implicit retry.
     pub async fn confirm(&self, command: Command) -> Result<Outcome, TinkleError> {
         // The backend ends the call when its last manager leaves; clients never stage End.
         if matches!(command, Command::End { .. }) {
@@ -374,7 +374,7 @@ impl Management {
         let rev = self.replace(self.revision, Some(&e)).await?;
         self.resolve(e, rev, true).await
     }
-    /// Claim exactly this displayed evidence. Unkeyed transitions are *never* reissued here.
+    /// Claim exactly this handle's evidence. Unkeyed transitions are *never* reissued here.
     /// End recovery only reads GetGroupCall under current disclosure authority; only a
     /// matching, strictly newer Ended snapshot resolves it. Live is not proof of rollback.
     pub async fn recover(&self) -> Result<Outcome, TinkleError> {

@@ -25,6 +25,8 @@ pub const MAX_TARGET_CHANGES_LIMIT: i32 = 500;
 use prost::Message as _;
 use thiserror::Error;
 
+mod selectors;
+
 use crate::proto::{
     target, ListMessageChangesResponse, Message as TinkleMessage, Target, TargetChange,
     TargetChangeKind,
@@ -86,6 +88,8 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
     let Ok(any) = prost_types::Any::decode(payload) else {
         return Ok(Notification::Hint);
     };
+    use selectors::{check, Shape};
+    check(Shape::Any, payload)?;
     #[cfg(tinkle_async_actions)]
     macro_rules! hint {
         ($ty:ident, $valid:expr) => {{
@@ -98,7 +102,8 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
         }};
     }
     macro_rules! leaf {
-        ($ty:ident) => {{
+        ($ty:ident $(, $shape:ident)?) => {{
+            $(check(Shape::$shape, &any.value)?;)?
             crate::proto::$ty::decode(any.value.as_slice())
                 .map(|leaf| {
                     Notification::DialogUpdate(Box::new(crate::proto::Update {
@@ -111,9 +116,22 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
     match any.type_url.as_str() {
         "type.googleapis.com/tinkle.v1.Update"
         | "type.googleapis.com/tinkle.v1.ConnectivityChanged" => Ok(Notification::UnselectedUpdate),
-        DIALOG_UPDATE_URL => crate::proto::Update::decode(any.value.as_slice())
-            .map(|u| Notification::DialogUpdate(Box::new(u)))
-            .map_err(|_| SyncError::Malformed("invalid current dialog update".into())),
+        DIALOG_UPDATE_URL => {
+            check(Shape::Update, &any.value)?;
+            let update = crate::proto::Update::decode(any.value.as_slice())
+                .map_err(|_| SyncError::Malformed("invalid current dialog update".into()))?;
+            crate::activity::validate_live(&update, &any.value)?;
+            Ok(Notification::DialogUpdate(Box::new(update)))
+        }
+        "type.googleapis.com/tinkle.v1.TypingChanged" => crate::activity::typing(&any.value),
+        "type.googleapis.com/tinkle.v1.RoomOnlineCountChanged" => {
+            crate::activity::online(&any.value)
+        }
+        "type.googleapis.com/tinkle.v1.ChatRemoved" => leaf!(ChatRemoved),
+        "type.googleapis.com/tinkle.v1.ChatMembersChanged" => leaf!(ChatMembersChanged),
+        "type.googleapis.com/tinkle.v1.ChatMemberPermissionsChanged" => {
+            leaf!(ChatMemberPermissionsChanged)
+        }
         "type.googleapis.com/tinkle.v1.DialogChanged" => leaf!(DialogChanged),
         "type.googleapis.com/tinkle.v1.UserChanged" => leaf!(UserChanged),
         "type.googleapis.com/tinkle.v1.ContactsChanged" => leaf!(ContactsChanged),
@@ -129,19 +147,24 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
                 .map(|_| Notification::ReconciliationRequired)
                 .map_err(|_| SyncError::Malformed("invalid ReconciliationRequired".into()))
         }
-        "type.googleapis.com/tinkle.v1.DialogRemoved" => leaf!(DialogRemoved),
+        "type.googleapis.com/tinkle.v1.DialogRemoved" => leaf!(DialogRemoved, TargetOnly),
         "type.googleapis.com/tinkle.v1.DraftChanged" => leaf!(DraftChanged),
         "type.googleapis.com/tinkle.v1.ReadStateChanged" => leaf!(ReadStateChanged),
         "type.googleapis.com/tinkle.v1.UnreadMentionsChanged" => leaf!(UnreadMentionsChanged),
         "type.googleapis.com/tinkle.v1.UnreadReactionsChanged" => leaf!(UnreadReactionsChanged),
-        "type.googleapis.com/tinkle.v1.MessageAdded" => leaf!(MessageAdded),
+        "type.googleapis.com/tinkle.v1.MessageAdded" => leaf!(MessageAdded, Disclosure),
         "type.googleapis.com/tinkle.v1.MessageAccepted" => leaf!(MessageAccepted),
         "type.googleapis.com/tinkle.v1.ThreadChanged" => leaf!(ThreadChanged),
-        "type.googleapis.com/tinkle.v1.MessageEdited" => leaf!(MessageEdited),
-        "type.googleapis.com/tinkle.v1.MessagesRemoved" => leaf!(MessagesRemoved),
+        "type.googleapis.com/tinkle.v1.MessageEdited" => leaf!(MessageEdited, Disclosure),
+        "type.googleapis.com/tinkle.v1.MessagesRemoved" => leaf!(MessagesRemoved, Removals),
         "type.googleapis.com/tinkle.v1.HistoryChanged" => leaf!(HistoryChanged),
-        "type.googleapis.com/tinkle.v1.PollChanged" => leaf!(PollChanged),
-        "type.googleapis.com/tinkle.v1.MessageReactionsChanged" => leaf!(MessageReactionsChanged),
+        "type.googleapis.com/tinkle.v1.ConversationAccessChanged" => {
+            leaf!(ConversationAccessChanged, TargetOnly)
+        }
+        "type.googleapis.com/tinkle.v1.PollChanged" => leaf!(PollChanged, Disclosure),
+        "type.googleapis.com/tinkle.v1.MessageReactionsChanged" => {
+            leaf!(MessageReactionsChanged, Disclosure)
+        }
         "type.googleapis.com/tinkle.v1.MessagePinsChanged" => leaf!(MessagePinsChanged),
         "type.googleapis.com/tinkle.v1.ConfigurationChanged" => {
             crate::proto::ConfigurationChanged::decode(any.value.as_slice())
@@ -221,6 +244,7 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
                 && v.representation_revision > 0
         ),
         "type.googleapis.com/tinkle.v1.MessageChanged" => {
+            check(Shape::Marker, &any.value)?;
             let mut value = crate::proto::MessageChanged::decode(any.value.as_slice())
                 .map_err(|_| SyncError::Malformed("invalid MessageChanged".into()))?;
             let kind = TargetChangeKind::try_from(value.change_kind)

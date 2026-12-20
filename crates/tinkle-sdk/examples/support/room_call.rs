@@ -1,4 +1,4 @@
-//! Returning-only iOS screen fixture. One live group CHAT and one remote publisher.
+//! Returning-only call fixture. One live group CHAT and one remote publisher.
 use prost::Message as Wire;
 use serde_json::{json, Value};
 use std::{

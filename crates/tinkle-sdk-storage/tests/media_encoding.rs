@@ -64,6 +64,9 @@ fn unmarked_visibility_journal_and_scope_state_require_explicit_clean_reset() {
         ("cache_incarnations", "INSERT INTO cache_incarnations VALUES('user:1',9)"),
         ("entity_provenance", "INSERT INTO entity_provenance VALUES('user:1','user',1,'target:room:7')"),
         ("message_search_revisions", "INSERT INTO message_search_revisions VALUES('user:1',9)"),
+        ("chat_revisions", "INSERT INTO chat_revisions VALUES('user:1',9)"),
+        ("app_view_revisions", "CREATE TABLE app_view_revisions(principal TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+                                INSERT INTO app_view_revisions VALUES('user:1',9)"),
         ("message_documents", "INSERT INTO message_documents(principal,conversation_key,message_id) VALUES('user:1','target:room:7',1)"),
         ("send_update_state", "CREATE TABLE send_update_state(
              principal TEXT NOT NULL, source TEXT NOT NULL, cursor BLOB NOT NULL DEFAULT X'',

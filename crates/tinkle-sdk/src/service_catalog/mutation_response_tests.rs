@@ -2,6 +2,61 @@ use super::*;
 use crate::session_review_tests::mutation_response as wire;
 use wire::{joined, message, scalar};
 
+#[test]
+fn ordinary_selectors_preserve_only_independent_negatives() {
+    let dm = message(1, scalar(1, 7));
+    let room = message(1, scalar(2, 8));
+    let item = message(2, joined([scalar(1, 9), scalar(2, 1)]));
+    let removed = message(3, joined([dm.clone(), item.clone()]));
+    let access = message(27, &room);
+    let ambiguous = message(1, joined([scalar(1, 7), scalar(2, 8)]));
+    let expected = [&removed, &access].map(|v| p::Update::decode(v.as_slice()).unwrap());
+    for (method, tag) in [
+        (m::DELETE_MESSAGES, 2),
+        (m::SET_MESSAGE_PIN, 2),
+        (m::UNPIN_ALL_MESSAGES, 2),
+        (m::EDIT_MESSAGE, 4),
+        (m::SEND_REACTION, 4),
+        (m::SEND_VOTE, 4),
+        (m::CLOSE_POLL, 2),
+        (m::DELETE_HISTORY, 6),
+    ] {
+        let good = message(tag, &removed);
+        let other = message(tag, &access);
+        let future = message(tag, message(999, []));
+        validate(method, &joined([good.clone(), future, other.clone()])).unwrap();
+        for bad in [
+            message(27, &ambiguous),
+            message(3, joined([ambiguous.clone(), item.clone()])),
+            message(27, joined([dm.clone(), room.clone()])),
+            joined([access.clone(), removed.clone()]),
+            message(
+                2,
+                message(1, message(2, joined([scalar(1, 7), scalar(2, 8)]))),
+            ),
+            message(
+                3,
+                joined([
+                    dm.clone(),
+                    message(2, joined([scalar(1, 9), scalar(1, 10), scalar(2, 1)])),
+                ]),
+            ),
+        ] {
+            let bytes = joined([good.clone(), message(tag, bad), other.clone()]);
+            assert!(validate(method, &bytes).is_err(), "{method}");
+            assert_eq!(channel_negatives(method, &bytes), expected, "{method}");
+        }
+    }
+    let bad_edit = joined([
+        message(1, []),
+        message(1, []),
+        message(4, removed),
+        message(4, access),
+    ]);
+    assert!(validate(m::EDIT_MESSAGE, &bad_edit).is_err());
+    assert_eq!(channel_negatives(m::EDIT_MESSAGE, &bad_edit), expected);
+}
+
 fn samples() -> Vec<(&'static str, u32, Vec<u8>)> {
     let notification = p::NotificationSetting {
         scope: 1,

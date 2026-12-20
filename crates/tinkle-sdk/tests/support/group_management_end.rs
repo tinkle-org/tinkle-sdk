@@ -32,7 +32,7 @@ fn end() -> Command {
     }
 }
 
-async fn view(c: &Client, channel: bool) -> Management {
+async fn manage(c: &Client, channel: bool) -> Management {
     c.group_membership(42)
         .await
         .unwrap()
@@ -231,7 +231,7 @@ impl Harness {
             "INSERT INTO group_management_v1 SELECT principal,device,0,19,1,? FROM group_membership_v1 WHERE principal='user:42'",
             [bytes.as_slice()],
         ).unwrap(), 1);
-        assert!(view(c, false).await.pending());
+        assert!(manage(c, false).await.pending());
     }
 }
 
@@ -259,12 +259,12 @@ async fn end_rejects_all_new_calls_without_reading_or_staging() {
     let h = Harness::new().await;
     let (c, host) = h.connect(returning(), 42).await;
     for (id, revision) in [(0, 7), (-1, 7), (17, 0), (17, 6), (17, 7), (17, 8)] {
-        let v = view(&c, false).await;
+        let v = manage(&c, false).await;
         assert!(v
             .confirm(Command::End { call: id, revision })
             .await
             .is_err());
-        assert!(!view(&c, false).await.pending());
+        assert!(!manage(&c, false).await.pending());
     }
     let mut wrong_id = live();
     wrong_id.group_call_id = 18;
@@ -301,10 +301,10 @@ async fn end_rejects_all_new_calls_without_reading_or_staging() {
         Some(unknown),
         None,
     ] {
-        let v = view(&c, false).await;
+        let v = manage(&c, false).await;
         h.peer.lock().unwrap().call = snapshot.clone();
         assert!(v.confirm(end()).await.is_err(), "snapshot: {snapshot:?}");
-        assert!(!view(&c, false).await.pending());
+        assert!(!manage(&c, false).await.pending());
     }
     assert!(h.peer.lock().unwrap().ends.is_empty());
     assert!(h.methods().is_empty());
@@ -320,7 +320,7 @@ async fn end_rejects_locally_regardless_of_group_authority_or_legacy_check() {
     let original = h.peer.lock().unwrap().chat.clone();
     for (chat_id, owner_id, chat_type) in [(19, 81, 1), (20, 42, 1), (19, 42, 0), (19, 42, 999)] {
         h.peer.lock().unwrap().chat = original.clone();
-        let v = view(&c, false).await;
+        let v = manage(&c, false).await;
         h.peer.lock().unwrap().chat = p::Chat {
             chat_id,
             owner_id,
@@ -328,7 +328,7 @@ async fn end_rejects_locally_regardless_of_group_authority_or_legacy_check() {
             ..Default::default()
         };
         assert!(v.confirm(end()).await.is_err());
-        assert!(!view(&c, false).await.pending());
+        assert!(!manage(&c, false).await.pending());
     }
     let group = c.group_membership(42).await.unwrap();
     assert!(group
@@ -366,7 +366,7 @@ async fn end_channel_rejects_even_owner_or_admin_with_call_scope() {
             ));
         }
         let (c, host) = h.connect(returning(), 42).await;
-        let v = view(&c, true).await;
+        let v = manage(&c, true).await;
         h.peer.lock().unwrap().participant = Some(p::ChannelParticipant {
             user: Some(p::User {
                 user_type: Some(p::user::UserType::Data(p::user::UserData {
@@ -386,7 +386,7 @@ async fn end_channel_rejects_even_owner_or_admin_with_call_scope() {
         assert!(h.peer.lock().unwrap().ends.is_empty());
         assert!(h.methods().is_empty());
         assert_eq!(management_revision(&h.path), None);
-        assert!(!view(&c, true).await.pending());
+        assert!(!manage(&c, true).await.pending());
         c.close().await;
         host.close().await;
     }
@@ -396,8 +396,8 @@ async fn end_channel_rejects_even_owner_or_admin_with_call_scope() {
 async fn end_without_join_rejects_duplicate_confirmations_without_mutation() {
     let h = Harness::new().await;
     let (c, host) = h.connect(returning(), 42).await;
-    let v = view(&c, false).await;
-    let duplicate = view(&c, false).await;
+    let v = manage(&c, false).await;
+    let duplicate = manage(&c, false).await;
     assert!(h.methods().is_empty()); // Inspection is local only.
     assert!(matches!(
         v.confirm(end()).await,
@@ -479,7 +479,7 @@ async fn end_live_or_unmatched_reads_never_clear_ambiguity_or_permit_a_second_en
         None,
     ] {
         h.peer.lock().unwrap().call = snapshot.clone();
-        let v = view(&c, false).await;
+        let v = manage(&c, false).await;
         assert!(v.pending());
         let before = h.methods().len();
         let revision = management_revision(&h.path);
@@ -489,13 +489,13 @@ async fn end_live_or_unmatched_reads_never_clear_ambiguity_or_permit_a_second_en
         assert!(v.recover().await.is_err(), "snapshot: {snapshot:?}");
         assert_eq!(&h.methods()[before..], [m::GET_GROUP_CALL]);
         assert_eq!(pending_bytes(&h.path).unwrap(), original);
-        assert!(v.recover().await.is_err()); // Evidence CAS consumes this view, not the intent.
+        assert!(v.recover().await.is_err()); // Evidence CAS consumes this handle, not the intent.
     }
     h.peer.lock().unwrap().call = Some(ended());
-    let final_view = view(&c, false).await;
-    assert_eq!(final_view.recover().await.unwrap(), Outcome::Ended);
+    let final_handle = manage(&c, false).await;
+    assert_eq!(final_handle.recover().await.unwrap(), Outcome::Ended);
     assert!(pending_bytes(&h.path).is_none());
-    assert!(final_view.recover().await.is_err());
+    assert!(final_handle.recover().await.is_err());
     assert!(h.peer.lock().unwrap().ends.is_empty());
     c.close().await;
     host.close().await;
@@ -513,7 +513,7 @@ async fn end_refused_or_unavailable_recovery_retains_original_evidence() {
         let (c, host) = h.connect(returning(), 42).await;
         h.seed_legacy_end(&c).await;
         let original = pending_bytes(&h.path).unwrap();
-        let v = view(&c, false).await;
+        let v = manage(&c, false).await;
         h.peer.lock().unwrap().lookup_error = Some(code);
         let before = h.methods().len();
         assert_eq!(v.recover().await.unwrap_err().code(), code);
@@ -533,7 +533,7 @@ async fn end_legacy_read_error_survives_reopen_without_retransmission() {
         h.seed_legacy_end(&c).await;
         h.peer.lock().unwrap().lookup_error = Some(code);
         assert_eq!(
-            view(&c, false).await.recover().await.unwrap_err().code(),
+            manage(&c, false).await.recover().await.unwrap_err().code(),
             code
         );
         let original = pending_bytes(&h.path).unwrap();
@@ -545,14 +545,14 @@ async fn end_legacy_read_error_survives_reopen_without_retransmission() {
         h.peer.lock().unwrap().lookup_error = None;
         let before = h.methods().len();
         let (c, host) = h.connect(returning(), 42).await;
-        let v = view(&c, false).await;
+        let v = manage(&c, false).await;
         assert!(v.pending());
         assert!(v.confirm(end()).await.is_err());
         assert!(v.recover().await.is_err());
         assert_eq!(pending_bytes(&h.path).unwrap(), original);
         h.peer.lock().unwrap().call = Some(ended());
         assert_eq!(
-            view(&c, false).await.recover().await.unwrap(),
+            manage(&c, false).await.recover().await.unwrap(),
             Outcome::Ended
         );
         assert_eq!(
@@ -578,7 +578,7 @@ async fn end_legacy_terminal_evidence_reopens_with_only_one_terminal_query() {
 
     let before = h.methods().len();
     let (c, host) = h.connect(returning(), 42).await;
-    let v = view(&c, false).await;
+    let v = manage(&c, false).await;
     assert!(v.pending());
     assert_eq!(h.methods().len(), before);
     assert_eq!(v.recover().await.unwrap(), Outcome::Ended);
@@ -597,11 +597,11 @@ async fn end_cancellation_and_lost_reply_reopen_are_query_only_and_scope_fenced(
         h.peer.lock().unwrap().hold_terminal_read = true;
         let (c, host) = h.connect(returning(), 42).await;
         h.seed_legacy_end(&c).await;
-        let v = Arc::new(view(&c, false).await);
-        let send_view = v.clone();
-        let send = tokio::spawn(async move { send_view.recover().await });
+        let v = Arc::new(manage(&c, false).await);
+        let send_handle = v.clone();
+        let send = tokio::spawn(async move { send_handle.recover().await });
         h.wait_held().await;
-        let pending = view(&c, false).await;
+        let pending = manage(&c, false).await;
         assert!(pending.pending());
         assert!(v.confirm(end()).await.is_err());
         let original = pending_bytes(&h.path).unwrap();
@@ -635,7 +635,7 @@ async fn end_cancellation_and_lost_reply_reopen_are_query_only_and_scope_fenced(
             trust.scope.push('2');
         }
         let (other, other_host) = h.connect(other_source, 42).await;
-        let scoped = view(&other, false).await;
+        let scoped = manage(&other, false).await;
         assert!(!scoped.pending());
         assert!(scoped.recover().await.is_err());
         assert_eq!(pending_bytes(&h.path).unwrap(), original);
@@ -645,21 +645,21 @@ async fn end_cancellation_and_lost_reply_reopen_are_query_only_and_scope_fenced(
         let before = h.methods().len();
         let (c, host) = h.connect(returning(), 42).await;
         assert!(c.group_membership(81).await.is_err());
-        assert!(!view(&c, true).await.pending());
-        let v = view(&c, false).await;
+        assert!(!manage(&c, true).await.pending());
+        let v = manage(&c, false).await;
         assert!(v.pending());
         assert_eq!(h.methods().len(), before); // Neither reconnect nor reopen recovers.
         assert!(v.confirm(end()).await.is_err());
         assert!(v.recover().await.is_err()); // Same live revision cannot prove rollback.
         assert_eq!(&h.methods()[before..], [m::GET_GROUP_CALL]);
         assert_eq!(pending_bytes(&h.path).unwrap(), original);
-        assert!(view(&c, false).await.confirm(end()).await.is_err());
+        assert!(manage(&c, false).await.confirm(end()).await.is_err());
 
         // Terminal recovery needs current read authority, not permission to send another End.
         h.peer.lock().unwrap().chat.owner_id = 81;
         h.peer.lock().unwrap().call = Some(ended());
         assert_eq!(
-            view(&c, false).await.recover().await.unwrap(),
+            manage(&c, false).await.recover().await.unwrap(),
             Outcome::Ended
         );
         assert_eq!(
@@ -669,7 +669,7 @@ async fn end_cancellation_and_lost_reply_reopen_are_query_only_and_scope_fenced(
         assert!(h.peer.lock().unwrap().ends.is_empty());
         assert!(pending_bytes(&h.path).is_none());
 
-        let fenced = view(&c, false).await;
+        let fenced = manage(&c, false).await;
         c.set_principal_user_id(81).await;
         assert!(fenced.confirm(end()).await.is_err());
         assert!(c.group_membership(81).await.is_err()); // Enrollment still belongs to 42.

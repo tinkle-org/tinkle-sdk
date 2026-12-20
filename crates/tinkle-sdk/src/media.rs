@@ -182,7 +182,7 @@ pub struct PreparedMedia {
 }
 
 /// Prepare bounded bytes synchronously. Native callers should dispatch with prepare_path,
-/// which bounds blocking work; this function never belongs on a UI/async executor thread.
+/// which bounds blocking work; keep this function off the main thread and async executors.
 pub fn prepare_bytes(input: &[u8], kind: MediaKind) -> Result<PreparedMedia, MediaError> {
     if input.len() > MAX_MEDIA_BYTES {
         return Err(MediaError::Budget);

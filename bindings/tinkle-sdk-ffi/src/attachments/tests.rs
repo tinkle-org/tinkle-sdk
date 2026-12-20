@@ -52,7 +52,7 @@ fn album_preserves_targets_order_and_completed_thumbnail() {
 #[tokio::test]
 async fn album_rejects_invalid_items_before_scope_and_never_falls_back_to_single() {
     let client = crate::client::disconnected_test_client();
-    let send = |items| client.composer_send_album(42, AlbumTarget::User { user_id: 5 }, items);
+    let send = |items| client.send_album(42, AlbumTarget::User { user_id: 5 }, items);
     for count in [0, 1, 11] {
         assert!(matches!(
             send(vec![PHOTO; count]).await,
@@ -84,7 +84,7 @@ async fn album_rejects_invalid_items_before_scope_and_never_falls_back_to_single
         AlbumTarget::Room { chat_id: 0 },
     ] {
         assert!(matches!(
-            client.composer_send_album(42, target, vec![PHOTO; 2]).await,
+            client.send_album(42, target, vec![PHOTO; 2]).await,
             Err(FfiSendError::InvalidRequest)
         ));
     }

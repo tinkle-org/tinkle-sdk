@@ -184,7 +184,7 @@ where
                     if [
                         "directory scope changed",
                         "account preference scope changed",
-                        "view scope changed",
+                        "read scope changed",
                     ]
                     .contains(&s.as_str()) =>
                 {
@@ -429,7 +429,7 @@ async fn records_denied_failed_and_nested_attempts_before_reply() -> anyhow::Res
         .unwrap()
         .iter()
         .any(|e| e["method"] == "unknown" && e["status"] == "error"));
-    let rendered = trace.to_string();
+    let serialized = trace.to_string();
     for forbidden in [
         "secret/not-an-rpc",
         "123456",
@@ -438,7 +438,7 @@ async fn records_denied_failed_and_nested_attempts_before_reply() -> anyhow::Res
         "authorization_key",
         "\"payload\":",
     ] {
-        assert!(!rendered.contains(forbidden));
+        assert!(!serialized.contains(forbidden));
     }
     assert!(f
         .ctl(json!({"op":"account_workflows_hold","lane":"unknown"}))
@@ -995,7 +995,14 @@ async fn saved_ready_repairs_through_background_rpc_then_local_reads_stay_quiet(
                 .iter()
                 .filter(|e| e["method"] == GET_SAVED && e["status"] == "error")
                 .count();
-            if initial_progress(&db)? == (PEER_COUNT, 12, 1, 2) && failed >= 2 {
+            // The independent foreground reactions read must settle before measuring silence.
+            if initial_progress(&db)? == (PEER_COUNT, 12, 1, 2)
+                && failed >= 2
+                && stable(|| c.local_recent_reactions())
+                    .await?
+                    .choices
+                    .is_some()
+            {
                 break;
             }
             sleep(Duration::from_millis(20)).await;

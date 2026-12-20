@@ -7,6 +7,23 @@ use tinkle_sdk_storage::updates::{
     Acceptances, Applied, Pending, Position, RecentReactions, Transition,
 };
 
+#[path = "updates/channel.rs"]
+mod channel;
+#[path = "updates/engagement.rs"]
+mod engagement;
+#[cfg(test)]
+#[path = "updates/message_tests.rs"]
+mod message_tests;
+#[path = "updates/messages.rs"]
+mod messages;
+#[cfg(test)]
+#[path = "updates/own_dialog_tests.rs"]
+mod own_dialog_tests;
+#[path = "updates/participants.rs"]
+mod participants;
+#[path = "updates/unread.rs"]
+mod unread;
+
 #[cfg(test)]
 #[path = "updates/account_tests.rs"]
 mod account_tests;
@@ -47,8 +64,8 @@ fn token(state: Option<p::UpdateState>) -> Result<bytes::Bytes, TinkleError> {
         .ok_or_else(invalid)
 }
 
-#[derive(Default)]
 struct Page {
+    principal: String,
     applied: Applied,
     removed: HashSet<(String, i64)>,
     access: Vec<String>,
@@ -63,6 +80,19 @@ fn key(target: Option<p::Target>) -> Result<String, TinkleError> {
 }
 
 impl Page {
+    fn new(principal: String) -> Self {
+        Self {
+            principal,
+            applied: Applied::default(),
+            removed: HashSet::new(),
+            access: Vec::new(),
+            #[cfg(test)]
+            recent_reactions: false,
+            #[cfg(test)]
+            threads: threads::Requests::default(),
+        }
+    }
+
     /// Exhaustive by design. Retrying from the durable prior position is the only
     /// safe obligation for a change without a reducer or a sufficient read path.
     fn project(&mut self, change: p::update::Change, source: &str) -> Result<(), TinkleError> {
@@ -81,10 +111,15 @@ impl Page {
                 }
                 self.applied.refresh = true;
             }
-            MessageAdded(x) => self.body(x.message)?,
-            MessageEdited(x) => self.body(x.message)?,
-            MessageReactionsChanged(x) => self.body(x.message)?,
-            PollChanged(x) => self.body(x.message)?,
+            MessageAdded(x) => self.disclosure(x.message)?,
+            MessageEdited(x) => self.disclosure(x.message)?,
+            MessageReactionsChanged(x) => {
+                self.disclosure(x.message.filter(crate::chats::engagement::valid_engagement))?
+            }
+            PollChanged(x) => self.disclosure(
+                x.message
+                    .filter(crate::chats::engagement::valid_poll_change),
+            )?,
             MessagesRemoved(x) => {
                 let target = key(x.target)?;
                 let mut ops = tinkle_sdk_storage::CacheOps::default();
@@ -105,10 +140,11 @@ impl Page {
                 self.applied.messages.push((target, ops));
                 self.applied.refresh = true;
             }
-            HistoryChanged(x) => self.applied.targets.push(key(x.target)?),
+            HistoryChanged(x) => self.repair(key(x.target)?),
             MessageChanged(x) => {
                 if x.message_id <= 0
                     || x.body_revision <= 0
+                    || !messages::valid_marker(&x)
                     || x.change_kind() == p::TargetChangeKind::Unspecified
                     || x.body_invalidated
                         && matches!(
@@ -119,12 +155,14 @@ impl Page {
                     return Err(invalid());
                 }
                 // Neither a visibility floor nor an animation is authoritative here.
-                self.applied.targets.push(key(x.target)?);
+                let target = key(x.target)?;
+                self.applied.exact.push((target.clone(), x.message_id));
+                self.repair(target);
             }
             DialogChanged(x) => self.dialog(x.target)?,
             DialogRemoved(x) => {
                 self.removed
-                    .insert(x.target.and_then(crate::views::peer).ok_or_else(invalid)?);
+                    .insert(x.target.and_then(crate::chats::peer).ok_or_else(invalid)?);
                 self.applied.refresh = true;
             }
             DraftChanged(x) => {
@@ -147,7 +185,16 @@ impl Page {
                 #[cfg(not(test))]
                 return Err(invalid());
             }
+            MessagePinsChanged(_hint) => {
+                #[cfg(test)]
+                self.threads.pins(_hint)?;
+                #[cfg(not(test))]
+                return Err(invalid());
+            }
             ReadStateChanged(x) => {
+                if x.thread_root_id == Some(x.max_message_id) {
+                    return Err(invalid());
+                }
                 if !matches!(x.scope, 1 | 2)
                     || x.max_message_id < 0
                     || x.unread_count.is_some_and(|v| v < 0)
@@ -165,20 +212,35 @@ impl Page {
                     #[cfg(not(test))]
                     return Err(invalid());
                 } else {
+                    self.applied.unread.push(unread::markers(key(x.target)?));
                     self.dialog(x.target)?;
                 }
             }
             UnreadMentionsChanged(x) => {
-                if x.thread_root_id.is_some() {
+                if let Some(_root) = x.thread_root_id {
+                    #[cfg(test)]
+                    {
+                        self.threads.scope(x.target, _root)?.mentions = true;
+                    }
+                    #[cfg(not(test))]
                     return Err(invalid());
+                } else {
+                    self.applied.unread.push(unread::mentions(key(x.target)?));
+                    self.dialog(x.target)?;
                 }
-                self.dialog(x.target)?;
             }
             UnreadReactionsChanged(x) => {
-                if x.thread_root_id.is_some() {
+                if let Some(_root) = x.thread_root_id {
+                    #[cfg(test)]
+                    {
+                        self.threads.scope(x.target, _root)?.reactions = true;
+                    }
+                    #[cfg(not(test))]
                     return Err(invalid());
+                } else {
+                    self.applied.unread.push(unread::reactions(key(x.target)?));
+                    self.dialog(x.target)?;
                 }
-                self.dialog(x.target)?;
             }
             // These workers already require fresh reads on every Returning generation.
             SessionChanged(x) => {
@@ -219,8 +281,7 @@ impl Page {
             TypingChanged(_) | RoomOnlineCountChanged(_) => return Err(invalid()),
             // Do not translate removals or private
             // selectors into a generic dialog rescan and silently acknowledge them.
-            MessagePinsChanged(_)
-            | ScheduledMessagesChanged(_)
+            ScheduledMessagesChanged(_)
             | ChatAdded(_)
             | ChatChanged(_)
             | ChatRemoved(_)
@@ -277,22 +338,22 @@ impl Page {
         Ok(())
     }
 
-    fn body(&mut self, body: Option<p::Message>) -> Result<(), TinkleError> {
-        let m = body.ok_or_else(invalid)?;
-        let target = key(m.target)?;
+    fn body_ops(
+        &self,
+        target: &str,
+        m: &p::Message,
+    ) -> Result<tinkle_sdk_storage::CacheOps, TinkleError> {
         if m.from_id <= 0
-            || !matches!(m.accept_seq, Some(1..))
-            || !matches!(m.scheduled_state, 0 | 1 | 3)
+            || !matches!(m.body_revision, Some(1..))
+            || !crate::chats::visible_for(&self.principal, m)
         {
             return Err(invalid());
         }
         let mut ops =
-            crate::cache_projector::project_message_to_ops(&target, &m).map_err(|_| invalid())?;
+            crate::cache_projector::project_message_to_ops(target, m).map_err(|_| invalid())?;
         // GetDialogs owns membership, counters and drafts, including recreated peers.
         ops.dialogs.clear();
-        self.applied.messages.push((target, ops));
-        self.applied.refresh = true;
-        Ok(())
+        Ok(ops)
     }
 }
 
@@ -319,18 +380,10 @@ impl Client {
                 return Err(invalid());
             }
             let head = history.messages.pop().ok_or_else(invalid)?;
-            if head.target != request.target
-                || head.from_id <= 0
-                || head.ttl_period != 0
-                || !matches!(head.scheduled_state, 0 | 1 | 3)
-                || !matches!(head.accept_seq, Some(1..))
-                || !matches!(head.body_revision, Some(1..))
-            {
+            if head.target != request.target {
                 return Err(invalid());
             }
-            let mut ops = crate::cache_projector::project_message_to_ops(target, &head)
-                .map_err(|_| invalid())?;
-            ops.dialogs.clear();
+            let ops = page.body_ops(target, &head)?;
             page.applied.restored.push((target.clone(), ops));
         }
         // A same-page body may predate withdrawal. Only the fresh history read
@@ -368,7 +421,7 @@ impl Client {
         Ok(wire)
     }
 
-    async fn recipient_deployment(&self) -> Result<String, TinkleError> {
+    pub(crate) async fn recipient_deployment(&self) -> Result<String, TinkleError> {
         // Progress is installation-specific even if the host later binds the same
         // user to another ACTIVE enrollment without wiping this database.
         use sha2::{Digest, Sha256};
@@ -572,7 +625,7 @@ impl Client {
         let result = decode(&wire)?;
         use p::list_updates_response::Result::*;
         let partial = matches!(result, Partial(_));
-        let mut page = Page::default();
+        let mut page = Page::new(pass.principal.clone());
         let next = match result {
             ResetRequired(reset) => {
                 let next = token(reset.baseline)?;
@@ -602,6 +655,7 @@ impl Client {
             }
             CaughtUp(s) => token(Some(s))?,
             Complete(batch) | Partial(batch) => {
+                generation.activity.withdraw(&batch.updates);
                 #[cfg(test)]
                 let (mut account, blocked) = {
                     let owner = self.check_owner_read(None)?;
@@ -635,9 +689,15 @@ impl Client {
                         pos = self.withdraw_recipient_account(pos, &work).await?;
                     }
                     let owner = self.background_clone();
+                    #[cfg(test)]
+                    let thread_page = Some(threads::page_digest(&wire));
+                    #[cfg(not(test))]
+                    let thread_page = None;
                     pos = self
                         .cloud_db(move |db| {
-                            pos.quarantine(db, &denied, || owner.check_owner_read(None).is_ok())
+                            pos.quarantine_page(db, &denied, thread_page.as_ref(), || {
+                                owner.check_owner_read(None).is_ok()
+                            })
                         })
                         .await?
                         .ok_or_else(invalid)?;
@@ -661,9 +721,13 @@ impl Client {
         };
         #[cfg(test)]
         if !page.threads.is_empty() {
-            pos = timeout(PAGE_TIME, self.refresh_threads(&mut page, pass, pos))
+            let Some(ready) = timeout(PAGE_TIME, self.refresh_threads(&mut page, pass, pos, &wire))
                 .await
-                .map_err(|_| invalid())??;
+                .map_err(|_| invalid())??
+            else {
+                return Ok(Step::More);
+            };
+            pos = ready;
         }
         if !page.access.is_empty() {
             timeout(PAGE_TIME, self.restore_history_heads(&mut page))
@@ -673,7 +737,7 @@ impl Client {
         if !page.removed.is_empty() {
             page.applied.absent = timeout(
                 PAGE_TIME,
-                crate::views::confirmed_absences(self, generation, revision, page.removed),
+                crate::chats::confirmed_absences(self, generation, revision, page.removed),
             )
             .await
             .map_err(|_| invalid())??;
@@ -689,7 +753,7 @@ impl Client {
         let refresh = page.applied.refresh || !page.applied.targets.is_empty();
         let rescan = page.applied.needs_refresh();
         let owner = self.background_clone();
-        let principal = pass.principal.clone();
+        let principal = page.principal;
         let g = generation.clone();
         #[cfg(test)]
         let account = page.applied.account.clone();
@@ -756,7 +820,7 @@ fn account_withdrawal(
     use p::update::Change::*;
     let mut work = tinkle_sdk_storage::updates::AccountWithdrawal::default();
     let mut valid = true;
-    let mut probe = Page::default();
+    let mut probe = Page::new(format!("user:{owner}"));
     for entry in entries {
         let Some(change) = &entry.change else {
             valid = false;
@@ -985,7 +1049,15 @@ fn sanitize_account_wire(wire: &[u8]) -> Result<Option<Vec<u8>>, TinkleError> {
                     false
                 } else {
                     let (kind, body) = field(&mut update)?;
-                    let bad = (28..=35).contains(&kind) && account_wire(kind, body).is_err();
+                    // Bound packed IDs before allocating and reject merged target/root selectors.
+                    let bad = match kind {
+                        6 | 9 | 16 | 18 | 19 => {
+                            body.len() > 1100
+                                || !p::Update::decode(raw).is_ok_and(|u| u.encode_to_vec() == raw)
+                        }
+                        28..=35 => account_wire(kind, body).is_err(),
+                        _ => false,
+                    };
                     if !update.is_empty() {
                         return Err(invalid());
                     }
@@ -1139,7 +1211,7 @@ mod tests {
             prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, &mut wire);
             wire.push(0);
             let change = p::Update::decode(&*wire).unwrap().change.unwrap();
-            let mut page = Page::default();
+            let mut page = Page::new("user:42".into());
             let projected = page.project(change, &"a".repeat(64));
             assert_eq!(
                 projected.is_ok(),
@@ -1175,7 +1247,7 @@ mod tests {
         let cfg = support::config(listener.local_addr().unwrap());
         let reads = Arc::new(AtomicUsize::new(0));
         let seen = reads.clone();
-        let key = "target:room:8";
+        let key = "target:user:8";
         let target = Some(parse_target_key(key).unwrap());
         let owner = "user:42";
         let db = Arc::new(Storage::open_in_memory().unwrap());
@@ -1234,10 +1306,14 @@ mod tests {
                                     0 => vec![],
                                     1 => {
                                         head.target =
-                                            Some(parse_target_key("target:user:8").unwrap());
+                                            Some(parse_target_key("target:room:8").unwrap());
                                         vec![head]
                                     }
-                                    2 => vec![head],
+                                    2 => {
+                                        head.from_id = 7;
+                                        vec![head]
+                                    }
+                                    3 => vec![head],
                                     _ => panic!("duplicate recovery"),
                                 };
                                 p::GetHistoryResponse {
@@ -1293,7 +1369,7 @@ mod tests {
                 .commit(&db, change, || true)
                 .unwrap();
         }
-        for _ in 0..2 {
+        for _ in 0..3 {
             assert!(reader.update_step(&pass, true).await.is_err());
             assert!(!db.stream_state(owner, key).unwrap().valid);
             assert!(db.cached_message_ids(owner, key).unwrap().is_empty());
@@ -1302,7 +1378,7 @@ mod tests {
             reader.update_step(&pass, true).await,
             Ok(Step::Rescan)
         ));
-        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
         assert_eq!(db.cached_message_ids(owner, key).unwrap(), [11]);
         assert_eq!(
             reader.position(&pass).await.unwrap().checkpoint(),

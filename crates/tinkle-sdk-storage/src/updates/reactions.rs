@@ -3,12 +3,11 @@ use super::*;
 use std::collections::HashSet;
 
 // The collection row distinguishes an authoritative empty result from no read.
-// Its lifetime follows the recipient position, including principal wipes.
+// A foreground read need not have a recipient checkpoint.
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS recipient_recent_reactions_v1(
     principal TEXT NOT NULL, deployment TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0),
-    PRIMARY KEY(principal,deployment),
-    FOREIGN KEY(principal,deployment) REFERENCES recipient_updates_v1 ON DELETE CASCADE);
+    PRIMARY KEY(principal,deployment));
 CREATE TABLE IF NOT EXISTS recipient_reaction_items_v1(
     principal TEXT NOT NULL, deployment TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 31),
     emoticon TEXT NOT NULL CHECK(length(CAST(emoticon AS BLOB)) BETWEEN 1 AND 64),
@@ -18,7 +17,7 @@ CREATE TABLE IF NOT EXISTS recipient_reaction_items_v1(
     PRIMARY KEY(principal,deployment,ordinal),
     FOREIGN KEY(principal,deployment) REFERENCES recipient_recent_reactions_v1 ON DELETE CASCADE);";
 
-/// One display choice, never an asset read capability.
+/// One reaction identity, never an asset read capability.
 #[derive(PartialEq, Eq)]
 pub enum RecentReaction {
     /// Exact plain text, without normalization.
@@ -65,22 +64,35 @@ impl RecentReactions {
         Ok(Self(items))
     }
 
-    /// Take the validated display choices in source order.
+    /// Take the validated reactions in source order.
     pub fn into_items(self) -> Vec<RecentReaction> {
         self.0
     }
 
     pub(super) fn replace(&self, tx: &Transaction<'_>, pos: &Position) -> Result<(), StorageError> {
-        let p = &pos.pass.principal;
-        check_owner(p, &pos.deployment)?;
-        clear(tx, pos)?;
-        let revision = pos
-            .revision
+        self.write(tx, &pos.pass.principal, &pos.deployment)
+    }
+
+    pub(super) fn write(
+        &self,
+        tx: &Transaction<'_>,
+        p: &str,
+        deployment: &str,
+    ) -> Result<(), StorageError> {
+        check_owner(p, deployment)?;
+        let revision = tx.query_row(
+            "SELECT revision FROM recipient_recent_reactions_v1 WHERE principal=? AND deployment=?",
+            (p, deployment), |r| r.get::<_, i64>(0),
+        ).optional()?.unwrap_or_default()
             .checked_add(1)
             .ok_or(StorageError::CacheScopeChanged)?;
+        tx.execute(
+            "DELETE FROM recipient_recent_reactions_v1 WHERE principal=? AND deployment=?",
+            (p, deployment),
+        )?;
         if tx.execute(
             "INSERT INTO recipient_recent_reactions_v1 VALUES(?,?,?)",
-            params![p, pos.deployment, revision],
+            params![p, deployment, revision],
         )? != 1
         {
             return Err(StorageError::CacheScopeChanged);
@@ -101,7 +113,7 @@ impl RecentReactions {
                     Some(asset_version.to_be_bytes()),
                 ),
             };
-            if insert.execute(params![p, pos.deployment, ordinal, text, id, version])? != 1 {
+            if insert.execute(params![p, deployment, ordinal, text, id, version])? != 1 {
                 return Err(StorageError::CacheScopeChanged);
             }
         }
@@ -131,6 +143,7 @@ pub struct ReactionScope {
     principal: String,
     deployment: String,
     database: String,
+    incarnation: u64,
     generation: u64,
     revision: Option<i64>,
 }
@@ -145,11 +158,20 @@ impl Storage {
         check_owner(principal, deployment)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        Self::reaction_scope_tx(&tx, principal, deployment)
+    }
+
+    pub(super) fn reaction_scope_tx(
+        tx: &Transaction<'_>,
+        principal: &str,
+        deployment: &str,
+    ) -> Result<ReactionScope, StorageError> {
         Ok(ReactionScope {
             principal: principal.into(),
             deployment: deployment.into(),
-            database: Self::search_snapshot(&tx, principal)?.database_id,
-            generation: Self::generation_floor(&tx, principal)?,
+            database: Self::search_snapshot(tx, principal)?.database_id,
+            incarnation: Self::cache_incarnation(tx, principal)?,
+            generation: Self::generation_floor(tx, principal)?,
             revision: tx.query_row(
                 "SELECT revision FROM recipient_recent_reactions_v1 WHERE principal=? AND deployment=?",
                 params![principal, deployment], |r| r.get(0),

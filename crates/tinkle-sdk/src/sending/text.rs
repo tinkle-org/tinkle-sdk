@@ -1,4 +1,4 @@
-//! Ordinary, immediate composer sends. No second request store or mutation replay worker.
+//! Immediate text sends. No second request store or mutation replay worker.
 use super::*;
 
 const METHOD: &str = "/tinkle.v1.MessagesService/SendMessage";
@@ -17,7 +17,7 @@ pub struct TextResult {
     pub outcome: TextOutcome,
 }
 
-pub(super) use tinkle_sdk_storage::composer_operation_key as operation_key;
+pub(super) use tinkle_sdk_storage::text_operation_key as operation_key;
 
 /// A withheld body need not withhold identity. Only a matching sender receipt can disclose it.
 pub(super) fn disclosed_id(
@@ -66,16 +66,16 @@ fn project(job: OutgoingJob) -> Result<TextResult, SendError> {
 }
 
 impl Sending<'_> {
-    /// A new user gesture creates a new identity, even when composing identical text twice.
+    /// Each new send has a distinct identity, even for identical text.
     pub async fn send_text(
         &self,
         target: p::Target,
         text: String,
     ) -> Result<TextResult, SendError> {
-        self.compose_text(target, text, None).await
+        self.send_immediate_text(target, text, None).await
     }
 
-    pub(crate) async fn compose_text(
+    pub(crate) async fn send_immediate_text(
         &self,
         target: p::Target,
         text: String,

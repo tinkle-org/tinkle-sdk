@@ -1,8 +1,11 @@
 # tinkle-sdk
 
-`tinkle-sdk` is Tinkle’s standalone, headless Rust client engine. Native apps can
-use it without React Native. It manages a client session; the server remains
-authoritative for account access and shared state.
+`tinkle-sdk` is Tinkle’s standalone, headless Rust client engine. It manages a
+client session; the server remains authoritative for account access and shared
+state. Rust and UniFFI expose [SQLite-only chat, message, and thread queries](docs/chat-queries.md#sqlite-only-queries)
+with local coverage and opaque continuations. The [session supervisor](docs/reconnect-sync.md#session-owned-chat-synchronization)
+fetches and repairs data independently of readers. Subscribe to [chat revisions](docs/chat-queries.md#local-revision-subscription)
+and repeat the local query when the cache changes.
 
 ## Current implementation
 
@@ -25,7 +28,7 @@ Syntra with the `tcp` and `media` features. See [dependency pins and qualificati
 One Rust core owns each admitted session. Hosts issue typed application commands
 and observe domain updates after Rust reconciles and commits changes to scoped
 SQLite state. Rust owns request keys, checkpoints, and recovery; it supplies no
-screens, navigation, or screen-specific view models.
+screens, navigation, or screen-specific presentation logic.
 
 For purchases, native providers own store UI and transaction evidence. Rust
 reconciles the client operation. The current iOS lab path submits evidence via
@@ -171,11 +174,13 @@ until join completion. Ordinary admission and observation do not abort an active
 provisioning caller; abandoned children are joined before replacement. See
 [connection ownership](docs/architecture.md#establishment).
 
-Typed/raw request interfaces, `load_history`, `load_dialogs`, `get_messages`,
-`list_message_changes`, file transfers and push-driven synchronization share the
-native channel. The application coordinator retains paged history continuation,
-per-target journals, cache/cursor atomic commits, scope fencing, deduplication
-and bounded catch-up. Consume `next_event()` and inspect `target_cursor`,
+Use `start_foreground_sync()` with SQLite for account-wide dialog and history
+discovery. Check `cloud_sync_status()` for progress. For [native chat reads](docs/native-chat-reads.md),
+use `local_chats` for the list and `Chat.local_messages` for a conversation.
+Paging, search, and exact lookups read committed data even while offline.
+
+The SDK manages server continuations and commits journal progress with cache
+changes. Consume `next_event()` and inspect `target_cursor`,
 `target_status` and `tracked_targets`. Unsafe mutations are never auto-replayed.
 See [reconnect/sync](docs/reconnect-sync.md) and [mobile lifecycle](docs/mobile-lifecycle.md).
 

@@ -60,7 +60,7 @@ fn status() -> SendStatus {
 
 async fn seed(client: &Client, f: &Fixture) {
     rows(f, vec![data("previous disclosure", None)]);
-    client.load_chats(OWNER, None, 10).await.unwrap();
+    client.load_dialogs(dialogs_request()).await.unwrap();
     assert_basic(client, f, "previous disclosure").await;
     f.state.lock().unwrap().account_data.viewer.rows = None;
 }

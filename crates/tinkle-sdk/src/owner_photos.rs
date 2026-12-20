@@ -36,7 +36,7 @@ impl Account<'_> {
             .map(|(gallery, _)| gallery)
     }
 
-    /// Read a gallery only if the displayed owner still matches the admitted account.
+    /// Read a gallery only if the supplied owner still matches the admitted account.
     pub async fn get_owner_photo_gallery_for(
         &self,
         expected_owner: i64,

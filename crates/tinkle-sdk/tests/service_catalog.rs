@@ -25,8 +25,8 @@ use tinkle_sdk_schema::{
 
 struct Keys;
 #[cfg(tinkle_async_actions)]
-#[path = "support/attachment_composer.rs"]
-mod attachment_composer;
+#[path = "support/attachment_sends.rs"]
+mod attachment_sends;
 #[path = "support/community.rs"]
 mod community;
 #[path = "support/direct_calls.rs"]
@@ -579,16 +579,22 @@ async fn named_unaries_cross_returning_once_each() {
         ($( $service:ident $module:ident $family:ident $get:ident {
             $( $constant:ident $wire:ident $req:ident $resp:ident $route:ident $(($name:ident $ffi:ident))?; )*
         })*) => { $($($(
-            let _: p::$resp = Box::pin(client.$get().$name(request!($req))).await.unwrap();
+            let result = Box::pin(client.$get().$name(request!($req))).await;
+            if methods::$module::$constant == methods::channelsservice::GET_CHANNEL_MESSAGES {
+                assert!(matches!(result, Err(tinkle_sdk::TinkleError::Configuration(_))));
+            } else {
+                let _: p::$resp = result.unwrap();
+            }
         )?)*)* };
     }
     tinkle_sdk_schema::tinkle_rpc_catalog!(exercise);
-    let expected = methods::ALL_METHODS
+    let mut expected = methods::ALL_METHODS
         .iter()
         .filter(|(path, _, _)| methods::route(path) == Some(Route::Unary))
         .map(|(path, _, _)| path.to_string())
         .collect::<BTreeSet<_>>();
     assert_eq!(expected.len(), 164);
+    assert!(expected.remove(methods::channelsservice::GET_CHANNEL_MESSAGES));
     assert_eq!(*seen.lock().unwrap(), expected);
     client.close().await;
     host.close().await;
@@ -645,6 +651,7 @@ async fn raw_retired_and_unimplemented_routes_are_rejected_before_transport() {
         "/tinkle.v1.UpdatesService/ObserveConnectivity",
         methods::authservice::SIGN_IN_BOT,
         methods::callsservice::END_GROUP_CALL,
+        methods::channelsservice::GET_CHANNEL_MESSAGES,
         methods::helpservice::ACCEPT_TERMS_OF_SERVICE,
         methods::botsservice::GET_BOT_SESSIONS,
         methods::botsservice::REVOKE_BOT_SESSION,

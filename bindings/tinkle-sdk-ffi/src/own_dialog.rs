@@ -1,4 +1,4 @@
-use crate::{ComposerTextResult, FfiError, FfiSendError, TinkleClient};
+use crate::{FfiError, FfiSendError, TextSendResult, TinkleClient};
 use tinkle_sdk::own_dialog::{Command, Outcome, Snapshot};
 
 #[derive(uniffi::Record)]
@@ -36,6 +36,8 @@ impl From<Snapshot> for OwnDialogSnapshot {
         }
     }
 }
+/// Local reads SQLite with an optional edit basis. Cached omits it; Load is an
+/// explicit legacy refresh. Pin sets the desired state; space zero is default.
 #[derive(uniffi::Enum)]
 pub enum OwnDialogAction {
     Cached,
@@ -46,6 +48,9 @@ pub enum OwnDialogAction {
     Thread { root: i64, message_id: i64 },
     Mentions,
     Reactions,
+    Local,
+    Pin { pinned: bool },
+    MoveToSpace { space_id: i64 },
 }
 #[derive(uniffi::Enum)]
 pub enum OwnDialogDisposition {
@@ -75,6 +80,8 @@ pub(crate) fn target(chat: &str) -> Result<tinkle_sdk_schema::proto::Target, Ffi
 }
 #[uniffi::export(async_runtime = "tokio")]
 impl TinkleClient {
+    /// Read an owner projection or submit a single explicit command. A readback
+    /// does not turn an unconfirmed mutation into a confirmed one.
     pub async fn own_dialog(
         &self,
         owner: i64,
@@ -84,6 +91,12 @@ impl TinkleClient {
         let peer = target(&chat)?;
         let c = self.core_client();
         let cmd = match action {
+            OwnDialogAction::Local => {
+                return Ok(OwnDialogResult {
+                    disposition: OwnDialogDisposition::Observed,
+                    snapshot: c.local_own_dialog(owner, peer).await?.map(Into::into),
+                })
+            }
             OwnDialogAction::Cached => {
                 return Ok(OwnDialogResult {
                     disposition: OwnDialogDisposition::Observed,
@@ -98,6 +111,8 @@ impl TinkleClient {
             }
             OwnDialogAction::Save { basis, text } => Command::Save { basis, text },
             OwnDialogAction::Clear { basis } => Command::Clear { basis },
+            OwnDialogAction::Pin { pinned } => Command::Pin { pinned },
+            OwnDialogAction::MoveToSpace { space_id } => Command::MoveToSpace { space_id },
             OwnDialogAction::History { message_id } => Command::History { message_id },
             OwnDialogAction::Thread { root, message_id } => Command::Thread { root, message_id },
             OwnDialogAction::Mentions => Command::Mentions,
@@ -114,18 +129,66 @@ impl TinkleClient {
             snapshot: r.snapshot.map(Into::into),
         })
     }
-    pub async fn composer_send_restored(
+    pub async fn send_restored(
         &self,
         owner: i64,
         chat: String,
         basis: String,
         text: String,
-    ) -> Result<ComposerTextResult, FfiSendError> {
+    ) -> Result<TextSendResult, FfiSendError> {
         let peer = target(&chat).map_err(|_| FfiSendError::InvalidRequest)?;
         Ok(self
             .core_client()
             .send_restored_draft(owner, peer, text, basis)
             .await?
             .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn own_dialog_actions_validate_before_transport() {
+        let c = crate::client::disconnected_test_client();
+        for action in [
+            OwnDialogAction::Local,
+            OwnDialogAction::Pin { pinned: false },
+            OwnDialogAction::MoveToSpace { space_id: 0 },
+        ] {
+            assert!(matches!(
+                c.own_dialog(42, "room:07".into(), action).await,
+                Err(FfiError::Codec(_))
+            ));
+        }
+        let invalid = OwnDialogAction::MoveToSpace { space_id: -1 };
+        assert!(matches!(
+            c.own_dialog(42, "room:7".into(), invalid).await,
+            Err(FfiError::Codec(_))
+        ));
+        assert!(c
+            .own_dialog(42, "user:7".into(), OwnDialogAction::Local)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn initialized_empty_draft_retains_opaque_basis_and_exact_placement() {
+        let snapshot = OwnDialogSnapshot::from(Snapshot {
+            dialog: tinkle_sdk_schema::proto::Dialog {
+                draft_dialog_id: Some(1),
+                draft_revision: Some(0),
+                space_id: i64::MAX,
+                pinned: true,
+                ..Default::default()
+            },
+            basis: Some("opaque".into()),
+            bot: false,
+        });
+        assert_eq!(snapshot.basis.as_deref(), Some("opaque"));
+        assert!(snapshot.draft.is_none());
+        assert!(snapshot.pinned);
+        assert_eq!(snapshot.space, i64::MAX);
     }
 }

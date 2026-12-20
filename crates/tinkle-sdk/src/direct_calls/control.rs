@@ -32,7 +32,7 @@ impl Commands {
         let _install = self
             .client
             .enrollment_lock
-            .try_lock()
+            .try_read()
             .map_err(|_| TinkleError::SecureStore)?;
         self.store.check().map_err(|_| conflict())?;
         self.client

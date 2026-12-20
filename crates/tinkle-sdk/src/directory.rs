@@ -1,8 +1,8 @@
 //! Viewer-filtered directory. Local reads never retrieve; authorized sidecars share ingress.
 use crate::{
+    cache_read::read_db,
     client::self_profile::account_scope,
     contact_reads::{self, Contact, SavedContact, UserProfile},
-    views::read_db,
     Client, Storage, TinkleError as E,
 };
 use prost::Message;
@@ -256,7 +256,7 @@ fn invalid() -> E {
 impl Scope {
     async fn capture(client: &Client, owner: i64) -> Result<Self, E> {
         let (epoch, revision) = client.transfer_application_fence()?;
-        let client = client.for_view_scope(epoch, revision);
+        let client = client.for_read_scope(epoch, revision);
         let digest = account_scope(&client, owner).await?;
         let db = client
             .sqlite_storage()

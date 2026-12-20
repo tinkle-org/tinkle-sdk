@@ -1,4 +1,4 @@
-//! Single-attempt identity commands for the displayed, admitted account.
+//! Single-attempt identity commands for the admitted account.
 use crate::{
     authorization::EnrollmentEpoch, liveness::LiveGeneration, Account, Client, ErrorCode,
     TinkleError, TrustSource,
@@ -150,7 +150,7 @@ impl Scope {
             return Err(stale());
         }
         let caller = client
-            .for_view_scope(epoch, revision)
+            .for_read_scope(epoch, revision)
             .for_session_generation(generation.clone());
         let scope = Self {
             caller,
@@ -167,7 +167,7 @@ impl Scope {
         self.authority.check(c)?;
         let _install = c
             .enrollment_lock
-            .try_lock()
+            .try_read()
             .map_err(|_| TinkleError::SecureStore)?;
         c.cache_read_admission(method, &format!("user:{}", self.owner))?;
         let source = c.trust_source.try_read().map_err(|_| stale())?;
