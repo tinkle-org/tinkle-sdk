@@ -1,0 +1,82 @@
+crates/tinkle-sdk/examples/support/account_workflows.rs
+  s_997d026bbcd230::t_e3b7ddf2fe1714 710-713
+crates/tinkle-sdk/src/services.rs
+  s_997d026bbcd230::t_c1160462f5c597 1188,1254,1293,1327
+crates/tinkle-sdk/src/chats/revisions.rs
+  s_997d026bbcd230::t_c1160462f5c597 52
+crates/tinkle-sdk/src/thread_messages/fixture.rs
+  s_997d026bbcd230::t_c1160462f5c597 86
+crates/tinkle-sdk/tests/support/history_deletion.rs
+  s_997d026bbcd230::t_2b33c5b437e1bd 330-331
+crates/tinkle-sdk/src/session_review_tests.rs
+  s_997d026bbcd230::t_a294a3072efb3a 277-279
+crates/tinkle-sdk/src/logout.rs
+  s_997d026bbcd230::t_c1160462f5c597 205,268
+crates/tinkle-sdk/src/actions/visual.rs
+  s_997d026bbcd230::t_c1160462f5c597 171
+crates/tinkle-sdk/examples/support/cloud_probe.rs
+  s_997d026bbcd230::t_489b08c6e1e6cd 338-341
+  s_997d026bbcd230::t_76c1d21ba22f36 255,263-264
+  s_997d026bbcd230::t_b20b813d36d75f 256-262
+crates/tinkle-sdk/examples/support/messages_display.rs
+  s_997d026bbcd230::t_e3b7ddf2fe1714 129
+  s_997d026bbcd230::t_ec3dacf4a823ae 130-131
+  s_997d026bbcd230::t_b20b813d36d75f 136
+crates/tinkle-sdk/src/direct_calls/control.rs
+  s_997d026bbcd230::t_c1160462f5c597 35
+crates/tinkle-sdk/src/enrollment.rs
+  s_997d026bbcd230::t_c1160462f5c597 847,975,995,1013,1043,1095
+crates/tinkle-sdk/src/delete_account.rs
+  s_997d026bbcd230::t_c1160462f5c597 90
+crates/tinkle-sdk/examples/support/account_workflows_probe.rs
+  s_997d026bbcd230::t_e3b7ddf2fe1714 998-1000,1005
+  s_997d026bbcd230::t_ec3dacf4a823ae 1001-1004
+crates/tinkle-sdk/src/sending/authored/legacy.rs
+  s_997d026bbcd230::t_c1160462f5c597 73
+crates/tinkle-sdk/examples/support/cloud_bootstrap.rs
+  s_997d026bbcd230::t_489b08c6e1e6cd 114-118
+  s_997d026bbcd230::t_ec3dacf4a823ae 258-259
+  s_997d026bbcd230::t_e3b7ddf2fe1714 119-129
+crates/tinkle-sdk/src/retirement.rs
+  s_997d026bbcd230::t_c1160462f5c597 941
+crates/tinkle-sdk/src/self_profile.rs
+  s_997d026bbcd230::t_c1160462f5c597 96
+crates/tinkle-sdk/src/publications.rs
+  s_997d026bbcd230::t_2b33c5b437e1bd 893-894
+crates/tinkle-sdk/src/client.rs
+  s_997d026bbcd230::t_c1160462f5c597 618-619,1196,1272,1434,6864
+crates/tinkle-sdk/src/contact_reads.rs
+  s_997d026bbcd230::t_c1160462f5c597 316
+crates/tinkle-sdk/examples/support/visible_list.rs
+  s_997d026bbcd230::t_ec3dacf4a823ae 74-78,186-187
+  s_997d026bbcd230::t_e3b7ddf2fe1714 79-85,188
+crates/tinkle-sdk/src/updates/worker_tests.rs
+  s_997d026bbcd230::t_79a233e8072d47 509-512,514-515,518
+crates/tinkle-sdk/src/local_reads.rs
+  s_997d026bbcd230::t_c1160462f5c597 54
+crates/tinkle-sdk/src/self_profile/local.rs
+  s_997d026bbcd230::t_c1160462f5c597 87
+crates/tinkle-sdk/src/identity.rs
+  s_997d026bbcd230::t_c1160462f5c597 170
+crates/tinkle-sdk/src/updates/account_tests.rs
+  s_997d026bbcd230::t_80d2330d5151ec 310,398-409,416,438-439,461,476-477,493,495,514-518,521-523,538,549-551,605,636-637,671,680-681
+  s_997d026bbcd230::t_7087405114fea9 321-324,327-330
+  s_997d026bbcd230::t_c1160462f5c597 494
+  s_997d026bbcd230::t_48309e155543ef 114-126,302,311-320,325-326,331-335,524-525
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c1f16c6a96a39b3c86dcd62a394c5514864dea59",
+  "prompts": {},
+  "sessions": {
+    "s_997d026bbcd230": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d795ead3effeSDSoIjuXNcrDpv",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
