@@ -582,6 +582,7 @@ async fn foreground_sampling_yields_after_one_page_without_observers() {
 async fn supervised_sampling_precedes_observation_and_cannot_overwrite_a_live_sample() {
     let mut f = Fixture::new().await;
     seed_room(&f, 7, p::ChatType::Channel);
+    seed_room(&f, 8, p::ChatType::Group);
     f.client.start(vec![]).await.unwrap();
     assert!(timeout(Duration::from_millis(250), f.calls.recv())
         .await
@@ -594,19 +595,32 @@ async fn supervised_sampling_precedes_observation_and_cannot_overwrite_a_live_sa
     assert_eq!(request.target, hint.target);
     let chat = f.client.chat(ChatId::Room(7)).unwrap();
     let counts = chat.observe_online_count().await.unwrap();
-    assert!(counts.next().await.unwrap().unwrap().sample.is_none());
+    let initial = counts.next().await.unwrap().unwrap();
+    assert!(initial.sample.is_none());
+    // A cache commit can reissue the unknown snapshot before the live hint arrives.
+    seed_room(&f, 9, p::ChatType::Group);
     live(&f, Change::RoomOnlineCountChanged(hint)).await;
-    let row = timeout(PAGE_TIME, counts.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let row = timeout(PAGE_TIME, async {
+        loop {
+            let row = counts.next().await.unwrap().unwrap();
+            if row.sample.is_some() {
+                break row;
+            }
+            assert_eq!(row, initial);
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(row.kind, ChatKind::Channel);
     assert_eq!(row.sample.as_ref().unwrap().count, 8);
     tx.send(vec![]).unwrap();
-    assert!(timeout(Duration::from_millis(100), counts.next())
-        .await
-        .is_err());
+    // Sampling is serial: the next request proves the delayed reply was processed.
+    let (next, reply) = timeout(PAGE_TIME, next_sample(&mut f.calls)).await.unwrap();
+    let request = p::GetRoomOnlineCountRequest::decode(&*next.payload).unwrap();
+    assert_eq!(request.target.unwrap().room, Some(Room::ChatId(8)));
+    let witness = chat.observe_online_count().await.unwrap();
+    assert_eq!(witness.next().await.unwrap().unwrap(), row);
+    reply.send(vec![]).unwrap();
     counts.stop();
     assert!(!counts.is_current(&row));
     assert!(counts.next().await.unwrap().is_none());

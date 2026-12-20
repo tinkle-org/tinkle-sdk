@@ -873,6 +873,7 @@ class CoverageTests(unittest.TestCase):
             ('chats/activity/sampling', 'self.wait_foreground_sync().await'), ('updates/activity_tests', 'assert!(ninth.is_err())'),
             ('chats/activity/sampling', 'scope.sample().await'), ('client', 'self.supervise_online_counts()'),
             ('updates/activity_tests', 'assert_eq!(sample.count, 0)'), ('updates/activity_tests', 'assert_eq!(request.target, hint.target)'),
+            ('updates/activity_tests', 'assert_eq!(witness.next().await.unwrap().unwrap(), row)'),
         ]:
             target = (ROOT / f'crates/tinkle-sdk/src/{file}.rs').resolve()
             with self.subTest(file=file, old=old):

@@ -1407,8 +1407,11 @@ def activity_evidence(sdk, rows, record):
             'f.client.start_foreground_sync().await.unwrap(); let (req, tx) = timeout(PAGE_TIME, next_sample(&mut f.calls))',
             'assert_eq!(req.method, GET_ROOM_ONLINE_COUNT)', 'online(Room::ChannelId(7), 8)', 'chat.observe_online_count()',
             'assert_eq!(request.target, hint.target)', 'live(&f, Change::RoomOnlineCountChanged(hint))',
-            'assert_eq!(row.sample.as_ref().unwrap().count, 8)', 'tx.send(vec![]).unwrap()', 'assert!(!counts.is_current(&row))',
-            'assert!(timeout(Duration::from_millis(100), counts.next()) .await .is_err())')),
+            'assert_eq!(row.sample.as_ref().unwrap().count, 8)', 'tx.send(vec![]).unwrap()',
+            'let (next, reply) = timeout(PAGE_TIME, next_sample(&mut f.calls))',
+            'assert_eq!(request.target.unwrap().room, Some(Room::ChatId(8)))',
+            'let witness = chat.observe_online_count()', 'assert_eq!(witness.next().await.unwrap().unwrap(), row)',
+            'assert!(!counts.is_current(&row))')),
         test_anchor(sdk, ACTIVITY_SEND + 'denied_room_sample_retires_the_exact_room_without_retry', calls=(
             'assert!(calls.is_empty()); c.start(vec![])', 'c.start_foreground_sync()', 'rpc::GET_ROOM_ONLINE_COUNT => break reply',
             'code: ErrorCode::NotFound', 'assert!(next.is_none())', 'assert!(room.observe_online_count().await.is_err())',
