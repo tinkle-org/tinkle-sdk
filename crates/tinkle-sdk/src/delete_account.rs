@@ -87,7 +87,7 @@ impl Account<'_> {
                     biased;
                     _ = budget.expired() => return Err(Client::call_budget_elapsed()),
                     locks = async {
-                        let flow = caller.enrollment_lock.lock().await;
+                        let flow = caller.enrollment_lock.write().await;
                         (flow, caller.connect_lock.lock().await)
                     } => locks,
                 };

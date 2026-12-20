@@ -51,7 +51,7 @@ impl Client {
         let check = || {
             let _install = self
                 .enrollment_lock
-                .try_lock()
+                .try_read()
                 .map_err(|_| TinkleError::SecureStore)?;
             if self.is_locally_suspended()
                 || self.session_state.denied()

@@ -274,7 +274,9 @@ async fn fixture(state: Arc<State>) -> (Client, syntra_net::tcp::HostHandle) {
 }
 
 /// Wait on notifications/snapshots with a finite fixture budget, without polling GetSessions.
-async fn review(stream: &tinkle_sdk::SessionStateSubscription) -> tinkle_sdk::SessionState {
+pub(crate) async fn review(
+    stream: &tinkle_sdk::SessionStateSubscription,
+) -> tinkle_sdk::SessionState {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let state = stream.next().await.unwrap();

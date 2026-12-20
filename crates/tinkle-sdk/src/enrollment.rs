@@ -844,7 +844,7 @@ impl Client {
         let flow = self
             .enrollment_lock
             .clone()
-            .try_lock_owned()
+            .try_write_owned()
             .map_err(|_| SignInError::Unavailable)?;
         let epoch = epoch.for_endpoint(self);
         let client = self.clone();
@@ -972,7 +972,7 @@ impl Client {
             return self.bind_cleanup_store(store).await;
         }
         let epoch = self.authorization.generation()?;
-        let _flow = self.enrollment_lock.lock().await;
+        let _flow = self.enrollment_lock.write().await;
         self.bind_namespace(&epoch, store).await.map(|_| ())
     }
 
@@ -992,7 +992,7 @@ impl Client {
         store: Arc<dyn SecureEnrollmentStore>,
     ) -> Result<DurableOperation, TinkleError> {
         let epoch = self.authorization.generation()?;
-        let _flow = self.enrollment_lock.lock().await;
+        let _flow = self.enrollment_lock.write().await;
         self.bind_namespace(&epoch, store.clone()).await?;
         let record = fresh_operation(self.enrollment_trust().await, &epoch)?;
         commit(self, &epoch, &store, SecureWrite::Operation, &record).await?;
@@ -1010,7 +1010,7 @@ impl Client {
         operation_id: &str,
     ) -> Result<DurableOperation, TinkleError> {
         let epoch = self.authorization.generation()?;
-        let _flow = self.enrollment_lock.lock().await;
+        let _flow = self.enrollment_lock.write().await;
         self.bind_namespace(&epoch, store.clone()).await?;
         if !uuid(operation_id) {
             return Err(invalid());
@@ -1040,7 +1040,7 @@ impl Client {
         store: Arc<dyn SecureEnrollmentStore>,
     ) -> Result<DeviceEnrollmentStatus, TinkleError> {
         let epoch = self.authorization.generation()?;
-        let flow = self.enrollment_lock.lock().await;
+        let flow = self.enrollment_lock.write().await;
         let source_revision = {
             let _source = self.connect_lock.lock().await;
             self.retirement.revision()
@@ -1092,7 +1092,7 @@ impl Client {
                 // Unknown, unsupported, malformed or unavailable observation is not
                 // retirement. Only normal unexpired ACTIVE validation can install AK.
             }
-            install_flow = Some(self.enrollment_lock.lock().await);
+            install_flow = Some(self.enrollment_lock.write().await);
             epoch.check(self)?;
             if conditional && validate_status(&status).is_err() {
                 let _source = self.connect_lock.lock().await;

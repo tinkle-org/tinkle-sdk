@@ -252,6 +252,16 @@ async fn list_probe(pin: bool) -> anyhow::Result<()> {
                 local(async || revisions.next().await)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("chat subscription terminated"))?;
+                // Exercise the pin after foreground discovery, even on a fast host.
+                if pin
+                    && !after
+                    && local(async || client.local_recent_reactions().await)
+                        .await?
+                        .choices
+                        .is_none()
+                {
+                    continue;
+                }
                 let page = local(async || client.local_chats(20).await).await?;
                 let order: Vec<_> = page.chats.iter().map(|d| d.target_key.as_str()).collect();
                 let expected = if after {
@@ -325,9 +335,10 @@ async fn list_probe(pin: bool) -> anyhow::Result<()> {
         .iter()
         .filter_map(|e| e["rpc"].as_str())
         .filter(|m| {
-            !["List", "Query", "Observe", "Get"]
-                .iter()
-                .any(|p| m.starts_with(p))
+            *m != "BatchGetMessageReactions"
+                && !["List", "Query", "Observe", "Get"]
+                    .iter()
+                    .any(|p| m.starts_with(p))
         })
         .collect();
     anyhow::ensure!(

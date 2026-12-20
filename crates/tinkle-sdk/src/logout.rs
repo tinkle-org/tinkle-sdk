@@ -202,7 +202,7 @@ impl Client {
         &self,
         store: Arc<dyn crate::SecureEnrollmentStore>,
     ) -> Result<(), TinkleError> {
-        let _flow = self.enrollment_lock.lock().await;
+        let _flow = self.enrollment_lock.write().await;
         let (needs_store, stores) = self.authorization.stores();
         if !self.is_signed_out() || !needs_store || !stores.is_empty() {
             return Err(TinkleError::SignedOut);
@@ -265,7 +265,7 @@ impl Client {
             progress.confirmed |= confirmed;
         }
         // Drain pre-fence persistence before invalidating its namespace.
-        let _flow = self.enrollment_lock.lock().await;
+        let _flow = self.enrollment_lock.write().await;
         // An unresolved conditional write still needs its exact receipt. Keep
         // cleanup retryable; never clear/adopt an inferred or successor revision.
         let pending_write = self.authorization.has_pending_store_write();

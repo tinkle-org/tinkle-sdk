@@ -168,7 +168,7 @@ fn check_owner(scope: &Scope, owner: i64) -> Result<(), SendError> {
     client.transfer_application_fence()?;
     let _install = client
         .enrollment_lock
-        .try_lock()
+        .try_read()
         .map_err(|_| SendError::Busy)?;
     let source = client
         .trust_source

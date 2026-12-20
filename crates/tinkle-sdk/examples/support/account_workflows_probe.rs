@@ -995,7 +995,14 @@ async fn saved_ready_repairs_through_background_rpc_then_local_reads_stay_quiet(
                 .iter()
                 .filter(|e| e["method"] == GET_SAVED && e["status"] == "error")
                 .count();
-            if initial_progress(&db)? == (PEER_COUNT, 12, 1, 2) && failed >= 2 {
+            // The independent foreground reactions read must settle before measuring silence.
+            if initial_progress(&db)? == (PEER_COUNT, 12, 1, 2)
+                && failed >= 2
+                && stable(|| c.local_recent_reactions())
+                    .await?
+                    .choices
+                    .is_some()
+            {
                 break;
             }
             sleep(Duration::from_millis(20)).await;

@@ -505,11 +505,17 @@ async fn recipient_interrupted_restart_reissues_durable_work_without_reseeding()
     drop(gate);
 
     let mut gate = Gateway::new();
-    gate.plan.lock().unwrap().hold = DOMAINS.to_vec();
     let (client, host) = gate.restore(path, store).await;
+    // Startup review can own InitConnect. Hold the reissued repair, not that first RPC.
+    let startup = client.subscribe_session_state().await.unwrap();
+    crate::session_review_tests::review(&startup).await;
+    startup.stop();
     assert!(!client.committed_sync_enabled());
+    assert_eq!(obligations(&db), work);
+    gate.plan.lock().unwrap().hold = DOMAINS.to_vec();
     client.start_committed_sync().await.unwrap();
     let held = gate.held(&DOMAINS).await;
+    assert!(held.iter().all(|Held(_, reply)| !reply.is_closed()));
     blocked(&client, &db, b"durable", 2).await;
     assert_eq!(progress(&db), durable);
     assert_eq!(obligations(&db), work);

@@ -615,7 +615,8 @@ pub struct Client {
     reaction_effects: Arc<std::sync::Mutex<crate::effects::ReactionEffects>>,
     config: ClientConfig,
     pub(crate) trust_source: Arc<RwLock<TrustSource>>,
-    pub(crate) enrollment_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Enrollment changes are exclusive. Read-only owner checks must not reject each other.
+    pub(crate) enrollment_lock: Arc<RwLock<()>>,
     store: Arc<dyn CursorStore>,
     #[cfg(not(target_arch = "wasm32"))]
     sqlite: Option<Arc<tinkle_sdk_storage::Storage>>,
@@ -1192,7 +1193,7 @@ impl Client {
             reaction_effects: Default::default(),
             config,
             trust_source: Arc::new(RwLock::new(trust_source)),
-            enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
+            enrollment_lock: Arc::new(RwLock::new(())),
             store: Arc::new(crate::cursor::ScopedCursorStore(store)),
             #[cfg(not(target_arch = "wasm32"))]
             sqlite: None,
@@ -1268,7 +1269,7 @@ impl Client {
             reaction_effects: Default::default(),
             config,
             trust_source: Arc::new(RwLock::new(trust_source)),
-            enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
+            enrollment_lock: Arc::new(RwLock::new(())),
             store,
             sqlite: Some(storage),
             downloads: Arc::new(std::sync::Mutex::new(None)),
@@ -1430,7 +1431,7 @@ impl Client {
         // A restore can establish Returning before its host permit release is acknowledged.
         let _install = self
             .enrollment_lock
-            .try_lock()
+            .try_read()
             .map_err(|_| TinkleError::SecureStore)?;
         if owner <= 0 || self.principal().await != format!("user:{owner}") {
             return Err(TinkleError::SignedOut);
@@ -6860,7 +6861,7 @@ mod tests {
             enrollment.active_user_id = Some(42);
         }
         {
-            let _install = client.enrollment_lock.lock().await;
+            let _install = client.enrollment_lock.write().await;
             assert!(matches!(
                 client.account().get_self_profile().await,
                 Err(TinkleError::SecureStore)

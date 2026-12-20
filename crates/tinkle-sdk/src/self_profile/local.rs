@@ -84,7 +84,7 @@ impl Scope {
         let (epoch, revision) = client.transfer_application_fence()?;
         let close = client.read_scope_closed.subscribe();
         // Do not observe a new installation until its host permit has been released.
-        let _install = client.enrollment_lock.lock().await;
+        let _install = client.enrollment_lock.read().await;
         let source = client.trust_source.try_read().map_err(|_| retired())?;
         let TrustSource::Returning { trust, enrollment } = &*source else {
             return Err(retired());

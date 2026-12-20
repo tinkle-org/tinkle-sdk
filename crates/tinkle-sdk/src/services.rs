@@ -1185,7 +1185,7 @@ impl<'a> Auth<'a> {
         operation: &crate::DurableOperation,
     ) -> Result<crate::SignInOutcome, TinkleError> {
         operation.epoch.check(self.client)?;
-        let _flow = self.client.enrollment_lock.lock().await;
+        let _flow = self.client.enrollment_lock.write().await;
         self.stage_sign_in(details, operation).await
     }
 
@@ -1251,7 +1251,7 @@ impl<'a> Auth<'a> {
         operation: &crate::DurableOperation,
     ) -> Result<crate::PersistedEnrollment, TinkleError> {
         operation.epoch.check(self.client)?;
-        let _flow = self.client.enrollment_lock.lock().await;
+        let _flow = self.client.enrollment_lock.write().await;
         operation.epoch.check(self.client)?;
         let provisioning = self
             .client
@@ -1290,7 +1290,7 @@ impl<'a> Auth<'a> {
         operation: &crate::DurableOperation,
     ) -> Result<crate::PersistedEnrollment, TinkleError> {
         operation.epoch.check(self.client)?;
-        let _flow = self.client.enrollment_lock.lock().await;
+        let _flow = self.client.enrollment_lock.write().await;
         operation.epoch.check(self.client)?;
         if !self.client.has_returning_source().await {
             return Err(TinkleError::Configuration(
@@ -1324,7 +1324,7 @@ impl<'a> Auth<'a> {
         persisted: &crate::PersistedEnrollment,
     ) -> Result<tinkle_sdk_schema::proto::DeviceEnrollmentStatus, TinkleError> {
         persisted.epoch.check(self.client)?;
-        let _flow = self.client.enrollment_lock.lock().await;
+        let _flow = self.client.enrollment_lock.write().await;
         persisted.epoch.check(self.client)?;
         self.client.activate_persisted(persisted).await
     }

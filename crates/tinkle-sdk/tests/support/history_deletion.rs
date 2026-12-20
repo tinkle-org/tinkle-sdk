@@ -327,6 +327,8 @@ async fn dropping_dispatched_deletion_requeues_repair_after_supervisor_drains_it
     let path = dir.path().join("cache");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (client, host, mut calls) = connect(&listener, &path).await;
+    // The supervisor must be able to read while the deletion response is held.
+    client.account().get_sessions().await.unwrap();
     let chat = client.chat(ChatId::Room(42)).unwrap();
     let mut deletion = Box::pin(chat.start_history_deletion(Selection::default()));
     let (request, held) = tokio::select! {

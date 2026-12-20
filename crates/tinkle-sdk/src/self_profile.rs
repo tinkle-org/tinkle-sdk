@@ -93,7 +93,7 @@ impl Client {
     pub(super) fn check_owner_read(&self, expected: Option<i64>) -> Result<i64, TinkleError> {
         let _install = self
             .enrollment_lock
-            .try_lock()
+            .try_read()
             .map_err(|_| TinkleError::SecureStore)?;
         let source = self.trust_source.try_read().map_err(|_| retired())?;
         let principal = self.principal.try_read().map_err(|_| retired())?;

@@ -71,6 +71,18 @@ pub fn reply(
 ) -> Option<HandlerOutcome> {
     let data = (|| {
         Some(match method {
+            m::BATCH_GET_MESSAGE_REACTIONS => {
+                let req = BatchGetMessageReactionsRequest::decode(bytes).ok()?;
+                req.target?.kind.filter(|k| matches!(*k, DM | ROOM))?;
+                BatchGetMessageReactionsResponse::default().encode_to_vec()
+            }
+            m::GET_ROOM_ONLINE_COUNT => {
+                let req = GetRoomOnlineCountRequest::decode(bytes).ok()?;
+                if req.target?.room != Some(room_query_target::Room::ChatId(71)) {
+                    return None;
+                }
+                GetRoomOnlineCountResponse::default().encode_to_vec()
+            }
             m::GET_DIALOGS => {
                 let req = GetDialogsRequest::decode(bytes).ok()?;
                 if req.cursor.as_deref().is_some_and(|s| !s.is_empty()) || req.space_id.is_some() {
@@ -171,7 +183,9 @@ pub fn reply(
         })
     })();
     match method {
-        m::GET_DIALOGS
+        m::BATCH_GET_MESSAGE_REACTIONS
+        | m::GET_ROOM_ONLINE_COUNT
+        | m::GET_DIALOGS
         | m::GET_HISTORY
         | m::GET_MESSAGES
         | m::LIST_MESSAGE_CHANGES

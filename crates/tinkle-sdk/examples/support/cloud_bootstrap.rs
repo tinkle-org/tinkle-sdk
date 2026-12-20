@@ -111,6 +111,22 @@ fn dialogs(k: target::Kind, rev: i64) -> GetDialogsResponse {
 
 fn read(rev: i64, method: &str, bytes: &[u8], event: &mut Value) -> Option<Vec<u8>> {
     Some(match method {
+        m::BATCH_GET_MESSAGE_REACTIONS => {
+            let req = BatchGetMessageReactionsRequest::decode(bytes).ok()?;
+            scoped(req.target)?;
+            BatchGetMessageReactionsResponse::default().encode_to_vec()
+        }
+        m::GET_RECENT_REACTIONS => {
+            GetRecentReactionsRequest::decode(bytes).ok()?;
+            GetRecentReactionsResponse::default().encode_to_vec()
+        }
+        m::GET_ROOM_ONLINE_COUNT => {
+            let req = GetRoomOnlineCountRequest::decode(bytes).ok()?;
+            if req.target?.room != Some(room_query_target::Room::ChatId(81)) {
+                return None;
+            }
+            GetRoomOnlineCountResponse::default().encode_to_vec()
+        }
         m::GET_DIALOGS => {
             let req = GetDialogsRequest::decode(bytes).ok()?;
             let k = match req.cursor.as_deref().unwrap_or("") {
@@ -239,7 +255,8 @@ pub fn reply(
         | usersservice::GET_USER_COMPLETE
         | accountservice::GET_SESSIONS
         | callsservice::LIST_ACTIVE_CALLS => authority.reply(mode, method, bytes),
-        accountservice::GET_PRIVACY
+        m::GET_POLL_RESULTS
+        | accountservice::GET_PRIVACY
         | accountservice::GET_NOTIFICATION_SETTINGS
         | accountservice::GET_CONTENT_SETTINGS
         | accountservice::GET_PROFILE_PHOTOS

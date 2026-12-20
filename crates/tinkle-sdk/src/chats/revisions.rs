@@ -49,7 +49,7 @@ impl ChatScope {
     pub(super) fn check_identity(&self, client: &Client) -> Result<String, TinkleError> {
         let _install = client
             .enrollment_lock
-            .try_lock()
+            .try_read()
             .map_err(|_| TinkleError::SecureStore)?;
         if client.is_locally_suspended() {
             return Err(closed());

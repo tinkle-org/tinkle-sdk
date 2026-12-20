@@ -126,11 +126,14 @@ pub fn reply(
                 | contactsservice::GET_CONTACTS
                 | contactsservice::GET_BLOCKED
                 | contactsservice::GET_SAVED
+                | rpc::GET_RECENT_REACTIONS
+                | rpc::BATCH_GET_MESSAGE_REACTIONS
+                | rpc::GET_POLL_RESULTS
                 | usersservice::GET_USERS
                 | usersservice::GET_USER_COMPLETE
         )
     {
-        // Use the foreground fixture's account-read policy without changing this dialog.
+        // Use the foreground fixture's background-read policy without changing this dialog.
         return super::cloud_bootstrap::reply(1, authority, mode, method, bytes, log);
     }
     if mode != Mode::Returning || !matches!(method, rpc::GET_HISTORY | rpc::GET_MESSAGES) {

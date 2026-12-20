@@ -938,7 +938,7 @@ impl Client {
                 // Restore enrollment -> connection lock order before protected
                 // evidence recheck. Unfinished status I/O remains admission-fenced.
                 drop(connection.take());
-                let _flow = self.enrollment_lock.lock().await;
+                let _flow = self.enrollment_lock.write().await;
                 let _source = self.connect_lock.lock().await;
                 if !self.retirement_source_matches(&binding).await {
                     superseded = true;

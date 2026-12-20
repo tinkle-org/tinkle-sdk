@@ -83,7 +83,7 @@ impl Client {
             authority.check(&caller)?;
             let _install = caller
                 .enrollment_lock
-                .try_lock()
+                .try_read()
                 .map_err(|_| E::ScopeChanged)?;
             if caller.is_locally_suspended()
                 || caller.owner_gone().is_cancelled()

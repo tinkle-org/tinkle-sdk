@@ -70,7 +70,7 @@ fn binding(scope: &Scope) -> Result<Sha256, SendError> {
     let client = &scope.client;
     let _install = client
         .enrollment_lock
-        .try_lock()
+        .try_read()
         .map_err(|_| SendError::Busy)?;
     let source = client
         .trust_source

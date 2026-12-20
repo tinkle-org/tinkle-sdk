@@ -890,6 +890,8 @@ mod tests {
         };
         let (connected, host) = tokio::join!(client.connect(), accept);
         connected.unwrap();
+        // The held post must not own InitConnect and block the concurrent denial.
+        client.account().get_sessions().await.unwrap();
         for kind in [Kind::Daily, Kind::Post] {
             client
                 .stage_prepared_publication(42, kind, uploads())
