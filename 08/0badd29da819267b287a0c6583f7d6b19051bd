@@ -1,0 +1,27 @@
+crates/tinkle-sdk/src/chats/remote/tests.rs
+  s_997d026bbcd230::t_73c35eeeb3cfdb 725
+  s_997d026bbcd230::t_6a7bf71b7de055 726-729
+crates/tinkle-sdk/src/self_profile/local.rs
+  s_997d026bbcd230::t_73c35eeeb3cfdb 42-46
+crates/tinkle-sdk/src/self_profile.rs
+  s_997d026bbcd230::t_73c35eeeb3cfdb 10-14
+crates/tinkle-sdk/src/updates/account_tests.rs
+  s_997d026bbcd230::t_73c35eeeb3cfdb 311-317,319-323,331,334
+  s_997d026bbcd230::t_6a7bf71b7de055 324-329
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "080badd29da819267b287a0c6583f7d6b19051bd",
+  "prompts": {},
+  "sessions": {
+    "s_997d026bbcd230": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d795ead3effeSDSoIjuXNcrDpv",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
