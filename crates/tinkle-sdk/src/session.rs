@@ -73,7 +73,7 @@ pub enum SessionSignOutReason {
 pub struct SessionState {
     /// Monotonic local projection revision; it is not a server journal checkpoint.
     pub revision: u64,
-    /// The same authoritative view returned by Client::session_status.
+    /// The same authoritative status returned by Client::session_status.
     pub status: SessionStatus,
     /// First sign-out cause, retained through cleanup failure and retries.
     pub reason: Option<SessionSignOutReason>,
@@ -234,7 +234,7 @@ impl Drop for SessionStateSubscription {
     }
 }
 
-/// Client-lifetime MPSC owner. Its reducer never awaits I/O, UI, or a consumer.
+/// Client-lifetime MPSC owner. Its reducer never awaits I/O or a consumer.
 /// Producers drain under one short lock so even a synchronous security fence is
 /// immediately reflected in queries. There is no detached lifecycle task to self-join.
 pub(crate) struct SessionCoordinator {
@@ -421,7 +421,7 @@ impl SessionCoordinator {
         owner.active_on(generation) && owner.demand == demand && !owner.dirty
     }
 
-    // An outstanding review makes the prior display stale even before SQLite withdrawal.
+    // An outstanding review makes the prior snapshot stale even before SQLite withdrawal.
     pub(crate) fn preference_epoch(&self, generation: &Arc<LiveGeneration>) -> Option<(u128, u64)> {
         let owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
         owner
@@ -742,7 +742,7 @@ impl Reducer {
 }
 
 impl Client {
-    /// Inspect the same serialized authoritative view delivered to the app consumer.
+    /// Inspect the same serialized authoritative state delivered to the subscriber.
     pub async fn session_status(&self) -> SessionStatus {
         self.session_state.status()
     }

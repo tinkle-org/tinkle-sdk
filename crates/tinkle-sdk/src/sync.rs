@@ -224,7 +224,7 @@ impl Drop for ReconcileClaim {
 /// (crate-internal; apps observe [`SyncEvent`] via [`crate::Client::next_event`]).
 pub struct SyncManager {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) cloud_status: std::sync::Mutex<(CloudSyncStatus, u64)>,
+    pub(crate) cloud_status: std::sync::Mutex<(CloudSyncStatus, (u64, u64))>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) cloud_hints: std::sync::atomic::AtomicU64,
     #[cfg(not(target_arch = "wasm32"))]

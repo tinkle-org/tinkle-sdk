@@ -1,4 +1,4 @@
-//! One-shot native cache queries; no subscription or screen lifetime crosses the boundary.
+//! One-shot native cache queries without subscriptions.
 use crate::{FfiError, TinkleClient};
 use tinkle_sdk::local_reads as core;
 

@@ -93,6 +93,7 @@ pub(crate) fn hints(entries: &[p::Update]) -> Hints {
                 };
                 let t = match change {
                     Change::HistoryChanged(x) => x.target,
+                    Change::ConversationAccessChanged(x) => x.target,
                     Change::MessageChanged(x) if x.message_id > 0 && x.body_revision > 0 => {
                         x.target
                     }

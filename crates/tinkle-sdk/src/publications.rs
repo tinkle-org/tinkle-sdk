@@ -795,7 +795,7 @@ mod tests {
         let target = p::Target {
             kind: Some(p::target::Kind::UserId(7)),
         };
-        // Poll once offline and do not advance the composer until Returning is live.
+        // Poll once offline and do not advance the attachment send until Returning is live.
         let mut send =
             Box::pin(sending.send_chat_media(42, target, [uploads(), uploads()].concat()));
         assert!(futures_util::poll!(&mut send).is_pending());

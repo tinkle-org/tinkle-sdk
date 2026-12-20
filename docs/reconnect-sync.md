@@ -54,16 +54,60 @@ retained projection and use targeted confirmation/revocation under
 `Any` URL: `SessionChanged` demands review refresh. It is not a durable journal
 event or authorization proof; malformed recognized payloads are discarded.
 
-## Synchronization (reconciliation contract)
+## Session-owned chat synchronization
 
-Native SQLite clients can call `start_foreground_sync()` to opt into account-wide
-reads on the existing supervisor. iOS calls it after activation or restoration
-binds the account cache, not when a conversation is first opened. Ordinary
-`connect` and target-only `start` do not opt in. The same mode enables the
-independent foreground configuration reader; configuration freshness is not
-conversation coverage.
+On an ACTIVE Returning session with SQLite, the [supervisor](../crates/tinkle-sdk/src/cloud.rs)
+owns dialog and message repair. No query, subscription, or waiting reader is
+required. [Local queries](chat-queries.md#sqlite-only-queries) read committed
+state. Subscribe to [chat revisions](chat-queries.md#local-revision-subscription)
+and repeat the query on change. Neither operation requests synchronization.
 
-Each ACTIVE Returning generation scans unfiltered `GetDialogs` with `hash=0`,
+| Entry point | Work performed |
+| --- | --- |
+| `connect()` alone | Establishes a manual connection. Admitted updates can write SQLite and record repair demand, but connecting alone does not start the repair supervisor. |
+| `start(targets)` | Rechecks hinted dialog removals and scans unfiltered `GetDialogs` on dialog invalidation. Runs pending message repairs even for targets outside `targets` and the dialog list. Does not start account-wide history discovery. |
+| `start_foreground_sync()` | Uses the same supervisor for account-wide discovery and the same message repair queue. Also enables the configuration reader and [room sampling](chat-queries.md#live-activity-and-online-counts). |
+
+Dialog hints can coalesce. Ordinary supervised repair retries failed reads and
+checks for newer demand. During foreground discovery, a changed dialog revision
+restarts discovery without discarding queued target work or history offsets.
+An explicit removal still needs an [authoritative recheck](chat-queries.md#connected-list-invalidation).
+
+### Message updates and repair
+
+On a current Returning connection, recognized [live notifications](../crates/tinkle-sdk/src/client.rs)
+and typed replies routed through [`service_catalog::invoke`](../crates/tinkle-sdk/src/service_catalog.rs)
+can supply [message updates](../crates/tinkle-sdk/src/updates/messages.rs)
+(`Update.change` tags 1–4 and 12). The SDK distinguishes disclosed data from
+requests to fetch it:
+
+| Change | Local effect |
+| --- | --- |
+| `MessageAdded`, `MessageEdited` | Merge an eligible disclosed body and its file references under the current scope, revision, and tombstone checks. Require positive `accept_seq` and `body_revision` and zero TTL. Do not create a dialog from the body. |
+| `MessagesRemoved` | Apply explicit removals for the named target. Validate 1–100 distinct positive IDs, removal scopes, and any supplied revisions. A later stale body cannot undo a removal. |
+| `HistoryChanged`, `MessageChanged` | Request authoritative target reads. Even a deletion or invalidation marker alone does not remove a body or set a revision floor. |
+
+For these live and reply paths, the [SQLite transaction](../crates/tinkle-sdk-storage/src/updates/messages.rs)
+records repair demand by principal, deployment, and target together with any
+admitted changes. A changed projection can prevent stale hydration while still
+allowing repair. Neither delivery advances a target journal or recipient
+checkpoint. A cache failure does not authorize replaying the command.
+
+The supervisor claims outstanding targets for `ListMessageChanges` and
+`GetHistory`. A [repair claim](../crates/tinkle-sdk-storage/src/cloud.rs)
+clears only when both reads finish for that pass. New demand invalidates an
+in-flight claim; interrupted work can be reclaimed after restart.
+
+In contrast, [test-only recipient catch-up](rpc-inventory.md#recipient-catch-up--internal-rust-experiment-only)
+validates the whole page before committing message changes, requested reads,
+and the next checkpoint together. The [message fixtures](../crates/tinkle-sdk/src/updates/message_tests.rs)
+exercise typed replies, reordered live notifications, and recipient rollback
+separately.
+
+### Foreground scan
+
+With foreground sync enabled, each ACTIVE Returning generation scans
+unfiltered `GetDialogs` with `hash=0`,
 following opaque continuations even across empty pages. Exhaustion ends a live
 scan; it does not authorize deleting any local dialog. Discovery interleaves
 with due per-target journal and history pages. Each turn admits one discovery
@@ -74,13 +118,16 @@ tombstones and revision floors as other snapshots. No attachment download or
 message submission is part of the scan. After interruption, rediscovery resumes
 the unfinished tail, then revisits the head for arrivals during the interruption.
 
-`cloud_sync_status()` (`cloudSyncStatus()` on iOS) reports `CaughtUp` only for
-an exhausted discovery pass whose disclosed targets all have explicit journal
+`cloud_sync_status()` reports `CaughtUp` only for
+an exhausted discovery pass whose queued targets all have explicit journal
 and history boundaries on the current connection. It is not a server snapshot
 or proof that no later changes exist. A missing boundary with no usable next
 offset remains `Unknown`; failed reads/commits retry without discarding other
 targets' work. Offline, suspended, manual and pre-admission clients report
-`Unknown`, irrespective of local row count.
+`Unknown`, irrespective of local row count. This status is separate from
+[local coverage](chat-queries.md#coverage-and-continuations).
+
+## Synchronization (reconciliation contract)
 
 Conversations are addressed by `Target` (`target::Kind::UserId` for
 direct messages, `target::Kind::ChatId` for groups; kind names `"user"`
@@ -127,16 +174,10 @@ cursor checkpoints and uncertain mutations must not be carried into fresh state.
    entirely: a page that starts higher than the requested bound does not
    imply the skipped past was disclosed — full-history repair stays the
    responsibility of history fetches, not of the journal alone.
-7. Hydrate bodies with `GetMessages{target, message_ids}` (unary, same
-   transport choice). Batches larger than `MAX_MESSAGE_IDS_PER_REQUEST`
-   (100) are rejected, never truncated: callers must chunk
-   (`chunk_message_ids`) preserving order. Undisclosable ids (unknown,
-   deleted, revoked, below visibility) are omitted, never errors; order is
-   unspecified. A fetched body shares the message's stable `accept_seq`
-   token, which cannot rank copies: when two bodies for one message id
-   disagree, keep the fresher by later `edit_date`; an absent `edit_date`
-   never beats a dated one. Learn which edits and removals happened
-   through `ListMessageChanges`, not by diffing fetched bodies.
+7. The SDK hydrates bodies with `GetMessages` in batches of up to 100 IDs
+   for one target. Omission is not proof of deletion. The SDK applies the
+   freshness rules above and uses `ListMessageChanges` for edits and
+   removals rather than diffing fetched bodies.
    An explicit `body_invalidated=true` nonterminal marker is different from an
    omitted fetch result: it authorizes identity-only eviction at its positive
    `message_revision`, with no body or new presentation values. Reconciliation
@@ -152,12 +193,9 @@ cursor checkpoints and uncertain mutations must not be carried into fresh state.
    it with backoff while `reconcile_now()` triggers an immediate retry.
    There is no replay distance to bound and no rebuild to enter — no
    `max_replay_distance`, no `RebuildRequired`, no snapshot fencing.
-9. History (`load_history`) and dialogs (`load_dialogs`) live outside the
-   journal: they never advance or reset accept positions. Pair snapshots
-   with cache hydration (`HydrateCache`) for offline reads; `NetworkOnly`
-   snapshots are returned without caching, while `HydrateCache` snapshots
-   commit authoritative bodies into message rows via the same-cursor path
-   (the journal cursor itself never moves on either policy).
+9. Dialog discovery and history repair can update SQLite without moving
+   journal positions. The SDK manages server continuations. Hosts page
+   through committed data using [local cursors](chat-queries.md#coverage-and-continuations).
 10. Sends persist `{request, idempotency_key≠0}` before transmitting. Supervised
      immediate-media and album sends recover lost replies with
      `GetSendStatus` using the original target and key, never by submitting again.
@@ -167,9 +205,9 @@ cursor checkpoints and uncertain mutations must not be carried into fresh state.
 
 ## Demand-driven contract (hosts)
 
-- Consume `next_event()`; refresh on `ConversationChanged`/
-  `MessagesChanged` (cache reads or `get_messages` hydration), drop cache
-  rows on `ConversationRemoved`, and call `reconcile_now()` after
+- Consume `next_event()`; reread [local snapshots](chat-queries.md#scoped-chat-references)
+  on `ConversationChanged` or `MessagesChanged`, discard displayed rows on
+  `ConversationRemoved`, and call `reconcile_now()` after
   `ReconcileFailed`. There is nothing to acknowledge: positions advance
   inside the SDK as journals reconcile.
 - Poll `target_cursor(target_key)` for authoritative UI progress
@@ -183,11 +221,9 @@ cursor checkpoints and uncertain mutations must not be carried into fresh state.
   means untracked, or no live manager while offline/suspended — so hosts
   must not drop tracked conversations on a status `None` during
   reconnect.
-- Journal reads (`get_messages`, `list_message_changes`) and snapshots
-  (`load_history`, `load_dialogs`) never move accept positions. Pair
-  snapshots with `HydrateCache` for offline reads; journal hydration
-  (`GetMessages`) follows `accept_seq`/`edit_date` freshness, never
-  position movement.
+- Use `cloud_sync_status()` for [foreground scan progress](#foreground-scan).
+  Neither a local revision nor the end of a local page sequence establishes
+  that synchronization has finished.
 
 ## What this SDK does not claim
 

@@ -68,20 +68,31 @@ mod sending;
 mod text;
 pub mod thread_messages;
 pub use authored_sends::{AuthoredSendInput, AuthoredSendSnapshot, AuthoredSendState};
-pub use text::{ComposerTextResult, ComposerTextState};
+pub use text::{TextSendResult, TextSendState};
+mod chats;
 pub mod local_reads;
 mod service_catalog;
 mod services;
 mod transfers;
 mod video;
-mod views;
 pub use account::AccountEnrollmentObservation;
 pub use account::{
     AccountAuthorization, AccountAuthorizationState, AccountAuthorizationSubscription,
     AccountCleanup, AccountDeletion, AccountNetwork, AccountSession, AccountSignOutReason,
-    AccountState, AccountStateSubscription, AccountStatus, OwnerPhotoGalleryView, SelfProfile,
+    AccountState, AccountStateSubscription, AccountStatus, OwnerPhotoGallery, SelfProfile,
     SelfProfileSubscription, SensitiveContentOutcome, SensitiveContentPreference,
 };
+pub use chats::activity::*;
+pub use chats::engagement::*;
+pub use chats::ChannelHistoryScope;
+pub use chats::{
+    Chat, ChatHistorySnapshot, ChatListSnapshot, ChatOutboxSummary, ChatRevisionSubscription,
+    LocalChatPage, LocalCoverage, LocalMessageLookup, LocalMessagePage, LocalMessageSearch,
+    LocalThreadPage, MessageThread,
+};
+pub use chats::{LocalReactorPage, LocalReadState, LocalUnreadPage, LocalVoterPage, Reactor};
+pub use chats::{MessageContentEdit, MessageEntity, MessageEntityKind};
+pub use chats::{MessageEdit, MessageMutationControl, MessagePinScope, MessagePins, RemovalMode};
 pub use sending::{
     FfiMediaError, FfiOutgoingJob, FfiOutgoingJobSummary, FfiOutgoingState, FfiSendError,
     FfiSendRetry,
@@ -94,17 +105,12 @@ pub use video::{
     FfiDecodedVideo, FfiDecodedVideoFrame, FfiPlatformVideoDecoder, FfiVideoDecodeLimits,
     FfiVideoEvidence, FfiVideoInput,
 };
-pub use views::{
-    AppViewBody, AppViewDialog, AppViewReset, AppViewSubscription, Chat, ChatDraft,
-    ChatHistoryPage, ChatHistorySnapshot, ChatListPage, ChatListSnapshot, ChatMessageLookup,
-    ChatOutboxSummary, MessageThread, OlderChats, OlderMessages,
-};
 pub mod client;
 pub mod config;
 pub mod error;
 mod mobile_push;
 pub mod push;
-pub use mobile_push::{AppPushHint, AppPushPlatform, AppPushRoute};
+pub use mobile_push::{PushHint, PushPlatform, PushRoute};
 pub mod runtime;
 pub mod sqlite;
 pub mod store;

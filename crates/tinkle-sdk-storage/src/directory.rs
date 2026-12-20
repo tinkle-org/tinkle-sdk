@@ -3,7 +3,7 @@ use crate::{check_principal, Storage, StorageError as E};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 // Row zero owns the revision and complete-list projections. Positive rows survive
-// withdrawal as ID-only repair obligations, never as a source of display fields.
+// withdrawal as ID-only repair obligations, never as a source of profile fields.
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS directory_v1(
  principal TEXT NOT NULL, scope TEXT NOT NULL, user_id INTEGER NOT NULL CHECK(user_id>=0),

@@ -519,7 +519,7 @@ async fn recipient_rpc_page_routes_all_eight_policies_and_mixed_safety_without_p
 fn positive_message(target: &str, id: i64) -> p::Message {
     p::Message {
         target: Some(parse_target_key(target).unwrap()),
-        from_id: 7,
+        from_id: 42,
         message_id: id,
         accept_seq: Some(id),
         body_revision: Some(1),
@@ -655,7 +655,7 @@ fn all_eight_recipient_dispositions_are_negative_scoped_and_coalesced() {
         assert_eq!(work.blocked, blocked);
         assert_eq!(work.users.into_iter().collect::<Vec<_>>(), users);
         assert_eq!(work.slots.into_iter().collect::<Vec<_>>(), slots);
-        let mut page = Page::default();
+        let mut page = Page::new(OWNER.into());
         page.project(hint.change.unwrap(), "source").unwrap();
         assert!(page.applied.messages.is_empty() && page.applied.accepted.is_none());
     }
@@ -686,7 +686,7 @@ fn recipient_account_progress_withdrawal_and_repair_roll_back_and_publish_after_
         ..Default::default()
     };
     let pos = pass.position(&db, "recipient").unwrap();
-    let mut wake = db.view_wakes();
+    let mut wake = db.chat_wakes();
     let page = || Transition::Page {
         next: b"next",
         partial: true,

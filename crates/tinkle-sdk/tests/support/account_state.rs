@@ -28,7 +28,7 @@ where
                         reason.as_str(),
                         "directory scope changed"
                             | "account preference scope changed"
-                            | "view scope changed"
+                            | "read scope changed"
                     ) =>
                 {
                     tokio::task::yield_now().await;
@@ -46,7 +46,7 @@ async fn snapshot_retry_preserves_non_scope_errors_and_first_successful_value() 
     for reason in [
         "directory scope changed",
         "account preference scope changed",
-        "view scope changed",
+        "read scope changed",
     ] {
         let mut calls = 0;
         let value = stable_snapshot(|| {

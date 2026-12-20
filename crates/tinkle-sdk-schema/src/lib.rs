@@ -6,6 +6,9 @@
 //! refetch batching, and notification bindings).
 //! It never owns Syntra framing, handshake, or transport.
 
+pub mod activity;
+pub mod dialog_index;
+pub mod message_index;
 pub mod methods;
 pub mod proto;
 #[cfg(tinkle_async_actions)]

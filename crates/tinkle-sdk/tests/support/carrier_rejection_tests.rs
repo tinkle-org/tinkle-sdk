@@ -221,94 +221,44 @@ async fn malformed_send_status_refetch_still_withdraws_stale_disclosures() {
 
 #[tokio::test]
 async fn rejected_thread_pages_withdraw_without_publishing_or_retrying() {
-    use tinkle_sdk::thread_messages::ThreadReadError;
-
     let f = Fixture::new().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("thread-carrier.sqlite");
     let (client, _) = manual(&f, &path).await;
-    let mut foreign = body();
-    foreign.message_id = 2;
-    foreign.reply_to = Some(MessageReplyHeader {
-        thread_root_id: 99,
-        reply_to_message_id: 99,
-        ..Default::default()
-    });
-    for (bytes, broad, oversized) in [
-        (
-            ListThreadMessagesResponse {
-                messages: vec![foreign],
-                users: vec![data("foreign thread", None)],
-                count: 1,
-                ..Default::default()
-            }
-            .encode_to_vec(),
-            false,
-            false,
-        ),
+    let thread = client.chat(ChatId::Room(5)).unwrap().thread(1).unwrap();
+    for (bytes, expected) in [
         (
             ListThreadMessagesResponse {
                 users: vec![data("oversized sidecars", None); 513],
                 ..Default::default()
             }
             .encode_to_vec(),
-            true,
-            false,
+            "sidecar",
         ),
-        (vec![0xff], true, false),
-        (vec![0; syntra_core::MAX_FRAME_BYTES], true, true),
+        (vec![0xff], "codec"),
+        (vec![0; syntra_core::MAX_FRAME_BYTES], "size"),
     ] {
         let calls = seed(&client, &f).await;
         script_bytes(&f, messages::LIST_THREAD_MESSAGES, bytes);
         let result = client
-            .load_thread_messages(OWNER, "target:room:5".into(), 1, None, 10, None)
+            .messages()
+            .list_thread_messages(ListThreadMessagesRequest {
+                target: target(),
+                message_id: 1,
+                limit: 10,
+                ..Default::default()
+            })
             .await;
-        if oversized {
-            assert!(
-                matches!(result, Err(ThreadReadError::Client(error)) if error.code() == ErrorCode::ResourceExhausted)
-            );
-        } else {
-            assert!(matches!(result, Err(ThreadReadError::InvalidResponse)));
+        match expected {
+            "codec" => assert!(matches!(result, Err(TinkleError::Codec(_)))),
+            "size" => assert_eq!(result.unwrap_err().code(), ErrorCode::ResourceExhausted),
+            // A bad sidecar alone cannot rewrite the underlying service receipt.
+            "sidecar" => assert!(result.unwrap().messages.is_empty()),
+            _ => unreachable!(),
         }
-        withdrawn(&client, &f, calls, broad).await;
+        let local = thread.local_messages(None, 10).await.unwrap();
+        assert!(local.replies.is_empty());
+        withdrawn(&client, &f, calls, true).await;
     }
-
-    let calls = seed(&client, &f).await;
-    let mut removed = body();
-    removed.message_id = 2;
-    removed.reply_to = Some(MessageReplyHeader {
-        thread_root_id: 1,
-        reply_to_message_id: 1,
-        ..Default::default()
-    });
-    let db = Storage::open(path.to_str().unwrap()).unwrap();
-    db.apply_journal_page_fenced(
-        &format!("user:{OWNER}"),
-        "target:room:5",
-        &tinkle_sdk_storage::CacheOps {
-            remove_messages: vec![("target:room:5".into(), 2)],
-            ..Default::default()
-        },
-        1,
-        0,
-    )
-    .unwrap();
-    reply(
-        &f,
-        messages::LIST_THREAD_MESSAGES,
-        ListThreadMessagesResponse {
-            messages: vec![removed],
-            users: vec![data("tombstoned thread reply", None)],
-            count: 1,
-            ..Default::default()
-        },
-    );
-    assert!(matches!(
-        client
-            .load_thread_messages(OWNER, "target:room:5".into(), 1, None, 10, None)
-            .await,
-        Err(ThreadReadError::ScopeChanged)
-    ));
-    withdrawn(&client, &f, calls, false).await;
     client.stop().await;
 }

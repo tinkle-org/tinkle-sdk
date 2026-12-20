@@ -215,7 +215,7 @@ impl Client {
                 client.check_push_connection()?;
                 generation.dialogs.with_revision(revision, || Ok(()))
             };
-            let mut scan = crate::views::DialogScan::default();
+            let mut scan = crate::chats::DialogScan::default();
             for _ in 0..50 {
                 if !hint.eligible(self, owner, platform).await? {
                     return Ok(None);

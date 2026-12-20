@@ -148,7 +148,7 @@ observation; exact current retirement invokes retained local-only cleanup. See
 `crates/tinkle-sdk/src/session.rs` owns the single retained `SessionState`
 projection. Typed producers enter a bounded MPSC queue consumed by one serialized
 reducer, which assigns local revisions without awaiting UI, network, or storage.
-`Client::session_status()` reads the same lifecycle view delivered by
+`Client::session_status()` reads the same lifecycle state delivered by
 `Client::subscribe_session_state()`, not a separate event-derived status.
 
 One `SessionStateSubscription` consumer receives the initial/latest snapshot.
@@ -207,8 +207,10 @@ recognized runtime notifications by exact `google.protobuf.Any` type URL:
 `SessionChanged` demands an authoritative session refresh; it cannot change
 authorization or advance a message checkpoint. Retired connectivity notifications
 are ignored. Current user profiles expose viewer-filtered presence where disclosed;
-omission or explicit unknown is not offline. Malformed recognized payloads are discarded;
-other payloads remain conversation reconciliation hints. Per-target `ListMessageChanges`
+omission or explicit unknown is not offline. Malformed recognized payloads are discarded.
+On a current Returning connection, [message updates](reconnect-sync.md#message-updates-and-repair)
+can commit disclosed bodies, explicit removals, and repair requests to SQLite
+without a subscriber. Per-target `ListMessageChanges`
 pages hydrate with `GetMessages`, then cache rows and accept positions commit
 atomically. Paged history repair retains continuation, window budgets and scope
 fences. History and dialog snapshots never forge journal progress.
@@ -229,8 +231,9 @@ live markers. No presentation is replayed from retired managers or durable state
 Hosts must still check original expiry and their current UI account before rendering;
 receiving a presentation event does not establish that an animation was displayed.
 
-`Client::load_dialogs` captures database identity, principal incarnation and a bounded
-principal-local cache revision before I/O. Cache changes can conservatively reject the
+[Dialog synchronization](reconnect-sync.md#session-owned-chat-synchronization)
+captures database identity, principal incarnation, and the principal's local
+cache revision before I/O. Cache changes can conservatively reject the
 page, including rebuild/wipe followed by revalidation. Known removed heads or bodies
 reject the snapshot rather than inventing a head or unread count. Visibility checks,
 dialog metadata and insert-only entity/file hydration commit in one transaction;
@@ -302,13 +305,13 @@ bytes offline; they do not issue the RPCs.
 
 ### Shared message search
 
-`Messages::search(SearchRequest)` and the UniFFI `messages_search` protobuf-byte
-adapter are the single application search surface. There is no separate public
-cache search request, snippet model or local-only search method. The shared
-`Entity`/`EntityType` and `Reaction.custom_emoji_id` are generated application
-protobuf types; custom emoji retain their exact captured asset version.
+Use [`Client::search_local_messages`](chat-queries.md#messages-and-search)
+or `TinkleClient.searchLocalMessages` to search disclosed SQLite data. This
+query uses `LocalMessageSearch` and [local cursors](chat-queries.md#coverage-and-continuations).
+It never requests server results.
 
-New searches try the server once. Only known local `NotConnected` or
+The separate [service search](../crates/tinkle-sdk/src/cache_search.rs) tries
+the server once for a new search. Only known local `NotConnected` or
 `NetworkUnavailable` errors may select native SQLite when configured and current
 admission checks pass. All Syntra runtime/RPC errors propagate, including
 Unavailable (status 14): it can report a current READ authority outage, not loss

@@ -8,6 +8,15 @@ use prost::Message;
 use std::sync::Arc;
 use tinkle_sdk_schema::proto as p;
 
+pub(crate) mod engagement;
+
+pub(crate) fn valid_operation_key(uuid: &str) -> bool {
+    crate::enrollment::uuid(uuid)
+        && uuid.bytes().all(|b| !b.is_ascii_uppercase())
+        && uuid.as_bytes()[14] == b'4'
+        && matches!(uuid.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
+}
+
 struct Attempt {
     caller: Client,
     scope: Arc<Scope>,
@@ -34,11 +43,7 @@ impl Attempt {
         let (uuid, body) = scope
             .store(move |db, p, s| db.retain_community(p, s, inc, &subject, &fresh, &candidate))
             .await?;
-        if !crate::enrollment::uuid(&uuid)
-            || !uuid.bytes().all(|b| !b.is_ascii_uppercase())
-            || uuid.as_bytes()[14] != b'4'
-            || !matches!(uuid.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
-        {
+        if !valid_operation_key(&uuid) {
             return Err(E::Storage);
         }
         let request = build(&uuid);
@@ -89,30 +94,11 @@ impl Client {
         owner: i64,
         target: p::Target,
     ) -> Result<Option<u64>, E> {
-        let slot = format!("history/{}", crate::client::target_key_of(&target)?);
-        let (a, r) = Attempt::prepare(self, owner, slot, |id| p::DeleteHistoryRequest {
-            target: Some(target),
-            revoke: Some(false),
-            operation_id: id.into(),
-            ..Default::default()
-        })
-        .await?;
-        let reply = a.caller.messages().delete_history(r).await?;
-        if !reply.success || reply.operation_id != a.uuid {
-            return Err(E::Conflict);
-        }
-        match reply.completed {
-            Some(true) => {
-                a.finish().await?;
-                Ok(None)
-            }
-            Some(false) => {
-                a.scope.check()?;
-                a.caller.transfer_application_fence()?;
-                Ok(Some(reply.processed_count))
-            }
-            None => Err(E::Conflict),
-        }
+        let id = match target.kind.ok_or(E::InvalidRequest)? {
+            p::target::Kind::UserId(id) => crate::ChatId::User(id),
+            p::target::Kind::ChatId(id) => crate::ChatId::Room(id),
+        };
+        self.chat(id)?.delete_own_history_step(owner).await
     }
     pub async fn start_private_bot(&self, owner: i64, bot: i64) -> Result<(), E> {
         positive(bot)?;
@@ -179,6 +165,9 @@ impl Client {
             .ok_or(E::Conflict)?;
         if m.target != Some(target) || m.message_id != message {
             return Err(E::Conflict);
+        }
+        if recent {
+            engagement::queue_saved_choices(&a).await?;
         }
         a.finish().await
     }

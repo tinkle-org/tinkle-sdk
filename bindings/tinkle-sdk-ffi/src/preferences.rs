@@ -1,7 +1,6 @@
 //! Copied owner-only preferences. Missing snapshots mean unknown, never defaults.
 use crate::{
-    FfiError, OwnerPhotoGalleryView, SensitiveContentOutcome, SensitiveContentPreference,
-    TinkleClient,
+    FfiError, OwnerPhotoGallery, SensitiveContentOutcome, SensitiveContentPreference, TinkleClient,
 };
 use tinkle_sdk as sdk;
 
@@ -114,7 +113,7 @@ pub struct LocalSensitiveContent {
 #[derive(uniffi::Record)]
 pub struct LocalOwnerPhotoGallery {
     pub fresh: bool,
-    pub value: OwnerPhotoGalleryView,
+    pub value: OwnerPhotoGallery,
 }
 #[derive(uniffi::Record)]
 pub struct LocalSessionSummaries {
@@ -179,7 +178,7 @@ impl TinkleClient {
             .await?
             .map(|r| LocalOwnerPhotoGallery {
                 fresh: r.fresh,
-                value: OwnerPhotoGalleryView {
+                value: OwnerPhotoGallery {
                     revision: r.value.revision,
                     selected: r.value.selected,
                     ids: r.value.ids,

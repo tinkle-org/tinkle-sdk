@@ -1,7 +1,7 @@
 //! One-shot native cache queries. Results are local facts, not authoritative server pages.
 use crate::{
+    cache_read::read_db,
     client::{parse_target_key, target_key_of},
-    views::read_db,
     Client, Storage, TinkleError, TrustSource,
 };
 use prost::Message as _;
@@ -46,14 +46,17 @@ impl Client {
     ) -> Result<Vec<T>, TinkleError> {
         let authority = self.authorization.generation()?;
         let scope = self.transfer_application_fence()?;
-        let close = self.view_close.subscribe();
+        let close = self.read_scope_closed.subscribe();
         let principal = format!("user:{owner}");
         let check = || {
             let _install = self
                 .enrollment_lock
                 .try_lock()
                 .map_err(|_| TinkleError::SecureStore)?;
-            if self.is_locally_suspended() || self.retirement.has_pending_loss() {
+            if self.is_locally_suspended()
+                || self.session_state.denied()
+                || self.retirement.has_pending_loss()
+            {
                 return Err(TinkleError::Sync("local read admission unavailable".into()));
             }
             self.cache_read_admission(method, &principal)?;
@@ -161,15 +164,7 @@ impl Client {
                 {
                     return Err(corrupt());
                 }
-                // Don't disclose expiring content, pending schedules, or unrecognized delivery states.
-                if m.ttl_period != 0
-                    || !matches!(
-                        p::MessageScheduledState::try_from(m.scheduled_state),
-                        Ok(p::MessageScheduledState::Unspecified
-                            | p::MessageScheduledState::NotScheduled
-                            | p::MessageScheduledState::Sent)
-                    )
-                {
+                if !crate::chats::visible_for(p, &m) {
                     continue;
                 }
                 let content = match (m.call_summary, m.media) {

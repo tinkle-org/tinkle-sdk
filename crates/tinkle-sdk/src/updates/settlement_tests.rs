@@ -80,7 +80,7 @@ fn dispatch(db: &Storage, user: &str, job: OutgoingJob) -> OutgoingJob {
 }
 
 fn page(changes: impl IntoIterator<Item = Change>) -> Applied {
-    let mut page = Page::default();
+    let mut page = Page::new(USER.into());
     for change in changes {
         page.project(change, &support::trust().outbox_namespace())
             .unwrap();
@@ -338,7 +338,7 @@ fn replay_preserves_a_richer_reply_and_does_not_override_rejection_or_async_stat
 #[test]
 fn invalid_or_contradictory_receipts_reject_projection() {
     let source = support::trust().outbox_namespace();
-    let mut page = Page::default();
+    let mut page = Page::new(USER.into());
     page.project(accepted(KEY, ID), &source).unwrap();
     for invalid in [
         accepted(KEY, ID + 1),
@@ -392,7 +392,7 @@ fn immediate_non_file_media_retains_a_media_receipt_not_a_send_status() {
 }
 
 #[tokio::test]
-async fn list_updates_settles_lost_composer_reply_without_another_send() {
+async fn list_updates_settles_lost_text_reply_without_another_send() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use syntra_core::{
         proto::{frame, rpc_result, Frame, RpcResult},

@@ -1,6 +1,6 @@
-//! Owner-only display state. Queries never enter the transport or start repair.
+//! Owner-only preference state. Queries never enter the transport or start repair.
 use crate::{
-    client::self_profile::account_scope, views::read_db, Account, Client,
+    cache_read::read_db, client::self_profile::account_scope, Account, Client,
     SensitiveContentPreference, TinkleError,
 };
 use prost::Message;
@@ -139,7 +139,7 @@ struct Scope {
 impl Scope {
     async fn capture(client: &Client, owner: i64, remote: bool) -> Result<Self, TinkleError> {
         let (epoch, revision) = client.transfer_application_fence()?;
-        let mut client = client.for_view_scope(epoch, revision);
+        let mut client = client.for_read_scope(epoch, revision);
         if remote {
             let g = client.session_generation()?;
             if client
@@ -305,7 +305,7 @@ pub(crate) async fn gallery_before_change(
 
 impl Account<'_> {
     /// None also covers an explicitly unconfigured category. Only synchronization
-    /// distinguishes this from a miss; neither can supply display defaults.
+    /// distinguishes this from a miss; neither can supply preference defaults.
     pub async fn local_notification_preference(
         &self,
         owner: i64,

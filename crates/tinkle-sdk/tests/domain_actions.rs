@@ -9,6 +9,9 @@ use std::sync::{
 use tinkle_sdk::{Client, OutgoingRequest, OutgoingState as S, SendError, SendRetry, Storage};
 use tinkle_sdk_schema::proto as p;
 
+// Leave room for overlapping status reads and recovery under the eight shared send workers.
+static TEST_ADMISSION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 const UUID: &str = "11111111-1111-4111-8111-111111111111";
 fn target() -> Option<p::Target> {
     Some(p::Target {
@@ -88,6 +91,7 @@ fn asset() -> Option<p::StickerAssetSource> {
 /// Real encrypted request fixtures return owning-domain status snapshots, never cached-body authority.
 #[tokio::test]
 async fn all_photo_and_asset_owners_persist_original_keys_and_cancel_claimed_work() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
     for terminal in [3, 4, 5] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = support::config(listener.local_addr().unwrap());
@@ -441,6 +445,7 @@ fn send_status(keys: &[i64], state: i32, withheld: bool) -> p::SendStatus {
 /// A lost response survives restart; receipt order and current-body reads never resurrect old media.
 #[tokio::test]
 async fn lost_album_and_single_send_recover_current_bodies_and_all_ordered_receipts() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
     for album in [false, true] {
         for withheld in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -639,6 +644,7 @@ async fn lost_album_and_single_send_recover_current_bodies_and_all_ordered_recei
 /// Invalid UUIDs, zero numeric keys, recursive unknown fields and mismatched owner methods consume no job.
 #[tokio::test]
 async fn invalid_domain_inputs_and_unknown_fields_never_create_jobs() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
     let storage = Arc::new(Storage::open_in_memory().unwrap());
     let client = Client::new_sqlite(
         support::config("127.0.0.1:1".parse().unwrap()),
@@ -683,6 +689,7 @@ async fn invalid_domain_inputs_and_unknown_fields_never_create_jobs() {
 
 #[tokio::test]
 async fn durable_sticker_update_requires_source_or_fallback_and_validates_present_source() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
     let client = Client::new_sqlite(
         support::config("127.0.0.1:1".parse().unwrap()),
         support::source(),
@@ -744,6 +751,7 @@ async fn durable_sticker_update_requires_source_or_fallback_and_validates_presen
 /// Current withheld responses stay withheld, while private remembered IDs reject later identity swaps.
 #[tokio::test]
 async fn accepted_identity_is_immutable_across_withholding_and_restart() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("cache.sqlite");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -855,6 +863,7 @@ async fn accepted_identity_is_immutable_across_withholding_and_restart() {
 /// Individually valid partial disclosures must not poison durable evidence when combined.
 #[tokio::test]
 async fn alternating_album_disclosures_validate_merged_evidence_before_commit() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
     for conflict in ["duplicate-message", "different-album", "none"] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = support::config(listener.local_addr().unwrap());
@@ -992,6 +1001,7 @@ async fn alternating_album_disclosures_validate_merged_evidence_before_commit() 
 /// A wire capacity error can follow owner admission; status failures never authorize resubmission.
 #[tokio::test]
 async fn resource_exhausted_keeps_submission_uncertain_and_recovery_read_only() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = support::config(listener.local_addr().unwrap());
     let phase = Arc::new(AtomicI32::new(0));
@@ -1110,6 +1120,7 @@ async fn resource_exhausted_keeps_submission_uncertain_and_recovery_read_only() 
 /// Revalidated history has no tombstone for an unknown accepted ID; an old job cannot adopt it.
 #[tokio::test]
 async fn recovery_retains_success_without_hydrating_across_original_history_boundary() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = support::config(listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -1204,6 +1215,7 @@ async fn recovery_retains_success_without_hydrating_across_original_history_boun
 /// A status fetched for a retired account cannot update its pending row or leak into the new account.
 #[tokio::test]
 async fn delayed_action_status_is_fenced_by_account_replacement() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = support::config(listener.local_addr().unwrap());
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -1532,6 +1544,7 @@ fn action_hint_cases() -> Vec<HintCase> {
 /// In-flight hints require another read. Restart polls only pending work and sends due for hydration.
 #[tokio::test]
 async fn status_pushes_redemand_inflight_reads_and_restart_skips_settled_actions() {
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
     use std::sync::atomic::AtomicUsize;
     use syntra_core::secure_channel::{self, Mode, Secret32};
     use syntra_runtime::{ConnectionConfig, FnHandler, HandlerOutcome};

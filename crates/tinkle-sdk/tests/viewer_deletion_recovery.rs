@@ -10,14 +10,14 @@ use std::sync::{
 use tinkle_sdk::{Client, Storage};
 use tinkle_sdk_schema::proto as p;
 
-/// The caller's view uses its peer ID, not the sender's view of the same direct conversation.
+/// The caller and sender use different peer IDs for the same direct conversation.
 fn target(actor: i64) -> p::Target {
     p::Target {
         kind: Some(p::target::Kind::UserId(if actor == 1 { 2 } else { 1 })),
     }
 }
 
-/// One immutable acceptance identity is visible independently in each participant's view.
+/// Each participant's history independently records the same immutable acceptance identity.
 fn body(actor: i64) -> p::Message {
     p::Message {
         message_id: 10,

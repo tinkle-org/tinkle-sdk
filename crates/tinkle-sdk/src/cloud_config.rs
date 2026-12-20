@@ -1,4 +1,4 @@
-//! Display-only Help configuration. Neither body participates in RPC admission or routing.
+//! Read-only Help configuration. Neither body participates in RPC admission or routing.
 use crate::{
     liveness::{AbortTask, LiveGeneration},
     Client, Storage, TinkleError, TrustSource,
@@ -104,7 +104,7 @@ async fn load(
 }
 
 impl Client {
-    /// Local-only; requires the installed enrollment owner even to display a stale row.
+    /// Local-only; requires the installed enrollment owner even to read a stale row.
     pub async fn cloud_config(
         &self,
         owner: i64,
@@ -172,7 +172,7 @@ impl Client {
     ) -> Option<AbortTask> {
         let db = self.sqlite_storage()?;
         let caller = self
-            .for_view_scope(self.reconcile_epoch(), generation.source_revision)
+            .for_read_scope(self.reconcile_epoch(), generation.source_revision)
             .for_session_generation(generation.clone());
         let gone = self.owner_gone();
         let disconnect = crate::account_sync::Disconnect::arm(&generation);

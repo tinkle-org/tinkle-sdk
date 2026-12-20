@@ -195,26 +195,26 @@ async fn scheduled_start_and_cancel_require_exact_revision_and_read_back_once() 
         let (c, host, _dir) = scheduled(peer.clone()).await;
         assert!(c.group_membership(71).await.is_err());
         let group = c.group_membership(42).await.unwrap();
-        let view = || group.management(19, false, LegacyCheck::RoomSlotEmpty);
+        let manage = || group.management(19, false, LegacyCheck::RoomSlotEmpty);
         let command = |revision| match method {
             m::START_SCHEDULED_GROUP_CALL => Command::Start { call: 17, revision },
             _ => Command::Cancel { call: 17, revision },
         };
         assert!(matches!(
-            view().await.unwrap().confirm(command(2)).await,
+            manage().await.unwrap().confirm(command(2)).await,
             Err(tinkle_sdk::TinkleError::Sync(_))
         ));
-        assert!(!view().await.unwrap().pending());
+        assert!(!manage().await.unwrap().pending());
         assert_eq!(peer.lock().unwrap().methods, [GET_CHATS, m::GET_GROUP_CALL]);
-        let outcome = view().await.unwrap().confirm(command(1)).await.unwrap();
+        let outcome = manage().await.unwrap().confirm(command(1)).await.unwrap();
         assert_eq!(outcome, expected);
-        assert!(!view().await.unwrap().pending());
+        assert!(!manage().await.unwrap().pending());
         assert!(group.selected().await.unwrap().is_none());
         assert_eq!(
             &peer.lock().unwrap().methods[2..],
             [GET_CHATS, m::GET_GROUP_CALL, method, m::GET_GROUP_CALL]
         );
-        // A fresh view of the winning revision cannot reverse the transition.
+        // A fresh read of the winning revision cannot reverse the transition.
         let opposite = match expected {
             Outcome::Live => Command::Cancel {
                 call: 17,
@@ -226,7 +226,7 @@ async fn scheduled_start_and_cancel_require_exact_revision_and_read_back_once() 
             },
         };
         assert_eq!(
-            view().await.unwrap().confirm(opposite).await.unwrap(),
+            manage().await.unwrap().confirm(opposite).await.unwrap(),
             expected
         );
         assert_eq!(
@@ -246,14 +246,14 @@ async fn scheduled_start_denial_reads_back_scheduled_without_retry() {
     }));
     let (c, host, _dir) = scheduled(peer.clone()).await;
     let group = c.group_membership(42).await.unwrap();
-    let view = || group.management(19, false, LegacyCheck::RoomSlotEmpty);
+    let manage = || group.management(19, false, LegacyCheck::RoomSlotEmpty);
     let start = Command::Start {
         call: 17,
         revision: 1,
     };
-    let result = view().await.unwrap().confirm(start).await;
+    let result = manage().await.unwrap().confirm(start).await;
     assert_eq!(result.unwrap(), Outcome::Scheduled);
-    assert!(!view().await.unwrap().pending());
+    assert!(!manage().await.unwrap().pending());
     assert_eq!(
         peer.lock().unwrap().methods,
         [
@@ -268,7 +268,7 @@ async fn scheduled_start_denial_reads_back_scheduled_without_retry() {
 }
 
 #[tokio::test]
-async fn group_management_confirm_restart_race_and_stale_views() {
+async fn group_management_confirm_restart_race_and_stale_handles() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cfg = support::config(listener.local_addr().unwrap());
     let peer = Arc::new(Mutex::new(Peer {
@@ -313,13 +313,13 @@ async fn group_management_confirm_restart_race_and_stale_views() {
             .await
             .unwrap();
         assert!(fenced.confirm(create()).await.is_err());
-        let view = Arc::new(group.management(19, false, clear).await.unwrap());
-        let cmd = view.clone();
+        let handle = Arc::new(group.management(19, false, clear).await.unwrap());
+        let cmd = handle.clone();
         let send = tokio::spawn(async move { cmd.confirm(create()).await });
         tokio::time::timeout(std::time::Duration::from_secs(5), received.notified())
             .await
             .unwrap();
-        assert!(view.confirm(create()).await.is_err());
+        assert!(handle.confirm(create()).await.is_err());
         let pending = group.management(19, false, clear).await.unwrap();
         assert!(pending.pending());
         c.stop().await;
@@ -350,7 +350,7 @@ async fn group_management_confirm_restart_race_and_stale_views() {
     c.connect().await.unwrap();
     let _hosts = server.await.unwrap();
     let group = c.group_membership(42).await.unwrap();
-    let view = || group.management(19, false, clear);
+    let manage = || group.management(19, false, clear);
     assert!(!group.management(19, true, clear).await.unwrap().pending());
     // A newer writer's evidence is not ours to normalize and reissue with its original key.
     let db = rusqlite::Connection::open(&path).unwrap();
@@ -361,18 +361,18 @@ async fn group_management_confirm_restart_race_and_stale_views() {
     newer.extend([0x40, 1]); // unknown v1 evidence field
     db.execute("UPDATE group_management_v1 SET pending=?", [&newer])
         .unwrap();
-    assert!(view().await.is_err());
+    assert!(manage().await.is_err());
     assert_eq!(peer.lock().unwrap().creates.len(), 1);
     db.execute("UPDATE group_management_v1 SET pending=?", [&pending])
         .unwrap();
-    let uncertain = view().await.unwrap();
+    let uncertain = manage().await.unwrap();
     assert!(uncertain.pending());
     assert!(uncertain.confirm(create()).await.is_err());
     assert_eq!(peer.lock().unwrap().creates.len(), 1); // Reopen, reconnect and reads did not replay.
     assert!(uncertain.recover().await.is_err()); // ID received, matching lookup missing.
-    assert!(uncertain.recover().await.is_err()); // Cannot reuse the stale view.
+    assert!(uncertain.recover().await.is_err()); // Cannot reuse the stale handle.
     assert_eq!(
-        view().await.unwrap().recover().await.unwrap(),
+        manage().await.unwrap().recover().await.unwrap(),
         Outcome::Scheduled
     );
     {
@@ -390,7 +390,7 @@ async fn group_management_confirm_restart_race_and_stale_views() {
         user: 52,
         revision: 1,
     };
-    assert!(view().await.unwrap().confirm(invite()).await.is_err());
+    assert!(manage().await.unwrap().confirm(invite()).await.is_err());
     let confirmed = group
         .management(
             19,
@@ -401,7 +401,7 @@ async fn group_management_confirm_restart_race_and_stale_views() {
         .unwrap();
     assert!(confirmed.confirm(invite()).await.is_err());
     assert_eq!(
-        view().await.unwrap().recover().await.unwrap(),
+        manage().await.unwrap().recover().await.unwrap(),
         Outcome::Invited(88)
     );
     {
@@ -410,7 +410,7 @@ async fn group_management_confirm_restart_race_and_stale_views() {
         assert_eq!(p.invites[0], p.invites[1]);
         assert_eq!(p.invites[0].user_ids, [52]);
     }
-    assert!(view()
+    assert!(manage()
         .await
         .unwrap()
         .confirm(Command::Cancel {
@@ -419,14 +419,14 @@ async fn group_management_confirm_restart_race_and_stale_views() {
         })
         .await
         .is_err());
-    let stale = view().await.unwrap();
+    let stale = manage().await.unwrap();
     assert!(stale.pending());
     assert_eq!(
-        view().await.unwrap().recover().await.unwrap(),
+        manage().await.unwrap().recover().await.unwrap(),
         Outcome::Live
     ); // Concurrent start won, no End or second Cancel.
     assert!(stale.recover().await.is_err());
-    let old = view().await.unwrap();
+    let old = manage().await.unwrap();
     c.set_principal_user_id(81).await;
     assert!(old.confirm(create()).await.is_err());
     assert!(stale.recover().await.is_err());

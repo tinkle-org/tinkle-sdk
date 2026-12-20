@@ -4,6 +4,9 @@ use syntra_core::proto::{rpc_result::Outcome, RpcError, RpcRequest};
 use tinkle_sdk::{publications::Kind, ErrorCode, SendError, TinkleError};
 use tokio::sync::{mpsc, oneshot};
 
+#[path = "history_deletion.rs"]
+mod history_deletion;
+
 #[tokio::test]
 async fn community_scope_change_late_ack_and_exact_reopen() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

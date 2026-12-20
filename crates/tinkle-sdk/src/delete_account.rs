@@ -47,7 +47,7 @@ impl Client {
         let Some((principal, scope)) = self.deletion_scope().await else {
             return Ok(false);
         };
-        crate::views::read_db(move || db.account_deletion_pending(&principal, &scope)).await
+        crate::cache_read::read_db(move || db.account_deletion_pending(&principal, &scope)).await
     }
 }
 
@@ -106,7 +106,7 @@ impl Account<'_> {
                 }
                 if let Some(db) = caller.sqlite_storage() {
                     let writer = db.clone();
-                    let incarnation = crate::views::read_db(move || {
+                    let incarnation = crate::cache_read::read_db(move || {
                         writer.reserve_account_deletion(&owner, &scope)
                     })
                     .await?
@@ -156,7 +156,7 @@ impl Account<'_> {
                 Err(_) => return Ok(DeleteAccountOutcome::Unconfirmed),
             };
             if let Some((db, scope, incarnation)) = reservation {
-                crate::views::read_db(move || {
+                crate::cache_read::read_db(move || {
                     db.release_account_deletion(&principal, &scope, incarnation)
                 })
                 .await?;

@@ -115,6 +115,24 @@ pub fn reply(
         .find(|e| e.0 == method)
         .map_or("unknown", |e| e.0);
     log.lock().unwrap()["display_attempts"][name] = json!(true);
+    use tinkle_sdk_schema::methods::{accountservice, contactsservice, usersservice};
+    if mode == Mode::Returning
+        && matches!(
+            method,
+            accountservice::GET_PRIVACY
+                | accountservice::GET_NOTIFICATION_SETTINGS
+                | accountservice::GET_CONTENT_SETTINGS
+                | accountservice::GET_PROFILE_PHOTOS
+                | contactsservice::GET_CONTACTS
+                | contactsservice::GET_BLOCKED
+                | contactsservice::GET_SAVED
+                | usersservice::GET_USERS
+                | usersservice::GET_USER_COMPLETE
+        )
+    {
+        // Use the foreground fixture's account-read policy without changing this dialog.
+        return super::cloud_bootstrap::reply(1, authority, mode, method, bytes, log);
+    }
     if mode != Mode::Returning || !matches!(method, rpc::GET_HISTORY | rpc::GET_MESSAGES) {
         return authority.reply(mode, method, bytes);
     }

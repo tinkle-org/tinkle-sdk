@@ -63,6 +63,10 @@ pub use preferences::*;
 pub mod identity;
 #[cfg(not(target_arch = "wasm32"))]
 pub use identity::*;
+#[cfg(not(target_arch = "wasm32"))]
+mod cache_read;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod chats;
 pub(crate) mod cursor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod direct_calls;
@@ -91,8 +95,6 @@ pub mod publications;
 pub mod recent_reactions;
 #[cfg(all(tinkle_async_actions, not(target_arch = "wasm32")))]
 mod representation_refresh;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod views;
 #[cfg(all(tinkle_async_actions, not(target_arch = "wasm32")))]
 pub use action_api::Channels;
 #[cfg(not(target_arch = "wasm32"))]
@@ -128,6 +130,8 @@ pub(crate) mod sync;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod thread_messages;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use chats::{Chat, ChatId, MessageThread};
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::content_settings::{SensitiveContentOutcome, SensitiveContentPreference};
 #[cfg(not(target_arch = "wasm32"))]
@@ -184,8 +188,6 @@ pub use sqlite_store::SqliteCursorStore;
 pub use sync::MediaHintEvent;
 #[cfg(not(target_arch = "wasm32"))]
 pub use sync::{CloudSyncStatus, ReconcileStatus, SyncEvent, SyncManager};
-#[cfg(not(target_arch = "wasm32"))]
-pub use views::{Chat, ChatId, MessageThread};
 #[cfg(not(target_arch = "wasm32"))]
 mod effects;
 #[cfg(not(target_arch = "wasm32"))]

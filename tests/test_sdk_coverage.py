@@ -27,7 +27,10 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(Counter(r["response_handling"] for r in rows.values()),
                          {"typed-hints": 131, "call-hint": 1, "send-dialog-hint": 3, "open": 10, "no-field": 140})
         self.assertEqual(Counter(r["route"] for r in bearing if "typed_extractor" in r),
-                         {"Unary": 87, "Facade": 41, "Durable": 6, "Managed": 3})
+                          {"Unary": 87, "Facade": 41, "Durable": 6, "Managed": 3})
+        self.assertEqual(Counter(r['response_owner'] for r in bearing if r['response_handling'] == 'typed-hints'),
+                         {'service_catalog::invoke_with_updates': 87, 'service_catalog::invoke': 41,
+                          'service_catalog::session_command': 3})
         direct = rows["/tinkle.v1.AccountService/SetProfilePhoto"]
         self.assertEqual((direct["typed_extractor"], direct["response_handling"]),
                          ("services::typed_methods!", "open"))
@@ -44,6 +47,8 @@ class CoverageTests(unittest.TestCase):
         mutation = self.ledger['mutation_validation']
         self.assertEqual(mutation['scope'], 'source anchors only')
         self.assertEqual(len(mutation['methods']), 19)
+        self.assertEqual(mutation['channel_methods'], {'Channels/ReadChannelHistory': 2,
+                         'Channels/DeleteChannelHistory': 2, 'Channels/DeleteChannelMessages': 2})
         self.assertEqual(Counter(mutation['methods'].values()), {2: 15, 3: 2, 4: 2})
         self.assertEqual([len(mutation[key]) for key in
                           ('structural_tests', 'workflow_tests', 'cancellation_tests', 'retained_negative_tests')],
@@ -119,7 +124,7 @@ class CoverageTests(unittest.TestCase):
             self.assertIn(coverage['WRITERS'] + support, row['supporting_tests'])
             self.assertEqual(row['application_scope'], 'owner-preference-write')
             self.assertEqual(row['application_response_owner'], 'preferences/commands::accept')
-            self.assertEqual(row['response_owner'], 'service_catalog::invoke')
+            self.assertEqual(row['response_owner'], 'service_catalog::invoke_with_updates')
             self.assertEqual(row['dispatch_test'], coverage['DISPATCH'])
             self.assertNotIn('response_test', row)
 
@@ -157,13 +162,18 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(Counter(row["route"] for row in rows.values()),
                          {"Unary": 164, "Managed": 27, "Durable": 18, "Facade": 73, "Unavailable": 3})
         self.assertEqual(Counter(row["execution"] for row in rows.values()),
-                         {"focused": 108, "dispatch-only": 126, "open": 48, "unavailable": 1, "test-only": 2})
-        self.assertEqual(len({row["execution_test"] for row in rows.values() if row["execution"] == "focused"}), 59)
+                         {"focused": 128, "dispatch-only": 120, "open": 34, "unavailable": 1, "test-only": 2})
+        self.assertEqual(len({row["execution_test"] for row in rows.values() if row["execution"] == "focused"}), 74)
         self.assertEqual(Counter(row["application"] for row in rows.values()),
-                         {"focused": 78, "open": 204, "blocked": 3})
+                         {"focused": 98, "open": 184, "blocked": 3})
+        self.assertEqual(len({r['application_test'] for r in rows.values() if r['application'] == 'focused'}), 67)
+        self.assertEqual(Counter(r['execution'] for r in rows.values() if r['application'] == 'open'),
+                         {'focused': 30, 'dispatch-only': 120, 'open': 34})
         for path, row in rows.items():
             self.assertIn("::", row["route_owner"], path)
-            self.assertEqual("dispatch_test" in row, row["route"] == "Unary", path)
+            exact = path == '/tinkle.v1.ChannelsService/GetChannelMessages'
+            self.assertEqual('unary_denial_test' in row, exact, path)
+            self.assertEqual('dispatch_test' in row, row['route'] == 'Unary' and not exact, path)
             self.assertEqual("denial_test" in row, row["route"] == "Unavailable", path)
             for axis in ("execution", "application"):
                 focused = row[axis] in ("focused", "test-only", "cache-only")
@@ -215,11 +225,142 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(page["test"], coverage["RECENTS"])
         self.assertIn(coverage["HELD_RECENTS"], page["supporting_tests"])
         self.assertEqual(len(page["storage_tests"]), 1)
-        self.assertEqual(Counter(r["evidence"] for r in updates.values()), {"test-only": 17, "source-only": 61})
+        self.assertEqual(Counter(r["evidence"] for r in updates.values()), {"test-only": 26, "source-only": 52})
         self.assertEqual(Counter(r['recipient'] for r in updates.values()),
-                         {'receipt': 1, 'quarantine': 1, 'project': 5, 'reread': 21,
-                          'ephemeral-reject': 2, 'unsupported': 48})
-        self.assertEqual(updates["MessageReactionsChanged"]["evidence"], "source-only")
+                         {'receipt': 1, 'quarantine': 1, 'project': 5, 'reread': 22,
+                          'ephemeral-reject': 2, 'unsupported': 47})
+
+    def test_chat_commands_and_repair_have_independent_ownership(self):
+        rows = self.ledger['rpcs']
+        for method, execution, application, fixture in [
+            ('SetDialogPin', 'own_dialog_command', None, 'desired_pin_and_space'),
+            ('MoveDialogToSpace', 'own_dialog_command', None, 'desired_pin_and_space'),
+            ('EditMessage', 'edit_message', None, 'edit_preserves_presence'),
+            ('DeleteMessages', 'delete_messages', None, 'selected_counts_never'),
+            ('SetMessagePin', 'set_message_pin', None, 'pins_are_independent'),
+            ('UnpinAllMessages', 'clear_shared_pins', None, 'pins_are_independent'),
+            ('SendVote', 'vote_poll', None, 'opaque_multivote'),
+            ('ClosePoll', 'close_poll', None, 'opaque_multivote'),
+            ('GetUnreadMentions', 'unread_wire', 'local_unread_mentions', 'cold_foreground_discovers'),
+            ('GetUnreadReactions', 'unread_wire', 'local_unread_reactions', 'dialog_repair_uses'),
+            ('GetPollResults', 'refresh_engagement', 'local_poll', 'production_supervisor_fills'),
+            ('ListMessageReactions', 'participant_lists', 'local_reactors', 'participants_repair_without'),
+            ('GetPollVotes', 'participant_lists', 'local_poll_voters', 'participants_repair_without'),
+            ('BatchGetMessageReactions', 'repair_participants', 'local_reactions', 'participants_batch_supplements'),
+        ]:
+            row = rows['/tinkle.v1.MessagesService/' + method]
+            with self.subTest(method=method):
+                self.assertEqual((row['execution'], row['application']), ('focused', 'focused'))
+                self.assertTrue(row['execution_owner'].endswith('::' + execution))
+                self.assertTrue(row['application_owner'].endswith('::' + (application or execution)))
+                self.assertIn('::' + fixture, row['execution_test'])
+                self.assertEqual(row['execution_test'], row['application_test'])
+                self.assertNotIn('response_test', row)
+                if application:
+                    self.assertEqual(row['application_scope'], 'repair-to-local')
+                    self.assertFalse(row['response_updates'])
+                else:
+                    self.assertTrue(row['supporting_tests'])
+        for method in ('MarkHistoryRead', 'ReadThread', 'ReadMentions', 'ReadReactions'):
+            row = rows['/tinkle.v1.MessagesService/' + method]
+            self.assertEqual(row['rpc_caller'], 'chats/unread::dispatch_read')
+            self.assertEqual(row['application_owner'], 'own_dialog::own_dialog_command')
+            self.assertIn('explicit_commands_have_distinct_routes', row['supporting_tests'][0])
+
+    def test_channel_history_and_live_activity_owners(self):
+        rows = self.ledger['rpcs']
+        visible = coverage['CHANNEL'] + 'only_visible_channel_anchors_and_bounded_selections_dispatch'
+        for method, operation, fixture in [
+            ('ReadChannelHistory', 'read_channel_through', visible),
+            ('DeleteChannelHistory', 'clear_channel_history', visible),
+            ('DeleteChannelMessages', 'delete_channel_messages',
+             coverage['CHANNEL'] + 'affected_count_is_not_identity_and_withdrawals_survive_invalid_receipts'),
+        ]:
+            row = rows['/tinkle.v1.ChannelsService/' + method]
+            for axis in ('execution', 'application'):
+                self.assertEqual((row[axis], row[axis + '_owner'], row[axis + '_test']),
+                                 ('focused', 'chats/mutations/channel::' + operation, fixture))
+            self.assertEqual((row['route'], row['response_handling'], row['response_owner']),
+                             ('Unary', 'typed-hints', 'service_catalog::invoke_with_updates'))
+            self.assertEqual(row.get('response_test'), coverage['CHANNEL'] +
+                             'compatibility_reply_routes_both_lists_without_rewriting_the_receipt'
+                             if method == 'DeleteChannelMessages' else None)
+        exact = rows['/tinkle.v1.ChannelsService/GetChannelMessages']
+        self.assertEqual((exact['route'], exact['unary_denial_test'], exact['raw_denial_test']),
+                         ('Unary', coverage['DISPATCH'], coverage['DENIAL']))
+        self.assertEqual(exact['route_owner'], exact['execution_owner'])
+        self.assertEqual(exact['application_scope'], 'repair-to-local')
+        typing = rows['/tinkle.v1.MessagesService/SetTyping']
+        self.assertEqual(typing['rpc_caller'], 'chats/activity::send_scoped')
+        sample = rows['/tinkle.v1.MessagesService/GetRoomOnlineCount']
+        for row, worker, reader, fixture in [
+            (exact, 'updates/channel::refresh_channel', 'chats/messages::local_messages_by_id',
+             coverage['CHANNEL'] + 'ambiguous_delete_reopens_as_exact_reads_not_command_replay'),
+            (typing, 'chats/activity::send_activity', 'chats/activity::send_activity',
+             coverage['ACTIVITY_SEND'] + 'exact_chat_and_thread_commands_preserve_false_and_cancel'),
+            (sample, 'chats/activity/sampling::sample', 'chats/activity::observe_online_count',
+             coverage['ACTIVITY'] + 'sampled_zero_expires_at_observation_time_and_invalid_replies_are_ignored'),
+        ]:
+            self.assertEqual((row['execution'], row['application'], row['response_handling']), ('focused', 'focused', 'no-field'))
+            self.assertEqual((row['execution_owner'], row['application_owner']), (worker, reader))
+            self.assertEqual((row['execution_test'], row['application_test']), (fixture, fixture))
+            self.assertEqual(len(row['supporting_tests']), 3 if row is sample else 2)
+        self.assertIn(coverage['CHANNEL_REPAIR'] + 'bad_count_salvages_only_independently_framed_withdrawals',
+                      rows['/tinkle.v1.ChannelsService/DeleteChannelMessages']['supporting_tests'])
+        self.assertIn(coverage['ACTIVITY'] + 'foreground_sampling_yields_after_one_page_without_observers', sample['supporting_tests'])
+
+    def test_managed_repairs_and_local_search_are_not_direct_trigger_evidence(self):
+        rows = self.ledger['rpcs']
+        thread = rows['/tinkle.v1.MessagesService/ListThreadMessages']
+        self.assertEqual(thread['execution_owner'], 'updates/unread::fetch_unread')
+        self.assertEqual(thread['execution_test'], coverage['UNREAD'] + 'changed_thread_coalesces_with_direction_and_invalid_membership_cannot_publish')
+        self.assertEqual(thread['execution_test'], thread['application_test'])
+        self.assertNotIn(thread['execution_test'], thread['test_only_pages'] + thread['recipient_tests'])
+        self.assertEqual(rows['/tinkle.v1.MessagesService/GetRecentReactions']['repair_owner'],
+                         'updates/engagement::refresh_engagement')
+        search = rows['/tinkle.v1.MessagesService/Search']
+        self.assertEqual(search['local_snapshot']['owner'], 'chats/messages::search_local_messages')
+        self.assertEqual((search['application'], search['execution']), ('open', 'focused'))
+        self.assertNotEqual(search['execution_test'], search['local_snapshot']['test'])
+
+    def test_live_activity_anchored_separately_from_recipient_rejection(self):
+        for tag, name, observer, fixture in [
+            (52, 'TypingChanged', 'observe_activity', 'chat_thread_expiry_cancel_and_observer_lifetimes'),
+            (53, 'RoomOnlineCountChanged', 'observe_online_count', 'samples_are_scoped_ordered_and_withheld_without_fetching'),
+        ]:
+            row = self.ledger['recipient_updates'][name]
+            self.assertEqual((row['tag'], row['recipient'], row['evidence']), (tag, 'ephemeral-reject', 'test-only'))
+            self.assertEqual(row['test'], coverage['ACTIVITY'] + 'recipient_rejects_both_live_cases_and_restart_has_no_activity')
+            self.assertEqual(row['live_test'], coverage['ACTIVITY'] + fixture)
+            self.assertEqual(row['observer'], 'chats/activity::' + observer)
+            self.assertIn(coverage['ACTIVITY'] + 'held_disclosures_expire_without_another_pull', row['delivery_tests'])
+            self.assertIn(coverage['ACTIVITY'] + 'busy_cache_binds_activity_but_never_discloses_the_handshake_backlog', row['delivery_tests'])
+            self.assertNotIn(row['test'], row['delivery_tests'])
+
+    def test_chat_recipient_evidence_is_not_command_or_live_evidence(self):
+        updates = self.ledger['recipient_updates']
+        pins = updates['MessagePinsChanged']
+        self.assertEqual([updates[name]['tag'] for name in (
+            'MessagePinsChanged', 'MessageReactionsChanged', 'PollChanged', 'RecentReactionsChanged',
+            'ReadStateChanged', 'DraftChanged', 'UnreadMentionsChanged', 'UnreadReactionsChanged',
+        )], [6, 7, 8, 11, 16, 17, 18, 19])
+        recent = self.ledger['rpcs']['/tinkle.v1.MessagesService/GetRecentReactions']
+        self.assertNotIn(recent['live_refresh_test'], updates['RecentReactionsChanged']['supporting_tests'])
+        self.assertIn('::thread_pins_use_exact', pins['test'])
+        self.assertIn('::unscoped_pins_commit_exact', pins['chat_test'])
+        self.assertIn('::thread_lists_reject_invalid_selectors', pins['scope_test'])
+        for name in ('MessagePinsChanged', 'ReadStateChanged', 'UnreadMentionsChanged', 'UnreadReactionsChanged'):
+            row = updates[name]
+            self.assertEqual((row['recipient'], row['evidence']), ('reread', 'test-only'))
+            self.assertNotEqual(row['chat_test'], row['test'])
+        for name in ('MessageReactionsChanged', 'PollChanged'):
+            row = updates[name]
+            self.assertEqual((row['recipient'], row['evidence'], row['test']),
+                             ('project', 'test-only', coverage['ENGAGEMENT_PAGE']))
+        draft = updates['DraftChanged']
+        self.assertEqual((draft['recipient'], draft['evidence'], draft['test']),
+                         ('reread', 'test-only', coverage['DRAFT_PAGE']))
+        self.assertNotEqual(draft['test'], self.ledger['rpcs']['/tinkle.v1.MessagesService/SetDraft']['response_test'])
 
     def test_account_recipient_policies_have_separate_negative_only_fixtures(self):
         self.assertEqual(set(coverage['ACCOUNT_POLICIES']), {
@@ -285,7 +426,7 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(row["response_updates"], verb == "set")
         setter = ledger["rpcs"]["/tinkle.v1.AccountService/SetContentSetting"]
         self.assertEqual(setter["application_response_owner"], "content_settings::decode")
-        self.assertEqual(setter["response_owner"], "service_catalog::invoke")
+        self.assertEqual(setter["response_owner"], "service_catalog::invoke_with_updates")
         self.assertEqual(ledger["recipient_updates"]["ContentSettingsChanged"]["recipient"], "reread")
 
     def test_focused_fixtures_do_not_grant_response_or_recipient_coverage(self):
@@ -324,13 +465,22 @@ class CoverageTests(unittest.TestCase):
             row = rpcs[f"/tinkle.v1.ContactsService/{method}"]
             self.assertEqual((row["route"], row["execution"], row["application"]),
                              ("Unary", "focused", "focused"))
-        for method in ("GetDialogs", "GetHistory", "GetMessages"):
+        for method, reader, scope in [('GetDialogs', 'chats/chat::local_chats', 'hydrate-to-local'),
+                                      ('GetHistory', 'chats/chat::local_messages', 'hydrate-to-local'),
+                                      ('GetMessages', 'chats/engagement::local_reactions', 'reaction-repair-to-local')]:
             row = rpcs[f"/tinkle.v1.MessagesService/{method}"]
-            self.assertEqual(row["application"], "focused")
-            self.assertEqual(row["application_scope"], "active-remote-chat")
+            self.assertEqual((row['execution'], row['application']), ('focused', 'focused'))
+            self.assertEqual((row['application_owner'], row['application_scope']), (reader, scope))
+            self.assertEqual(len(row['test_only_pages']), 3)
+            self.assertTrue(set(row['test_only_pages']).isdisjoint([row['execution_test'], row['application_test']]))
             if method != 'GetMessages':
                 self.assertEqual(row['local_snapshot']['test'], coverage['SNAPSHOT'])
-            self.assertNotEqual(row["execution_test"], row["application_test"])
+                self.assertEqual(row['application_test'], coverage['CHAT'])
+            else:
+                self.assertEqual(row['repair_owner'], 'updates/engagement::refresh_engagement')
+                self.assertIn('::dropped_or_lost_engagement_replies_rearm_exact_reads_without_replay', row['application_test'])
+        self.assertEqual(rpcs['/tinkle.v1.MessagesService/GetDialogs']['push_test'], coverage['TOKEN'])
+        self.assertEqual(rpcs['/tinkle.v1.MessagesService/GetHistory']['repair_owner'], 'cloud::cloud_history')
         for method in ("GetUpdateState", "ListUpdates"):
             row = rpcs[f"/tinkle.v1.UpdatesService/{method}"]
             self.assertEqual((row["route"], row["execution"], row["application"]),
@@ -340,7 +490,7 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(len(updates), 78)
         self.assertEqual(updates["MessageAccepted"]["evidence"], "test-only")
         self.assertEqual(updates["ContactsChanged"]["recipient"], "reread")
-        self.assertEqual(updates["PollChanged"]["evidence"], "source-only")
+        self.assertEqual(updates["DialogChanged"]["evidence"], "source-only")
 
     def test_contact_writes_have_correlated_execution_and_application_evidence(self):
         ledger = self.ledger
@@ -369,13 +519,17 @@ class CoverageTests(unittest.TestCase):
     def test_thread_and_contact_commands_do_not_imply_replay(self):
         ledger = self.ledger
         rpcs = ledger["rpcs"]
-        for path, owner in [("MessagesService/ListThreadMessages", "thread_messages::load_thread_messages"),
+        for path, owner in [("MessagesService/ListThreadMessages", "chats/unread::local_read_state"),
                             ("ContactsService/Block", "contact_reads::block_user"),
                             ("ContactsService/Unblock", "contact_reads::unblock_user")]:
             row = rpcs["/tinkle.v1." + path]
             self.assertEqual((row["execution"], row["application"]), ("focused", "focused"))
             self.assertEqual(row["application_owner"], owner)
-            self.assertTrue(row["supporting_tests"])
+            if path == 'MessagesService/ListThreadMessages':
+                self.assertEqual(len(row['recipient_tests']), 7)
+                self.assertEqual(len(row['test_only_pages']), 5)
+            else:
+                self.assertTrue(row['supporting_tests'])
         for method in ('ReadThread', 'ReadMentions', 'ReadReactions'):
             self.assertEqual(rpcs['/tinkle.v1.MessagesService/' + method]['application_owner'],
                              'own_dialog::own_dialog_command')
@@ -388,7 +542,7 @@ class CoverageTests(unittest.TestCase):
         ledger = self.ledger
         revisions = ledger["chat_revisions"]
         self.assertEqual(revisions["application"], "cache-only")
-        self.assertEqual(revisions["owner"], "views/revisions::subscribe_chat_revisions")
+        self.assertEqual(revisions["owner"], "chats/revisions::subscribe_chat_revisions")
         self.assertTrue(revisions["tests"])
         access = ledger["recipient_updates"]["ConversationAccessChanged"]
         self.assertEqual((access["recipient"], access["evidence"]), ("quarantine", "test-only"))
@@ -399,9 +553,8 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(rows["/tinkle.v1.UsersService/GetUsers"]["application_owner"], "contact_reads/users::load_users")
         for path, primary, secondary, scope in [
             ("UsersService/GetUserComplete", "self_profile::get_self_profile", "contact_reads/users::load_user_profile", "focused"),
-            ("MessagesService/ListThreadMessages", "thread_messages::load_thread_messages", "views/chat::load_messages", "focused"),
-            ("MessagesService/GetDialogs", "views/remote::load_chats", "views/chat::local_chats", "cache-only"),
-            ("MessagesService/GetHistory", "views/remote::load_messages", "views/chat::local_messages", "cache-only"),
+            ("MessagesService/GetDialogs", "chats/chat::local_chats", "chats/chat::local_chats", "cache-only"),
+            ("MessagesService/GetHistory", "chats/chat::local_messages", "chats/chat::local_messages", "cache-only"),
         ]:
             row = rows["/tinkle.v1." + path]
             reader = row["secondary_reader"]
@@ -425,11 +578,33 @@ class CoverageTests(unittest.TestCase):
             ("client.rs", "visited.insert(id)", "true"),
             ('tests.rs', 'result.missing_ids, [2, 8]', 'result.missing_ids, [8]'),
             ('own_dialog.rs', 'row.read_inbox_max_id, 8', 'true'),
+            ('own_dialog.rs', '.legacy_read(', '.other('),
+            ('unread.rs', '.read_thread(p::ReadThreadRequest', '.other(p::ReadThreadRequest'),
+            ('client.rs', '.dialog_hydration_with_unread(', '.dialog_hydration('),
+            ('history_deletion.rs', '.delete_history(request)', '.other(request)'),
+            ('own_dialog_tests.rs', '(mov(i64::MAX), false)', '(mov(1), false)'),
+            ('own_dialog_tests.rs', 'assert_eq!((r.method.as_str(), r.payload), expected)', 'assert!(true)'),
+            ('tests.rs', 'mod mutations;', 'mod other;'),
+            ('tests.rs', 'chat.edit_message(ID, patch, None)', '"chat.edit_message(ID, patch, None)"'),
+            ('tests.rs', 'assert_eq!(work.await.unwrap(), count)', 'assert!(true)'),
+            ('tests.rs', 'personal: current.personal_pin', 'personal: None'),
+            ('tests.rs', 'thread.clear_shared_pins(None).await', 'chat.clear_shared_pins(None).await'),
+            ('engagement_tests.rs', 'chat.vote_poll(2, handles)', 'chat.other(2, handles)'),
+            ('engagement_tests.rs', 'assert!(poll.closed && !poll.can_close)', 'assert!(true)'),
+            ('unread_tests.rs', 'f.client.start_foreground_sync()', 'f.client.other()'),
+            ('unread_tests.rs', 'receive(&mut f.calls, rpc::GET_UNREAD_REACTIONS)', 'receive(&mut f.calls, other)'),
+            ('engagement_refresh_tests.rs', 'assert_eq!(r.method, rpc::GET_POLL_RESULTS)', 'assert!(true)'),
+            ('engagement_refresh_tests.rs', 'live_tag_11_and_saved_choices_refresh_without_progress_and_survive_reopen', 'removed'),
+            ('participants_tests.rs', 'reader.repair_participants(42, jobs, true)', 'reader.other()'),
+            ('participants_tests.rs', 'assert_eq!(all.voters, [i64::MAX, 42])', 'assert!(true)'),
+            ('participants_tests.rs', 'assert_eq!(req.offset.as_deref(), prior)', 'assert!(true)'),
+            ('participants.rs', '.update_rpc(rpc::LIST_MESSAGE_REACTIONS, &req)', '.other()'),
+            ('unread.rs', 'reader.run_engagement()', 'reader.other()'),
             ('community.rs', 'req.payload == original.1', 'true'),
             ('direct_calls.rs', 'assert!(!lane.caller())', 'assert!(true)'),
             ('group_management.rs', 'confirm(command(2))', 'other()'),
             ("client.rs", "scan.advance(&resp)?", "false"),
-            ("attachment_composer.rs", "sequence.push(SAVE_RECENT_STICKER)", "other()"),
+            ("attachment_sends.rs", "sequence.push(SAVE_RECENT_STICKER)", "other()"),
             ("client_integration.rs", "lookup_discards_held_replies_on_replacement_or_cancellation", "removed"),
             ("restricted.rs", "self.expect(help::ACCEPT_TERMS_OF_SERVICE, request)", "other()"),
             ("restricted.rs", "consent.terms_id != self.id()", "false"),
@@ -633,6 +808,134 @@ class CoverageTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check()
                 self.assertTrue(matched, f'stale negative audit: {file}: {old}')
+
+    def test_readers_cannot_become_rpc_triggers(self):
+        read = Path.read_text
+        for file, marker, call in [
+            ('chats/messages', 'let messages = ids', 'self.client.channels().get_channel_messages(req).await?;'),
+            ('chats/activity', 'Ok(ChatOnlineCountSubscription(', 'self.client.messages().get_room_online_count(req).await?;'),
+        ]:
+            target = ROOT / f'crates/tinkle-sdk/src/{file}.rs'
+
+            def changed(path):
+                text = read(path)
+                return text.replace(marker, call + marker) if path == target else text
+
+            with self.subTest(file=file), patch.object(Path, 'read_text', changed), self.assertRaisesRegex(ValueError, 'unexpected'):
+                check()
+
+    def test_channel_and_activity_drift(self):
+        read = Path.read_text
+        for file, old in [
+            ('chats/remote', '#[cfg(test)]\nmod fixture;'), ('thread_messages', '#[cfg(test)]\nmod fixture;'),
+            ('chats/chat', '#[cfg(test)]\nimpl MessageThread'), ('updates/engagement_tests', 'mod repair;'),
+            ('updates/engagement', 'self.update_rpc(GET_MESSAGES, &request)'),
+            ('updates/engagement_repair_tests', 'assert_eq!(chat.local_reactions(1).await.unwrap().results.unwrap().len(), 3)'),
+            ('updates/unread_tests', 'list_page(&mut f.calls, DM, None, listed(DM))'),
+            ('chats/unread', 'state.read_inbox_max_id = summary.inbox'),
+            ('../tests/chat_pages', 'assert_eq!(snapshot.revision, initial.revision)'),
+            ('../tests/chat_pages', 'c.load_history_page(req)'), ('mobile_push', 'client.load_dialogs_network_only(scan.request(100))'),
+            ('cloud', '.history_users(p::GetHistoryRequest'), ('chats/remote/tests', 'worker.cloud_history(&pass, &work, 0)'),
+            ('cloud', 'self.wait_foreground_sync() => continue'), ('cloud', '.for_application_scope(epoch, revision)'),
+            ('service_catalog', 'response_entries!($resp,_r)'), ('service_catalog', 'Cow::Borrowed(updates(r))'),
+            ('service_catalog', '.chain(nested)'), ('service_catalog/mutation_response', 'ch::READ_CHANNEL_HISTORY |'),
+            ('client', '| tinkle_sdk_schema::methods::channelsservice::GET_CHANNEL_MESSAGES'),
+            ('../tests/service_catalog', 'expected.remove(methods::channelsservice::GET_CHANNEL_MESSAGES)'),
+            ('../tests/service_catalog', 'methods::$module::$constant == methods::channelsservice::GET_CHANNEL_MESSAGES'),
+            ('chats/mutations/channel', 'scope == ChannelHistoryScope::ForEveryone'),
+            ('chats/mutations/channel', 'max_id: message_id'), ('chats/mutations/channel', 'n as usize <= count'),
+            ('chats/mutations/channel', 'r.updates.append(&mut affected.updates)'),
+            ('chats/mutations', 'fence.reserve_channel_work'), ('updates/unread', 'reader.run_channel_repairs(&generation)'),
+            ('chats/mutations/channel', 'through_seq = Some(anchor.accept_seq)'),
+            ('chats/mutations/channel_repair_tests', 'let pending = exact(&mut calls, &ids[100..105])'),
+            ('chats/mutations/channel_repair_tests', 'field(2, positive.encode_to_vec())'),
+            ('chats/mutations/channel_repair_tests', 'assert!(third.observe_activity().await.is_err())'),
+            ('services', 'call_with_withdrawals(client, method, req, timeout_ms, &mut Vec::new())'),
+            ('services', 'mutation_response::channel_negatives(method, &out)'),
+            ('service_catalog', 'call_with_withdrawals(&caller, path, req, 30_000, &mut negatives)'),
+            ('service_catalog', 'generation.activity.withdraw(&negatives)'),
+            ('service_catalog/mutation_response', 'frames.truncate(outer)'),
+            ('service_catalog/mutation_response', 'affected.filter(|_| singular == 1)'),
+            ('chats/mutations', 'call_with_withdrawals(&caller, method, request, 30_000, &mut updates)'),
+            ('chats/mutations', 'generation.activity.withdraw(&updates)'), ('chats/mutations', 'route_message_hints'),
+            ('updates/unread', 'rpc::LIST_THREAD_MESSAGES'), ('chats/messages', 'cache.search_page('),
+            ('updates/channel', 'self.update_rpc(GET_CHANNEL_MESSAGES, &request)'), ('updates/channel', '!ids.contains(&m.message_id)'),
+            ('updates/channel', 'job.finish(db, Some(ops)'), ('chats/messages', 'cache.exact_message(&key, target, id)'),
+            ('chats/mutations/channel_tests', 'assert_eq!(get.message_ids, ids)'),
+            ('chats/mutations/channel_tests', 'assert_eq!(work.await.unwrap(), response)'),
+            ('chats/mutations/channel_tests', 'assert_eq!(work.await.unwrap(), success)'),
+            ('chats/mutations/channel_tests', 'assert_eq!(work.await.unwrap(), all)'),
+            ('chats/mutations/channel_tests', 'let tx = exact(&mut calls, &ids).await'),
+            ('chats/mutations/channel_tests', 'assert!(page.messages[0].is_none() && page.messages[2].is_none())'),
+            ('chats/activity', 'self.chat.send_scoped(Some(self.root_id), action)'), ('chats/activity', 'rpc::SET_TYPING'),
+            ('chats/activity/send_tests', 'request(expected, Some(i64::MAX))'), ('chats/activity/send_tests', 'assert!(!send.await.unwrap())'),
+            ('chats/activity/sampling', 'caller.call_raw(rpc::GET_ROOM_ONLINE_COUNT'),
+            ('chats/activity/sampling', 'self.wait_foreground_sync().await'), ('updates/activity_tests', 'assert!(ninth.is_err())'),
+            ('chats/activity/sampling', 'scope.sample().await'), ('client', 'self.supervise_online_counts()'),
+            ('updates/activity_tests', 'assert_eq!(sample.count, 0)'), ('updates/activity_tests', 'assert_eq!(request.target, hint.target)'),
+        ]:
+            target = (ROOT / f'crates/tinkle-sdk/src/{file}.rs').resolve()
+            with self.subTest(file=file, old=old):
+                self.assertIn(old, read(target))
+
+                def changed(path):
+                    text = read(path)
+                    return text.replace(old, f'/* {old} */ other()') if path == target else text
+
+                with patch.object(Path, 'read_text', changed), self.assertRaises(ValueError):
+                    check()
+
+    def test_chat_recipient_drift(self):
+        sdk = ROOT / 'crates/tinkle-sdk'
+        read = Path.read_text
+        for file, old in [
+            ('chats/remote/tests', 'mod channel_history;'), ('chats/remote/tests', 'mod activity;'),
+            ('chats/mutations/channel_tests', 'mod repair;'),
+            ('chats/activity', 'current.for_message_repair() != *proof'), ('chats/activity', 'project(&state, scope).0 == *snapshot'),
+            ('chats/activity', 'self.0.is_current(snapshot, State::online)'), ('chats/activity', 'self.0.is_current(snapshot, State::activities)'),
+            ('updates/activity_tests', 'assert!(!actors.is_current(&held))'), ('updates/activity_tests', 'assert!(!counts.is_current(&wrong))'),
+            ('chats/activity/state', 'state.actor_floors.insert(key.clone(), expires)'),
+            ('chats/activity/state', 'state.sample_floors.insert(key.clone(), now)'),
+            ('updates', 'self.applied.exact.push((target.clone(), x.message_id))'),
+            ('updates/message_tests', 'assert_eq!(exact.ids(), [8])'),
+            ('updates/thread_tests', 'mod activity;'), ('updates', 'TypingChanged(_) | RoomOnlineCountChanged(_) => return Err(invalid())'),
+            ('updates/activity_tests', 'Change::TypingChanged(typing(None))'),
+            ('updates/activity_tests', 'Change::RoomOnlineCountChanged(online(Room::ChatId(7), 3))'),
+            ('updates/activity_tests', 'f.step(vec![change.clone()], async |_| {}).await.is_err()'),
+            ('updates/activity_tests', 'f.checkpoint(b"cut").await'), ('updates/activity_tests', 'Fixture::open(dir, 42)'),
+            ('updates/activity_tests', 'tinkle_sdk_schema::sync::DIALOG_UPDATE_URL.to_owned()'),
+            ('updates/activity_tests', 'value: value.encode_to_vec()'), ('updates/activity_tests', 'payload(name, value)'),
+            ('client', '!admit_activity && crate::chats::LiveActivity::discloses(&update)'),
+            ('chats/activity/state', 't.action() != p::TypingAction::Cancel'), ('updates/activity_tests', 'assert_eq!(sample.count, 2)'),
+            ('updates/activity_tests', 'assert!(SystemTime::now() >= deadline)'), ('updates/activity_tests', 'assert_eq!(zero.count, 0)'),
+            ('client', '.live_activity(&pump_generation, &update)'), ('chats/activity/state', 'r.target == scope.room()'),
+            ('chats/activity/state', 'a.expires > now'), ('chats/activity/state', '!live && state.ticket(key) != ticket'),
+            ('updates', 'mod own_dialog_tests;'), ('updates/thread_tests', 'mod lists;'),
+            ('updates/threads', 'page.repair(target);'), ('updates/threads', 'self.scope(hint.target, root)?.pins'),
+            ('updates/thread_lists_tests', 'hint(&[ROOT]), hint(&[ROOT])'),
+            ('updates/thread_lists_tests', 'assert_eq!(f.stored(ROOT), fresh)'),
+            ('updates', 'x.message.filter(crate::chats::engagement::valid_engagement)'),
+            ('updates', '.filter(crate::chats::engagement::valid_poll_change)'),
+            ('updates/engagement_tests', 'reaction_update(reacted(3))'),
+            ('updates/engagement_tests', 'poll_update(poll_body(2, true, &[], false))'),
+            ('updates/engagement_tests', 'assert!(results.iter().all(|r| r.count == 2 && r.chosen))'),
+            ('updates/engagement_tests', 'assert!(poll.options.iter().all(|a| a.correct.is_none()))'),
+            ('updates/engagement_tests', 'calls.page(changes).await'),
+            ('updates', 'x.draft_dialog_id <= 0'), ('updates/own_dialog_tests', 'reader.update_step(&pass, true)'),
+            ('updates/own_dialog_tests', 'assert_eq!(local(&c).await.dialog, old)'),
+            ('updates/own_dialog_tests', 'assert_ne!(repaired.basis, basis)'),
+            ('updates', 'unread::mentions(key(x.target)?)'), ('updates/unread_tests', 'let update = mention(None)'),
+        ]:
+            target = sdk / f'src/{file}.rs'
+            with self.subTest(file=file, old=old):
+                self.assertIn(old, read(target))
+
+                def changed(path):
+                    text = read(path)
+                    return text.replace(old, f'/* {old} */ other()') if path == target else text
+
+                with patch.object(Path, 'read_text', changed), self.assertRaises(ValueError):
+                    coverage['update_rows'](sdk)
 
     def test_account_recipient_missing_fixtures_dispatch_and_cardinality_fail_closed(self):
         sdk = ROOT / 'crates/tinkle-sdk'

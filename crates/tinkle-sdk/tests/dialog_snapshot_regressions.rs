@@ -1,4 +1,4 @@
-//! Delayed encrypted dialog snapshots cannot revive caller-removed views or retired cache scopes.
+//! Delayed encrypted dialog snapshots cannot revive caller-removed dialogs or retired cache scopes.
 mod support;
 use prost::Message as _;
 use std::sync::Arc;

@@ -324,6 +324,7 @@ impl Disconnect {
 
 impl Drop for Disconnect {
     fn drop(&mut self) {
+        self.0.activity.clear();
         let (Some(profile), Some(&cache)) =
             (self.0.profile.get(), self.0.account_incarnation.get())
         else {

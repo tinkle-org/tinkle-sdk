@@ -180,7 +180,7 @@ fn put(db: &Storage, message: p::Message) {
 }
 
 #[tokio::test]
-async fn late_local_reads_see_committed_rows_without_a_view_dial_or_cursor_write() {
+async fn late_local_reads_see_committed_rows_without_subscription_dial_or_cursor_write() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let path = tempfile::tempdir().unwrap();

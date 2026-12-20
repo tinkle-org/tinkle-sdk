@@ -10,6 +10,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+tinkle-sdk-schema.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["sync"] }

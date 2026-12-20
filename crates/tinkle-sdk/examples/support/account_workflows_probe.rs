@@ -184,7 +184,7 @@ where
                     if [
                         "directory scope changed",
                         "account preference scope changed",
-                        "view scope changed",
+                        "read scope changed",
                     ]
                     .contains(&s.as_str()) =>
                 {
@@ -429,7 +429,7 @@ async fn records_denied_failed_and_nested_attempts_before_reply() -> anyhow::Res
         .unwrap()
         .iter()
         .any(|e| e["method"] == "unknown" && e["status"] == "error"));
-    let rendered = trace.to_string();
+    let serialized = trace.to_string();
     for forbidden in [
         "secret/not-an-rpc",
         "123456",
@@ -438,7 +438,7 @@ async fn records_denied_failed_and_nested_attempts_before_reply() -> anyhow::Res
         "authorization_key",
         "\"payload\":",
     ] {
-        assert!(!rendered.contains(forbidden));
+        assert!(!serialized.contains(forbidden));
     }
     assert!(f
         .ctl(json!({"op":"account_workflows_hold","lane":"unknown"}))

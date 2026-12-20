@@ -13,6 +13,7 @@ pub use tinkle_sdk_storage::{OutgoingJob, OutgoingJobSummary, OutgoingState};
 #[cfg(tinkle_async_actions)]
 pub mod attachments;
 mod authored;
+mod retained_edit;
 mod text;
 pub use authored::{AuthoredSendInput, AuthoredSendSnapshot, AuthoredSendState};
 pub use text::{TextOutcome, TextResult};
@@ -946,7 +947,7 @@ impl<'a> Sending<'a> {
                 if let Some(lane) = attachment_lane {
                     s.insert_attachment(p, &insert, &lane)
                 } else if new_text {
-                    s.insert_composer_text(p, &insert)
+                    s.insert_immediate_text(p, &insert)
                 } else {
                     s.insert_outgoing(p, &insert)
                 }
@@ -1003,7 +1004,7 @@ impl<'a> Sending<'a> {
         job_id: String,
         retry: SendRetry,
         cancel: Option<crate::CancelToken>,
-        composer_revision: Option<i64>,
+        outbox_revision: Option<i64>,
     ) -> Result<OutgoingJob, SendError> {
         let _admission = SEND_ATTEMPTS.try_acquire().map_err(|_| SendError::Busy)?;
         let _flight = scope.flight(&job_id)?;
@@ -1012,11 +1013,11 @@ impl<'a> Sending<'a> {
             .await?
             .ok_or(SendError::NotFound)?;
         if tinkle_sdk_storage::authored_send_lane(&job.job_id).is_some()
-            && composer_revision.is_none()
+            && outbox_revision.is_none()
         {
             return Err(SendError::Conflict);
         }
-        if composer_revision.is_some_and(|revision| revision != job.revision) {
+        if outbox_revision.is_some_and(|revision| revision != job.revision) {
             return Err(SendError::Conflict);
         }
         #[cfg(tinkle_async_actions)]

@@ -14,7 +14,7 @@
 //! - Android: OneSignal `INotificationServiceExtension` (foreground
 //!   service path) or a `WorkManager` worker for FCM data messages with
 //!   `setExpedited` + constraints; cold start calls `tinkle_sdk_ffi_init()`
-//!   then opens the app-private database file shared with the UI process.
+//!   then opens the private database file shared with the main process.
 //! - Token lifecycle: `registerPush` after sign-in and on every rotation
 //!   (`didRegisterForRemoteNotifications` / `onNewToken`), `unregisterPush`
 //!   BEFORE `logout` so a signed-out device stops receiving wakes.

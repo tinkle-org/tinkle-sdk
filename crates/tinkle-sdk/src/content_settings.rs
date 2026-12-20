@@ -33,7 +33,7 @@ pub enum SensitiveContentOutcome {
 }
 
 impl Account<'_> {
-    /// Read the current preference. `owner` guards the displayed account and is never sent.
+    /// Read the current preference. `owner` asserts the expected account and is never sent.
     pub async fn load_sensitive_content(
         &self,
         owner: i64,

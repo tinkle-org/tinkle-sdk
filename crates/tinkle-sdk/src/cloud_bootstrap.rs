@@ -1,4 +1,4 @@
-//! Pre-existing room data lives only on the gateway. No view drives synchronization.
+//! Pre-existing room data lives only on the gateway. Synchronization needs no reader.
 use crate::session_review_tests::support;
 use prost::Message;
 use std::{sync::Arc, time::Duration};
@@ -329,18 +329,16 @@ async fn encrypted_manual_admission_resume_and_hintless_reconnect() {
         .unwrap()
         .iter()
         .any(|d| d.target_key == "target:room:8"));
-    let late = c
-        .open_conversation_view("user:42".into(), "target:room:8".into(), 16)
+    let late = c.subscribe_chat_revisions(42).await.unwrap();
+    let revision = late.next().await.unwrap().unwrap();
+    let snapshot = c
+        .chat(crate::ChatId::Room(8))
+        .unwrap()
+        .local_messages(16)
         .await
         .unwrap();
-    assert!(late
-        .next()
-        .await
-        .unwrap()
-        .unwrap()
-        .messages
-        .iter()
-        .any(|m| m.message_id == 501));
+    assert_eq!(snapshot.revision, revision.revision);
+    assert!(snapshot.messages.iter().any(|m| m.message_id == 501));
     late.stop();
     assert_eq!(
         log.lock()

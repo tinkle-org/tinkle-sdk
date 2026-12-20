@@ -1806,6 +1806,7 @@ dependencies = [
  "prost",
  "prost-types",
  "rand",
+ "ring",
  "rusqlite",
  "serde_json",
  "sha2 0.10.9",
@@ -1856,6 +1857,7 @@ dependencies = [
  "rusqlite",
  "tempfile",
  "thiserror",
+ "tinkle-sdk-schema",
  "tokio",
 ]
 

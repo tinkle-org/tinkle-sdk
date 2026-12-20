@@ -233,6 +233,34 @@ fn obligations(db: &rusqlite::Connection) -> Vec<(i64, i64, i64)> {
     .unwrap()
 }
 
+// CaughtUp does not exclude contention on the final directory check. Only
+// repeat a refused local read while the same session and snapshots remain.
+async fn directory_read<T>(
+    client: &Client,
+    db: &rusqlite::Connection,
+    read: impl AsyncFn() -> Result<T, crate::TinkleError>,
+) -> T {
+    let account = committed(db);
+    let recipient = progress(db);
+    let generation = client.session_generation().unwrap();
+    timeout(WAIT, async {
+        loop {
+            match read().await {
+                Err(crate::TinkleError::Sync(reason)) if reason == "directory scope changed" => {
+                    assert!(client.session_state.active_on(&generation));
+                    assert_eq!(client.cloud_sync_status().await, CloudSyncStatus::CaughtUp);
+                    assert_eq!(committed(db), account);
+                    assert_eq!(progress(db), recipient);
+                    tokio::task::yield_now().await;
+                }
+                result => return result.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("directory delivery did not stabilize")
+}
+
 async fn caught_up(client: &Client, db: &rusqlite::Connection, checkpoint: &[u8]) {
     let wait = timeout(DEADLINE, async {
         while client.cloud_sync_status().await != CloudSyncStatus::CaughtUp {
@@ -259,10 +287,12 @@ async fn caught_up(client: &Client, db: &rusqlite::Connection, checkpoint: &[u8]
             .display_name,
         "Owner"
     );
-    assert!(
-        matches!(client.local_user_profile(OWNER, PEER).await.unwrap(),
-        LocalUser::Visible { profile } if profile.name.as_deref() == Some("Ari"))
-    );
+    let peer = directory_read(client, db, async || {
+        client.local_user_profile(OWNER, PEER).await
+    })
+    .await;
+    assert!(matches!(peer,
+        LocalUser::Visible { profile } if profile.name.as_deref() == Some("Ari")));
     let sessions = client
         .account()
         .local_session_summaries(OWNER)
@@ -413,8 +443,12 @@ async fn recipient_all_eight_tags_wait_for_real_replies_and_refence_inflight_hin
         }
         caught_up(&client, &db, checkpoint.as_bytes()).await;
         if index == 2 {
+            let blocked = directory_read(&client, &db, async || {
+                client.local_is_blocked(OWNER, PEER).await
+            })
+            .await;
             assert_eq!(
-                client.local_is_blocked(OWNER, PEER).await.unwrap(),
+                blocked,
                 Some(false),
                 "the recipient block bit is not an authoritative read"
             );

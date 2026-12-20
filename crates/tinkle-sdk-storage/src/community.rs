@@ -1,8 +1,13 @@
 use super::*;
 
-pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS community_intent_v1(
+pub mod history_deletion;
+
+pub(super) const SCHEMA: &str = concat!(
+    "CREATE TABLE IF NOT EXISTS community_intent_v1(
  principal TEXT NOT NULL, source TEXT NOT NULL, slot TEXT NOT NULL, uuid TEXT NOT NULL,
- body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 262144), PRIMARY KEY(principal,source,slot));";
+ body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 262144), PRIMARY KEY(principal,source,slot));",
+    include_str!("community/history_deletion.sql")
+);
 
 impl Storage {
     /// Install only into an empty slot. A concurrent or recovered intent wins unchanged.

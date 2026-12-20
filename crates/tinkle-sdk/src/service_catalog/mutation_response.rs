@@ -7,7 +7,9 @@ use prost::{
 use prost_types::{DescriptorProto, FileDescriptorSet};
 use std::{collections::HashSet, sync::OnceLock};
 use tinkle_sdk_schema::{
-    methods::{accountservice as a, contactsservice as c},
+    methods::{
+        accountservice as a, channelsservice as ch, contactsservice as c, messagesservice as m,
+    },
     proto as p,
 };
 
@@ -15,9 +17,156 @@ fn invalid() -> TinkleError {
     TinkleError::Codec("invalid mutation response fields".into())
 }
 
-/// Only these reviewed mutation replies opt in. Domain owners still validate receipts.
+// Ordinary replies can carry the same Update on many routes. Use the pinned output
+// type, not an assumed tag (DeleteMessages: 2, EditMessage: 4, DeleteHistory: 6).
+fn ordinary_updates<'a>(
+    method: &str,
+    mut wire: &'a [u8],
+    validate_receipt: bool,
+) -> Result<Vec<&'a [u8]>, TinkleError> {
+    let mut frames = Vec::new();
+    let Some(rpc) = tinkle_sdk_schema::methods::RPC_INVENTORY
+        .iter()
+        .find(|rpc| rpc.path == method)
+    else {
+        return Ok(frames);
+    };
+    let output = descriptor(rpc.output_type)?;
+    let Some(updates) = output.field.iter().find(|f| {
+        f.name() == "updates" && f.type_name() == ".tinkle.v1.Update" && f.label == Some(3)
+    }) else {
+        return Ok(frames);
+    };
+    // These receipts can write a message independently of the updates list.
+    let check_message = validate_receipt
+        && matches!(
+            method,
+            m::EDIT_MESSAGE | m::SEND_REACTION | m::SEND_VOTE | m::CLOSE_POLL
+        );
+    let mut seen_message = false;
+    while !wire.is_empty() {
+        let (tag, kind) = decode_key(&mut wire).map_err(|_| invalid())?;
+        if tag == updates.number() as u32 && kind == WireType::LengthDelimited {
+            if frames.len() >= 4096 {
+                return Err(invalid());
+            }
+            frames.push(body(&mut wire)?);
+        } else if check_message && tag == 1 {
+            if seen_message || kind != WireType::LengthDelimited {
+                return Err(invalid());
+            }
+            seen_message = true;
+            exact(".tinkle.v1.Message", body(&mut wire)?, 0, false)?;
+        } else {
+            skip_field(kind, tag, &mut wire, Default::default()).map_err(|_| invalid())?;
+        }
+    }
+    Ok(frames)
+}
+
+/// On a bad receipt, inspect only complete Update frames. In particular, never
+/// let prost merge duplicate affected envelopes or oneof selectors into evidence.
+pub(crate) fn channel_negatives(method: &str, bytes: &[u8]) -> Vec<p::Update> {
+    let frames = if !matches!(
+        method,
+        ch::READ_CHANNEL_HISTORY | ch::DELETE_CHANNEL_HISTORY | ch::DELETE_CHANNEL_MESSAGES
+    ) {
+        // A bad receipt body must not veto independently framed withdrawals.
+        ordinary_updates(method, bytes, false).unwrap_or_default()
+    } else {
+        if bytes.len() > 1024 * 1024 {
+            return Vec::new();
+        }
+        let mut frames = Vec::new();
+        let Ok(affected) = split_updates(bytes, &mut frames) else {
+            return Vec::new();
+        };
+        if let (ch::DELETE_CHANNEL_MESSAGES, Some(nested)) = (method, affected) {
+            let outer = frames.len();
+            if split_updates(nested, &mut frames).is_err() {
+                frames.truncate(outer);
+            }
+        }
+        frames
+    };
+    frames
+        .into_iter()
+        .filter_map(|frame| {
+            // The descriptor walk rejects unknown, repeated singular and conflicting
+            // oneof fields. Decode the same frame independently for wire types.
+            exact(".tinkle.v1.Update", frame, 0, false).ok()?;
+            let update = p::Update::decode(frame).ok()?;
+            use p::update::Change::*;
+            let valid = match update.change.as_ref()? {
+                MessagesRemoved(v) => crate::services::validate_target(v.target.as_ref()).is_ok(),
+                ConversationAccessChanged(v) => {
+                    crate::services::validate_target(v.target.as_ref()).is_ok()
+                }
+                ChatRemoved(v) => v.chat_id > 0,
+                ChatMembersChanged(v) => {
+                    v.chat_id > 0
+                        && v.user_ids.len() <= 100
+                        && v.user_ids.iter().all(|id| *id > 0)
+                        && v.user_ids.iter().collect::<HashSet<_>>().len() == v.user_ids.len()
+                }
+                ChatMemberPermissionsChanged(v) => v.chat_id > 0 && v.user_id > 0,
+                DialogRemoved(v) => crate::services::validate_target(v.target.as_ref()).is_ok(),
+                PeerBlockChanged(v) => v.user_id > 0,
+                PrivacyChanged(v) => v.kind() != p::PrivacyKind::Unspecified,
+                ReconciliationRequired(_) => true,
+                _ => false,
+            };
+            valid.then_some(update)
+        })
+        .collect()
+}
+
+fn split_updates<'a>(
+    mut wire: &'a [u8],
+    frames: &mut Vec<&'a [u8]>,
+) -> Result<Option<&'a [u8]>, TinkleError> {
+    let mut affected = None;
+    let mut singular = 0;
+    while !wire.is_empty() {
+        let (tag, kind) = decode_key(&mut wire).map_err(|_| invalid())?;
+        if tag == 1 {
+            singular += 1;
+        }
+        match (tag, kind) {
+            (1, WireType::LengthDelimited) => affected = Some(body(&mut wire)?),
+            (2, WireType::LengthDelimited) => {
+                if frames.len() >= 4096 {
+                    return Err(invalid());
+                }
+                frames.push(body(&mut wire)?);
+            }
+            _ => skip_field(kind, tag, &mut wire, Default::default()).map_err(|_| invalid())?,
+        }
+    }
+    Ok(affected.filter(|_| singular == 1))
+}
+
+/// Check conversation evidence on ordinary replies. Only the explicit routes
+/// below additionally opt in to full receipt validation.
 pub(crate) fn validate(method: &str, bytes: &[u8]) -> Result<(), TinkleError> {
+    // Check the original selectors before prost can merge singular fields. Other
+    // domains and future single change cases retain their existing hint semantics.
+    for frame in ordinary_updates(method, bytes, true)? {
+        if frame.is_empty() {
+            continue;
+        }
+        let mut wire = frame;
+        let (tag, kind) = decode_key(&mut wire).map_err(|_| invalid())?;
+        skip_field(kind, tag, &mut wire, Default::default()).map_err(|_| invalid())?;
+        if !wire.is_empty() {
+            return Err(invalid());
+        }
+        if matches!(tag, 1..=3 | 7 | 8 | 12 | 15 | 27) {
+            exact(".tinkle.v1.Update", frame, 0, false)?;
+        }
+    }
     let updates = match method {
+        ch::READ_CHANNEL_HISTORY | ch::DELETE_CHANNEL_HISTORY | ch::DELETE_CHANNEL_MESSAGES => 2,
         a::UPDATE_NOTIFICATION_SETTING
         | a::RESET_NOTIFICATION_SETTINGS
         | a::SET_PRIVACY
@@ -124,6 +273,20 @@ fn descriptors() -> Result<&'static FileDescriptorSet, TinkleError> {
 }
 
 fn descriptor(name: &str) -> Result<&'static DescriptorProto, TinkleError> {
+    // Top-level RPC outputs and Update fields are on every ordinary reply path.
+    // Avoid formatting a qualified path for each unrelated descriptor per field.
+    if let Some(short) = name
+        .strip_prefix(".tinkle.v1.")
+        .filter(|s| !s.contains('.'))
+    {
+        return descriptors()?
+            .file
+            .iter()
+            .filter(|file| file.package() == "tinkle.v1")
+            .flat_map(|file| &file.message_type)
+            .find(|message| message.name() == short)
+            .ok_or_else(invalid);
+    }
     fn find<'a>(
         prefix: &str,
         messages: &'a [DescriptorProto],
@@ -236,7 +399,9 @@ fn scalar(
         return Err(invalid());
     }
     // A future enum is opaque; a wide integer must not truncate into a known value.
-    if field.r#type == Some(14) && value != value as i32 as i64 as u64 {
+    if (field.r#type == Some(14) || field.name.as_deref() == Some("deleted_count"))
+        && value != value as i32 as i64 as u64
+    {
         return Err(invalid());
     }
     // Unusable hint enums request conservative repair in their domain owner.

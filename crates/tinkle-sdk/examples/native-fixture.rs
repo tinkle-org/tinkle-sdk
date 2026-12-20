@@ -163,7 +163,7 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                 // Synthetic test key only; ordinary fixtures retain fresh random keys.
                 let enrollment_review = request["enrollment_review"].as_bool() == Some(true);
                 let lose_text_reply = request["lose_text_reply"] == true;
-                let display = request["messages_display"] == true;
+                let history_fixture = request["messages_display"] == true;
                 // Returning is a separate explicit projection-test mode. It must not
                 // weaken the Bootstrap-only restore-denial fixture's admission.
                 let session_review = request["session_review"].as_bool() == Some(true);
@@ -272,7 +272,7 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                         || pair.is_some()
                         || cloud.is_some()
                         || room.is_some()
-                        || display
+                        || history_fixture
                         || lose_text_reply
                         || request["push_fixture"] == true
                     {
@@ -459,7 +459,7 @@ async fn serve_control(control: TcpListener) -> anyhow::Result<()> {
                                             trace["text_attempts"] = json!(n);
                                             n
                                         } else { 0 };
-                                        let outcome = if display {
+                                        let outcome = if history_fixture {
                                             messages_display::reply(&authority, mode, &method, &payload, &log)
                                         } else if let Some(rev) = rev {
                                             cloud_bootstrap::reply(rev, &authority, mode, &method, &payload, &log)

@@ -31,15 +31,22 @@ use thiserror::Error;
 mod search;
 pub use search::{SearchCandidate, SearchPosition};
 mod local_reads;
-pub use local_reads::LocalDialogHead;
+mod timeline;
+pub use local_reads::{
+    DialogFilter, DialogMatch, DialogPosition, LocalDialogHead, LocalDialogPage,
+};
 
 mod account_runtime;
 pub mod attachment_outbox;
 mod authored_outbox;
 pub use authored_outbox::authored_send_lane;
+pub mod chat_queries;
 pub mod cloud;
 pub mod cloud_config;
 mod community;
+pub mod participants;
+pub mod unread;
+pub use community::history_deletion;
 mod deletion;
 pub mod direct_intent;
 pub mod directory;
@@ -50,10 +57,9 @@ pub mod self_profile;
 pub mod thread_messages;
 pub mod transfer_intent;
 pub mod updates;
-pub mod views;
 
-/// Schema v11 prevents v10 builds from reopening caches requiring runtime recovery.
-const SCHEMA_VERSION: i64 = 11;
+/// Writers must maintain the message relationships in the same transaction as the body.
+const SCHEMA_VERSION: i64 = 12;
 
 /// Errors surfaced from storage. Messages are safe for FFI; no SQL text.
 #[derive(Debug, Error, Clone)]
@@ -207,7 +213,7 @@ fn check_file_scope(scope: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
-pub fn composer_operation_key(id: &str) -> Option<i64> {
+pub fn text_operation_key(id: &str) -> Option<i64> {
     let n = id.strip_prefix("text:")?;
     let key = n.parse::<u64>().ok()?;
     (key != 0 && key.to_string() == n).then_some(key as i64)
@@ -340,7 +346,7 @@ pub struct MessageSearchSnapshot {
     revision: i64,
 }
 
-/// Cached candidate with full protobuf bytes, not a separate snippet/renderer model.
+/// Cached search candidate with full protobuf bytes.
 #[derive(Debug, Clone)]
 pub struct MessageSearchHit {
     pub target_key: String,
@@ -568,16 +574,24 @@ pub struct MessageCacheFence {
     valid: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MessageAdmission {
+    Snapshot,
+    Live { boundary: i64, floor: u64 },
+    RepairOnly,
+}
+
 /// Sealed global-dialog request proof. A principal-local revision covers unknown response targets
 /// without enumerating an unbounded target set; incarnation and database identity fence wipes/ABA.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialogCacheFence {
+    message_admission: MessageAdmission,
     snapshot: MessageSearchSnapshot,
     incarnation: u64,
     revision: i64,
 }
 impl DialogCacheFence {
-    /// Original wipe fence for account-bound view commands.
+    /// Original wipe fence for account-bound chat operations.
     pub fn incarnation(&self) -> u64 {
         self.incarnation
     }
@@ -854,14 +868,28 @@ impl Storage {
                 "account_preferences_v1",
                 "account_runtime_v1",
                 "account_deletion_v1",
+                "recipient_recent_reactions_v1",
+                "engagement_refresh_v1",
                 "recipient_updates_v1",
                 "recipient_targets_v1",
+                "message_repairs_v1",
+                "channel_reads_v1",
+                "channel_scans_v1",
+                "message_access_v1",
+                "message_retry_v1",
+                "recipient_threads_v1",
+                "unread_work",
+                "chat_unread",
+                "participant_pages",
+                "message_facts",
+                "history_pages",
                 "projection_generations",
                 "entity_read_epochs",
                 "body_read_epochs",
                 "conversation_quarantine",
                 "dialog_absences",
-                "app_view_revisions",
+                "chat_revisions",
+                chat_queries::LEGACY_REVISIONS,
             ] {
                 let exists: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -1067,11 +1095,10 @@ impl Storage {
                 |r| r.get(0),
             )
             .optional()?;
-        let migrate_account_runtime = version
+        let previous = version
             .as_deref()
             .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(1)
-            < 11;
+            .unwrap_or(1);
         match version {
             None => {
                 Self::migrate_1_to_2(&tx)?;
@@ -1185,14 +1212,19 @@ impl Storage {
         if !Self::has_column(&tx, "outgoing_jobs", "entity_epoch")? {
             tx.execute_batch("ALTER TABLE outgoing_jobs ADD COLUMN entity_epoch INTEGER;")?;
         }
-        views::install(&tx)?;
+        local_reads::install(&tx)?;
+        timeline::install(&tx, previous < 12)?;
+        tx.execute_batch(include_str!("unread.sql"))?;
+        tx.execute_batch(include_str!("participants.sql"))?;
         cloud::install(&tx)?;
+        chat_queries::install(&tx)?;
+        tx.execute_batch(include_str!("dialog_coverage.sql"))?;
         tx.execute_batch(publications::SCHEMA)?;
         tx.execute_batch(cloud_config::SCHEMA)?;
         tx.execute_batch(self_profile::SCHEMA)?;
         tx.execute_batch(directory::SCHEMA)?;
         tx.execute_batch(preferences::SCHEMA)?;
-        account_runtime::install(&tx, migrate_account_runtime)?;
+        account_runtime::install(&tx, previous < 11)?;
         tx.execute_batch(deletion::SCHEMA)?;
         tx.execute_batch(direct_intent::SCHEMA)?;
         tx.execute_batch(community::SCHEMA)?;
@@ -1422,10 +1454,10 @@ impl Storage {
         Ok(())
     }
 
-    fn lock(&self) -> Result<views::ConnectionGuard<'_>, StorageError> {
+    fn lock(&self) -> Result<chat_queries::ConnectionGuard<'_>, StorageError> {
         self.inner
             .lock()
-            .map(|conn| views::ConnectionGuard::new(conn, &self.wake))
+            .map(|conn| chat_queries::ConnectionGuard::new(conn, &self.wake))
             .map_err(|_| StorageError::Corrupt("storage lock poisoned".into()))
     }
 
@@ -1461,6 +1493,19 @@ impl Storage {
             "SELECT COALESCE((SELECT epoch FROM body_read_epochs WHERE principal=? AND target=?),0)",
             params![principal,target], |r| r.get(0),
         )?)
+    }
+
+    fn advance_body_epoch(
+        tx: &Transaction<'_>,
+        principal: &str,
+        target: &str,
+    ) -> Result<(), StorageError> {
+        tx.execute(
+            "INSERT INTO body_read_epochs VALUES(?,?,1)
+             ON CONFLICT(principal,target) DO UPDATE SET epoch=epoch+1",
+            params![principal, target],
+        )?;
+        Self::bump_search_revision(tx, principal)
     }
 
     fn entity_read_epoch(tx: &Transaction<'_>, principal: &str) -> Result<i64, StorageError> {
@@ -1532,7 +1577,8 @@ impl Storage {
         principal: &str,
     ) -> Result<DialogCacheFence, StorageError> {
         Ok(DialogCacheFence {
-            revision: views::revision(tx, principal)?,
+            message_admission: MessageAdmission::Snapshot,
+            revision: chat_queries::revision(tx, principal)?,
             snapshot: Self::search_snapshot(tx, principal)?,
             incarnation: Self::cache_incarnation(tx, principal)?,
         })
@@ -1561,7 +1607,22 @@ impl Storage {
         entities: &CacheOps,
         fence: &DialogCacheFence,
         pages: &[(String, CacheOps)],
-    ) -> Result<views::Hydrated, StorageError> {
+    ) -> Result<chat_queries::Hydrated, StorageError> {
+        self.dialog_hydration_with_unread(principal, dialogs, bodies, entities, fence, pages, None)
+    }
+
+    /// Supervisor-only absolute counts, paired by index with the validated dialog rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dialog_hydration_with_unread(
+        &self,
+        principal: &str,
+        dialogs: &[DialogRow],
+        bodies: &[(String, i64)],
+        entities: &CacheOps,
+        fence: &DialogCacheFence,
+        pages: &[(String, CacheOps)],
+        unread: Option<(&str, &[[Option<i64>; 2]])>,
+    ) -> Result<chat_queries::Hydrated, StorageError> {
         check_principal(principal)?;
         if dialogs.len() > 256
             || bodies.len() > 512
@@ -1616,7 +1677,21 @@ impl Storage {
         for d in dialogs {
             Self::write_dialog_authoritative(&tx, principal, d, true)?;
         }
-        let result = views::winners(&tx, principal, bodies, entities)?;
+        if let Some((deployment, counts)) = unread {
+            if counts.len() != dialogs.len() || !valid_account_scope_key(deployment) {
+                return Err(StorageError::CacheScopeChanged);
+            }
+            for (d, counts) in dialogs.iter().zip(counts) {
+                Self::unread_dialog(
+                    &tx,
+                    principal,
+                    deployment,
+                    &Self::dialog_target(d)?,
+                    *counts,
+                )?;
+            }
+        }
+        let result = chat_queries::winners(&tx, principal, bodies, entities)?;
         tx.commit()?;
         Ok(result)
     }
@@ -1640,6 +1715,10 @@ impl Storage {
         principal: &str,
         target_key: &str,
     ) -> Result<(), StorageError> {
+        conn.execute(
+            "DELETE FROM history_pages WHERE principal=? AND conversation_key=?",
+            params![principal, target_key],
+        )?;
         conn.execute("DELETE FROM message_files WHERE principal=?1 AND (conversation_key=?2 OR EXISTS(SELECT 1 FROM messages m WHERE m.principal=message_files.principal AND m.conversation_key=message_files.conversation_key AND m.message_id=message_files.message_id AND m.origin_stream=?2))",params![principal,target_key])?;
         conn.execute(
             "DELETE FROM messages WHERE principal=?1 AND (conversation_key=?2 OR origin_stream=?2)",
@@ -1767,8 +1846,8 @@ impl Storage {
     /// all self profiles, cached messages/dialogs/users/chats, and the v4 file-cache subsystem
     /// (`files`, `file_cache_entries`, `message_files`, `entity_files`,
     /// `file_transfers`, `background_sync_jobs`). Logout-scoped wipe so a
-    /// signed-out principal leaves no searchable offline bodies behind. A non-content
-    /// search revision tombstone remains to reject results and cursors from before the wipe.
+    /// signed-out principal leaves no searchable offline bodies behind. Non-content
+    /// chat and search revisions survive to reject results and cursors from before the wipe.
     pub fn clear_principal(&self, principal: &str) -> Result<(), StorageError> {
         check_principal(principal)?;
         // Remove owned artifacts before forgetting their cleanup namespace. Failure retains rows.
@@ -1802,6 +1881,17 @@ impl Storage {
             "account_runtime_v1",
             "account_deletion_v1",
             "recipient_targets_v1",
+            "message_repairs_v1",
+            "channel_reads_v1",
+            "channel_scans_v1",
+            "unread_work",
+            "chat_unread",
+            "participant_pages",
+            "recipient_threads_v1",
+            "message_access_v1",
+            "message_retry_v1",
+            "recipient_recent_reactions_v1",
+            "engagement_refresh_v1",
             "recipient_updates_v1",
             "projection_generations",
             "body_read_epochs",
@@ -1857,14 +1947,14 @@ impl Storage {
         self.insert_outgoing_inner(principal, job, false, None)
     }
 
-    /// One unresolved composer operation per target. Never adopt an old key on a new compose.
-    pub fn insert_composer_text(
+    /// One unresolved immediate text send per target. New sends never reuse an old key.
+    pub fn insert_immediate_text(
         &self,
         principal: &str,
         job: &OutgoingJob,
     ) -> Result<(), StorageError> {
         if job.method != "/tinkle.v1.MessagesService/SendMessage"
-            || composer_operation_key(&job.job_id).is_none()
+            || text_operation_key(&job.job_id).is_none()
         {
             return Err(StorageError::IntentConflict);
         }
@@ -1948,7 +2038,7 @@ impl Storage {
                 attachment_outbox::claim(&tx, principal, &job.source, &job.target_key, lane)?;
             }
             if new_text {
-                // Only the canonical text:<nonzero uint64> namespace belongs to the composer.
+                // Only canonical text:<nonzero uint64> IDs identify immediate text sends.
                 // In particular, a generic job named text:1-other is not ours to delete or resume.
                 let mut stmt = tx.prepare("SELECT job_id,target_key,state FROM outgoing_jobs WHERE principal=?1 AND source=?2 AND method=?3 AND job_id GLOB 'text:*'")?;
                 let rows = stmt.query_map(params![principal, job.source, job.method], |r| {
@@ -1961,7 +2051,7 @@ impl Storage {
                 let mut settled = Vec::new();
                 for row in rows {
                     let (id, target, state) = row?;
-                    if composer_operation_key(&id).is_none() {
+                    if text_operation_key(&id).is_none() {
                         continue;
                     }
                     match OutgoingState::decode(state)? {
@@ -2070,18 +2160,11 @@ impl Storage {
     ) -> Result<Vec<OutgoingJobSummary>, StorageError> {
         check_principal(principal)?;
         let conn = self.lock()?;
-        Self::outbox_rows(&conn, principal, source, None, 256)
-    }
-
-    fn outbox_rows(
-        conn: &Connection,
-        principal: &str,
-        source: &str,
-        target: Option<&str>,
-        limit: u32,
-    ) -> Result<Vec<OutgoingJobSummary>, StorageError> {
-        let mut stmt = conn.prepare("SELECT job_id,target_key,method,state,revision FROM outgoing_jobs WHERE principal=?1 AND source=?2 AND (?3 IS NULL OR target_key=?3) ORDER BY job_id LIMIT ?4")?;
-        let rows = stmt.query_map(params![principal, source, target, limit], |r| {
+        let mut stmt = conn.prepare(
+            "SELECT job_id,target_key,method,state,revision FROM outgoing_jobs
+             WHERE principal=?1 AND source=?2 ORDER BY job_id LIMIT 256",
+        )?;
+        let rows = stmt.query_map(params![principal, source], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -2499,8 +2582,7 @@ impl Storage {
     //
     // Crash invariant: cache mutations and the journal checkpoint advance
     // commit in one SQLite transaction. A crash before commit replays the
-    // cursor; a crash after commit skips it. UI state is rebuilt from this
-    // database.
+    // cursor; a crash after commit skips it.
 
     /// Fenced journal-page commit: applies `ops` and advances the
     /// conversation's journal cursor to `new_accept_seq` atomically, only if
@@ -2920,12 +3002,14 @@ impl Storage {
         // facts: a later authorized response at the same or newer revision may win.
         if !ops.body_invalidations.is_empty() {
             // Even withholding an uncached identity retires already issued reads.
-            tx.execute(
-                "INSERT INTO body_read_epochs VALUES(?,?,1)
-                ON CONFLICT(principal,target) DO UPDATE SET epoch=epoch+1",
-                params![principal, target_key],
+            Self::advance_body_epoch(tx, principal, target_key)?;
+            Self::record_body_withdrawals(
+                tx,
+                principal,
+                target_key,
+                ops.body_invalidations.iter().map(|&(_, id, _)| id),
+                false,
             )?;
-            Self::bump_search_revision(tx, principal)?;
         }
         for (target, id, revision) in &ops.body_invalidations {
             tx.execute("INSERT INTO message_body_floors(principal,conversation_key,message_id,minimum_revision)
@@ -3079,6 +3163,14 @@ impl Storage {
                     selected_revision
                 ],
             )?;
+            timeline::index(
+                tx,
+                principal,
+                &m.conversation_key,
+                m.message_id,
+                m.accept_seq,
+                &m.proto,
+            )?;
         }
         for (tk, mid) in &ops.remove_messages {
             // Invalidate the visible head while retaining counters as explicitly pending. The
@@ -3128,11 +3220,11 @@ impl Storage {
             }
             tx.execute(
                 "INSERT INTO dialogs(principal, peer_kind, peer_id, top_message, unread_count,
-                   read_inbox_max_id, read_outbox_max_id, pinned, proto, origin_stream)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                   read_inbox_max_id, read_outbox_max_id, pinned, proto, origin_stream, space_id)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
                  ON CONFLICT(principal, peer_kind, peer_id)
                   DO UPDATE SET top_message=excluded.top_message,
-                    proto=excluded.proto,
+                    proto=excluded.proto, space_id=excluded.space_id,
                    origin_stream=excluded.origin_stream
                   WHERE dialogs.origin_stream <> ''",
                 params![
@@ -3145,7 +3237,8 @@ impl Storage {
                     d.read_outbox_max_id,
                     d.pinned as i32,
                     d.proto,
-                    d.origin_stream
+                    d.origin_stream,
+                    d.space_id()
                 ],
             )?;
         }
@@ -3487,7 +3580,7 @@ impl Storage {
     }
 
     /// Cached message ids for one conversation (ascending). Used by the
-    /// new-message catch-up to diff a history window against the offline
+    /// new-message catch-up to diff a history page against the offline
     /// cache without pulling full bodies.
     pub fn cached_message_ids(
         &self,
@@ -3649,6 +3742,7 @@ impl Storage {
         }
     }
 
+    /// List up to 500 visible dialog heads in local activity order.
     pub fn list_dialogs(
         &self,
         principal: &str,
@@ -3656,40 +3750,13 @@ impl Storage {
     ) -> Result<Vec<DialogRow>, StorageError> {
         check_principal(principal)?;
         let conn = self.lock()?;
-        Self::dialog_rows(&conn, principal, limit.clamp(1, 500))
-    }
-
-    fn dialog_rows(
-        conn: &Connection,
-        principal: &str,
-        limit: u32,
-    ) -> Result<Vec<DialogRow>, StorageError> {
-        Self::selected_dialog_rows(conn, principal, limit, None, None)
-    }
-    fn selected_dialog_rows(
-        conn: &Connection,
-        principal: &str,
-        limit: u32,
-        kind: Option<&str>,
-        id: Option<i64>,
-    ) -> Result<Vec<DialogRow>, StorageError> {
-        // Match local_dialog_heads: a canonical room shadows its alias even if tombstoned.
         let mut stmt = conn.prepare(
-            "WITH heads AS (
-                SELECT *, CASE peer_kind WHEN 'chat' THEN 'room' ELSE peer_kind END AS kind
-                FROM dialogs WHERE principal=?1
-             ) SELECT peer_kind, peer_id, top_message, unread_count, read_inbox_max_id,
+            "SELECT peer_kind, peer_id, top_message, unread_count, read_inbox_max_id,
                     read_outbox_max_id, pinned, proto, origin_stream, read_state_pending
-             FROM heads d WHERE (?3 IS NULL OR (d.kind=?3 AND d.peer_id=?4))
-               AND NOT EXISTS (SELECT 1 FROM dialog_absences a WHERE a.principal=?1 AND a.peer_id=d.peer_id
-                 AND (a.peer_kind=d.kind OR (d.kind='room' AND a.peer_kind='chat')))
-               AND NOT (d.peer_kind='chat' AND EXISTS (SELECT 1 FROM dialogs r
-                 WHERE r.principal=?1 AND r.peer_kind='room' AND r.peer_id=d.peer_id))
-               AND NOT EXISTS (SELECT 1 FROM message_tombstones t WHERE t.principal=?1
-                 AND t.conversation_key='target:'||d.kind||':'||d.peer_id AND t.message_id=d.top_message)
-             ORDER BY pinned DESC, top_message DESC, kind, peer_id LIMIT ?2",
+             FROM visible_dialog_heads WHERE principal=?1
+             ORDER BY pinned DESC, sent_secs DESC, sent_nanos DESC, kind, peer_id LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![principal, limit, kind, id], |r| {
+        let rows = stmt.query_map(params![principal, limit.clamp(1, 500)], |r| {
             Ok(DialogRow {
                 peer_kind: r.get(0)?,
                 peer_id: r.get(1)?,
@@ -4067,13 +4134,13 @@ impl Storage {
         tx.execute(
             "INSERT INTO dialogs(principal, peer_kind, peer_id, top_message, unread_count,
                read_inbox_max_id, read_outbox_max_id, pinned, proto, origin_stream,
-               read_state_pending)
-              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+               read_state_pending, space_id)
+              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
               ON CONFLICT(principal, peer_kind, peer_id)
               DO UPDATE SET top_message=excluded.top_message, unread_count=excluded.unread_count,
                 read_inbox_max_id=excluded.read_inbox_max_id,
                 read_outbox_max_id=excluded.read_outbox_max_id,
-                pinned=excluded.pinned, proto=excluded.proto,
+                pinned=excluded.pinned, proto=excluded.proto, space_id=excluded.space_id,
                 origin_stream=excluded.origin_stream, read_state_pending=excluded.read_state_pending",
             params![
                 principal,
@@ -4086,7 +4153,8 @@ impl Storage {
                 row.pinned as i32,
                 row.proto,
                 row.origin_stream,
-                pending_new
+                pending_new,
+                row.space_id()
             ],
         )?;
         Ok(())
@@ -4138,8 +4206,8 @@ impl Storage {
                 tx.execute(
                     "INSERT INTO dialogs(principal, peer_kind, peer_id, top_message, unread_count,
                        read_inbox_max_id, read_outbox_max_id, pinned, proto, origin_stream,
-                       read_state_pending)
-                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0)",
+                       read_state_pending, space_id)
+                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11)",
                     params![
                         principal,
                         row.peer_kind,
@@ -4150,7 +4218,8 @@ impl Storage {
                         row.read_outbox_max_id,
                         row.pinned as i32,
                         row.proto,
-                        row.origin_stream
+                        row.origin_stream,
+                        row.space_id()
                     ],
                 )?;
                 tx.commit()?;
@@ -4172,7 +4241,7 @@ impl Storage {
                     return Ok(false);
                 }
                 let changed = tx.execute(
-                    "UPDATE dialogs SET top_message=?4, proto=?5, origin_stream=?6
+                    "UPDATE dialogs SET top_message=?4, proto=?5, origin_stream=?6, space_id=?7
                       WHERE principal=?1 AND peer_kind=?2 AND peer_id=?3 AND origin_stream <> ''",
                     params![
                         principal,
@@ -4180,7 +4249,8 @@ impl Storage {
                         row.peer_id,
                         row.top_message,
                         row.proto,
-                        row.origin_stream
+                        row.origin_stream,
+                        row.space_id()
                     ],
                 )?;
                 tx.commit()?;

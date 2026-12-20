@@ -99,9 +99,25 @@ fn body_revision_migration_preserves_unknown_rows() {
     }
     {
         let conn = rusqlite::Connection::open(path).unwrap();
-        conn.execute_batch("ALTER TABLE messages DROP COLUMN body_revision;UPDATE meta SET value='6' WHERE key='schema_version';").unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS chat_messages_update;
+             DROP TRIGGER IF EXISTS participants_changed;
+             ALTER TABLE messages DROP COLUMN body_revision;
+             UPDATE meta SET value='6' WHERE key='schema_version';",
+        )
+        .unwrap();
     }
     let s = Storage::open(path).unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let restored: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='trigger'
+             AND name IN ('chat_messages_update','participants_changed')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(restored, 2);
     assert_eq!(
         s.get_messages("user:1", "target:room:7", 10, None).unwrap()[0].body,
         "old"

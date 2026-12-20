@@ -60,7 +60,7 @@ impl Drop for ReadGuard {
     }
 }
 
-/// Neutral display data, including current/confirmed eligibility and an unconfirmed other login.
+/// Session data, including current/confirmed eligibility and an unconfirmed other login.
 fn sessions() -> Vec<Session> {
     vec![
         Session {
@@ -227,7 +227,7 @@ async fn accept(listener: &TcpListener, state: Arc<State>) -> syntra_net::tcp::H
     .unwrap()
 }
 
-/// Connect without attaching a consumer, proving review work is Client-owned rather than UI-owned.
+/// Connect without attaching a consumer, proving the Client owns review work.
 async fn fixture(state: Arc<State>) -> (Client, syntra_net::tcp::HostHandle) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let owner = state.owner.load(Ordering::SeqCst);
@@ -273,7 +273,7 @@ async fn fixture(state: Arc<State>) -> (Client, syntra_net::tcp::HostHandle) {
     (client, server.await.unwrap())
 }
 
-/// Wait on notifications/snapshots with a finite fixture budget, not UI polling of GetSessions.
+/// Wait on notifications/snapshots with a finite fixture budget, without polling GetSessions.
 async fn review(stream: &tinkle_sdk::SessionStateSubscription) -> tinkle_sdk::SessionState {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

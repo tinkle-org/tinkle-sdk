@@ -48,6 +48,21 @@ fn target() -> Option<Target> {
     })
 }
 
+fn dialogs_request() -> GetDialogsRequest {
+    GetDialogsRequest {
+        limit: Some(10),
+        ..Default::default()
+    }
+}
+
+fn history_request() -> GetHistoryRequest {
+    GetHistoryRequest {
+        target: target(),
+        limit: 10,
+        ..Default::default()
+    }
+}
+
 fn body() -> tinkle_sdk_schema::proto::Message {
     tinkle_sdk_schema::proto::Message {
         message_id: 1,
@@ -470,7 +485,7 @@ async fn domain_sidecars_replace_basic_and_withdraw_old_extended_without_user_re
     let path = dir.path().join("viewer.sqlite");
     let (client, _) = manual(&fixture, &path).await;
     rows(&fixture, vec![data("Ren", photo(2, 82))]);
-    client.load_chats(OWNER, None, 10).await.unwrap();
+    client.load_dialogs(dialogs_request()).await.unwrap();
     let profile = visible(&client).await;
     assert_eq!(profile.name.as_deref(), Some("Ren"));
     let selected = profile.photo.unwrap();
@@ -483,8 +498,7 @@ async fn domain_sidecars_replace_basic_and_withdraw_old_extended_without_user_re
 
     // A history sidecar cannot downgrade the same selected main's output clock.
     rows(&fixture, vec![data("Older representation", photo(1, 82))]);
-    let chat = client.chat(ChatId::Room(5)).unwrap();
-    chat.load_messages(None, 10).await.unwrap();
+    client.load_history_page(history_request()).await.unwrap();
     assert_eq!(
         visible(&client)
             .await
@@ -494,27 +508,24 @@ async fn domain_sidecars_replace_basic_and_withdraw_old_extended_without_user_re
         Some(2)
     );
     rows(&fixture, vec![data("New representation", photo(3, 83))]);
-    chat.lookup_messages(vec![1]).await.unwrap();
+    client
+        .get_messages(target().unwrap(), vec![1])
+        .await
+        .unwrap();
     let photo = visible(&client).await.photo.unwrap();
     assert_eq!(photo.representation_revision, Some(3));
     assert_eq!(photo.thumbnail.unwrap().file_id, 83);
 
-    // Cloud discovery uses this older application API, whose returned entities
-    // can still be insert-only. Directory publication must use the network sidecar.
+    // Cloud discovery's returned entities can still be insert-only. Directory
+    // publication must use the network sidecar.
     rows(&fixture, vec![data("Cloud-compatible", None)]);
-    client
-        .load_dialogs(GetDialogsRequest {
-            limit: Some(10),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    client.load_dialogs(dialogs_request()).await.unwrap();
     assert_eq!(
         visible(&client).await.name.as_deref(),
         Some("Cloud-compatible")
     );
     rows(&fixture, vec![data("Withheld photo", None)]);
-    chat.load_messages(None, 10).await.unwrap();
+    client.load_history_page(history_request()).await.unwrap();
     assert!(visible(&client).await.photo.is_none());
     rows(&fixture, vec![data("Direct batch", None)]);
     client
@@ -533,7 +544,10 @@ async fn domain_sidecars_replace_basic_and_withdraw_old_extended_without_user_re
             user_type: Some(user::UserType::Empty(user::Empty { id: PEER })),
         }],
     );
-    chat.lookup_messages(vec![1]).await.unwrap();
+    client
+        .get_messages(target().unwrap(), vec![1])
+        .await
+        .unwrap();
     let calls = fixture.state.lock().unwrap().application_calls;
     assert!(matches!(
         client.local_users(OWNER, vec![PEER]).await.unwrap()[0],
@@ -563,7 +577,7 @@ async fn user_changed_tag_28_fences_held_sidecars_notifies_observer_and_survives
     let observer = client.subscribe_account_revisions(OWNER).await.unwrap();
     let before = observer.next().await.unwrap().unwrap().directory;
     let gate = arm(&fixture, messages::GET_DIALOGS);
-    let read = client.load_chats(OWNER, None, 10);
+    let read = client.load_dialogs(dialogs_request());
     tokio::pin!(read);
     tokio::select! {
         result = &mut read => panic!("premature reply: {:?}", result.err()),
@@ -637,19 +651,14 @@ async fn sidecars_consume_the_original_directory_cas_not_the_reply_time_revision
     let (client, _) = manual(&fixture, &path).await;
     rows(&fixture, vec![data("Delayed", None)]);
     let gate = arm(&fixture, messages::GET_DIALOGS);
-    let read = client.load_chats(OWNER, None, 10);
+    let read = client.load_dialogs(dialogs_request());
     tokio::pin!(read);
     tokio::select! {
         result = &mut read => panic!("premature reply: {:?}", result.err()),
         result = timeout(WAIT, gate.entered.notified()) => result.unwrap(),
     }
     rows(&fixture, vec![data("Current", None)]);
-    client
-        .chat(ChatId::Room(5))
-        .unwrap()
-        .load_messages(None, 10)
-        .await
-        .unwrap();
+    client.load_history_page(history_request()).await.unwrap();
     gate.released.notify_one();
     assert!(timeout(WAIT, &mut read).await.unwrap().is_err());
     assert_eq!(visible(&client).await.name.as_deref(), Some("Current"));
@@ -1063,12 +1072,22 @@ async fn durable_text_and_typed_thread_reads_ingest_only_live_sidecars_not_retai
         },
     );
     let page = client
-        .load_thread_messages(OWNER, "target:room:5".into(), 1, None, 10, None)
+        .messages()
+        .list_thread_messages(ListThreadMessagesRequest {
+            target: target(),
+            message_id: 1,
+            limit: 10,
+            ..Default::default()
+        })
         .await
         .unwrap();
-    assert_eq!(page.replies[0].message_id, 2);
+    assert_eq!(page.messages[0].message_id, 2);
     assert_basic(&client, &f, "typed thread").await;
     let calls = f.state.lock().unwrap().application_calls;
+    let chat = client.chat(ChatId::Room(5)).unwrap();
+    let thread = chat.thread(1).unwrap();
+    let local = thread.local_messages(None, 10).await.unwrap();
+    assert!(local.replies.is_empty());
     assert!(client
         .sending()
         .resume_text(target().unwrap(), job.operation_id)
@@ -1403,15 +1422,10 @@ async fn security_original_snapshot_user_wire_cannot_relabel_fields_in_hydrated_
             Some((method, ambiguous_snapshot(method)));
         match method {
             messages::GET_DIALOGS => {
-                client.load_chats(OWNER, None, 10).await.unwrap();
+                client.load_dialogs(dialogs_request()).await.unwrap();
             }
             messages::GET_HISTORY => {
-                client
-                    .chat(ChatId::Room(5))
-                    .unwrap()
-                    .load_messages(None, 10)
-                    .await
-                    .unwrap();
+                client.load_history_page(history_request()).await.unwrap();
             }
             _ => {
                 client
@@ -1561,7 +1575,7 @@ async fn security_oversized_sidecar_keeps_negative_work_without_foreground_retri
 }
 
 #[tokio::test]
-async fn security_snapshot_negative_survives_a_later_body_decoder_budget_failure() {
+async fn security_snapshot_negative_survives_a_later_body_identity_failure() {
     let f = Fixture::new().await;
     let dir = tempfile::tempdir().unwrap();
     let (client, _) = manual(&f, &dir.path().join("body-budget.sqlite")).await;
@@ -1575,17 +1589,16 @@ async fn security_snapshot_negative_survives_a_later_body_decoder_budget_failure
         &f,
         messages::GET_MESSAGES,
         GetMessagesResponse {
+            messages: vec![body()],
             users,
             ..Default::default()
         },
     );
-    // The application body reader has a stricter 200-user envelope budget.
-    assert!(client
-        .chat(ChatId::Room(5))
-        .unwrap()
-        .lookup_messages(vec![1])
-        .await
-        .is_err());
+    // The body is not one of the requested IDs. User withdrawals precede that check.
+    assert!(matches!(
+        client.get_messages(target().unwrap(), vec![2]).await,
+        Err(TinkleError::Codec(_))
+    ));
     assert_no_visible(&client, vec![PEER]).await;
     client.stop().await;
 }
@@ -1731,12 +1744,7 @@ async fn security_legacy_photo_sidecar_never_erases_clock_or_enriches_output() {
             ..Default::default()
         },
     );
-    client
-        .chat(ChatId::Room(5))
-        .unwrap()
-        .load_messages(None, 10)
-        .await
-        .unwrap();
+    client.load_history_page(history_request()).await.unwrap();
     let photo = visible(&client).await.photo.unwrap();
     assert_eq!(photo.representation_revision, Some(3));
     assert!(photo.thumbnail.is_none());

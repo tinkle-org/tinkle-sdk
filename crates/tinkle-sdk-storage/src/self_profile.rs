@@ -338,7 +338,7 @@ mod tests {
         let path = path.to_str().unwrap();
         drop(Storage::open(path).unwrap());
         let legacy = Connection::open(path).unwrap();
-        legacy.execute_batch(
+        legacy.execute_batch(&format!(
             "DROP TRIGGER self_profile_clear_insert; DROP TRIGGER self_profile_clear_update;
               DROP TABLE self_profile_v1;
               DROP TABLE self_details_v1;
@@ -353,8 +353,12 @@ mod tests {
               UPDATE meta SET value='9' WHERE key='schema_version';
              INSERT INTO checkpoints VALUES('user:2','target:user:1',7);
              CREATE TRIGGER fail_upgrade BEFORE UPDATE ON meta
-              WHEN NEW.key='schema_version' AND NEW.value='11' BEGIN SELECT RAISE(ABORT,'stop'); END;",
-        ).unwrap();
+              WHEN NEW.key='schema_version' AND NEW.value='{}'
+                AND (SELECT count(*) FROM sqlite_master WHERE name IN
+                    ('self_profile_v1','self_details_v1','self_profile_clear_insert','self_profile_clear_update'))=4
+              BEGIN SELECT RAISE(ABORT,'profile final stamp'); END;",
+            crate::SCHEMA_VERSION
+        )).unwrap();
         let version = || {
             legacy
                 .query_row(
@@ -364,12 +368,14 @@ mod tests {
                 )
                 .unwrap()
         };
-        assert!(Storage::open(path).is_err());
+        assert!(
+            matches!(Storage::open(path), Err(StorageError::Unavailable(e)) if e == "profile final stamp")
+        );
         assert_eq!(version(), "9");
         assert!(!Storage::has_column(&legacy, "self_profile_v1", "revision").unwrap());
         legacy.execute_batch("DROP TRIGGER fail_upgrade").unwrap();
         let db = Storage::open(path).unwrap();
-        assert_eq!(version(), "11");
+        assert_eq!(version(), crate::SCHEMA_VERSION.to_string());
         assert_eq!(
             legacy
                 .query_row("SELECT cursor FROM checkpoints", [], |r| r.get::<_, i64>(0))

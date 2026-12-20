@@ -1,4 +1,4 @@
-"""Join the SDK audit to reviewed host bindings and a caller-supplied mobile ledger."""
+"""Audit current SDK candidates or reproduce the historical paired host mapping."""
 
 import argparse
 from collections import Counter
@@ -22,7 +22,7 @@ REVIEW = {
 
 # One concrete example per path, not a claim about every input or delivery route.
 # Unqualified names are TinkleClient methods. A suffix identifies the selected action.
-CANDIDATES = {
+BASE_CANDIDATES = {
     'Account': {
         'UpdateProfile': 'patchProfile', 'ValidateUsername': 'checkUsername',
         'UpdateUsername': 'changeUsername', 'SendChangePhoneCode': 'beginPhoneChange',
@@ -45,10 +45,10 @@ CANDIDATES = {
         'DeclineCall': 'finishDirectCall:Decline', 'EndCall': 'finishDirectCall:End',
         'StartCall': 'directIntent:Start', 'AcceptCall': 'directIntent:Answer',
         'SetCallMediaState': 'DirectSignalLane.reportMedia',
-        'CreateGroupCall': 'GroupManagementView.confirm:Create',
-        'InviteGroupCallParticipants': 'GroupManagementView.confirm:Invite',
-        'StartScheduledGroupCall': 'GroupManagementView.confirm:Start',
-        'CancelScheduledGroupCall': 'GroupManagementView.confirm:ConfirmCancel',
+        'CreateGroupCall': 'GroupManagement.confirm:Create',
+        'InviteGroupCallParticipants': 'GroupManagement.confirm:Invite',
+        'StartScheduledGroupCall': 'GroupManagement.confirm:Start',
+        'CancelScheduledGroupCall': 'GroupManagement.confirm:ConfirmCancel',
         'JoinGroupCall': 'GroupMembershipCoordinator.join', 'LeaveGroupCall': 'GroupMembershipEndpoint.leave',
     },
     'Channels': {'EditPhoto': 'sendingDispatchVisualAction:EditChannelPhoto'},
@@ -60,15 +60,15 @@ CANDIDATES = {
     },
     'Messages': {
         'GetDialogs': 'loadChats', 'GetHistory': 'Chat.loadMessages', 'GetMessages': 'Chat.lookupMessages',
-        'SendAlbum': 'composerSendAlbum', 'EditChatPhoto': 'sendingDispatchVisualAction:EditChatPhoto',
+        'SendAlbum': 'sendAlbum', 'EditChatPhoto': 'sendingDispatchVisualAction:EditChatPhoto',
         'SetDraft': 'ownDialog:Save', 'MarkHistoryRead': 'ownDialog:History',
         'ReadThread': 'ownDialog:Thread', 'ReadMentions': 'ownDialog:Mentions',
         'ReadReactions': 'ownDialog:Reactions', 'DeleteHistory': 'deleteOwnHistory',
         'CreateChat': 'createOwnedGroup', 'StartBot': 'startPrivateBot',
         'SendReaction': 'setMessageReaction', 'GetRecentReactions': 'loadRecentReactions',
-        'ListThreadMessages': 'MessageThread.loadMessages', 'SendMessage': 'authoredSendRetry',
-        'SendMedia': 'composerSendSticker', 'GetSendStatus': 'composerQueryAttachment',
-        'CancelSend': 'composerCancelAttachment',
+        'SendMessage': 'authoredSendRetry',
+        'SendMedia': 'sendSticker', 'GetSendStatus': 'queryAttachment',
+        'CancelSend': 'cancelAttachment',
     },
     'Social': {
         'PublishDaily': 'submitPreparedPublication:Daily', 'PublishPost': 'submitPreparedPublication:Post',
@@ -82,10 +82,43 @@ CANDIDATES = {
     'Users': {'GetUsers': 'loadUsers', 'GetUserComplete': 'loadUserProfile'},
 }
 
+# Source review only. The pinned pair predates these exports and action cases.
+CHAT_COMMANDS = {
+    'SetDialogPin': 'ownDialog:Pin', 'MoveDialogToSpace': 'ownDialog:MoveToSpace',
+    'EditMessage': 'Chat.editMessage', 'DeleteMessages': 'Chat.deleteMessages',
+    'SetMessagePin': 'Chat.setMessagePin', 'UnpinAllMessages': 'Chat.clearSharedPins',
+    'SendVote': 'Chat.votePoll', 'ClosePoll': 'Chat.closePoll',
+    'SetTyping': 'Chat.sendActivity',
+}
+CHANNEL_COMMANDS = {
+    'ReadChannelHistory': 'Chat.readChannelThrough',
+    'DeleteChannelMessages': 'Chat.deleteChannelMessages',
+    'DeleteChannelHistory': 'Chat.clearChannelHistory',
+}
+# These legacy adapters return bytes. The push route is not a page reader.
+ENCODED_READS = {'Messages/GetDialogs': 'loadDialogs', 'Messages/GetHistory': 'loadHistory',
+                 'Messages/GetMessages': 'getMessages'}
+CURRENT_MESSAGES = {k: v for k, v in BASE_CANDIDATES['Messages'].items()
+                    if k != 'GetRecentReactions' and 'Messages/' + k not in ENCODED_READS}
+CANDIDATES = {**BASE_CANDIDATES, 'Messages': {**CURRENT_MESSAGES, **CHAT_COMMANDS, 'GetDialogs': 'openPush'},
+              'Channels': {**BASE_CANDIDATES['Channels'], **CHANNEL_COMMANDS}}
+
+# Only the pair pinned in REVIEW uses these names. Match the entire operation,
+# not a prefix, and pass the original case selectors to the graph unchanged.
+ARCHIVED_NAMES = {
+    'sendAlbum': 'composerSendAlbum',
+    'sendMedia': 'composerSendMedia',
+    'sendSticker': 'composerSendSticker',
+    'queryAttachment': 'composerQueryAttachment',
+    'cancelAttachment': 'composerCancelAttachment',
+    'retryAttachment': 'composerRetryAttachment',
+    'GroupManagement.confirm': 'GroupManagementView.confirm',
+}
+
 # These workflows still carry wire data. They are not additional typed candidates.
 MIXED = {
     'Messages/GetDialogs': 'loadDialogs', 'Messages/GetHistory': 'loadHistory',
-    'Messages/GetMessages': 'getMessages', 'Messages/SendAlbum': 'composerSendMedia',
+    'Messages/GetMessages': 'getMessages', 'Messages/SendAlbum': 'sendMedia',
     'Social/PublishDaily': 'publicationCommand:Daily:Submit', 'Social/PublishPost': 'publicationCommand:Post:Submit',
     'Channels/EditPhoto': 'sendingEnqueueChannelPhoto', 'Account/SetProfilePhoto': 'sendingEnqueueProfilePhoto',
     'Messages/EditChatPhoto': 'sendingEnqueueChatPhoto', 'Stickers/CreateStickerAsset': 'sendingEnqueueCreateAsset',
@@ -94,13 +127,13 @@ MIXED = {
 }
 
 RETRY_ONLY = {
-    'Messages/SendAlbum': 'composerRetryAttachment:Media',
+    'Messages/SendAlbum': 'retryAttachment:Media',
     'Social/PublishDaily': 'publicationCommand:Daily:Retry',
     'Social/PublishPost': 'publicationCommand:Post:Retry',
 }
 
 # A workflow can dispatch several RPCs, or none if its preconditions fail.
-MANAGED = {
+ARCHIVED_MANAGED = {
     'Auth/ResumeEnrollment': 'resumeEnrollment',
     'Auth/ActivateEnrollment': 'activateEnrollment',
     'Auth/RotateEnrollment': 'rotateEnrollment',
@@ -127,11 +160,28 @@ MANAGED = {
     'Help/GetConfig': 'startForegroundSync',
     'Help/GetAppConfig': 'startForegroundSync',
     'Messages/ListMessageChanges': 'reconcileNow',
-    'Stickers/SaveRecentSticker': 'composerSendSticker',
+    'Stickers/SaveRecentSticker': 'sendSticker',
 }
 HOST_MANAGED = {'Calls/NegotiateGroupCallConnection', 'Calls/ListCallPresentations',
                 'Payments/VerifyStorePurchase'}
 ADAPTER_ONLY = {'Files/AbortUpload'}
+ARCHIVED_LOCAL = 'Messages/ListThreadMessages'
+LOCAL = 'Messages/Search'
+# Rust owners, not generated operations. A supervisor has no per-query FFI trigger.
+WORKERS = {
+    'Channels/GetChannelMessages': 'updates/channel::refresh_channel',
+    'Messages/GetHistory': 'cloud::cloud_history',
+    'Messages/GetRoomOnlineCount': 'chats/activity/sampling::sample',
+    'Messages/GetRecentReactions': 'updates/engagement::refresh_engagement',
+    'Messages/GetUnreadMentions': 'updates/unread::unread_wire',
+    'Messages/GetUnreadReactions': 'updates/unread::unread_wire',
+    'Messages/ListThreadMessages': 'updates/unread::fetch_unread',
+    'Messages/GetPollResults': 'updates/engagement::refresh_engagement',
+    'Messages/GetPollVotes': 'updates/participants::participant_lists',
+    'Messages/ListMessageReactions': 'updates/participants::participant_lists',
+    'Messages/BatchGetMessageReactions': 'updates/participants::repair_participants',
+}
+MANAGED = {k: v for k, v in ARCHIVED_MANAGED.items() if k != 'Channels/GetChannels'} | WORKERS
 
 PROTECTED = {
     'Auth/SignInBot': ('Unavailable', 'Bot host'), 'Bots/GetBotSessions': ('Managed', 'Bot host'),
@@ -150,30 +200,33 @@ def unique(pairs, label):
     return result
 
 
-def mobile_rows(rpcs, document):
+def mobile_rows(rpcs, document, *, historical=False):
     require(document.startswith('# Method coverage at BSR `95f17503ad84`\n'), 'mobile schema drift')
     rows = {}
     for line in document.splitlines():
         if not line.startswith('| /'):
             continue
         match = re.fullmatch(r'\| (/tinkle\.v1\.(\w+)Service/(\w+)) \| (\w+)(\+RN)? \| '
-                             r'(Mobile|Managed|Unavailable|Retired|Gap): ([^|]+) \| ([^|]+) \|', line)
+                             r'(Mobile|Managed|Unavailable|Retired|Gap|Local): ([^|]+) \| ([^|]+) \|', line)
         if not match:
             raise ValueError(f'invalid trigger: {line}')
         path, service, method, route, rn, scope, trigger, refs = match.groups()
         require(path not in rows and path in rpcs and rpcs[path]['route'] == route, f'route drift: {path}')
         key = f'{service}/{method}'
+        require((scope == 'Local') == (key == (ARCHIVED_LOCAL if historical else LOCAL)), f'local query drift: {key}')
         require((key in GAPS) == (scope == 'Gap'), f'policy drift: {key}')
         if key in PROTECTED:
             expected, scope_override = PROTECTED[key]
             require(scope == expected and not rn, f'wrong restricted scope: {key}')
             scope = scope_override
-        require(not rn or scope in ('Mobile', 'Managed'), f'restricted RN route: {path}')
+        require(not rn or scope in ('Mobile', 'Managed', 'Local'), f'restricted RN route: {path}')
         rows[path] = dict(rpcs[path], scope=scope, trigger=trigger, mobile_refs=refs, catalog=bool(rn))
     require(rows.keys() == rpcs.keys(), 'missing mobile paths')
+    mobile, managed = (238, 31) if historical else (228, 41)
     require(Counter(r['scope'] for r in rows.values()) == {
-        'Mobile': 239, 'Managed': 31, 'Desktop': 2, 'Bot host': 3, 'Gap': 8, 'Sync': 2,
+        'Mobile': mobile, 'Local': 1, 'Managed': managed, 'Desktop': 2, 'Bot host': 3, 'Gap': 8, 'Sync': 2,
     } and sum(r['catalog'] for r in rows.values()) == 186, 'review mobile scope')
+    managed_paths(rows, historical=historical)
     return rows
 
 
@@ -199,6 +252,11 @@ def wire_methods(methods):
     return names
 
 
+def archived_path(path):
+    operation, separator, cases = path.partition(':')
+    return ARCHIVED_NAMES.get(operation, operation) + separator + cases
+
+
 def review_path(graph, operation):
     name, *actions = operation.split(':')
     key = name if '.' in name else 'TinkleClient.' + name
@@ -220,9 +278,10 @@ def review_mixed(graph, key, row):
         expected = ['$result']
     require(row['mixed_surface']['bytes'] == expected, f'review mixed path: {key}')
     if key in RETRY_ONLY:
-        retry = review_path(graph, RETRY_ONLY[key])
+        entry = archived_path(RETRY_ONLY[key])
+        retry = review_path(graph, entry)
         require(not retry['bytes'] and not retry['handles'], f'review retained retry: {key}')
-        row.update(retry_only=RETRY_ONLY[key], retry_surface=retry)
+        row.update(retry_only=entry, retry_surface=retry)
 
 
 def check_diagnostics(graph):
@@ -242,15 +301,15 @@ def check_diagnostics(graph):
                 f'review native error payload: {error}')
 
 
-def managed_paths(rows):
+def managed_paths(rows, *, historical=False):
+    managed = ARCHIVED_MANAGED if historical else MANAGED
     keys = {p.removeprefix('/tinkle.v1.').replace('Service/', '/')
             for p, row in rows.items() if row['scope'] == 'Managed'}
-    require(keys == MANAGED.keys() | HOST_MANAGED | ADAPTER_ONLY and
-            len(keys) == len(MANAGED) + len(HOST_MANAGED) + len(ADAPTER_ONLY), 'managed scope drift')
+    require(keys == managed.keys() | HOST_MANAGED | ADAPTER_ONLY and
+            len(keys) == len(managed) + len(HOST_MANAGED) + len(ADAPTER_ONLY), 'managed scope drift')
 
 
-def chat_evidence(key, surface):
-    evidence = {
+CHAT_READS = {
         'Messages/GetDialogs': ('load_dialogs', '.load_dialogs_network_only(req)',
             'dialog_cursor_preserves_space_and_excludes_legacy_offsets', SDK['CHAT']),
         'Messages/GetHistory': ('load_history', '.load_history(req)',
@@ -259,16 +318,39 @@ def chat_evidence(key, surface):
         'Messages/GetMessages': ('get_messages', '.get_messages(target,message_ids)',
             'lookup_rejects_invalid_later_chunk_before_first_dispatch',
             'tests/client_integration.rs::get_messages_chunks_to_100'),
-    }
-    operation, call, boundary, test = evidence[key]
+}
+
+
+def chat_evidence(key, surface):
+    operation, _, boundary, test = CHAT_READS[key]
     require(surface['bytes'] == ['$result'] and '$error.Rpc.diagnostic' in surface['strings'],
             f'review chat payload: {key}')
-    ffi = ROOT / 'bindings/tinkle-sdk-ffi'
-    source = (ffi / 'src/client.rs').read_text()
-    SDK['check_function'](source, operation, call, 'Result<Vec<u8>,FfiError>', '.encode_to_vec()')
-    SDK['test_anchor'](ffi, 'src/client.rs::' + boundary, 'Err(FfiError::Codec(')
     return dict(review='docs/native-chat-reads.md', ffi_owner=f'client::{operation}',
-                boundary_test=boundary, fixture=SDK['test_anchor'](ROOT / 'crates/tinkle-sdk', test))
+                boundary_test=boundary, fixture=test, scope='historical reference')
+
+
+def check_encoded_reads():
+    ffi = ROOT / 'bindings/tinkle-sdk-ffi'
+    source = SDK['flow_source']((ffi / 'src/client.rs').read_text())
+    block = source.partition('#[uniffi::export(async_runtime = "tokio")]\nimpl TinkleClient {')[2].partition('\n}')[0]
+    for key, (operation, call, boundary, test) in CHAT_READS.items():
+        require(SDK['snake'](ENCODED_READS[key]) == operation, f'wrong encoded read: {key}')
+        SDK['check_function'](block, operation, 'pubasyncfn' + operation + '(', call, 'Result<Vec<u8>,FfiError>', '.encode_to_vec()')
+        SDK['test_anchor'](ffi, 'src/client.rs::' + boundary, 'Err(FfiError::Codec(')
+        SDK['test_anchor'](ROOT / 'crates/tinkle-sdk', test)
+    for module in ('client', 'chats', 'chats/local', 'thread_messages'):
+        text = SDK['RUST_TOKENS'].sub(' ', (ffi / f'src/{module}.rs').read_text())
+        require(not re.search(r'\bfn\s+(?:load_chats|load_messages|lookup_messages|load_thread_messages|'
+                              r'subscribe_dialog_pages|subscribe_history_pages)\s*\(', text),
+                f'review retired page exports: {module}')
+
+
+# The pinned pair cannot establish the current implementation of a refusal.
+ARCHIVED_REFUSALS = set('''boostsapplyboosts callscancelscheduledgroupcall callscreategroupcall
+    callsinvitegroupcallparticipants callsjoingroupcall callsleavegroupcall callsrestartgroupcallconnection
+    callsstartscheduledgroupcall messagescreatechat messagesdeletehistory messagessendreaction messagesstartbot
+    socialdeletedaily socialdeletepost socialeditdaily socialeditpost socialmarkdailyseen socialsavedailyaspost
+    socialsetpostlike'''.split())
 
 
 def refused():
@@ -312,18 +394,181 @@ def check_sign_in(swift, kotlin):
                 f'review native receipt: {name}')
 
 
-def audit(ledger, document, directory) -> dict:
-    rows = mobile_rows(ledger['rpcs'], document)
-    managed_paths(rows)
+def chat_exports(ffi, ledger):
+    # A local lookup or subscription is not the entry point that sends a supervised RPC.
+    compact = SDK['compact']
+
+    def source(module):
+        return SDK['flow_source']((ffi / (module + '.rs')).read_text())
+
+    def exported(text, owner, *methods):
+        block = text.partition(f'#[uniffi::export(async_runtime = "tokio")]\nimpl {owner} {{')[2].partition('\n}')[0]
+        code = compact(SDK['RUST_TOKENS'].sub(' ', block))
+        for method in methods:
+            require(compact(method) in code, f'review exported {owner}: {method}')
+
+    chats = compact(source('chats'))
+    lib = compact(source('lib'))
+    require('pubusechats::activity::*;' in lib and 'pubusechats::ChannelHistoryScope;' in lib and
+            all(f'mod{name};' in chats for name in ('activity', 'local', 'mutations')) and
+            '#[path="channel.rs"]modchannel;pubusechannel::ChannelHistoryScope;' in compact(source('chats/mutations')),
+            'missing chat exports')
+    channel = source('chats/channel')
+    require('#[uniffi::remote(Enum)]enumChannelHistoryScope{ForMe,ForEveryone,}' in compact(channel),
+            'review channel history scopes')
+    scope_test = SDK['test_anchor'](ffi.parent, 'src/chats/channel.rs::channel_history_scopes_are_distinct_and_round_trip',
+        calls=('for scope in [ChannelHistoryScope::ForMe, ChannelHistoryScope::ForEveryone]',
+               '<ChannelHistoryScope as Lower<Tag>>::lower(scope)', '<ChannelHistoryScope as Lift<Tag>>::try_lift(bytes)',
+               'assert_eq!(lifted, scope)'))
+    exported(channel, 'Chat',
+             'pub async fn read_channel_through(&self,message_id:i64)->Result<bool,FfiError>{Ok(self.inner.read_channel_through(message_id).await?)}',
+             'pub async fn delete_channel_messages(&self,message_ids:Vec<i64>,control:Option<Arc<MessageMutationControl>>,)'
+             '->Result<u32,FfiError>{Ok(self.inner.delete_channel_messages(message_ids,token(control)?).await?)}',
+             'pub async fn clear_channel_history(&self,max_id:i64,scope:ChannelHistoryScope,control:Option<Arc<MessageMutationControl>>,)'
+             '->Result<bool,FfiError>{Ok(self.inner.clear_channel_history(max_id,scope,token(control)?).await?)}')
+    exported(source('chats/local'), 'Chat', 'pub async fn local_messages_by_id(&self,ids:Vec<i64>,)'
+             '->Result<LocalMessageLookup,FfiError>{Ok(self.inner.local_messages_by_id(ids).await?)}')
+    exported(source('chats/local'), 'TinkleClient', 'pub async fn search_local_messages(&self,query:LocalMessageSearch,'
+             'cursor:Option<String>,limit:u32,)->Result<LocalMessagePage,FfiError>'
+             '{Ok(self.core_client().search_local_messages(query,cursor,limit).await?)}')
+    exported(source('chats/local'), 'MessageThread', 'pub async fn local_messages(&self,cursor:Option<String>,limit:u32,)'
+             '->Result<LocalThreadPage,FfiError>{Ok(self.inner.local_messages(cursor,limit).await?)}')
+    exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_recent_reactions(&self)'
+             '->Result<LocalRecentReactions,FfiError>{let recent=self.core_client().local_recent_reactions().await?;')
+    activity = source('chats/activity')
+    declarations = compact(activity)
+    require('#[uniffi::remote(Enum)]enumChatActivityAction{Typing,RecordAudio,UploadPhoto,UploadDocument,'
+            'RecordVideo,UploadVideo,RecordRound,UploadRound,ChooseSticker,Cancel,}' in declarations, 'review activity actions')
+    for record, fields in [
+        ('ChatActivity', 'actor_id:i64,action:ChatActivityAction,expires_at_seconds:i64,expires_at_nanos:i32'),
+        ('ChatActivitySnapshot', 'owner:i64,target_key:String,thread_root_id:Option<i64>,activities:Vec<ChatActivity>'),
+        ('ChatOnlineCountSample', 'count:i32,sampled_at_seconds:i64,sampled_at_nanos:i32'),
+        ('ChatOnlineCountSnapshot', 'owner:i64,target_key:String,kind:ChatKind,sample:Option<ChatOnlineCountSample>'),
+    ]:
+        require(f'#[uniffi::remote(Record)]struct{record}{{{fields},}}' in declarations, f'review activity shape: {record}')
+    for owner in ('Chat', 'MessageThread'):
+        exported(activity, owner, 'pub async fn send_activity(&self,action:ChatActivityAction)->Result<bool,FfiError>'
+                 '{Ok(self.inner.send_activity(action).await?)}')
+    for kind, operation in [('ChatActivity', 'observe_activity'), ('ChatOnlineCount', 'observe_online_count')]:
+        handle = kind + 'Subscription'
+        require(f'#[derive(uniffi::Object)]pubstruct{handle}(core::{handle});' in declarations, handle)
+        for owner in (('Chat', 'MessageThread') if kind == 'ChatActivity' else ('Chat',)):
+            exported(activity, owner, f'pub async fn {operation}(&self)->Result<Arc<{handle}>,FfiError>'
+                     f'{{Ok(Arc::new({handle}(self.inner.{operation}().await?,)))}}')
+        exported(activity, handle, f'pub fn is_current(&self,snapshot:{kind}Snapshot)->bool{{self.0.is_current(&snapshot)}}',
+                 f'pub async fn next(&self)->Result<Option<{kind}Snapshot>,FfiError>'
+                 '{Ok(self.0.next().await?)}', 'pub fn stop(&self){self.0.stop();}')
+    delivery = SDK['test_anchor'](ffi.parent, 'src/chats/activity.rs::activity_delivery_checks_accept_owned_snapshots_synchronously',
+        calls=('fn(&ChatActivitySubscription, ChatActivitySnapshot) -> bool = ChatActivitySubscription::is_current',
+               'fn(&ChatOnlineCountSubscription, ChatOnlineCountSnapshot) -> bool = ChatOnlineCountSubscription::is_current',
+               'thread_root_id: Some(i64::MAX - 1)', 'assert_eq!(lifted, snapshot)',
+               'for sample in [ None, Some(ChatOnlineCountSample { count: 0', 'assert_eq!(lifted, row)'))
+    for key, worker, reader in [
+        ('ChannelsService/GetChannelMessages', 'updates/channel::refresh_channel', 'chats/messages::local_messages_by_id'),
+        ('MessagesService/GetRoomOnlineCount', 'chats/activity/sampling::sample', 'chats/activity::observe_online_count'),
+    ]:
+        row = ledger['rpcs']['/tinkle.v1.' + key]
+        require(row['application'] == row['execution'] == 'focused' and row['execution_owner'] == worker
+                and row['application_owner'] == reader, f'review supervised reader: {key}')
+    return dict(scope_test=scope_test, delivery_test=delivery, thread_command='MessageThread.sendActivity',
+                delivery_checks=['ChatActivitySubscription.isCurrent', 'ChatOnlineCountSubscription.isCurrent'],
+                local_search='searchLocalMessages', local_thread='MessageThread.localMessages', recents='localRecentReactions',
+                local_lookup='Chat.localMessagesById', observers=['Chat.observeActivity', 'MessageThread.observeActivity',
+                                                                  'Chat.observeOnlineCount'])
+
+
+def check_commands(ffi, ledger, service, commands):
+    require(not commands.keys() & BASE_CANDIDATES[service].keys(), 'duplicate chat candidate')
+    base = {**CURRENT_MESSAGES, 'GetDialogs': 'openPush'} if service == 'Messages' else BASE_CANDIDATES[service]
+    require(CANDIDATES[service] == {**base, **commands}, f'candidate drift: {service}')
+    for method, path in commands.items():
+        row = ledger['rpcs'][f'/tinkle.v1.{service}Service/' + method]
+        require(row['execution'] == row['application'] == 'focused' and row['execution_owner'] == row['application_owner'],
+                f'expected direct command: {method}')
+        module, operation = row['application_owner'].split('::')
+        if service == 'Channels':
+            require(module == 'chats/mutations/channel', f'wrong channel owner: {method}')
+            module = 'chats/channel'
+        source = SDK['flow_source']((ffi / (module + '.rs')).read_text())
+        name, _, case = path.partition(':')
+        owner = 'TinkleClient' if case else 'Chat'
+        block = source.partition(f'#[uniffi::export(async_runtime = "tokio")]\nimpl {owner} {{')[2].partition('\n}')[0]
+        export = 'own_dialog' if case else operation
+        require(f'pub async fn {export}(' in block, f'missing exported {path}')
+        if case:
+            field = {'Pin': 'pinned', 'MoveToSpace': 'space_id'}[case]
+            require(name == 'ownDialog' and operation == 'own_dialog_command', f'wrong dialog entry: {method}')
+            SDK['check_function'](block, export, f'OwnDialogAction::{case}{{{field}}}=>Command::{case}{{{field}}}',
+                                  'c.own_dialog_command(owner,peer,cmd).await?')
+        else:
+            require(name.startswith('Chat.') and SDK['snake'](name[5:]) == operation, f'wrong chat entry: {method}')
+            SDK['check_function'](block, operation, f'self.inner.{operation}(', '.await?')
+
+
+def mobile_keys(rpcs):
+    # Derive the Mobile complement from the same fixed exclusions as mobile_rows/managed_paths.
+    excluded = MANAGED.keys() | HOST_MANAGED | ADAPTER_ONLY | PROTECTED.keys() | GAPS | {LOCAL}
+    mobile = rpcs.keys() - excluded
+    require(excluded <= rpcs.keys() and len(mobile) == 228, 'review SDK scope inventory')
+    return mobile
+
+
+def source_audit(ledger, document=None) -> dict:
+    """Check new RPC entry points against the SDK and exported Rust, without a generated graph."""
+    ffi = ROOT / 'bindings/tinkle-sdk-ffi/src'
+    exports = chat_exports(ffi, ledger)
+    check_encoded_reads()
+    require(refused() == ARCHIVED_REFUSALS, 'review current refusal inventory')
+    check_commands(ffi, ledger, 'Channels', CHANNEL_COMMANDS)
+    check_commands(ffi, ledger, 'Messages', CHAT_COMMANDS)
+    paths = {f'{s}/{m}': path for s, group in CANDIDATES.items() for m, path in group.items()}
+    rpcs = {p.removeprefix('/tinkle.v1.').replace('Service/', '/'): row for p, row in ledger['rpcs'].items()}
+    dialogs = rpcs['Messages/GetDialogs']
+    require(dialogs.get('push_owner') == 'mobile_push::mobile_open' and dialogs.get('push_test') == SDK['TOKEN'],
+            'missing push route evidence')
+    push = SDK['flow_source']((ffi / 'mobile_push.rs').read_text())
+    block = push.partition('#[uniffi::export(async_runtime = "tokio")]\nimpl TinkleClient {')[2].partition('\n}')[0]
+    SDK['check_function'](block, 'open_push', 'pubasyncfnopen_push(&self,owner:i64,hint:Arc<PushHint>,platform:Arc<dynPushPlatform>,)',
+                          'Result<Option<PushRoute>,FfiError>', '.mobile_open(owner,&hint.0,&Platform(platform)).await?',
+                          '.map(|r|PushRoute{id:r.id,kind:r.kind,title:r.title,})')
+    mobile = mobile_keys(rpcs)
+    if document is not None:
+        joined = mobile_rows(ledger['rpcs'], document)
+        require(mobile == {p.removeprefix('/tinkle.v1.').replace('Service/', '/') for p, row in joined.items()
+                           if row['scope'] == 'Mobile'}, 'mobile source join drift')
+    for key, worker in WORKERS.items():
+        row = rpcs[key]
+        require(row.get('repair_owner', row.get('execution_owner')) == worker and row['execution'] == 'focused',
+                f'missing supervised source: {key}')
+    mixed = MIXED.keys() - {'Messages/GetHistory'}
+    require((paths.keys() | mixed) <= mobile, 'wrong SDK candidate scope')
+    require(mixed - paths.keys() == {'Messages/GetMessages'} and
+            all(MIXED[k] == v for k, v in ENCODED_READS.items()), 'review encoded-only reads')
+    require(not paths.keys() & {'Channels/GetChannelMessages', 'Messages/GetRoomOnlineCount'}, 'supervised RPC as command')
+    remaining = mobile - paths.keys() - mixed
+    return dict(mapping='SDK source only', candidates=paths, chat_exports=exports, typed=len(paths), encoded_alternatives=len(mixed),
+                 mixed_only=len(mixed - paths.keys()), encoded_reads=ENCODED_READS, typed_with_encoded=len(paths.keys() & mixed),
+                 mobile=len(mobile), managed=len(MANAGED) + len(HOST_MANAGED) + len(ADAPTER_ONLY),
+                 workers=WORKERS, local=1, local_query=LOCAL, ledger_joined=document is not None, compatibility_only=len(remaining),
+                compatibility_execution=Counter(rpcs[key]['execution'] for key in remaining))
+
+
+def audit(document, directory) -> dict:
+    # Join only pinned catalog facts; current Rust fixtures are not historical evidence.
+    catalog = {'/tinkle.v1.' + key.replace('/', 'Service/'): {'route': row['route']}
+               for key, row in SDK['inventory'](ROOT).items()}
+    rows = mobile_rows(catalog, document, historical=True)
     sources = reviewed_sources(directory)
     methods, graph = bindings(sources[SWIFT], sources[KOTLIN])
     check_diagnostics(graph)
     check_sign_in(sources[SWIFT], sources[KOTLIN])
     wire = wire_methods(methods)
-    denied = refused()
+    denied = ARCHIVED_REFUSALS
+    require((len(graph['operations']), sum('.' not in n for n in methods), len(wire), len(denied)) == (600, 453, 261, 19),
+            'historical graph inventory drift')
     require(denied <= wire.keys(), 'missing compatibility refusals')
-    mapped = {f'{s}/{m}': path for s, group in CANDIDATES.items() for m, path in group.items()}
-    require(MIXED.keys() <= mapped.keys(), 'missing typed alternative')
+    mapped = {f'{s}/{m}': archived_path(path) for s, group in BASE_CANDIDATES.items() for m, path in group.items()}
+    require(len(mapped) == 81 and len(MIXED) == 15 and MIXED.keys() <= mapped.keys(), 'historical mapping drift')
     matched = set()
     for path, row in rows.items():
         key = path.removeprefix('/tinkle.v1.').replace('Service/', '/')
@@ -333,12 +578,18 @@ def audit(ledger, document, directory) -> dict:
             require(key not in PROTECTED and direct not in matched, f'unexpected wire method: {key}')
             matched.add(direct)
         typed = mapped.pop(key, None)
-        mixed = MIXED.get(key)
+        mixed = archived_path(MIXED[key]) if key in MIXED else None
         row.update(native_path=typed, mixed_path=mixed, byte_adapter=adapter, refused=direct in denied)
+        if row['scope'] == 'Local':
+            require(not typed and not mixed, f'local query listed as RPC trigger: {key}')
+            remote = review_path(graph, 'MessageThread.loadMessages')
+            require(not remote['bytes'], f'unreviewed historical thread bytes: {key}')
+            row['historical_remote'] = remote
+            continue
         if row['scope'] == 'Managed':
             require(not typed and not mixed, f'managed trigger listed as mobile: {key}')
-            if key in MANAGED:
-                owner, entry = 'rust', MANAGED[key]
+            if key in ARCHIVED_MANAGED:
+                owner, entry = 'rust', archived_path(ARCHIVED_MANAGED[key])
                 require(entry not in wire.values(), f'raw adapter as coordinator: {key}')
             else:
                 require(adapter and not row['refused'], f'missing managed adapter: {key}')
@@ -373,24 +624,39 @@ def audit(ledger, document, directory) -> dict:
             row['native_scope'] = 'protected-host'
     require(not mapped and set(MIXED) <= {k.split('.')[2].replace('Service/', '/') for k in rows}, 'unmatched mapping')
     require(matched == wire.keys(), 'unmatched wire adapters')
-    return dict(ledger, rpcs=rows, graph=graph, checksums=len(graph['operations']), sources=REVIEW, wire_methods=len(wire),
+    return dict(schema=SDK['VERSION'], mapping='historical-pair', rpcs=rows, graph=graph, checksums=len(graph['operations']), sources=REVIEW, wire_methods=len(wire),
                 refusals=len(denied), client_methods=sum('.' not in n for n in methods))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('bindings', type=Path, help='fresh unformatted host generation directory')
-    parser.add_argument('ledger', type=Path, help='reviewed mobile docs/contract/methods.md')
+    parser.add_argument('--source-only', action='store_true', help='current SDK candidates without a paired join')
+    parser.add_argument('--mobile-ledger', type=Path, help='check current trigger labels with --source-only')
+    parser.add_argument('bindings', type=Path, nargs='?', help='historical reviewed host generation directory')
+    parser.add_argument('ledger', type=Path, nargs='?', help='reviewed mobile docs/contract/methods.md')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args()
+    result: dict
     try:
-        result = audit(SDK['check'](), args.ledger.read_text(), args.bindings)
+        if args.source_only:
+            if args.bindings or args.ledger:
+                parser.error('--source-only takes no paired inputs')
+            result = source_audit(SDK['check'](), args.mobile_ledger.read_text() if args.mobile_ledger else None)
+        else:
+            if args.mobile_ledger:
+                parser.error('--mobile-ledger requires --source-only')
+            if not args.bindings or not args.ledger:
+                parser.error('supply both paired inputs or --source-only')
+            result = audit(args.ledger.read_text(), args.bindings)
     except (OSError, ValueError, KeyError, IndexError) as error:
         parser.error(str(error))
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
+    elif args.source_only:
+        print('SDK source only. No paired join.')
+        print({k: v for k, v in result.items() if k not in ('mapping', 'candidates')})
     else:
-        print('Source evidence only. No native execution or acceptance.')
+        print('Historical paired mapping. No native execution or acceptance.')
         print({k: result[k] for k in ('client_methods', 'checksums', 'wire_methods', 'refusals')})
         print('Scopes:', dict(Counter(r['scope'] for r in result['rpcs'].values())))
         graph = result['graph']

@@ -58,19 +58,19 @@ impl From<Outcome> for GroupManagementOutcome {
         }
     }
 }
-/// Retain this exact view between inspection and tap; opening a successor is a fresh UI action.
+/// Confirmation is bound to the version inspected through this handle.
 #[derive(uniffi::Object)]
-pub struct GroupManagementView(Management);
+pub struct GroupManagement(Management);
 
 #[uniffi::export(async_runtime = "tokio")]
 impl GroupMembershipCoordinator {
     /// Read one version from the protected account database. No media or application RPC.
-    pub async fn management_view(
+    pub async fn management(
         &self,
         room_id: i64,
         channel: bool,
         legacy: GroupLegacyCheck,
-    ) -> Result<Arc<GroupManagementView>, FfiError> {
+    ) -> Result<Arc<GroupManagement>, FfiError> {
         let check = match legacy {
             GroupLegacyCheck::QueryOnly => LegacyCheck::Unknown,
             GroupLegacyCheck::RoomSlotEmpty => LegacyCheck::RoomSlotEmpty,
@@ -81,17 +81,17 @@ impl GroupMembershipCoordinator {
                 }
             }
         };
-        Ok(Arc::new(GroupManagementView(
+        Ok(Arc::new(GroupManagement(
             self.0.management(room_id, channel, check).await?,
         )))
     }
 }
 #[uniffi::export(async_runtime = "tokio")]
-impl GroupManagementView {
+impl GroupManagement {
     pub fn has_pending_request(&self) -> bool {
         self.0.pending()
     }
-    /// Called only after the user confirms the action on this view.
+    /// Requires explicit confirmation for this version.
     pub async fn confirm(
         &self,
         command: GroupManagementCommand,
@@ -122,7 +122,7 @@ impl GroupManagementView {
         };
         Ok(self.0.confirm(cmd).await?.into())
     }
-    /// Explicit user recovery. Never invoke from reconnect, hydration or render.
+    /// Explicit recovery only, never an automatic retry.
     /// A pending End only queries its original call. Until a matching newer Ended
     /// snapshot is read, evidence stays pending and no second End is permitted.
     pub async fn recover_request(&self) -> Result<GroupManagementOutcome, FfiError> {

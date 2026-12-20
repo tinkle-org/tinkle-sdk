@@ -325,7 +325,7 @@ mod tests {
         db.save_journal(P, "target:room:7", 17).unwrap();
         db.reserve_account_deletion(P, &[7; 32]).unwrap();
         db.lock().unwrap().execute_batch(
-            "INSERT INTO outgoing_jobs(principal,source,job_id,target_key,method,payload) VALUES('user:42','composer','job','target:room:7','Send',x'010203');
+            "INSERT INTO outgoing_jobs(principal,source,job_id,target_key,method,payload) VALUES('user:42','outbox','job','target:room:7','Send',x'010203');
              INSERT INTO background_sync_jobs(principal,job_id,payload) VALUES('user:42','sync',x'0405');
              INSERT INTO cloud_config_v1(principal,deployment,revision,service,app_response) VALUES('user:42','deployment',1,x'0607',x'0809');"
         ).unwrap();
@@ -468,7 +468,7 @@ mod tests {
             .unwrap()
             .execute_batch("DROP TRIGGER fail_runtime_delete;")
             .unwrap();
-        let mut wakes = db.view_wakes();
+        let mut wakes = db.chat_wakes();
         db.recover_account_runtime(P, D, E, "requested", 0).unwrap();
         assert!(wakes.has_changed().unwrap());
         wakes.borrow_and_update();
@@ -797,7 +797,7 @@ mod tests {
                         |r| r.get::<_, String>(0)
                     )
                     .unwrap(),
-                "11"
+                crate::SCHEMA_VERSION.to_string()
             );
             let before = projections(&db);
             db.begin_account_runtime("user:99", D, E, "fresh", T, 0)
@@ -820,10 +820,24 @@ mod tests {
         seed(&db, P, D, E, S);
         retain_work(&db);
         make_legacy(&db, 9);
-        db.lock().unwrap().execute_batch("CREATE TRIGGER fail_runtime_stamp BEFORE UPDATE ON meta WHEN NEW.key='schema_version' AND NEW.value='11' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        db.lock().unwrap().execute_batch(&format!(
+            "CREATE TRIGGER fail_runtime_stamp BEFORE UPDATE ON meta
+             WHEN NEW.key='schema_version' AND NEW.value='{}'
+               AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='account_runtime_v1')
+               AND (SELECT value FROM meta WHERE key='search_database_id') <>
+                   (SELECT value FROM meta WHERE key='authored_database_id')
+               AND EXISTS(SELECT 1 FROM self_profile_v1 WHERE phone IS NULL AND display_name IS NULL)
+               AND NOT EXISTS(SELECT 1 FROM self_details_v1)
+               AND NOT EXISTS(SELECT 1 FROM directory_v1 WHERE contacts IS NOT NULL OR saved IS NOT NULL
+                   OR blocked IS NOT NULL OR basic IS NOT NULL OR extended IS NOT NULL)
+               AND (SELECT count(*) FROM account_preferences_v1 WHERE payload IS NULL AND generation IS NULL)=12
+             BEGIN SELECT RAISE(ABORT,'runtime final stamp'); END;",
+            crate::SCHEMA_VERSION
+        )).unwrap();
         let before = projections(&db);
         let miss = db.profile_slot(P, D, "unknown").unwrap();
-        assert!(Storage::open(path.to_str().unwrap()).is_err());
+        assert!(matches!(Storage::open(path.to_str().unwrap()),
+            Err(StorageError::Unavailable(e)) if e == "runtime final stamp"));
         assert_eq!(before, projections(&db));
         assert_retained(&db);
         let conn = db.lock().unwrap();

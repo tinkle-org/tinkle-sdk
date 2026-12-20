@@ -56,7 +56,7 @@ pub enum SecureWrite {
 #[error("protected enrollment storage unavailable")]
 pub struct SecureStoreError;
 
-/// Atomic protected-store view for restart-safe conditional writes and cleanup.
+/// Atomic protected-store snapshot for restart-safe conditional writes and cleanup.
 /// The revision includes a namespace incarnation and changes on every write,
 /// including pending operations. It must never be reused after namespace reset.
 pub struct EnrollmentNamespaceSnapshot {
@@ -929,7 +929,7 @@ impl Client {
         })
     }
 
-    /// Bind one atomic host view without adopting another coordinator's later revision.
+    /// Bind one atomic host snapshot without adopting another coordinator's later revision.
     async fn bind_namespace(
         &self,
         epoch: &EnrollmentEpoch,
@@ -1817,9 +1817,20 @@ pub(crate) mod review_tests {
     pub(crate) async fn observation_store(
         client: &Client,
     ) -> (Arc<ReviewStore>, DeviceEnrollmentStatus) {
+        fixture_store(client, 1).await
+    }
+
+    pub(crate) async fn fixture_store(
+        client: &Client,
+        expires: i64,
+    ) -> (Arc<ReviewStore>, DeviceEnrollmentStatus) {
         let store = Arc::new(ReviewStore::default());
         let mut record = active(client, &client.authorization.generation().unwrap());
         record.trust = client.enrollment_trust().await;
+        record.status.as_mut().unwrap().expires_at = Some(prost_types::Timestamp {
+            seconds: expires,
+            nanos: 0,
+        });
         let status = record.status.clone().unwrap();
         *store.active.lock().unwrap() = Some(record.encode().unwrap().expose_secret().to_vec());
         (store, status)

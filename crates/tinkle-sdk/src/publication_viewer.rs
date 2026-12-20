@@ -103,6 +103,7 @@ impl Pump {
             let (payload, (dropped, _)) = conn.next_notification_with_loss().await;
             if dropped != self.dropped {
                 self.dropped = dropped;
+                generation.activity.clear();
                 generation.invalidate_profile();
                 generation.account_updates.all();
                 let _ = self.sender.send(Invalidation::All);
@@ -161,7 +162,7 @@ impl Client {
 
     /// Arm a one-shot stop signal **before** the exact GetDaily/GetPost and file reads.
     /// Registration is synchronous. Drop the future to detach just this viewer.
-    /// On error or completion, withhold pending results, stop rendering and discard
+    /// On error or completion, withhold pending results, stop using the body and discard
     /// the body's media, previews and file references. Reopen only after fresh checks.
     /// Silence never proves access or extends the Daily's expiry. This signal does
     /// not enforce removal revision floors: unwatched pushes are skipped and the

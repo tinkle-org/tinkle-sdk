@@ -91,6 +91,7 @@ struct Live {
 #[derive(Default)]
 struct Initialization {
     ready: tokio::sync::Mutex<bool>,
+    first_dispatch: tokio::sync::Notify,
     dispatched_deadline: std::sync::Mutex<Option<Arc<syntra_runtime::elapsed::ElapsedDeadline>>>,
     changed: tokio::sync::Notify,
 }
@@ -376,6 +377,11 @@ tokio::task_local! {
     static RECONCILE_WRITERS: (TaskTracker, Arc<crate::sync::ReconcileClaim>);
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static OBSERVED_CALLS: std::cell::Cell<usize>;
+}
+
 /// A deadline cancels future pages, but SQLite may already be committing this one.
 /// Drain only this run's writers before releasing its single-flight slot.
 async fn reconcile_with_claim<T>(
@@ -564,10 +570,12 @@ pub struct Client {
     /// Bounded expiring backend-pinned Search continuations, shared only by this Client's clones.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) search_continuations: Arc<std::sync::Mutex<crate::cache_search::Continuations>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) local_pages: Arc<crate::chats::LocalPages>,
     /// Serialized, retained account projection shared by every producer and client clone.
     pub(crate) session_state: Arc<crate::session::SessionCoordinator>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) view_close: tokio::sync::watch::Sender<()>,
+    pub(crate) read_scope_closed: tokio::sync::watch::Sender<()>,
     pub(crate) authorization: Arc<crate::authorization::Authorization>,
     /// Retains cleanup ownership independently of any host waiter.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1041,7 +1049,7 @@ impl Client {
 
     /// An observer cannot own transfers. A cached manager indirectly retains the host anchor.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn for_view_scope(&self, epoch: u64, revision: u64) -> Self {
+    pub(crate) fn for_read_scope(&self, epoch: u64, revision: u64) -> Self {
         let mut caller = self.for_application_scope(epoch, revision);
         caller.downloads = Default::default();
         caller
@@ -1157,9 +1165,10 @@ impl Client {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             search_continuations: Default::default(),
+            local_pages: Default::default(),
             cloud_namespace: crate::cloud_config::namespace(&trust_source),
             #[cfg(not(target_arch = "wasm32"))]
-            view_close: tokio::sync::watch::channel(()).0,
+            read_scope_closed: tokio::sync::watch::channel(()).0,
             session_state: session_state.clone(),
             authorization,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1238,8 +1247,9 @@ impl Client {
         let lifetime = owner.gone.clone();
         Self {
             search_continuations: Default::default(),
+            local_pages: Default::default(),
             cloud_namespace: crate::cloud_config::namespace(&trust_source),
-            view_close: tokio::sync::watch::channel(()).0,
+            read_scope_closed: tokio::sync::watch::channel(()).0,
             session_state: session_state.clone(),
             authorization,
             logout_cleanup: Arc::new(crate::logout::LogoutCleanup::default()),
@@ -1666,6 +1676,7 @@ impl Client {
             _ => None,
         };
         let security = source.security()?;
+        let message_cache = self.live_message_scope(owner).await?;
         let mut establishing = self.connect_lock.establishing.lock().await;
         let budget = syntra_net::EstablishmentBudget::new(
             syntra_runtime::elapsed::ElapsedClock::new(),
@@ -1722,6 +1733,26 @@ impl Client {
 
         let principal = self.principal.read().await.clone();
         let active_owner = owner.filter(|id| *id > 0 && principal == format!("user:{id}"));
+        // No pre-dial proof: the transport may already have queued frames.
+        // Bind negatives to this cache, but require fresh reads for bodies.
+        let mut activity_backlog = 0;
+        let message_cache = match (message_cache, active_owner) {
+            (None, Some(id)) if self.sqlite.is_some() => {
+                activity_backlog = self.config.connection.notification_capacity;
+                self.message_update_scope()
+                    .await?
+                    .filter(|(owner, _)| *owner == id)
+                    .map(|(owner, proof)| (owner, proof.for_message_repair()))
+            }
+            (proof, _) => proof,
+        };
+        if let Some((id, proof)) = &message_cache {
+            if active_owner == Some(*id) {
+                generation
+                    .activity
+                    .bind(*id, self.reconcile_epoch(), proof.incarnation());
+            }
+        }
         self.bind_profile_demand(&generation, active_owner).await?;
         let calls = active_owner.map(|id| {
             crate::call_updates::CallInbox::new(
@@ -1751,6 +1782,8 @@ impl Client {
 
         // Dispatch the exact application Any binding. Keep opaque conversation
         // hints, but never use a rejected typed payload to demand reconciliation.
+        let initialized = Arc::new(Initialization::default());
+        let mut activity_barrier = (activity_backlog != 0).then(|| initialized.clone());
         let pump_conn = conn.clone();
         let pump_mgr = sync_mgr.clone();
         let pump_ok = self.transport_ok.clone();
@@ -1766,11 +1799,31 @@ impl Client {
         let effect_retirement = self.retirement.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let effect_authority = self.authorization.clone();
+        let message_reader = self
+            .for_read_scope(effect_epoch, generation.source_revision)
+            .for_session_generation(generation.clone());
         // Installation can be cancelled after the pump accepts hints but before cloud startup.
         let disconnect = crate::account_sync::Disconnect::arm(&generation);
         let pump = AbortTask::new(tokio::spawn(async move {
             let _disconnect = disconnect;
-            while let Some(payload) = viewer_pump.next(&pump_conn, &pump_generation).await {
+            let gone = message_reader.owner_gone();
+            while let Some(payload) = tokio::select! {
+                _ = gone.cancelled() => None,
+                payload = viewer_pump.next(&pump_conn, &pump_generation) => payload,
+            } {
+                // InitConnect was dispatched after binding. Its reply fences earlier TCP
+                // input, but not the separate notification FIFO. Syntra rc.12 exposes
+                // neither enqueue times nor queue depth. Don't count the in-hand frame:
+                // a full FIFO may still follow it. Quiet sockets can miss fresh hints.
+                let admit_activity = activity_backlog == 0;
+                if activity_barrier.is_none() {
+                    activity_backlog = activity_backlog.saturating_sub(1);
+                } else if activity_barrier
+                    .as_ref()
+                    .is_some_and(|init| init.ready.try_lock().is_ok_and(|ready| *ready))
+                {
+                    activity_barrier = None;
+                }
                 #[cfg(tinkle_async_actions)]
                 macro_rules! emit_hint {
                     ($kind:ident, $value:expr) => {
@@ -1793,6 +1846,15 @@ impl Client {
                 match tinkle_sdk_schema::sync::notification(&payload) {
                     Ok(tinkle_sdk_schema::sync::Notification::UnselectedUpdate) => {}
                     Ok(tinkle_sdk_schema::sync::Notification::DialogUpdate(update)) => {
+                        if !admit_activity && crate::chats::LiveActivity::discloses(&update) {
+                            continue;
+                        }
+                        if message_reader
+                            .live_activity(&pump_generation, &update)
+                            .await
+                        {
+                            continue;
+                        }
                         pump_generation.profile_hint(std::slice::from_ref(&update));
                         if pump_mgr.calls.as_ref().is_some_and(|c| {
                             c.current(
@@ -1802,6 +1864,21 @@ impl Client {
                         }) {
                             let hints =
                                 crate::response_updates::hints(std::slice::from_ref(&update));
+                            if !hints.targets.is_empty()
+                                || Self::unread_hint(&update).is_some()
+                                || matches!(
+                                    update.change,
+                                    Some(tinkle_sdk_schema::proto::update::Change::RecentReactionsChanged(_))
+                                )
+                            {
+                                message_reader
+                                    .apply_message_updates(
+                                        message_cache.clone(),
+                                        std::slice::from_ref(&update),
+                                        &pump_mgr,
+                                    )
+                                    .await;
+                            }
                             if hints.dialogs {
                                 pump_generation.dialogs.hint(&hints.removed);
                             }
@@ -1871,6 +1948,20 @@ impl Client {
                                 effect_retirement.revision(),
                             )
                         }) {
+                            let update = tinkle_sdk_schema::proto::Update {
+                                change: Some(
+                                    tinkle_sdk_schema::proto::update::Change::MessageChanged(
+                                        notification.clone(),
+                                    ),
+                                ),
+                            };
+                            message_reader
+                                .apply_message_updates(
+                                    message_cache.clone(),
+                                    std::slice::from_ref(&update),
+                                    &pump_mgr,
+                                )
+                                .await;
                             pump_generation.dialogs.hint(&[]);
                         }
                         pump_mgr
@@ -1925,6 +2016,7 @@ impl Client {
                             hint,
                             Ok(tinkle_sdk_schema::sync::Notification::ReconciliationRequired)
                         ) {
+                            pump_generation.activity.clear();
                             pump_generation.invalidate_profile();
                             pump_generation.account_updates.all();
                         }
@@ -1962,7 +2054,6 @@ impl Client {
             }
             return Err(TinkleError::NetworkUnavailable);
         }
-        let initialized = Arc::new(Initialization::default());
         self.authorization
             .with_generation(authorization.generation, || {
                 self.check_provisioning_admission()?;
@@ -2137,6 +2228,7 @@ impl Client {
         if matches!(
             method,
             tinkle_sdk_schema::methods::callsservice::END_GROUP_CALL
+                | tinkle_sdk_schema::methods::channelsservice::GET_CHANNEL_MESSAGES
                 | tinkle_sdk_schema::methods::helpservice::ACCEPT_TERMS_OF_SERVICE
         ) {
             return Err(TinkleError::Configuration(
@@ -2230,6 +2322,8 @@ impl Client {
         ready: Option<tokio::sync::MutexGuard<'_, bool>>,
     ) -> Result<Vec<u8>, TinkleError> {
         self.check_call_admission_progress(method, progress)?;
+        #[cfg(test)]
+        let _ = OBSERVED_CALLS.try_with(|calls| calls.set(calls.get() + 1));
         let snapshot_ingress = if crate::directory::carriers::snapshot(method) {
             tokio::select! { biased;
                 _ = budget.expired() => return Err(Self::call_budget_elapsed()),
@@ -2497,6 +2591,7 @@ impl Client {
             .dispatched_deadline
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(attempt.deadline.clone());
+        initialized.first_dispatch.notify_one();
         initialized.changed.notify_one();
         if let Some(progress) = progress {
             progress.dispatched.store(true, Ordering::SeqCst);
@@ -2772,7 +2867,7 @@ impl Client {
             })?;
         let mut caller = self.for_application_scope(epoch, revision);
         caller.call_generation = Some(generation.clone());
-        let close = caller.view_close.subscribe();
+        let close = caller.read_scope_closed.subscribe();
         let principal = self.principal().await;
         let scope = MessageReadScope {
             caller,
@@ -3412,6 +3507,11 @@ impl Client {
         };
         if messages.is_empty() && users.is_empty() && chats.is_empty() {
             return Ok(T::default());
+        }
+        if messages.iter().any(|m| {
+            !exclude.contains(&m.message_id) && !crate::chats::valid_dm_sender(principal, m)
+        }) {
+            return Err(TinkleError::Codec("invalid message sender".into()));
         }
         // Project bodies, skipping same-run removals. File refs ride
         // alongside messages/entities in the same fenced transaction.
@@ -4920,7 +5020,7 @@ impl Client {
             Some((profile, proof))
         });
         #[cfg(not(target_arch = "wasm32"))]
-        self.view_close.send_replace(());
+        self.read_scope_closed.send_replace(());
         self.close_provisioning_admission();
         self.session_state.stop_consumer();
         self.pause_retirement_schedule().await;
@@ -5328,6 +5428,9 @@ impl Client {
         tokio::select! {
             _ = self.supervise_reconciliation(sig_rx, shutdown) => {},
             _ = Box::pin(self.supervise_cloud()) => {},
+            _ = Box::pin(self.supervise_online_counts()) => {},
+            _ = Box::pin(self.supervise_message_repairs()) => {},
+            _ = Box::pin(self.supervise_chat_lists()) => {},
             _ = async {
                 #[cfg(tinkle_async_actions)]
                 self.supervise_actions().await;
@@ -5675,7 +5778,7 @@ impl Client {
                 .as_ref()
                 .is_some_and(|f| f.cache.incarnation() == i)
         }) {
-            return Err(TinkleError::Sync("view cache changed".into()));
+            return Err(TinkleError::Sync("chat cache changed".into()));
         }
         let limit = if req.limit <= 0 {
             20
@@ -5766,11 +5869,11 @@ impl Client {
                     },
                 )
                 .await?;
-            all_messages = crate::views::decode_rows(stored.messages)?;
-            all_users = crate::views::decode_rows(stored.users)?;
-            all_chats = crate::views::decode_rows(stored.chats)?;
+            all_messages = crate::chats::decode_messages(&principal, stored.messages)?;
+            all_users = crate::chats::decode_rows(stored.users)?;
+            all_chats = crate::chats::decode_rows(stored.chats)?;
             if let Some(db) = self.sqlite_storage() {
-                if !crate::views::check_publication(
+                if !crate::chats::check_publication(
                     db,
                     principal.clone(),
                     fence.cache.incarnation(),
@@ -5893,7 +5996,7 @@ impl Client {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn load_dialogs_at_revision(
         &self,
-        scan: &mut crate::views::DialogScan,
+        scan: &mut crate::chats::DialogScan,
         limit: i32,
         incarnation: Option<u64>,
         expected: u64,
@@ -5917,9 +6020,9 @@ impl Client {
         incarnation: Option<u64>,
         expected: Option<u64>,
         hydrate: bool,
-        scan: Option<&mut crate::views::DialogScan>,
+        scan: Option<&mut crate::chats::DialogScan>,
     ) -> Result<tinkle_sdk_schema::proto::GetDialogsResponse, TinkleError> {
-        let close = self.view_close.subscribe();
+        let close = self.read_scope_closed.subscribe();
         let (epoch, source_revision) = self.transfer_application_fence()?;
         let generation = self
             .live
@@ -5948,7 +6051,7 @@ impl Client {
                 .map_err(|_| TinkleError::CursorStore("dialog scope worker failed".into()))?
                 .map_err(|_| TinkleError::CursorStore("dialog scope capture failed".into()))?;
             if incarnation.is_some_and(|i| i != proof.incarnation()) {
-                return Err(TinkleError::Sync("view cache changed".into()));
+                return Err(TinkleError::Sync("chat cache changed".into()));
             }
             Some((storage.clone(), proof))
         } else {
@@ -5986,6 +6089,7 @@ impl Client {
             let mut rows = Vec::with_capacity(resp.dialogs.len());
             for d in &resp.dialogs {
                 crate::services::validate_target(d.target.as_ref())?;
+                crate::chats::validate_read_state(d)?;
                 let (peer_kind, peer_id) = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
                     Some(tinkle_sdk_schema::proto::target::Kind::UserId(id)) => ("user", *id),
                     Some(tinkle_sdk_schema::proto::target::Kind::ChatId(id)) => ("room", *id),
@@ -6009,6 +6113,9 @@ impl Client {
                 .iter()
                 .map(|m| {
                     crate::services::validate_target(m.target.as_ref())?;
+                    if !crate::chats::valid_dm_sender(&principal, m) {
+                        return Err(TinkleError::Codec("invalid dialog message sender".into()));
+                    }
                     Ok((
                         target_key_of(m.target.as_ref().ok_or_else(|| {
                             TinkleError::Codec("dialog body target missing".into())
@@ -6036,6 +6143,17 @@ impl Client {
             let principal = principal.clone();
             let incarnation = proof.incarnation();
             let original = generation.clone();
+            let unread = if expected.is_some() && generation.returning {
+                Some((
+                    self.recipient_deployment().await?,
+                    resp.dialogs
+                        .iter()
+                        .map(|d| [d.unread_mention_count, d.unread_reaction_count])
+                        .collect::<Vec<_>>(),
+                ))
+            } else {
+                None
+            };
             let result = tokio::task::spawn_blocking(move || {
                 let _guard = commit;
                 worker_authority.check(&client)?;
@@ -6058,7 +6176,15 @@ impl Client {
                         return Err(TinkleError::Sync("dialog socket retired".into()));
                     }
                     storage
-                        .dialog_hydration(&principal, &rows, &bodies, &ops, &proof, &pages)
+                        .dialog_hydration_with_unread(
+                            &principal,
+                            &rows,
+                            &bodies,
+                            &ops,
+                            &proof,
+                            &pages,
+                            unread.as_ref().map(|(d, c)| (d.as_str(), c.as_slice())),
+                        )
                         .map_err(|error| match error {
                             tinkle_sdk_storage::StorageError::CacheScopeChanged => {
                                 TinkleError::Sync("dialog cache scope changed".into())
@@ -6076,10 +6202,10 @@ impl Client {
             check()?;
             let stored = result
                 .map_err(|_| TinkleError::CursorStore("dialog snapshot worker failed".into()))??;
-            resp.messages = crate::views::decode_rows(stored.messages)?;
-            resp.users = crate::views::decode_rows(stored.users)?;
-            resp.chats = crate::views::decode_rows(stored.chats)?;
-            if !crate::views::check_publication(db, owner, incarnation, stored.revision).await? {
+            resp.messages = crate::chats::decode_messages(&owner, stored.messages)?;
+            resp.users = crate::chats::decode_rows(stored.users)?;
+            resp.chats = crate::chats::decode_rows(stored.chats)?;
+            if !crate::chats::check_publication(db, owner, incarnation, stored.revision).await? {
                 return Err(TinkleError::Sync(
                     "dialogs changed before publication".into(),
                 ));
