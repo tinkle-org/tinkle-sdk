@@ -1393,6 +1393,10 @@ def activity_evidence(sdk, rows, record):
     anchor = ACTIVITY + 'sampled_zero_expires_at_observation_time_and_invalid_replies_are_ignored'
     owner_operation(sdk, 'updates/activity_tests::next_sample', 'matchreq.method.as_str(){GET_ROOM_ONLINE_COUNT=>return(req,tx)',
                     'method=>panic!(')
+    owner_operation(sdk, 'chats/activity/send_tests::room_request', 'rpc::GET_ROOM_ONLINE_COUNT=>{',
+                    'p::GetRoomOnlineCountRequest::decode(&*req.payload)',
+                    'assert_eq!(request.target.unwrap().room,Some(p::room_query_target::Room::ChatId(id)))',
+                    'method=>panic!(')
     record(key, sampling + 'sample', anchor, '7 => vec![0xff], 8 => vec![]', trigger='f.client.start_foreground_sync()', calls=(
         'let (req, tx) = next_sample(&mut f.calls).await',
         'assert_eq!(req.method, GET_ROOM_ONLINE_COUNT)', 'p::GetRoomOnlineCountRequest::decode(&*req.payload)',
@@ -1413,9 +1417,14 @@ def activity_evidence(sdk, rows, record):
             'let witness = chat.observe_online_count()', 'assert_eq!(witness.next().await.unwrap().unwrap(), row)',
             'assert!(!counts.is_current(&row))')),
         test_anchor(sdk, ACTIVITY_SEND + 'denied_room_sample_retires_the_exact_room_without_retry', calls=(
-            'assert!(calls.is_empty()); c.start(vec![])', 'c.start_foreground_sync()', 'rpc::GET_ROOM_ONLINE_COUNT => break reply',
-            'code: ErrorCode::NotFound', 'assert!(next.is_none())', 'assert!(room.observe_online_count().await.is_err())',
-            'assert!(!counts.is_current(&initial))', 'assert_ne!(req.method, rpc::GET_ROOM_ONLINE_COUNT)')),
+            'assert!(calls.is_empty()); c.start(vec![])', 'c.start_foreground_sync()', 'let denied = room_request(&mut calls, 7).await',
+            'assert!(initial.sample.is_none())', 'assert_eq!(delayed.next().await.unwrap().unwrap(), initial)',
+            'assert_eq!(renewal, initial); denied .send(Outcome::Error(RpcError { code: ErrorCode::NotFound',
+            'let other = room_request(&mut calls, 8).await; assert!(!counts.is_current(&initial))',
+            'assert!(counts.next().await.unwrap().is_none())', 'assert!(delayed.next().await.unwrap().is_none())',
+            'assert!(room.observe_online_count().await.is_err())', 'assert!(dm.observe_activity().await.is_ok())',
+            'assert!(allowed.observe_online_count().await.is_ok())', 'c.supervise_online_counts()',
+            'reply = room_request(&mut calls, 8) => reply', 'assert_ne!(req.method, rpc::GET_ROOM_ONLINE_COUNT)')),
         test_anchor(sdk, ACTIVITY + 'foreground_sampling_yields_after_one_page_without_observers', calls=(
             'for id in 1..=9', 'f.client.start_foreground_sync()', 'for id in 1..=8', 'next_sample(&mut f.calls)',
             'assert_eq!(request.target.unwrap().room, Some(Room::ChatId(id)))', 'assert!(ninth.is_err())')),

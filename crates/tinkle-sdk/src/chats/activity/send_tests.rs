@@ -50,17 +50,15 @@ async fn exact_chat_and_thread_commands_preserve_false_and_cancel() {
     host.close().await;
 }
 
-#[tokio::test]
-async fn denied_room_sample_retires_the_exact_room_without_retry() {
-    let db = Arc::new(Storage::open_in_memory().unwrap());
-    let target = canonical("target:room:7").unwrap();
+fn seed_group(db: &Storage, id: i64) {
+    let target = canonical(&format!("target:room:{id}")).unwrap();
     let room = p::Chat {
-        chat_id: 7,
+        chat_id: id,
         chat_type: p::ChatType::Group as i32,
         ..Default::default()
     };
     let row = tinkle_sdk_storage::ChatRow {
-        chat_id: 7,
+        chat_id: id,
         proto: room.encode_to_vec(),
     };
     db.upsert_chat(OWNER, &row).unwrap();
@@ -71,7 +69,7 @@ async fn denied_room_sample_retires_the_exact_room_without_retry() {
     };
     let row = DialogRow {
         peer_kind: "room".into(),
-        peer_id: 7,
+        peer_id: id,
         top_message: 1,
         unread_count: 0,
         read_inbox_max_id: 0,
@@ -82,49 +80,91 @@ async fn denied_room_sample_retires_the_exact_room_without_retry() {
         read_state_pending: false,
     };
     db.upsert_dialog(OWNER, &row).unwrap();
+}
+
+async fn room_request(calls: &mut Calls, id: i64) -> oneshot::Sender<Outcome> {
+    loop {
+        let (req, reply) = calls.recv().await.unwrap();
+        match req.method.as_str() {
+            rpc::GET_ROOM_ONLINE_COUNT => {
+                let request = p::GetRoomOnlineCountRequest::decode(&*req.payload).unwrap();
+                assert_eq!(
+                    request.target.unwrap().room,
+                    Some(p::room_query_target::Room::ChatId(id))
+                );
+                return reply;
+            }
+            rpc::GET_DIALOGS
+            | methods::helpservice::GET_CONFIG
+            | methods::helpservice::GET_APP_CONFIG => {
+                reply.send(Outcome::Payload(vec![])).unwrap();
+            }
+            method => panic!("unexpected {method}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn denied_room_sample_retires_the_exact_room_without_retry() {
+    let db = Arc::new(Storage::open_in_memory().unwrap());
+    seed_group(&db, 7);
+    seed_group(&db, 8);
     let (c, host, mut calls) = connect(db).await;
+    let startup = c.subscribe_session_state().await.unwrap();
+    crate::session_review_tests::review(&startup).await;
+    startup.stop();
     let room = c.chat(ChatId::Room(7)).unwrap();
     let counts = room.observe_online_count().await.unwrap();
     let initial = counts.next().await.unwrap().unwrap();
     assert!(initial.sample.is_none());
     assert!(counts.is_current(&initial));
+    let delayed = room.observe_online_count().await.unwrap();
+    assert_eq!(delayed.next().await.unwrap().unwrap(), initial);
     assert!(calls.is_empty());
     c.start(vec![]).await.unwrap();
     assert!(timeout(Duration::from_millis(250), calls.recv())
         .await
         .is_err());
     c.start_foreground_sync().await.unwrap();
-    let reply = timeout(WAIT, async {
-        loop {
-            let (req, reply) = calls.recv().await.unwrap();
-            match req.method.as_str() {
-                rpc::GET_ROOM_ONLINE_COUNT => break reply,
-                rpc::GET_DIALOGS
-                | methods::helpservice::GET_CONFIG
-                | methods::helpservice::GET_APP_CONFIG => {
-                    reply.send(Outcome::Payload(vec![])).unwrap();
-                }
-                method => panic!("unexpected {method}"),
-            }
+    timeout(WAIT, async {
+        let denied = room_request(&mut calls, 7).await;
+        // Discovery renews the cache proof. Leave that replacement unread on one handle.
+        let renewal = tokio::select! {
+            value = counts.next() => value.unwrap().unwrap(),
+            _ = room_request(&mut calls, 8) => panic!("overlapping room samples"),
+        };
+        assert_eq!(renewal, initial);
+        denied
+            .send(Outcome::Error(RpcError {
+                code: ErrorCode::NotFound as i32,
+                message: "withheld".into(),
+            }))
+            .unwrap();
+
+        // Sampling is serial: the next room proves the client processed the denial.
+        let other = room_request(&mut calls, 8).await;
+        assert!(!counts.is_current(&initial));
+        assert!(counts.next().await.unwrap().is_none());
+        assert!(delayed.next().await.unwrap().is_none());
+        assert!(room.observe_online_count().await.is_err());
+        let dm = c.chat(ChatId::User(7)).unwrap();
+        assert!(dm.observe_activity().await.is_ok());
+        let allowed = c.chat(ChatId::Room(8)).unwrap();
+        assert!(allowed.observe_online_count().await.is_ok());
+
+        // Rescan from the head on the same socket while the original sampler is held at 8.
+        let rescan = tokio::select! {
+            _ = c.supervise_online_counts() => panic!("sampler exited"),
+            reply = room_request(&mut calls, 8) => reply,
+        };
+        drop(rescan);
+        reply(other, p::GetRoomOnlineCountResponse::default());
+        while let Ok((req, _)) = calls.try_recv() {
+            assert_ne!(req.method, rpc::GET_ROOM_ONLINE_COUNT);
         }
     })
     .await
     .unwrap();
-    reply
-        .send(Outcome::Error(RpcError {
-            code: ErrorCode::NotFound as i32,
-            message: "withheld".into(),
-        }))
-        .unwrap();
-    let next = timeout(WAIT, counts.next()).await.unwrap().unwrap();
-    assert!(next.is_none());
-    assert!(!counts.is_current(&initial));
-    assert!(room.observe_online_count().await.is_err());
-    let dm = c.chat(ChatId::User(7)).unwrap();
-    assert!(dm.observe_activity().await.is_ok());
-    while let Ok((req, _)) = calls.try_recv() {
-        assert_ne!(req.method, rpc::GET_ROOM_ONLINE_COUNT);
-    }
     c.close().await;
     host.close().await;
 }
