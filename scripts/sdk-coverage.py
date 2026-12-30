@@ -5039,7 +5039,7 @@ def bot_enrollment_evidence(sdk, rows):
                     "bot.bot!=Some(true)||bot.deleted==Some(true)||reply.enrollment.as_ref().is_none_or(|e|e.user_id!=bot.id)",
                     "self.save(version,Some(&slot)).await?;Ok(())")
     owner_operation(sdk, "enrollment/bot::bootstrap",
-                    "self.transport.open(&self.config,TrustSource::Bootstrap(self.trust.clone())).await?;",
+                    "self.transport.open(&self.config,TrustSource::Bootstrap(self.trust.clone())).await?;"
                     "letresult=self.current(version).await;")
     owner_operation(sdk, "enrollment/bot::secret", "request.wipe();letresponse=self.transport.invoke(&self.config,path,bytes).await;")
     owner_operation(sdk, "bot_runtime/transport::open", "self.close().await?;",

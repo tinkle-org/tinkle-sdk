@@ -416,6 +416,24 @@ class CoverageTests(unittest.TestCase):
             ('../tests/bot_runtime', 'assert_eq!(error, expected)'),
         ])
 
+    def test_bot_bootstrap_checks_current_version_after_opening(self):
+        target = ROOT / 'crates/tinkle-sdk/src/enrollment/bot.rs'
+        read = Path.read_text
+        opening = (
+            '        self.transport\n'
+            '            .open(&self.config, TrustSource::Bootstrap(self.trust.clone()))\n'
+            '            .await?;\n'
+        )
+        version_check = '        let result = self.current(version).await;\n'
+        self.assertIn(opening + version_check, read(target))
+
+        def reversed_bootstrap(path):
+            text = read(path)
+            return text.replace(opening + version_check, version_check + opening, 1) if path == target else text
+
+        with patch.object(Path, 'read_text', reversed_bootstrap), self.assertRaisesRegex(ValueError, 'in bootstrap'):
+            check()
+
     def test_recent_read_and_test_only_page_are_separate(self):
         ledger = self.ledger
         read = ledger["rpcs"]["/tinkle.v1.MessagesService/GetRecentReactions"]
