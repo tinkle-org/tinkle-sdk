@@ -207,6 +207,7 @@ impl LiveActivity {
                 Some(
                     Change::ChatMemberPermissionsChanged(_)
                         | Change::ChatMembersChanged(_)
+                        | Change::JoinRequestsChanged(_)
                         | Change::ChatSettingsChanged(_)
                         | Change::ChatChanged(_)
                         | Change::ChatRemoved(_)

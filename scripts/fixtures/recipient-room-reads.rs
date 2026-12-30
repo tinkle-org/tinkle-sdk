@@ -4,17 +4,18 @@ mod room_reads {
 
     const GROUP: i64 = 71;
     const CHANNEL: i64 = 82;
+    const DIALOG: i64 = 7;
 
     fn current(chat_id: i64) -> p::Chat {
         p::Chat {
             chat_id,
             chat_type: match chat_id {
-                GROUP => p::ChatType::Group,
+                GROUP | DIALOG => p::ChatType::Group,
                 CHANNEL => p::ChatType::Channel,
                 _ => unreachable!(),
             } as i32,
             owner_id: OWNER,
-            title: "current".into(),
+            title: if chat_id == DIALOG { "Room" } else { "current" }.into(),
             ..Default::default()
         }
     }
@@ -68,6 +69,20 @@ mod room_reads {
             assert!(bytes == request.encode_to_vec());
             response.encode_to_vec()
         }
+        let group_id = match method {
+            messages::GET_CHAT_DETAILS => p::GetChatDetailsRequest::decode(bytes).unwrap().chat_id,
+            messages::GET_ROOM_MEMBERS => match p::GetRoomMembersRequest::decode(bytes)
+                .unwrap()
+                .target
+                .unwrap()
+                .room
+            {
+                Some(p::room_query_target::Room::ChatId(id)) => id,
+                _ => panic!("unexpected roster selector"),
+            },
+            _ => GROUP,
+        };
+        assert!(matches!(group_id, GROUP | DIALOG));
         Some(match method {
             messages::GET_CHATS => reply(
                 bytes,
@@ -82,7 +97,7 @@ mod room_reads {
                 bytes,
                 p::GetRoomMembersRequest {
                     target: Some(p::RoomQueryTarget {
-                        room: Some(p::room_query_target::Room::ChatId(GROUP)),
+                        room: Some(p::room_query_target::Room::ChatId(group_id)),
                     }),
                     after_user_id: 0,
                     limit: 100,
@@ -94,10 +109,10 @@ mod room_reads {
             ),
             messages::GET_CHAT_DETAILS => reply(
                 bytes,
-                p::GetChatDetailsRequest { chat_id: GROUP },
+                p::GetChatDetailsRequest { chat_id: group_id },
                 p::GetChatDetailsResponse {
                     chat_details: Some(p::ChatDetails {
-                        chat: Some(current(GROUP)),
+                        chat: Some(current(group_id)),
                         participants: members(),
                         ttl_period: 60,
                         ..Default::default()
@@ -113,6 +128,53 @@ mod room_reads {
                     chats: vec![current(CHANNEL)],
                 },
             ),
+            channels::GET_FULL_CHANNEL => reply(
+                bytes,
+                p::GetFullChannelRequest {
+                    channel_id: CHANNEL,
+                },
+                p::GetFullChannelResponse {
+                    full_channel: Some(p::ChannelFull {
+                        chat: Some(current(CHANNEL)),
+                        can_view_participants: true,
+                        ..Default::default()
+                    }),
+                },
+            ),
+            channels::GET_PARTICIPANT => reply(
+                bytes,
+                p::GetParticipantRequest {
+                    channel_id: CHANNEL,
+                    user_id: OWNER,
+                },
+                p::GetParticipantResponse {
+                    participant: Some(p::ChannelParticipant {
+                        user: Some(p::User {
+                            user_type: Some(p::user::UserType::Data(p::user::UserData {
+                                id: OWNER,
+                                ..Default::default()
+                            })),
+                        }),
+                        role: p::ChannelParticipantRole::Owner as i32,
+                        ..Default::default()
+                    }),
+                },
+            ),
+            channels::GET_PARTICIPANTS => {
+                use p::ChannelParticipantFilter::{All, Banned};
+                let filter = p::GetParticipantsRequest::decode(bytes).unwrap().filter();
+                assert!(matches!(filter, All | Banned));
+                reply(
+                    bytes,
+                    p::GetParticipantsRequest {
+                        channel_id: CHANNEL,
+                        filter: filter as i32,
+                        limit: 100,
+                        ..Default::default()
+                    },
+                    p::GetParticipantsResponse::default(),
+                )
+            }
             channels::GET_JOIN_REQUESTS => reply(
                 bytes,
                 p::GetJoinRequestsRequest {
@@ -124,6 +186,18 @@ mod room_reads {
             ),
             _ => return None,
         })
+    }
+
+    pub(super) fn verify_repair_counts(reads: &[String]) {
+        for (method, count) in [
+            (messages::GET_CHATS, 1),
+            (messages::GET_ROOM_MEMBERS, 1),
+            (messages::GET_CHAT_DETAILS, 1), // permissions and settings share a read
+            (channels::GET_CHANNELS, 2),     // representation and basic metadata
+            (channels::GET_JOIN_REQUESTS, 1),
+        ] {
+            assert_eq!(reads.iter().filter(|m| m.as_str() == method).count(), count);
+        }
     }
 
     pub(super) async fn verify(client: &Client, db: &rusqlite::Connection, reads: &[String]) {
@@ -139,15 +213,17 @@ mod room_reads {
                 );
             }
         }
-        for (method, count) in [
-            (messages::GET_CHATS, 1),
-            (messages::GET_ROOM_MEMBERS, 1),
-            (messages::GET_CHAT_DETAILS, 1), // permissions and settings share a read
-            (channels::GET_CHANNELS, 2),     // representation and basic metadata
-            (channels::GET_JOIN_REQUESTS, 1),
-        ] {
-            assert_eq!(reads.iter().filter(|m| m.as_str() == method).count(), count);
-        }
+        let channel = client.chat(crate::ChatId::Room(CHANNEL)).unwrap();
+        let group = client.chat(crate::ChatId::Room(GROUP)).unwrap();
+        until(async || {
+            channel.local_join_requests(None, 10).await.is_ok_and(|v| {
+                v.coverage == crate::chats::LocalCoverage::Complete && v.requests.is_empty()
+            }) && group
+                .local_room_details()
+                .await
+                .is_ok_and(|v| v.details.is_some_and(|d| d.ttl_seconds == Some(60)))
+        })
+        .await;
 
         let storage = client.sqlite_storage().unwrap();
         for id in [GROUP, CHANNEL] {

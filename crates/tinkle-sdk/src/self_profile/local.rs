@@ -531,6 +531,11 @@ impl ProfileDemand {
     pub(crate) fn account_digest(&self) -> String {
         account_digest(&self.deployment, &self.key)
     }
+
+    #[cfg(test)]
+    pub(crate) fn pending_replies(&self) -> usize {
+        self.runtime.lock().unwrap().1
+    }
 }
 
 pub(crate) struct AccountProducer(Arc<ProfileDemand>);
@@ -582,6 +587,8 @@ impl LiveGeneration {
     }
 
     pub(crate) fn profile_hint(&self, entries: &[Update]) {
+        self.room_demand.hints(entries);
+        self.bot_demand.hints(entries);
         self.activity.withdraw(entries);
         if let Some(scope) = self.inventory.get() {
             scope.hints(entries);

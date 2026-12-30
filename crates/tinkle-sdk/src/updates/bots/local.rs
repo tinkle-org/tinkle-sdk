@@ -50,7 +50,7 @@ pub(in super::super) enum Observation {
 }
 
 impl Observation {
-    fn decode(read: &Read, bytes: &[u8], user: i64) -> Result<Self, TinkleError> {
+    pub(super) fn decode(read: &Read, bytes: &[u8], user: i64) -> Result<Self, TinkleError> {
         match read {
             Read::Commands(_) => {
                 let r = p::GetCommandsResponse::decode(bytes).map_err(|_| invalid())?;
@@ -114,6 +114,29 @@ pub(in super::super) async fn observe(
         .cloud_db(move |db| pos.bot_observation(db, key))
         .await?;
     let value = if let Some(sealed) = sealed {
+        stamp.open(&keys, key, sealed, |bytes| {
+            Observation::decode(&read, bytes, user)
+        })?
+    } else {
+        None
+    };
+    if client.recipient_deployment().await? != deployment
+        || !client.session_state.review_current(generation, demand)
+        || Stamp::capture(client, pass, revision)? != stamp
+    {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+impl Stamp {
+    pub(super) fn open<T>(
+        &self,
+        keys: &Keys,
+        key: Selector,
+        sealed: Vec<u8>,
+        decode: impl FnOnce(&[u8]) -> Result<T, TinkleError>,
+    ) -> Result<Option<T>, TinkleError> {
         let mut sealed = Zeroizing::new(sealed);
         let n = sealed
             .len()
@@ -130,17 +153,8 @@ pub(in super::super) async fn observe(
             )
             .map_err(|_| invalid())?;
         plain
-            .strip_suffix(stamp.0.as_slice())
-            .map(|bytes| Observation::decode(&read, bytes, user))
-            .transpose()?
-    } else {
-        None
-    };
-    if client.recipient_deployment().await? != deployment
-        || !client.session_state.review_current(generation, demand)
-        || Stamp::capture(client, pass, revision)? != stamp
-    {
-        return Err(invalid());
+            .strip_suffix(self.0.as_slice())
+            .map(decode)
+            .transpose()
     }
-    Ok(value)
 }

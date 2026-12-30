@@ -32,6 +32,8 @@ pub mod billing;
 #[cfg(not(target_arch = "wasm32"))]
 mod boost_inventory;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod bot_runtime;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod cache_projector;
 #[cfg(not(target_arch = "wasm32"))]
 mod cache_search;

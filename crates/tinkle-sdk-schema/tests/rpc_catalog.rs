@@ -37,7 +37,7 @@ fn catalog_matches_descriptor_and_reviewed_routes() {
         ),
         (methods::connectionservice::INIT_CONNECT, Route::Managed),
         (methods::channelsservice::EDIT_PHOTO, Route::Durable),
-        (methods::authservice::SIGN_IN_BOT, Route::Unavailable),
+        (methods::authservice::SIGN_IN_BOT, Route::Managed),
         (methods::botsservice::GET_BOT_SESSIONS, Route::Managed),
         (methods::botsservice::REVOKE_BOT_SESSION, Route::Managed),
         (

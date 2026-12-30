@@ -24,7 +24,7 @@ once per RPC, regardless of additional callers.
 
 ## Named unaries
 
-[FFI `export_services!`](../bindings/tinkle-sdk-ffi/src/service_catalog.rs) and [SDK `invoke_with_updates`](../crates/tinkle-sdk/src/service_catalog.rs) cap incoming and re-encoded requests at 256 KiB. They require Returning and recheck the same generation, reconciliation epoch, and source revision. `Channels/GetChannels` belongs here despite its separate use in [photo refresh](native-workflows.md#representation-refresh). The count excludes typed dialog and channel commands and the refused channel lookup below.
+[FFI `export_services!`](../bindings/tinkle-sdk-ffi/src/service_catalog.rs) and [SDK `invoke_with_updates`](../crates/tinkle-sdk/src/service_catalog.rs) cap incoming and re-encoded requests at 256 KiB. They require Returning and recheck the same generation, reconciliation epoch, and source revision. The count excludes [supervised room and bot reads and typed commands](community.md), including the `Channels/GetChannels` read used in [photo refresh](native-workflows.md#representation-refresh).
 
 For both macro groups, the Returning branch can [process response hints](sdk-coverage.md#response-updates), including dialog refresh on empty updates for pin/move. Hints do not validate domain success, persist the reply, or advance a replay cursor.
 
@@ -88,10 +88,13 @@ The five [typed visual commands](native-workflows.md#photo-and-asset-actions) co
 
 [Tests](../crates/tinkle-sdk/tests/files_integration.rs): `files_chunked_upload_download_happy_path`, `files_validation_rejects_bad_inputs`, and manager-only `download_cancel_isolation_one_consumer_does_not_cancel_other`. **Gap:** malformed replies through direct exports and revoked sticker access during preview.
 
-## Room members (1) — `services::get_room_members`
+## Managed room reads and their encoded alternatives
 
-Only `Messages/GetRoomMembers` counts here. `Messages/GetRoomOnlineCount` is
-Managed. Both have [encoded room methods](../bindings/tinkle-sdk-ffi/src/services.rs).
+`Messages/GetRoomMembers` and `Messages/GetRoomOnlineCount` are Managed.
+Both have [encoded room methods](../bindings/tinkle-sdk-ffi/src/services.rs).
+The [room supervisor](../crates/tinkle-sdk/src/updates/room_state.rs) maintains
+group membership for `Chat.localRoomMembers`. The local page never dispatches
+either of these RPCs.
 
 The [foreground sampler](../crates/tinkle-sdk/src/chats/activity/sampling.rs)
 uses `Messages/GetRoomOnlineCount` independently of the byte method. It scans

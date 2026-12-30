@@ -34,19 +34,19 @@ exposure. `open` means the audit lacks evidence for that claim.
 
 ## Native source coverage
 
-`--source-only` checks **92 typed candidates** in the Rust FFI delegates,
+`--source-only` checks **124 typed candidates** in the Rust FFI delegates,
 including `openPush`, [chat commands](native-workflows.md#chat-commands-and-repair),
-and [channel and activity commands](#channel-history-and-live-activity). With 217 Mobile
-triggers, that leaves 124 compatibility-only (88 focused execution, 30 dispatch-only,
-six open) and one mixed-only (`GetMessages`). Of 14 Mobile encoded examples,
+and [room and bot commands](community.md). With 204 Mobile
+triggers, that leaves 79 compatibility-only (49 focused execution, 26 dispatch-only,
+four open) and one mixed-only (`GetMessages`). Of 14 Mobile encoded examples,
 13 overlap typed rows. These are source mappings, not generated binding or
 runtime checks. A managed trigger can use a Facade or Unary route without
 adding a typed application RPC.
 
 `Messages/Search` is the Local replacement (`searchLocalMessages`). Its local
-fixture does not qualify the remote RPC. `Channels/GetChannels` has a separate
-Mobile settings trigger with no typed candidate, despite the photo refresh path.
-`workers` records Rust retrieval owners for 22 Managed rows: `Boosts/GetBoostConfiguration`, `Boosts/GetMyBoosts`, `Boosts/GetBoostStatus`, `Calls/ListCallHistory`, `Channels/GetChannelMessages`,
+fixture does not qualify the remote RPC. `workers` records Rust retrieval owners for
+35 Managed rows: the [eight room reads and five bot reads](community.md),
+`Boosts/GetBoostConfiguration`, `Boosts/GetMyBoosts`, `Boosts/GetBoostStatus`, `Calls/ListCallHistory`, `Channels/GetChannelMessages`,
 `Payments/GetMyEntitlements`, `Payments/ListPayments`,
 `Social/ListDailyFeed`, `Social/BatchGetDailyAvailability`,
 `Stickers/GetInstalledPacks`, `Stickers/GetRecentStickers`, `Stickers/GetFavoriteStickers`
@@ -94,22 +94,22 @@ reviewed handler, not untested workflows. Mobile and Typed paths use source scop
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Account | 26 | 26 | 24 | 2 | 0 | 0 | 14 | 0 | 26 | 22 |
 | Analytics | 8 | 0 | 0 | 8 | 0 | 0 | 0 | 0 | 8 | 0 |
-| Auth | 7 | 6 | 6 | 0 | 0 | 1 | 0 | 0 | 2 | 2 |
+| Auth | 7 | 7 | 7 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |
 | Boosts | 6 | 6 | 6 | 0 | 0 | 0 | 1 | 0 | 3 | 3 |
-| Bots | 16 | 16 | 16 | 0 | 0 | 0 | 9 | 0 | 14 | 0 |
+| Bots | 16 | 16 | 16 | 0 | 0 | 0 | 9 | 0 | 9 | 9 |
 | Calls | 47 | 32 | 31 | 16 | 0 | 0 | 28 | 0 | 31 | 13 |
-| Channels | 30 | 26 | 26 | 4 | 0 | 0 | 22 | 0 | 27 | 4 |
+| Channels | 30 | 30 | 30 | 0 | 0 | 0 | 22 | 0 | 22 | 20 |
 | Connection | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | Contacts | 10 | 10 | 10 | 0 | 0 | 0 | 7 | 0 | 10 | 10 |
 | Files | 7 | 7 | 0 | 7 | 0 | 0 | 0 | 0 | 2 | 0 |
 | Help | 12 | 5 | 5 | 7 | 0 | 0 | 1 | 0 | 6 | 0 |
-| Messages | 52 | 50 | 49 | 3 | 0 | 0 | 31 | 0 | 40 | 25 |
+| Messages | 52 | 52 | 51 | 1 | 0 | 0 | 31 | 0 | 37 | 32 |
 | Payments | 13 | 10 | 10 | 0 | 0 | 3 | 5 | 0 | 7 | 0 |
 | Social | 17 | 11 | 11 | 6 | 0 | 0 | 9 | 0 | 15 | 9 |
 | Stickers | 28 | 24 | 24 | 4 | 0 | 0 | 18 | 0 | 24 | 2 |
 | Updates | 2 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |
 | Users | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |
-| **Total** | 285 | 233 | 222 | 57 | 0 | 6 | 145 | 0 | 217 | 92 |
+| **Total** | 285 | 240 | 229 | 51 | 0 | 5 | 145 | 0 | 204 | 124 |
 
 ## RPC ownership and execution
 
@@ -117,9 +117,9 @@ reviewed handler, not untested workflows. Mobile and Typed paths use source scop
 |---|---:|---:|
 | Unary | 164 | 87 |
 | Facade | 73 | 41 |
-| Managed | 27 | 4 |
+| Managed | 28 | 4 |
 | Durable | 18 | 13 |
-| Unavailable | 3 | 0 |
+| Unavailable | 2 | 0 |
 | **Total** | **285** | **145** |
 
 Every `route_owner` identifies a Rust function or macro. Names are relative to
@@ -129,13 +129,13 @@ The checker follows catalog adapters to `service_catalog::impl_services!`, check
 and checks explicit call sites for other facades and managed operations. Durable
 routes use `sending::resume_scoped` or `actions::run_action` with the submitting
 type's method, lookup and cancellation bindings. `client::call_initialized` owns
-the three unavailable routes. Three additional named payment methods refuse
+the two unavailable routes. Three additional named payment methods refuse
 before dispatch without an authorized provider. A refusal is not a successful call.
 
-Execution: **233 focused** (103 distinct primary fixtures), 40 dispatch-only,
-six open, two test-only, and four unavailable. Application: **222 focused** (104 distinct
-primary fixtures), 57 open, and six blocked. Of the open applications, 11 have
-focused execution, 40 have dispatch only and six lack both. Several rows can
+Execution: **240 focused** (107 distinct primary fixtures), 36 dispatch-only,
+four open, two test-only, and three unavailable. Application: **229 focused** (108 distinct
+primary fixtures), 51 open, and five blocked. Of the open applications, 11 have
+focused execution, 36 have dispatch only and four lack both. Several rows can
 share an `execution_test`, and `execution_owner` may be
 a trigger such as `connect` for the heartbeat fixture. Raw denial and dispatch
 tests alone do not qualify a row as focused.
@@ -162,14 +162,18 @@ tests alone do not qualify a row as focused.
 
 ### Storage and restart
 
-[Schema 13 opening](rpc-inventory.md#opening-sqlite-storage) distinguishes
+[Schema 14 opening](rpc-inventory.md#opening-sqlite-storage) distinguishes
 creation from retained reopen. [`Storage::check_database`](../crates/tinkle-sdk-storage/src/lib.rs)
 checks the version, media encoding, identities, and version-specific table
 inventory before migration. Compatible older stores can acquire recovery tables
 in the schema transaction. A partial pair of crash logs or transfer tables is
 not an intact upgrade source.
 
-- Schema 13 requires `message_negative_v1`, `engagement_dispatch_v1`,
+- Schema 14 adds `room_state_v1` and `bot_settings_v1` in one transaction.
+  An interrupted upgrade leaves both tables absent, the original version
+  intact and outstanding work available for retry. Neither table stores bot
+  credentials. Both are required on subsequent opens.
+- Schema 13 introduced `message_negative_v1`, `engagement_dispatch_v1`,
   `outgoing_action_evidence_v1`, `file_transfer_intents_v1`,
   `file_upload_negotiations_v1`, and `recipient_round_v1` alongside the existing
   durable state. [Lifecycle tests](../crates/tinkle-sdk-storage/src/lifecycle_tests.rs)
@@ -409,6 +413,27 @@ The reset test distinguishes redacted refusals from unknown outcomes. These writ
 use `contact_reads::attempt` and validate replies in `contact_reads/writes/reply.rs`.
 These fixtures do not establish generated adapter delivery. See the separate
 [recipient-worker tests](#account-recipient-fixtures-tags-2835) for `ContactsChanged` repair.
+
+### Groups, channels and bots
+
+The [room and bot APIs](community.md) separate supervised reads from local
+observations. `community_read_evidence` checks both call sites. The
+[room tests](../crates/tinkle-sdk/src/updates/room_state/tests.rs) compare the
+exact wire requests with the committed details, member and join-request pages.
+They exercise live withdrawal, page replacement, malformed and denied reads,
+partial lists, and a role change during command admission. The
+[management tests](../crates/tinkle-sdk/src/sending/room_management_tests.rs)
+cover group changes, channel review, partial invitations and an explicit
+username check. A check does not imply assignment.
+
+The [human settings tests](../crates/tinkle-sdk/src/updates/bots/display_tests.rs)
+distinguish selection, intent and committed readback. The normal-build
+consumer separately checks exact recipient repairs before checkpoint advance
+and the foreground views after commit and restart. The Rust-only
+[bot host peer](../crates/tinkle-sdk/tests/bot_runtime.rs) verifies staged
+delivery and activation, interruption, rotation, retirement, bot-self operations
+and exact DM lookups. Human enrollment and session review cannot substitute
+for that proof.
 
 ### Human-owner bot sessions
 
@@ -736,8 +761,8 @@ mobile acceptance or recipient replay.
   `unavailable` is a refusal; `test-only` is restricted recipient recovery. Neither
   authorizes production dispatch.
 - **Application:** inspect `application_owner`, `application_scope` where present,
-  and `application_test` separately from execution. Bot sign-in, both Updates
-  methods and three provider-dependent payment paths are blocked. Neither thread reads nor
+  and `application_test` separately from execution. Both Updates methods and
+  three provider-dependent payment paths are blocked. Neither thread reads nor
   block confirmations establish `ThreadChanged` or `PeerBlockChanged` replay.
 - **Cache only:** `local_snapshot` retains the no-RPC list and history tests
   separately from remote evidence. `chat_revisions` records committed snapshot

@@ -93,6 +93,7 @@ mod application {
         daily: p::Daily,
         post: p::Post,
         reads: Vec<String>,
+        room_repair: Vec<String>,
         hold_call: Option<&'static str>,
         settled: std::collections::BTreeSet<u32>,
     }
@@ -117,6 +118,7 @@ mod application {
                 daily,
                 post: row.post.unwrap(),
                 reads: Vec::new(),
+                room_repair: Vec::new(),
                 hold_call: None,
                 settled: Default::default(),
             }
@@ -333,11 +335,22 @@ mod application {
             let (proxy, mut calls): (Intercept, _) = mpsc::unbounded_channel();
             let (hold, held) = mpsc::unbounded_channel();
             let state = source.clone();
+            let file = path.to_owned();
             let relay = tokio::spawn(async move {
                 let mut rebuilding = false;
+                let mut room_cut = None;
                 while let Some((req, reply)) = calls.recv().await {
                     let method = req.method.as_str();
                     state.lock().unwrap().reads.push(req.method.clone());
+                    // The foreground projection also maintains these lists. Count
+                    // only reads made before the recipient checkpoint advances.
+                    if let Some(db) = &room_cut {
+                        if progress(db).0 == b"receipts" {
+                            state.lock().unwrap().room_repair.push(req.method.clone());
+                        } else {
+                            room_cut = None;
+                        }
+                    }
                     if method == updates::LIST_UPDATES {
                         let (tx, rx) = oneshot::channel();
                         assert!(next.send((req, tx)).is_ok());
@@ -348,6 +361,13 @@ mod application {
                             .unwrap()
                         {
                             Page::Complete(batch) => {
+                                if batch
+                                    .next_state
+                                    .as_ref()
+                                    .is_some_and(|s| s.checkpoint.as_ref() == b"rooms")
+                                {
+                                    room_cut = Some(rusqlite::Connection::open(&file).unwrap());
+                                }
                                 let mut current = state.lock().unwrap();
                                 for u in batch.updates {
                                     match u.change {
@@ -508,11 +528,12 @@ mod application {
         }
 
         async fn visible(&self) {
-            let history = self
-                .client
-                .local_history(OWNER, ROOM.into(), 16)
-                .await
-                .unwrap();
+            // A concurrent display commit can replace the local read proof.
+            // Never cross an account, socket or recipient checkpoint to retry.
+            let history = local_read(&self.client, &self.sql, "read scope changed", async || {
+                self.client.local_history(OWNER, ROOM.into(), 16).await
+            })
+            .await;
             assert_eq!(
                 history.iter().map(|m| m.message_id).collect::<Vec<_>>(),
                 [12, 11, 2, 1]
@@ -795,6 +816,7 @@ mod application {
         sender_reads::verify(&run.client, &run.sql, &run.reads()).await;
         run.apply(room_reads::changes(), b"rooms").await;
         room_reads::verify(&run.client, &run.sql, &run.reads()).await;
+        room_reads::verify_repair_counts(&source.lock().unwrap().room_repair);
         run.apply(catalog_reads::changes(), b"catalog").await;
         catalog_reads::verify(&run.client, &run.sql, &run.reads()).await;
         run.apply(private_reads::changes(), b"private").await;
@@ -886,12 +908,11 @@ mod application {
         visual_reads::verify(&run.client, &run.sql, &[]).await;
         private_reads::verify(&run.client, &run.sql, &run.reads()).await;
         run.apply(vec![change(27), change(15)], b"lost").await;
-        assert!(run
-            .client
-            .local_history(OWNER, ROOM.into(), 16)
-            .await
-            .unwrap()
-            .is_empty());
+        let withdrawn = local_read(&run.client, &run.sql, "read scope changed", async || {
+            run.client.local_history(OWNER, ROOM.into(), 16).await
+        })
+        .await;
+        assert!(withdrawn.is_empty());
         assert!(run
             .client
             .sqlite_storage()

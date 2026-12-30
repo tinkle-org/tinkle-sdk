@@ -15,6 +15,8 @@ use tinkle_sdk_schema::proto::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+pub(crate) mod bot;
+
 /// Owned protected-store bytes. Non-Clone, Debug-redacted and zeroized on drop.
 /// ```compile_fail
 /// let secret = tinkle_sdk::SecretBlob::new(vec![1; 32]);
@@ -593,9 +595,24 @@ impl Record {
         mut delivery: proto::DeviceEnrollment,
         active_allowed: bool,
     ) -> Result<Self, TinkleError> {
+        if let Err(error) = operation.epoch.check(client) {
+            wipe_bytes(std::mem::take(&mut delivery.authorization_key));
+            return Err(error);
+        }
+        operation
+            .record
+            .accept(&operation.epoch, delivery, active_allowed)
+    }
+
+    /// Both enrollment contexts require the same exact tuple and fresh key material.
+    fn accept(
+        &self,
+        epoch: &EnrollmentEpoch,
+        mut delivery: proto::DeviceEnrollment,
+        active_allowed: bool,
+    ) -> Result<Self, TinkleError> {
         let secret = SecretBlob::new(delivery.authorization_key.to_vec());
         wipe_bytes(std::mem::take(&mut delivery.authorization_key));
-        operation.epoch.check(client)?;
         let key =
             Zeroizing::new(<[u8; 32]>::try_from(secret.expose_secret()).map_err(|_| invalid())?);
         let status = DeviceEnrollmentStatus {
@@ -611,17 +628,17 @@ impl Record {
         };
         validate_status(&status)?;
         if *key == [0; 32]
-            || status.operation_id != operation.operation_id()
+            || status.operation_id != self.operation_id
             || (!active_allowed && status.state != DeviceEnrollmentState::Staged as i32)
         {
             return Err(invalid());
         }
         Ok(Self {
-            operation_id: operation.record.operation_id.clone(),
-            capability: operation.record.capability.clone(),
-            trust: operation.record.trust.clone(),
+            operation_id: self.operation_id.clone(),
+            capability: self.capability.clone(),
+            trust: self.trust.clone(),
             status: Some(status),
-            key: Some(operation.epoch.secret(key)?),
+            key: Some(epoch.secret(key)?),
         })
     }
 
@@ -652,6 +669,12 @@ impl Record {
         if let Some(status) = &parsed.status {
             validate_status(status)?;
         }
+        Self::retained(parsed, epoch)
+    }
+
+    /// Decode without claiming freshness. Expired records can still identify
+    /// a binding for negative evidence; `returning` independently checks expiry.
+    fn retained(parsed: ParsedRecord, epoch: &EnrollmentEpoch) -> Result<Self, TinkleError> {
         Ok(Self {
             operation_id: parsed.operation_id,
             capability: epoch.secret(parsed.capability)?,
@@ -1385,6 +1408,12 @@ impl SecretRequest for proto::SignInRequest {
         wipe_bytes(std::mem::take(&mut self.resume_secret));
     }
 }
+impl SecretRequest for proto::SignInBotRequest {
+    fn wipe(&mut self) {
+        self.bot_token.zeroize();
+        wipe_bytes(std::mem::take(&mut self.resume_secret));
+    }
+}
 macro_rules! secret_request {
     ($($ty:ty),+ $(,)?) => {$ (impl SecretRequest for $ty {
         /// Erase this request's operation capability.
@@ -1410,6 +1439,7 @@ macro_rules! secret_response {
 }
 secret_response!(
     proto::SignInResponse,
+    proto::SignInBotResponse,
     proto::ResumeEnrollmentResponse,
     proto::RotateEnrollmentResponse
 );

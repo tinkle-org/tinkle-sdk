@@ -26,6 +26,8 @@ mod payment_command_tests;
 mod publication_command_tests;
 #[path = "room_command_tests.rs"]
 mod room_command_tests;
+#[path = "room_management_tests.rs"]
+mod room_management_tests;
 #[path = "scheduled_tests.rs"]
 mod scheduled_tests;
 #[path = "sticker_command_tests.rs"]
@@ -949,6 +951,8 @@ enum Interrupt {
 async fn interrupted_withdrawal(interrupt: Interrupt) {
     let db = Arc::new(crate::Storage::open_in_memory().unwrap());
     let (client, host, mut calls) = connected(Some(db.clone())).await;
+    let generation = client.session_generation().unwrap();
+    let profile = generation.profile.get().unwrap();
     let seed =
         crate::cache_projector::project_message_to_ops(ROOM, &body(rpc::SEND_MESSAGE, 0)).unwrap();
     db.apply_journal_page_fenced(OWNER, ROOM, &seed, 21, 0)
@@ -1028,10 +1032,15 @@ async fn interrupted_withdrawal(interrupt: Interrupt) {
         );
         assert_eq!(db.cached_message_ids(OWNER, ROOM).unwrap(), [100]);
     }
+    assert!(profile.pending_replies() > 0);
     drop(work);
     drop(held);
     tokio::time::timeout(WAIT, async {
-        while client.pending_message_withdrawals.load(Ordering::SeqCst) != 0 {
+        // The read barrier ends before the detached worker finishes queuing
+        // repairs. Wait for this installation's producer before checking users.
+        while client.pending_message_withdrawals.load(Ordering::SeqCst) != 0
+            || profile.pending_replies() != 0
+        {
             tokio::task::yield_now().await;
         }
     })

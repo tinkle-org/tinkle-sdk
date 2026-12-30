@@ -32,13 +32,16 @@ use syntra_core::{secure_channel::Mode, ErrorCode};
 use syntra_runtime::{connection::CancelToken, HandlerOutcome, Host};
 use tinkle_sdk_schema::{
     methods::{
-        accountservice as a, authservice, connectionservice as conn, contactsservice as c,
-        messagesservice as m, socialservice as social, stickersservice as stickers,
-        usersservice as u,
+        accountservice as a, authservice, botsservice as bots, channelsservice as channels,
+        connectionservice as conn, contactsservice as c, messagesservice as m,
+        socialservice as social, stickersservice as stickers, usersservice as u,
     },
     proto::*,
 };
 use tokio_util::sync::CancellationToken;
+
+#[path = "account_workflows/community.rs"]
+mod community;
 
 const OWNER: i64 = 42;
 pub(super) const PEER_COUNT: i64 = 205;
@@ -94,6 +97,7 @@ pub struct Fixture {
 struct State {
     display: Display,
     boost_room: bool,
+    community: community::Observations,
     replacement: bool,
     revision: u8,
     withheld: bool,
@@ -132,6 +136,7 @@ impl Default for Fixture {
             state: Mutex::new(State {
                 display: Display::Off,
                 boost_room: false,
+                community: community::Observations::default(),
                 replacement: false,
                 revision: 1,
                 withheld: false,
@@ -400,6 +405,13 @@ impl Fixture {
                         (Display::Off, Some("populate")) if s.boost_room => {
                             s.display = Display::Populated;
                             return json!({"ok":true});
+                        }
+                        (Display::Populated, Some("channel" | "remove-channel")) => {
+                            let add = r["step"] == "channel";
+                            let Some(change) = s.community.channel_change(add) else {
+                                return denied();
+                            };
+                            (DIALOG_UPDATE_URL, change)
                         }
                         (Display::Populated, Some("calls")) => {
                             s.display = Display::CallsRemoved;
@@ -926,12 +938,7 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
                     top_message: 1,
                     ..Default::default()
                 });
-                page.chats.push(Chat {
-                    chat_id: 7,
-                    chat_type: ChatType::Group as i32,
-                    title: "Fixture room".into(),
-                    ..Default::default()
-                });
+                page.chats.push(community::group());
             }
             payload(page)
         }
@@ -1151,6 +1158,29 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
         conn::KEEP_ALIVE => payload(KeepAliveResponse {
             sequence: KeepAliveRequest::decode(bytes).ok()?.sequence,
         }),
+        bots::LIST_OWNED_BOTS if !s.boost_room && bytes.is_empty() => {
+            payload(ListOwnedBotsResponse::default())
+        }
+        m::GET_CHAT_DETAILS
+        | m::GET_ROOM_MEMBERS
+        | m::SET_HISTORY_TTL
+        | channels::GET_CHANNELS
+        | channels::GET_FULL_CHANNEL
+        | channels::GET_PARTICIPANT
+        | channels::GET_PARTICIPANTS
+        | channels::GET_JOIN_REQUESTS
+        | channels::CHECK_USERNAME
+        | channels::HIDE_JOIN_REQUEST
+        | bots::LIST_OWNED_BOTS
+        | bots::CAN_MESSAGE_ME
+        | bots::GET_BOT_PROFILE
+        | bots::GET_LAUNCH_TARGET
+        | bots::GET_COMMANDS
+        | bots::SET_COMMANDS
+            if s.boost_room =>
+        {
+            s.community.reply(method, bytes)?
+        }
         _ => {
             return Some(HandlerOutcome::error(
                 ErrorCode::Unimplemented,

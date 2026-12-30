@@ -77,18 +77,18 @@ class NativeCoverageTests(unittest.TestCase):
         ledger = audit['SDK']['check']()
         result = audit['source_audit'](ledger)
         paths = result['candidates']
-        self.assertEqual((result['mobile'], result['managed'], result['local'], result['compatibility_only']), (217, 52, 1, 124))
+        self.assertEqual((result['mobile'], result['managed'], result['local'], result['compatibility_only']), (204, 65, 1, 79))
         self.assertEqual(result['local_query'], 'Messages/Search')
         self.assertFalse(result['ledger_joined'])
-        self.assertEqual(result['compatibility_execution'], {'dispatch-only': 30, 'open': 6, 'focused': 88})
+        self.assertEqual(result['compatibility_execution'], {'dispatch-only': 26, 'open': 4, 'focused': 49})
         self.assertEqual((result['typed'], result['encoded_alternatives'], result['typed_with_encoded'], result['mixed_only']),
-                         (92, 14, 13, 1))
+                          (124, 14, 13, 1))
         self.assertEqual(result['encoded_reads'], {'Messages/GetDialogs': 'loadDialogs', 'Messages/GetHistory': 'loadHistory',
                                                   'Messages/GetMessages': 'getMessages'})
         self.assertNotIn('checksums', result)
         self.assertNotIn('graph', result)
         base = {f'{s}/{m}': path for s, group in audit['BASE_CANDIDATES'].items() for m, path in group.items()}
-        self.assertEqual((len(base), len(paths), len(audit['MIXED'])), (81, 92, 15))
+        self.assertEqual((len(base), len(paths), len(audit['MIXED'])), (81, 124, 15))
         self.assertTrue(audit['MIXED'].keys() <= base.keys())
         self.assertEqual(base.pop('Messages/GetDialogs'), 'loadChats')
         self.assertEqual(base.pop('Messages/GetHistory'), 'Chat.loadMessages')
@@ -108,6 +108,25 @@ class NativeCoverageTests(unittest.TestCase):
             'Channels/ReadChannelHistory': 'Chat.readChannelThrough',
             'Channels/DeleteChannelMessages': 'Chat.deleteChannelMessages',
             'Channels/DeleteChannelHistory': 'Chat.clearChannelHistory',
+            'Channels/CreateChannel': 'createChannel', 'Channels/JoinChannel': 'joinChannel',
+            'Channels/EditAdmin': 'Chat.setChannelAdmin', 'Channels/EditBanned': 'Chat.setChannelRestrictions',
+            'Channels/EditTitle': 'Chat.renameRoom', 'Channels/LeaveChannel': 'Chat.leaveChannel',
+            'Channels/DeleteChannel': 'Chat.deleteChannel', 'Channels/InviteToChannel': 'Chat.inviteToChannel',
+            'Channels/ToggleParticipantsHidden': 'Chat.setParticipantsHidden',
+            'Channels/TogglePreHistoryHidden': 'Chat.setPreHistoryHidden',
+            'Channels/ToggleJoinRequest': 'Chat.setJoinApproval', 'Channels/ToggleSlowMode': 'Chat.setSlowMode',
+            'Channels/HideJoinRequest': 'Chat.reviewJoinRequest', 'Channels/HideAllJoinRequests': 'Chat.reviewAllJoinRequests',
+            'Channels/DeleteParticipantHistory': 'Chat.deleteParticipantHistory',
+            'Channels/CheckUsername': 'Chat.checkChannelUsername',
+            'Messages/EditChatTitle': 'Chat.renameRoom', 'Messages/UpdateChatDescription': 'Chat.setGroupDescription',
+            'Messages/EditChatAdmin': 'Chat.setGroupAdmin', 'Messages/EditChatRestrictedScopes': 'Chat.setGroupRestrictions',
+            'Messages/AddChatParticipant': 'Chat.addGroupMember', 'Messages/RemoveChatParticipant': 'Chat.removeGroupMember',
+            'Messages/SetHistoryTTL': 'Chat.setHistoryTtl',
+            'Bots/SetCommands': 'setBotCommands', 'Bots/ClearCommands': 'clearBotCommands',
+            'Bots/SetLaunchTarget': 'setBotLaunchTarget', 'Bots/UpdateBotProfile': 'editBotProfile',
+            'Bots/SetRequestedGroupScopes': 'setBotGroupRights', 'Bots/SetRequestedBroadcastScopes': 'setBotBroadcastRights',
+            'Bots/SetUsernameActive': 'setBotUsernameActive', 'Bots/SetUsernameOrder': 'setBotUsernameOrder',
+            'Bots/AllowMessagesFrom': 'allowBotMessages',
         })
         self.assertEqual(result['chat_exports'], {
             'thread_command': 'MessageThread.sendActivity', 'local_lookup': 'Chat.localMessagesById',
@@ -124,6 +143,8 @@ class NativeCoverageTests(unittest.TestCase):
             'boost_inventory': 'localBoostInventory',
             'boost_status': 'Chat.localBoostStatus',
             'boost_contributors': 'Chat.localBoostContributors',
+            'rooms': ['Chat.localRoomDetails', 'Chat.localRoomMember', 'Chat.localRoomMembers', 'Chat.localJoinRequests'],
+            'bot_settings': ['localOwnedBots', 'localBotSettings', 'requestBotSettings'],
         })
         self.assertNotIn('Channels/GetChannelMessages', paths)
         self.assertNotIn('Messages/GetRoomOnlineCount', paths)
@@ -226,6 +247,10 @@ class NativeCoverageTests(unittest.TestCase):
             trigger = f'`{paths[key]}`' if key in paths else '—'
             self.assertIn(f'| `{key}` | {trigger} |', document)
         for service, method, wrong in [('Channels', 'GetChannelMessages', 'Chat.localMessagesById'),
+                                        ('Channels', 'GetParticipants', 'Chat.localRoomMembers'),
+                                        ('Channels', 'CheckUsername', 'Chat.setChannelAdmin'),
+                                        ('Bots', 'ListOwnedBots', 'localOwnedBots'),
+                                        ('Bots', 'AllowMessagesFrom', 'startPrivateBot'),
                                        ('Messages', 'GetDialogs', 'loadChats'), ('Messages', 'GetHistory', 'Chat.loadMessages'),
                                        ('Messages', 'GetMessages', 'Chat.lookupMessages'),
                                        ('Messages', 'GetRoomOnlineCount', 'Chat.observeOnlineCount'),
@@ -243,9 +268,14 @@ class NativeCoverageTests(unittest.TestCase):
         workers.add('Calls/ListCallHistory')
         workers.update({'Social/ListDailyFeed', 'Social/BatchGetDailyAvailability'})
         workers.update({'Payments/GetMyEntitlements', 'Payments/ListPayments'})
+        workers.update({'Messages/GetChats', 'Messages/GetChatDetails', 'Messages/GetRoomMembers',
+                        'Channels/GetChannels', 'Channels/GetFullChannel', 'Channels/GetParticipant',
+                        'Channels/GetParticipants', 'Channels/GetJoinRequests', 'Bots/GetCommands',
+                        'Bots/GetLaunchTarget', 'Bots/GetBotProfile', 'Bots/ListOwnedBots', 'Bots/CanMessageMe'})
         self.assertEqual(set(audit['WORKERS']), workers)
-        self.assertEqual(set(audit['MANAGED']) - set(audit['ARCHIVED_MANAGED']), workers)
-        self.assertEqual(set(audit['ARCHIVED_MANAGED']) - set(audit['MANAGED']), {'Channels/GetChannels'})
+        self.assertEqual(set(audit['MANAGED']) - set(audit['ARCHIVED_MANAGED']), workers - {'Channels/GetChannels'})
+        self.assertEqual(set(audit['ARCHIVED_MANAGED']) - set(audit['MANAGED']), set())
+        self.assertEqual(audit['MANAGED']['Channels/GetChannels'], 'updates/room_state::confirm_route')
         self.assertEqual(audit['ARCHIVED_MANAGED']['Channels/GetChannels'], 'mediaRefreshRepresentation')
 
         def fixture(historical):
@@ -275,8 +305,8 @@ class NativeCoverageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit['mobile_rows'](rpcs, old)
         for key in workers:
-            swapped = current.replace('Managed: ' + key, 'Mobile: ' + key).replace(
-                'Mobile: Channels/GetChannels', 'Managed: Channels/GetChannels')
+            swapped = current.replace(f'Managed: {key} |', f'Mobile: {key} |').replace(
+                'Mobile: Channels/CheckUsername', 'Managed: Channels/CheckUsername')
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'managed scope drift'):
                 audit['mobile_rows'](rpcs, swapped)
 

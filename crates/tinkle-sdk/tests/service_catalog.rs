@@ -1183,6 +1183,7 @@ async fn raw_retired_and_unimplemented_routes_are_rejected_before_transport() {
         "/tinkle.v1.BotsService/AllowSendMessage",
         "/tinkle.v1.ContactsService/GetPresences",
         "/tinkle.v1.UpdatesService/ObserveConnectivity",
+        // Managed only by the headless BotHost; never by the human raw client.
         methods::authservice::SIGN_IN_BOT,
         methods::callsservice::END_GROUP_CALL,
         methods::channelsservice::GET_CHANNEL_MESSAGES,

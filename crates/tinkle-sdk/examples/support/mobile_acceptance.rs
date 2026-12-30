@@ -8,7 +8,7 @@ use syntra_core::{
 use syntra_runtime::HandlerOutcome;
 use tinkle_sdk_schema::{
     methods::{
-        accountservice, authservice, boostsservice, callsservice, connectionservice,
+        accountservice, authservice, boostsservice, botsservice, callsservice, connectionservice,
         messagesservice, paymentsservice, socialservice, stickersservice, usersservice,
     },
     proto::*,
@@ -289,6 +289,7 @@ mod tests {
                 .encode_to_vec(),
             ),
             (callsservice::LIST_ACTIVE_CALLS, vec![]),
+            (botsservice::LIST_OWNED_BOTS, vec![]),
             (stickersservice::GET_INSTALLED_PACKS, vec![]),
             (stickersservice::GET_RECENT_STICKERS, vec![]),
             (stickersservice::GET_FAVORITE_STICKERS, vec![]),
@@ -1067,6 +1068,9 @@ impl Authority {
             }
             callsservice::LIST_ACTIVE_CALLS if returning && bytes.is_empty() => {
                 ListActiveCallsResponse::default().encode_to_vec()
+            }
+            botsservice::LIST_OWNED_BOTS if returning && bytes.is_empty() => {
+                ListOwnedBotsResponse::default().encode_to_vec()
             }
             // Foreground display owners run independently of chat discovery.
             // Model an empty LAB account, not a denied or retired session.

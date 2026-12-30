@@ -64,6 +64,8 @@ pub(crate) struct LiveGeneration {
     pub(crate) daily_confirmed: std::sync::atomic::AtomicU64,
     pub(crate) daily_unsupported: AtomicBool,
     pub(crate) dialogs: crate::chats::DialogDemand,
+    pub(crate) room_demand: crate::chats::RoomDemand,
+    pub(crate) bot_demand: crate::chats::BotDemand,
     pub(crate) activity: crate::chats::LiveActivity,
     pub(crate) engagement_dispatch: Arc<tokio::sync::RwLock<()>>,
     pub(crate) channel_dispatch: Arc<tokio::sync::RwLock<()>>,
@@ -121,6 +123,7 @@ impl LiveGeneration {
             let _ = db.retire_call_session(&principal, session);
             let _ = db.retire_daily_session(&principal, session);
             let _ = db.retire_billing_session(&principal, session);
+            let _ = db.retire_community_session(&principal, session);
         });
     }
 
@@ -150,6 +153,8 @@ impl LiveGeneration {
             daily_confirmed: Default::default(),
             daily_unsupported: Default::default(),
             dialogs: Default::default(),
+            room_demand: Default::default(),
+            bot_demand: Default::default(),
             activity: Default::default(),
             engagement_dispatch: Default::default(),
             channel_dispatch: Default::default(),

@@ -48,7 +48,7 @@ macro_rules! tinkle_rpc_catalog {
             ROTATE_ENROLLMENT RotateEnrollment RotateEnrollmentRequest RotateEnrollmentResponse Managed;
             SEND_CODE SendCode SendCodeRequest SendCodeResponse Managed;
             SIGN_IN SignIn SignInRequest SignInResponse Managed;
-            SIGN_IN_BOT SignInBot SignInBotRequest SignInBotResponse Unavailable;
+            SIGN_IN_BOT SignInBot SignInBotRequest SignInBotResponse Managed;
         }
         BoostsService boostsservice Boosts boosts {
             APPLY_BOOSTS ApplyBoosts ApplyBoostsRequest ApplyBoostsResponse Unary(apply_boosts boosts_apply_boosts);

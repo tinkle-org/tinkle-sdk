@@ -95,15 +95,39 @@ CHANNEL_COMMANDS = {
     'DeleteChannelMessages': 'Chat.deleteChannelMessages',
     'DeleteChannelHistory': 'Chat.clearChannelHistory',
 }
+ROOM_COMMANDS = {
+    'Messages': {
+        'EditChatTitle': 'Chat.renameRoom', 'UpdateChatDescription': 'Chat.setGroupDescription',
+        'AddChatParticipant': 'Chat.addGroupMember', 'RemoveChatParticipant': 'Chat.removeGroupMember',
+        'EditChatAdmin': 'Chat.setGroupAdmin', 'EditChatRestrictedScopes': 'Chat.setGroupRestrictions',
+        'SetHistoryTTL': 'Chat.setHistoryTtl',
+    },
+    'Channels': {
+        'CreateChannel': 'createChannel', 'JoinChannel': 'joinChannel', 'LeaveChannel': 'Chat.leaveChannel',
+        'DeleteChannel': 'Chat.deleteChannel', 'EditTitle': 'Chat.renameRoom', 'EditAdmin': 'Chat.setChannelAdmin',
+        'EditBanned': 'Chat.setChannelRestrictions', 'DeleteParticipantHistory': 'Chat.deleteParticipantHistory',
+        'InviteToChannel': 'Chat.inviteToChannel', 'ToggleParticipantsHidden': 'Chat.setParticipantsHidden',
+        'TogglePreHistoryHidden': 'Chat.setPreHistoryHidden', 'ToggleSlowMode': 'Chat.setSlowMode',
+        'ToggleJoinRequest': 'Chat.setJoinApproval', 'HideJoinRequest': 'Chat.reviewJoinRequest',
+        'HideAllJoinRequests': 'Chat.reviewAllJoinRequests', 'CheckUsername': 'Chat.checkChannelUsername',
+    },
+    'Bots': {
+        'SetCommands': 'setBotCommands', 'ClearCommands': 'clearBotCommands', 'SetLaunchTarget': 'setBotLaunchTarget',
+        'SetRequestedGroupScopes': 'setBotGroupRights', 'SetRequestedBroadcastScopes': 'setBotBroadcastRights',
+        'UpdateBotProfile': 'editBotProfile', 'SetUsernameActive': 'setBotUsernameActive',
+        'SetUsernameOrder': 'setBotUsernameOrder', 'AllowMessagesFrom': 'allowBotMessages',
+    },
+}
 # These legacy adapters return bytes. The push route is not a page reader.
 ENCODED_READS = {'Messages/GetDialogs': 'loadDialogs', 'Messages/GetHistory': 'loadHistory',
                  'Messages/GetMessages': 'getMessages'}
 CURRENT_MESSAGES = {k: v for k, v in BASE_CANDIDATES['Messages'].items()
                     if k != 'GetRecentReactions' and 'Messages/' + k not in ENCODED_READS}
-CANDIDATES = {**BASE_CANDIDATES, 'Messages': {**CURRENT_MESSAGES, **CHAT_COMMANDS, 'GetDialogs': 'openPush'},
+CANDIDATES = {**BASE_CANDIDATES, 'Messages': {**CURRENT_MESSAGES, **CHAT_COMMANDS, **ROOM_COMMANDS['Messages'], 'GetDialogs': 'openPush'},
               'Boosts': {**BASE_CANDIDATES['Boosts'], 'ListBoosts': 'Chat.requestBoostContributors',
                          'GetUserBoosts': 'Chat.requestBoostLookup'},
-              'Channels': {**BASE_CANDIDATES['Channels'], **CHANNEL_COMMANDS}}
+              'Channels': {**BASE_CANDIDATES['Channels'], **CHANNEL_COMMANDS, **ROOM_COMMANDS['Channels']},
+              'Bots': ROOM_COMMANDS['Bots'].copy()}
 
 # Only the pair pinned in REVIEW uses these names. Match the entire operation,
 # not a prefix, and pass the original case selectors to the graph unchanged.
@@ -171,11 +195,24 @@ ARCHIVED_LOCAL = 'Messages/ListThreadMessages'
 LOCAL = 'Messages/Search'
 # Rust owners, not generated operations. A supervisor has no per-query FFI trigger.
 WORKERS = {
+    'Bots/ListOwnedBots': 'updates/bots::owned',
+    'Bots/GetCommands': 'updates/bots::commands',
+    'Bots/GetLaunchTarget': 'updates/bots::launch',
+    'Bots/GetBotProfile': 'updates/bots::profile',
+    'Bots/CanMessageMe': 'updates/bots/display::maintain',
     'Boosts/GetBoostConfiguration': 'cloud_config::refresh_boost_policy',
     'Boosts/GetMyBoosts': 'boost_inventory::refresh_inventory',
     'Boosts/GetBoostStatus': 'chats/boost_status::refresh_boost_status',
     'Calls/ListCallHistory': 'updates/calls/lists::display_lists',
     'Channels/GetChannelMessages': 'updates/channel::refresh_channel',
+    'Channels/GetChannels': 'updates/room_state::confirm_route',
+    'Channels/GetFullChannel': 'updates/room_state::details',
+    'Channels/GetParticipant': 'updates/room_state::participant',
+    'Channels/GetParticipants': 'updates/room_state/pages::offset',
+    'Channels/GetJoinRequests': 'updates/room_state/pages::offset',
+    'Messages/GetChats': 'updates/room_state::confirm_route',
+    'Messages/GetChatDetails': 'updates/room_state::details',
+    'Messages/GetRoomMembers': 'updates/room_state/pages::group_members',
     'Messages/GetHistory': 'cloud::cloud_history',
     'Messages/GetRoomOnlineCount': 'chats/activity/sampling::sample',
     'Messages/GetRecentReactions': 'updates/engagement::refresh_engagement',
@@ -194,10 +231,10 @@ WORKERS = {
     'Stickers/GetRecentStickers': 'updates/stickers::read',
     'Stickers/GetFavoriteStickers': 'updates/stickers::read',
 }
-MANAGED = {k: v for k, v in ARCHIVED_MANAGED.items() if k != 'Channels/GetChannels'} | WORKERS
+MANAGED = ARCHIVED_MANAGED | WORKERS
 
 PROTECTED = {
-    'Auth/SignInBot': ('Unavailable', 'Bot host'), 'Bots/GetBotSessions': ('Managed', 'Bot host'),
+    'Auth/SignInBot': ('Managed', 'Bot host'), 'Bots/GetBotSessions': ('Managed', 'Bot host'),
     'Bots/RevokeBotSession': ('Managed', 'Bot host'), 'Calls/EndGroupCall': ('Retired', 'Desktop'),
     'Help/AcceptTermsOfService': ('Retired', 'Desktop'), 'Updates/GetUpdateState': ('Unavailable', 'Sync'),
     'Updates/ListUpdates': ('Unavailable', 'Sync'),
@@ -235,7 +272,7 @@ def mobile_rows(rpcs, document, *, historical=False):
         require(not rn or scope in ('Mobile', 'Managed', 'Local'), f'restricted RN route: {path}')
         rows[path] = dict(rpcs[path], scope=scope, trigger=trigger, mobile_refs=refs, catalog=bool(rn))
     require(rows.keys() == rpcs.keys(), 'missing mobile paths')
-    mobile, managed = (238, 31) if historical else (217, 52)
+    mobile, managed = (238, 31) if historical else (204, 65)
     require(Counter(r['scope'] for r in rows.values()) == {
         'Mobile': mobile, 'Local': 1, 'Managed': managed, 'Desktop': 2, 'Bot host': 3, 'Gap': 8, 'Sync': 2,
     } and sum(r['catalog'] for r in rows.values()) == 186, 'review mobile scope')
@@ -562,7 +599,7 @@ def chat_exports(ffi, ledger):
 def check_commands(ffi, ledger, service, commands):
     require(not commands.keys() & BASE_CANDIDATES[service].keys(), 'duplicate chat candidate')
     base = {**CURRENT_MESSAGES, 'GetDialogs': 'openPush'} if service == 'Messages' else BASE_CANDIDATES[service]
-    require(CANDIDATES[service] == {**base, **commands}, f'candidate drift: {service}')
+    require(CANDIDATES[service] == {**base, **commands, **ROOM_COMMANDS[service]}, f'candidate drift: {service}')
     for method, path in commands.items():
         row = ledger['rpcs'][f'/tinkle.v1.{service}Service/' + method]
         require(row['execution'] == row['application'] == 'focused' and row['execution_owner'] == row['application_owner'],
@@ -587,11 +624,46 @@ def check_commands(ffi, ledger, service, commands):
             SDK['check_function'](block, operation, f'self.inner.{operation}(', '.await?')
 
 
+def community_exports(ffi, ledger):
+    """Check the typed calling boundary separately from the method's receipt owner."""
+    require(CANDIDATES['Bots'] == ROOM_COMMANDS['Bots'], 'bot command mapping drift')
+    exports = {}
+    modules = SDK['flow_source']((ffi / 'chats.rs').read_text())
+    for module, services, reads in [
+        ('rooms', ('Messages', 'Channels'), ['Chat.localRoomDetails', 'Chat.localRoomMember',
+                                             'Chat.localRoomMembers', 'Chat.localJoinRequests']),
+        ('bot_settings', ('Bots',), ['localOwnedBots', 'localBotSettings', 'requestBotSettings']),
+    ]:
+        code = SDK['flow_source']((ffi / 'chats' / f'{module}.rs').read_text())
+        require(f'pub mod {module};' in modules, f'missing community module: {module}')
+        exports[module] = reads
+        names = set(reads)
+        for service in services:
+            for method, name in ROOM_COMMANDS[service].items():
+                row = ledger['rpcs'][f'/tinkle.v1.{service}Service/{method}']
+                require(row['execution'] == row['application'] == 'focused', f'missing community evidence: {method}')
+                names.add(name)
+        for name in names:
+            chat = name.startswith('Chat.')
+            owner, receiver = ('Chat', 'self.inner') if chat else ('TinkleClient', 'self.core_client()')
+            block = code.partition(f'#[uniffi::export(async_runtime = "tokio")]\nimpl {owner} {{')[2].partition('\n}')[0]
+            operation = SDK['snake'](name.removeprefix('Chat.'))
+            require(f'pub async fn {operation}(' in block, f'missing exported {name}')
+            SDK['check_function'](block, operation, f'{receiver}.{operation}(', '.await?', forbidden=('Vec<u8>',))
+    SDK['test_anchor'](ffi.parent, 'src/chats/rooms.rs::room_members_preserve_private_fields_and_full_width_ids',
+                       calls=('<LocalRoomMembers as Lift<Tag>>::try_lift(wire)',
+                              '<ParticipantHistoryDeletion as Lift<Tag>>::try_lift(wire)'))
+    SDK['test_anchor'](ffi.parent, 'src/chats/bot_settings.rs::bot_audiences_and_withheld_values_survive_round_trip',
+                       calls=('<BotSettingKey as Lift<Tag>>::try_lift(wire)', 'Some(BotAudience::ChatParticipant)',
+                              '<LocalBotSettings as Lift<Tag>>::try_lift(wire)', 'assert_eq!(value.can_send, can_send)'))
+    return exports
+
+
 def mobile_keys(rpcs):
     # Derive the Mobile complement from the same fixed exclusions as mobile_rows/managed_paths.
     excluded = MANAGED.keys() | HOST_MANAGED | ADAPTER_ONLY | PROTECTED.keys() | GAPS | {LOCAL}
     mobile = rpcs.keys() - excluded
-    require(excluded <= rpcs.keys() and len(mobile) == 217, 'review SDK scope inventory')
+    require(excluded <= rpcs.keys() and len(mobile) == 204, 'review SDK scope inventory')
     return mobile
 
 
@@ -604,6 +676,7 @@ def source_audit(ledger, document=None) -> dict:
             'review current refusal inventory')
     check_commands(ffi, ledger, 'Channels', CHANNEL_COMMANDS)
     check_commands(ffi, ledger, 'Messages', CHAT_COMMANDS)
+    exports.update(community_exports(ffi, ledger))
     paths = {f'{s}/{m}': path for s, group in CANDIDATES.items() for m, path in group.items()}
     rpcs = {p.removeprefix('/tinkle.v1.').replace('Service/', '/'): row for p, row in ledger['rpcs'].items()}
     journal = rpcs['Messages/ListMessageChanges']

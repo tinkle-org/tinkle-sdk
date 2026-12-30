@@ -37,6 +37,11 @@ for arguments, ordering, and limits.
 | `TinkleClient` | [`local_sticker_library`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalStickerLibrary` |
 | `TinkleClient` | [`local_boost_policy`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalBoostPolicy` |
 | `TinkleClient` | [`local_boost_inventory`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalBoostInventory` |
+| `TinkleClient` | [`local_owned_bots`](../bindings/tinkle-sdk-ffi/src/chats/bot_settings.rs) | `LocalOwnedBots` |
+| `TinkleClient` | [`local_bot_settings`](../bindings/tinkle-sdk-ffi/src/chats/bot_settings.rs) | `LocalBotSettings` |
+| `Chat` | [`local_room_details`](../bindings/tinkle-sdk-ffi/src/chats/rooms.rs) | `LocalRoomDetails` |
+| `Chat` | `local_room_member`, `local_room_members` | `LocalRoomMember`, `LocalRoomMembers` |
+| `Chat` | `local_join_requests` | `LocalJoinRequests` |
 | `Chat` | [`local_boost_status`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalBoostStatus` |
 | `Chat` | [`local_boost_contributors`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalBoostContributors` |
 | `Chat` | `local_summary` | `LocalChatPage` |
@@ -49,6 +54,14 @@ Preserve `i64` IDs and revisions, `LocalCoverage`, and optional boundaries.
 Start paging with `None`. Follow the [local continuation](chat-queries.md#coverage-and-continuations)
 even after an empty page. Restart from `None` when the cursor becomes stale.
 An admission or storage error is not an empty result.
+
+[Room and bot snapshots](community.md) use `subscribeChatRevisions`. Keep
+`ownerId`, `about`, `ttlSeconds` and `viewer` optional. A basic room can be
+visible while roles and lists are withheld. Compare a room cursor only within
+the original query and admission. A changed roster invalidates that cursor;
+an unrelated chat change need not. Bot settings distinguish omitted selectors
+from the default language and global launch target. Only an explicit
+`requestBotSettings` registers additional read work.
 
 `Chat.localMessagesById` returns one optional slot per requested ID, in order,
 including duplicates. Do not compact the list or infer deletion from an absent

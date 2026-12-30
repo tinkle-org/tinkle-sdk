@@ -161,11 +161,19 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
         "type.googleapis.com/tinkle.v1.RoomOnlineCountChanged" => {
             crate::activity::online(&any.value)
         }
+        "type.googleapis.com/tinkle.v1.ChatAdded" => leaf!(ChatAdded),
+        "type.googleapis.com/tinkle.v1.ChatChanged" => leaf!(ChatChanged),
         "type.googleapis.com/tinkle.v1.ChatRemoved" => leaf!(ChatRemoved),
         "type.googleapis.com/tinkle.v1.ChatMembersChanged" => leaf!(ChatMembersChanged),
         "type.googleapis.com/tinkle.v1.ChatMemberPermissionsChanged" => {
             leaf!(ChatMemberPermissionsChanged)
         }
+        "type.googleapis.com/tinkle.v1.ChatSettingsChanged" => leaf!(ChatSettingsChanged),
+        "type.googleapis.com/tinkle.v1.JoinRequestsChanged" => leaf!(JoinRequestsChanged),
+        "type.googleapis.com/tinkle.v1.BotCommandsChanged" => leaf!(BotCommandsChanged),
+        "type.googleapis.com/tinkle.v1.BotLaunchTargetChanged" => leaf!(BotLaunchTargetChanged),
+        "type.googleapis.com/tinkle.v1.BotChanged" => leaf!(BotChanged),
+        "type.googleapis.com/tinkle.v1.BotPermissionsChanged" => leaf!(BotPermissionsChanged),
         "type.googleapis.com/tinkle.v1.DialogChanged" => leaf!(DialogChanged),
         "type.googleapis.com/tinkle.v1.UserChanged" => leaf!(UserChanged),
         "type.googleapis.com/tinkle.v1.ContactsChanged" => leaf!(ContactsChanged),

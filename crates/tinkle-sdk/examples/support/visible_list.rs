@@ -74,6 +74,9 @@ pub fn reply(
 ) -> Option<HandlerOutcome> {
     let data = (|| {
         Some(match method {
+            m::GET_CHAT_DETAILS | m::GET_ROOM_MEMBERS => {
+                super::cloud_bootstrap::group_read(method, bytes, 71, "List group")?
+            }
             boostsservice::GET_BOOST_STATUS => {
                 let req = GetBoostStatusRequest::decode(bytes).ok()?;
                 if req.target?.room != Some(room_query_target::Room::ChatId(71)) {
@@ -200,6 +203,8 @@ pub fn reply(
     match method {
         boostsservice::GET_BOOST_STATUS
         | m::BATCH_GET_MESSAGE_REACTIONS
+        | m::GET_CHAT_DETAILS
+        | m::GET_ROOM_MEMBERS
         | m::GET_ROOM_ONLINE_COUNT
         | m::GET_DIALOGS
         | m::GET_HISTORY

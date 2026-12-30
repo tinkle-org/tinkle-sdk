@@ -354,7 +354,6 @@ impl Client {
         entries: &[p::Update],
     ) -> Result<(), TinkleError> {
         let generation = self.bound_transfer_generation().ok_or_else(invalid)?;
-        let scope = generation.message_deployment.get().ok_or_else(invalid)?;
         let db = self.sqlite_storage().ok_or_else(invalid)?;
         if generation
             .account_incarnation
@@ -388,13 +387,20 @@ impl Client {
             if page.applied.messages.is_empty() && page.access.is_empty() && rooms.is_empty() {
                 continue;
             }
+            // A live ChatRemoved can precede the first command on this socket.
+            // Its captured entity fence does not require a message repair destination.
+            let scope = if page.applied.messages.is_empty() && page.access.is_empty() {
+                None
+            } else {
+                Some(generation.message_deployment.get().ok_or_else(invalid)?)
+            };
             let pending = Arc::new((page.applied.messages, page.access, rooms));
             let mut delay = Duration::from_millis(10);
             loop {
                 let guard = self.checkpoint_save.clone().lock_owned().await;
                 let db = db.clone();
                 let fence = proof.clone().for_message_repair();
-                let deployment = scope.clone();
+                let deployment = scope.cloned();
                 let generation = generation.clone();
                 let caller = self.background_clone();
                 let work = pending.clone();
@@ -424,7 +430,7 @@ impl Client {
                     if !work.2.is_empty() {
                         fence.withdraw_reply_chats(&db, &work.2, current)?;
                     }
-                    if !work.0.is_empty() || !work.1.is_empty() {
+                    if let Some(deployment) = deployment {
                         fence.persist_message_withdrawals(
                             &db,
                             &deployment,

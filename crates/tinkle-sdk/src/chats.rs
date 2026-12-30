@@ -10,6 +10,9 @@ use tokio::sync::watch;
 
 mod activity;
 pub use activity::*;
+mod bot_settings;
+pub(crate) use bot_settings::BotDemand;
+pub use bot_settings::*;
 mod boost_status;
 pub(crate) use boost_status::{
     selector as boost_selector, BoostProjection, RoomBacklog, RoomStatuses,
@@ -27,6 +30,11 @@ pub(crate) mod participants;
 pub use participants::{LocalReactorPage, LocalVoterPage, Reactor};
 mod remote;
 mod revisions;
+mod room;
+pub use room::*;
+mod room_commands;
+pub(crate) use room_commands::RoomDispatch;
+pub use room_commands::{ChannelIdentity, ParticipantHistoryDeletion, RoomInvitation};
 mod snapshots;
 mod threads;
 mod unread;

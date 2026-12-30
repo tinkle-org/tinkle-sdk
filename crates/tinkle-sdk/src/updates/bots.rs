@@ -22,8 +22,14 @@ mod tests;
 )]
 pub(super) mod local;
 use local::Stamp;
+#[path = "bots/display.rs"]
+mod display;
+#[cfg(test)]
+#[path = "bots/display_tests.rs"]
+mod display_tests;
+pub(in crate::client::cloud) use display::BotSweep;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum Read {
     Commands(p::GetCommandsRequest),
     Launch(p::GetLaunchTargetRequest),
@@ -308,6 +314,7 @@ pub(super) async fn withdraw(
         return Ok(pos);
     }
     let generation = client.call_generation.as_ref().ok_or_else(invalid)?;
+    generation.bot_demand.hints(entries);
     generation.bot_writers.fetch_add(1, Ordering::SeqCst);
     let mut withdrawal = Withdrawal {
         generation,

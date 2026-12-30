@@ -199,6 +199,7 @@ impl ChatRevisionSubscription {
                         db.retire_call_session(p, original)?;
                         db.retire_daily_session(p, original)?;
                         db.retire_billing_session(p, original)?;
+                        db.retire_community_session(p, original)?;
                     }
                     db.chat_revision(p, i, seen)
                 })

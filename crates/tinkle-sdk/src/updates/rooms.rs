@@ -145,7 +145,7 @@ pub(super) struct Requests {
     scopes: BTreeMap<(i64, Scope), Option<i64>>,
 }
 
-fn cached_kind(id: i64, bytes: &[u8]) -> Option<i32> {
+pub(super) fn cached_kind(id: i64, bytes: &[u8]) -> Option<i32> {
     if bytes.len() > 65536 {
         return None;
     }
@@ -331,14 +331,14 @@ fn single(bytes: impl AsRef<[u8]>) -> Fact {
     }
 }
 
-fn user_id(user: Option<&p::User>) -> Result<i64, TinkleError> {
+pub(super) fn user_id(user: Option<&p::User>) -> Result<i64, TinkleError> {
     match user.and_then(|u| u.user_type.as_ref()) {
         Some(p::user::UserType::Data(data)) if data.id > 0 => Ok(data.id),
         _ => Err(invalid()),
     }
 }
 
-fn participant(v: &p::ChannelParticipant) -> Result<i64, TinkleError> {
+pub(super) fn participant(v: &p::ChannelParticipant) -> Result<i64, TinkleError> {
     use p::ChannelParticipantRole::*;
     let valid = match v.role() {
         Admin | Owner => v.banned_rights.is_none(),

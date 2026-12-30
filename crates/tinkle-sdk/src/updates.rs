@@ -18,6 +18,7 @@ mod benefits_tests;
 pub(crate) use benefits_tests::empty_inventory_reply;
 #[path = "updates/bots.rs"]
 mod bots;
+pub(super) use bots::BotSweep;
 #[path = "updates/calls.rs"]
 mod calls;
 pub(super) use calls::CallListSweep;
@@ -76,8 +77,11 @@ mod representations;
 #[cfg(test)]
 #[path = "updates/representations_tests.rs"]
 mod representations_tests;
+#[path = "updates/room_state.rs"]
+mod room_state;
 #[path = "updates/rooms.rs"]
 mod rooms;
+pub(super) use room_state::RoomSweep;
 #[cfg(test)]
 #[path = "updates/rooms_tests.rs"]
 mod rooms_tests;
@@ -863,6 +867,8 @@ impl Client {
         let next = match result {
             ResetRequired(reset) => {
                 generation.activity.fence_management();
+                generation.room_demand.invalidate_all();
+                generation.bot_demand.invalidate_all();
                 if let Some(rooms) = generation.activity.boost_status.get() {
                     rooms.invalidate_all();
                 }
@@ -896,6 +902,7 @@ impl Client {
             CaughtUp(s) => token(Some(s))?,
             Complete(batch) | Partial(batch) => {
                 generation.activity.withdraw(&batch.updates);
+                generation.room_demand.hints(&batch.updates);
                 let prior = after.to_vec();
                 let next = token(batch.next_state);
                 // No batch can repeat its input. Still apply independently

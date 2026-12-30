@@ -159,7 +159,7 @@ impl RoomRead {
             .any(|v| v.photo_id == photo.photo_id && v.main_file_id == photo.file_id)
     }
 
-    fn accepts(&self, old: &p::Chat, current: &p::Chat) -> bool {
+    pub(crate) fn accepts(&self, old: &p::Chat, current: &p::Chat) -> bool {
         if old.chat_type != current.chat_type
             || current.participants_count < 0
             || current.owner_id < 0
