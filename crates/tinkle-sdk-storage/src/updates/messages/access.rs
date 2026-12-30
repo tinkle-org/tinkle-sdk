@@ -183,7 +183,7 @@ impl DialogCacheFence {
         Ok(())
     }
 
-    pub(super) fn permits_body(
+    pub(crate) fn permits_body(
         &self,
         tx: &Transaction<'_>,
         scope: &Self,

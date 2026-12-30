@@ -46,6 +46,9 @@ impl ServerTrust {
 /// Not Clone; every temporary key copy used by Syntra is zeroized on drop.
 pub struct Enrollment {
     pub(crate) active_user_id: Option<i64>,
+    /// Stable across key rotations, unlike the channel handle and enrollment epoch.
+    pub(crate) session_id: Option<String>,
+    pub(crate) expires_at: Option<prost_types::Timestamp>,
     authorization_key: std::sync::Arc<crate::authorization::SecretCell>,
     handle: [u8; 8],
     epoch: u64,
@@ -83,6 +86,8 @@ impl Enrollment {
             status.enrollment_epoch,
         )?;
         enrollment.active_user_id = Some(status.user_id);
+        enrollment.session_id = Some(status.session_id.clone());
+        enrollment.expires_at = status.expires_at;
         Ok(enrollment)
     }
 
@@ -100,6 +105,8 @@ impl Enrollment {
         }
         let enrollment = Self {
             active_user_id: None,
+            session_id: None,
+            expires_at: None,
             authorization_key: crate::authorization::SecretCell::new(authorization_key),
             handle,
             epoch,

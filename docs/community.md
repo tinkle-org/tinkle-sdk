@@ -96,8 +96,32 @@ binding. It preserves the pending operation for `resume()` or an exact retry.
 Use `sign_in_after_token_replacement` only after independent confirmation
 that the credential has been replaced.
 
-The runtime accepts only bot-self settings, immediate plain text to a currently
+The runtime accepts bot-self settings, immediate plain text to a currently
 authorized human and exact-ID lookups in a currently readable DM. It has no
-raw dispatcher, history traversal, room messaging, notification feed or push.
+raw dispatcher, history traversal, room messaging, recipient-wide catch-up or push.
 The human owner's [session review and revocation](rpc-inventory.md#bot-settings-and-sessions)
 operations are separate and never confer bot authority.
+
+After activation or restore, call `host.direct_messages(db, start)` with a
+dedicated protected SQLite database. Apply the same [first-use and gap rules](reconnect-sync.md#incoming-text-dms)
+as for humans. One operator owns this bot's durable state across restarts.
+The host implements `BotStore::inbox_retirement` for each active revision
+and cancels that token **before** replacing or releasing the protected slot.
+Without the token the SDK refuses to open the inbox.
+`BotInbox::next()` negotiates the stream on the initialized bot connection,
+or returns outstanding work first. Only an incoming stream entry can enqueue
+work. Each checkpoint commits with the arrival identity, not a copy of its
+text. At 1,024 pending items, application stops rather than dropping work.
+`BotError::RecoveryNeeded` calls for a fresh connection and resume; it does
+not authorize a reset or another send.
+
+For `BotDelivery::Gap`, report the possible loss to the operator. `accept_gap`
+records an explicit decision. After a stream interruption or a negotiated
+reset, drop the inbox, restore a fresh Returning connection and resume.
+For `BotDelivery::Message`, check `reply_pending()` first. Otherwise `text()`
+comes from an authorized exact lookup and can be absent. Call `finish` for
+work requiring no reply. `reply` saves the exact peer, text and send key
+before sending. Only `retry_reply` can resubmit that intent. If a reply
+cannot be verified, `dismiss_unconfirmed_reply` permanently ends retries
+without marking it delivered or freeing the key. External effects still need
+application deduplication by bot, peer and message ID.

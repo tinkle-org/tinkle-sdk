@@ -82,6 +82,21 @@ impl Drop for Transport {
 }
 
 impl Transport {
+    pub(crate) fn retire_incoming(&mut self) {
+        self.initialized = false;
+        if let Some(handle) = &self.handle {
+            handle.suspend();
+        }
+    }
+
+    pub(crate) fn incoming(&self) -> Result<syntra_runtime::Initiator, BotError> {
+        self.handle
+            .as_ref()
+            .filter(|h| self.returning && self.initialized && !h.conn.is_closed())
+            .map(|h| h.conn.clone())
+            .ok_or(BotError::NotAdmitted)
+    }
+
     pub(crate) async fn close(&mut self) -> Result<(), BotError> {
         self.initialized = false;
         if !join_retained_transport(&mut self.handle).await {

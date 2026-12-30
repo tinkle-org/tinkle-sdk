@@ -129,6 +129,7 @@ class NativeCoverageTests(unittest.TestCase):
             'Bots/AllowMessagesFrom': 'allowBotMessages',
         })
         self.assertEqual(result['chat_exports'], {
+            'direct_messages': ['startDirectMessageRecovery', 'subscribeDirectMessageRecovery', 'acceptDirectMessageGap'],
             'thread_command': 'MessageThread.sendActivity', 'local_lookup': 'Chat.localMessagesById',
             'observers': ['Chat.observeActivity', 'MessageThread.observeActivity', 'Chat.observeOnlineCount'],
             'scope_test': 'src/chats/channel.rs::channel_history_scopes_are_distinct_and_round_trip',

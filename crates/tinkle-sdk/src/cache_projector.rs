@@ -120,6 +120,26 @@ pub fn project_message_to_ops(
     Ok(ops)
 }
 
+/// A message can arrive on several paths. Only a confirmed incoming addition
+/// carries an arrival identity. Membership and unread totals belong to dialogs.
+pub(crate) fn project_addition(
+    recipient: i64,
+    deployment: &str,
+    msg: &TinkleMessage,
+) -> Result<tinkle_sdk_storage::CacheOps, crate::TinkleError> {
+    let invalid = || crate::TinkleError::Codec("invalid message addition".into());
+    let target = crate::client::target_key_of(&msg.target.ok_or_else(invalid)?)?;
+    if msg.from_id <= 0 || !crate::chats::visible_for(&format!("user:{recipient}"), msg) {
+        return Err(invalid());
+    }
+    let mut ops = project_message_to_ops(&target, msg).map_err(|_| invalid())?;
+    ops.dialogs.clear();
+    if tinkle_sdk_schema::direct_messages::incoming(msg, recipient) {
+        ops.incoming_text = Some(deployment.to_owned());
+    }
+    Ok(ops)
+}
+
 fn push_message(
     ops: &mut tinkle_sdk_storage::CacheOps,
     target_key: &str,

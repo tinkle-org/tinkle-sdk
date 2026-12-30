@@ -36,6 +36,7 @@
 //!     host.call_raw("/tinkle.v1.MessagesService/GetHistory", vec![], 30000).await;
 //! }
 //! ```
+pub use crate::enrollment::bot::inbox::{BotDelivery, BotInbox, BotMessage};
 pub use crate::enrollment::bot::{BotCheckpoint, BotHost, BotSnapshot, BotStore, BotToken};
 use crate::sending::direct::bots as validate;
 use tinkle_sdk_schema::{
@@ -63,6 +64,9 @@ pub enum BotError {
     /// Failed pin, proof, dial, shutdown or uncertain transport outcome.
     #[error("secure transport failed")]
     Transport,
+    /// Restore a fresh Returning connection and resume from the protected inbox.
+    #[error("direct message recovery required")]
+    RecoveryNeeded,
     /// No fresh authenticated Returning channel for this installation.
     #[error("bot admission required")]
     NotAdmitted,

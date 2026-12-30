@@ -141,6 +141,11 @@ pub use client::cloud::SyncStatusSubscription;
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::content_settings::{SensitiveContentOutcome, SensitiveContentPreference};
 #[cfg(not(target_arch = "wasm32"))]
+pub use client::incoming::{
+    DirectMessageRecoveryState, DirectMessageRecoveryStatus, DirectMessageRecoverySubscription,
+    DirectMessageStart,
+};
+#[cfg(not(target_arch = "wasm32"))]
 pub use client::owner_photos::{OwnerPhoto, OwnerPhotoGallery};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use client::restricted;

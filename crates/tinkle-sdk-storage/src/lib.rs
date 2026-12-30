@@ -56,6 +56,8 @@ mod deletion;
 pub mod direct_intent;
 pub mod directory;
 pub mod group_membership;
+#[doc(hidden)]
+pub mod incoming;
 pub mod preferences;
 pub mod publications;
 pub mod self_profile;
@@ -69,7 +71,7 @@ mod lifecycle_tests;
 mod transaction_tests;
 
 /// Older readers must not disclose cached bodies without running withdrawal recovery.
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 
 /// Errors surfaced from storage. Messages are safe for FFI; no SQL text.
 #[derive(Debug, Error, Clone)]
@@ -770,6 +772,8 @@ type BackgroundSyncJobRow = (
 /// (Deleted/Revoked journal changes disclose identity and kind only).
 #[derive(Debug, Default, Clone)]
 pub struct CacheOps {
+    /// Deployment for a validated, single incoming text arrival (not an edit or a history read).
+    pub incoming_text: Option<String>,
     /// Narrow pure application comparison: only representations of an identical entity may advance.
     pub entity_representation_advance: Option<EntityRepresentationAdvance>,
     /// Application-owned pure merge under the cache transaction; storage never decodes protobufs.
@@ -865,6 +869,9 @@ impl Storage {
             // Schema metadata and SQLite's own index bookkeeping do not count as retained state.
             for table in [
                 "checkpoints",
+                "incoming_stream_v1",
+                "incoming_arrivals_v1",
+                "bot_inbox_v1",
                 "stream_state",
                 "cache_incarnations",
                 "message_tombstones",
@@ -1261,8 +1268,10 @@ impl Storage {
                     WHERE type='trigger' AND name='negative_hold')))
                     OR (?1>=13 AND (SELECT count(*) FROM tables WHERE name IN
                        ('outgoing_action_evidence_v1','file_transfer_intents_v1','file_upload_negotiations_v1','recipient_round_v1'))<>4)
-                    OR (?1>=14 AND (SELECT count(*) FROM tables WHERE name IN
-                       ('room_state_v1','bot_settings_v1'))<>2)
+                     OR (?1>=14 AND (SELECT count(*) FROM tables WHERE name IN
+                        ('room_state_v1','bot_settings_v1'))<>2)
+                     OR (?1>=15 AND (SELECT count(*) FROM tables WHERE name IN
+                        ('incoming_stream_v1','incoming_arrivals_v1','bot_inbox_v1'))<>3)
                     OR EXISTS(SELECT name FROM required EXCEPT SELECT name FROM tables) FROM logs",
                 [version],
                 |r| r.get(0),
@@ -1432,6 +1441,7 @@ impl Storage {
         daily_tray::install(&tx)?;
         billing_summary::install(&tx)?;
         bot_settings::install(&tx)?;
+        incoming::install(&tx)?;
         tx.execute_batch(include_str!("dialog_coverage.sql"))?;
         tx.execute_batch(publications::SCHEMA)?;
         tx.execute_batch(cloud_config::SCHEMA)?;
@@ -2128,6 +2138,9 @@ impl Storage {
 
     // Delete pending removals before quarantine, and the entity epoch after its release trigger.
     const LOGOUT_TABLES: &'static [&'static str] = &[
+        "bot_inbox_v1",
+        "incoming_arrivals_v1",
+        "incoming_stream_v1",
         "billing_summary_v1",
         "daily_tray_v1",
         "call_lists_v1",
@@ -3424,6 +3437,13 @@ impl Storage {
             if removed {
                 continue;
             }
+            if ops.incoming_text.is_some() && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE principal=?1 AND conversation_key=?2 AND message_id=?3
+                 AND (from_id<>?4 OR (accept_seq IS NOT NULL AND accept_seq IS NOT ?5)))",
+                params![principal, target_key, m.message_id, m.from_id, m.accept_seq], |r| r.get::<_,bool>(0),
+            )? {
+                return Err(StorageError::IntentConflict);
+            }
             let floor:Option<i64>=tx.query_row("SELECT minimum_revision FROM message_body_floors WHERE principal=?1 AND conversation_key=?2 AND message_id=?3",params![principal,target_key,m.message_id],|r|r.get(0)).optional()?;
             let merged = if let Some(merge) = ops.message_merger {
                 let old:Option<Vec<u8>>=tx.query_row("SELECT proto FROM messages WHERE principal=?1 AND conversation_key=?2 AND message_id=?3",params![principal,target_key,m.message_id],|r|r.get(0)).optional()?;
@@ -3762,6 +3782,9 @@ impl Storage {
             )?;
         }
         if matches!(write, CacheWrite::Update(_)) {
+            if let Some(source) = &ops.incoming_text {
+                incoming::record_arrival(tx, principal, source, target_key, ops, &visible_ids)?;
+            }
             tx.execute(
                 "INSERT INTO stream_state(principal,stream,generation) VALUES(?,?,?)
                 ON CONFLICT(principal,stream) DO NOTHING",

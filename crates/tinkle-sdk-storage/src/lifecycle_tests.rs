@@ -581,7 +581,7 @@ fn community_upgrade_preserves_pending_operations_and_rolls_back_both_domains() 
 fn incompatible_or_damaged_storage_is_refused_without_repair_or_restamping() {
     for fault in [
         "UPDATE meta SET value='future' WHERE key='media_encoding'",
-        "UPDATE meta SET value='15' WHERE key='schema_version'",
+        "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='schema_version'",
         "UPDATE meta SET value='bad' WHERE key='schema_version'",
         "DELETE FROM meta WHERE key='schema_version'",
         "DELETE FROM meta WHERE key='search_database_id'",
@@ -612,6 +612,9 @@ fn incompatible_or_damaged_storage_is_refused_without_repair_or_restamping() {
         "DROP TABLE message_negative_v1",
         "DROP TABLE room_state_v1",
         "DROP TABLE bot_settings_v1",
+        "DROP TABLE incoming_stream_v1",
+        "DROP TABLE incoming_arrivals_v1",
+        "DROP TABLE bot_inbox_v1",
         "UPDATE meta SET value='12' WHERE key='schema_version'; DROP TABLE message_negative_v1",
         "UPDATE meta SET value='12' WHERE key='schema_version'; DROP TABLE engagement_dispatch_v1",
         "DROP TABLE message_tombstones",

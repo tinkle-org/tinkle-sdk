@@ -97,6 +97,63 @@ impl SyncStatusSubscription {
     }
 }
 
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum DirectMessageStart {
+    NewConsumer,
+    Resume,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum FfiDirectMessageRecoveryState {
+    Unavailable,
+    Connecting,
+    CatchingUp,
+    Ready,
+    Gap,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiDirectMessageRecoveryStatus {
+    pub state: FfiDirectMessageRecoveryState,
+    // Local decision identifier, present only for a gap.
+    pub gap_id: Option<i64>,
+}
+
+impl From<tinkle_sdk::DirectMessageRecoveryStatus> for FfiDirectMessageRecoveryStatus {
+    fn from(status: tinkle_sdk::DirectMessageRecoveryStatus) -> Self {
+        use tinkle_sdk::DirectMessageRecoveryState as S;
+        use FfiDirectMessageRecoveryState as State;
+        Self {
+            state: match status.state {
+                S::Unavailable => State::Unavailable,
+                S::Connecting => State::Connecting,
+                S::CatchingUp => State::CatchingUp,
+                S::Ready => State::Ready,
+                S::Gap => State::Gap,
+                S::Failed => State::Failed,
+            },
+            gap_id: status.gap_id,
+        }
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct DirectMessageRecoverySubscription {
+    inner: tinkle_sdk::DirectMessageRecoverySubscription,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl DirectMessageRecoverySubscription {
+    pub async fn next(&self) -> Result<Option<FfiDirectMessageRecoveryStatus>, FfiError> {
+        Ok(self.inner.next().await?.map(Into::into))
+    }
+
+    pub fn stop(&self) {
+        self.inner.stop();
+    }
+}
+
 impl From<tinkle_sdk::ReconcileStatus> for FfiReconcileStatus {
     fn from(s: tinkle_sdk::ReconcileStatus) -> Self {
         match s {
@@ -529,6 +586,38 @@ impl TinkleClient {
         Ok(Arc::new(SyncStatusSubscription {
             inner: self.inner.subscribe_sync_status(owner).await?,
         }))
+    }
+
+    /// Native opt-in after foreground sync. Use NewConsumer only with positive
+    /// evidence that this enrollment has never consumed the stream.
+    pub async fn start_direct_message_recovery(
+        &self,
+        owner: i64,
+        start: DirectMessageStart,
+    ) -> Result<(), FfiError> {
+        let start = match start {
+            DirectMessageStart::NewConsumer => tinkle_sdk::DirectMessageStart::NewConsumer,
+            DirectMessageStart::Resume => tinkle_sdk::DirectMessageStart::Resume,
+        };
+        self.inner
+            .start_direct_message_recovery(owner, start)
+            .await
+            .map_err(FfiError::from)
+    }
+
+    /// Observe incoming direct message recovery without starting it.
+    pub async fn subscribe_direct_message_recovery(
+        &self,
+        owner: i64,
+    ) -> Result<Arc<DirectMessageRecoverySubscription>, FfiError> {
+        Ok(Arc::new(DirectMessageRecoverySubscription {
+            inner: self.inner.subscribe_direct_message_recovery(owner).await?,
+        }))
+    }
+
+    /// Success records the displayed gap decision, not recovery completion.
+    pub async fn accept_direct_message_gap(&self, owner: i64, gap_id: i64) -> Result<(), FfiError> {
+        Ok(self.inner.accept_direct_message_gap(owner, gap_id).await?)
     }
 
     /// Minimal write path end-to-end: send a text message to a conversation.
@@ -1099,6 +1188,27 @@ mod chat_read_tests {
         };
         client.set_principal_user_id(42).await.unwrap();
         client
+    }
+
+    #[tokio::test]
+    async fn direct_message_recovery_requires_native_opt_in() {
+        let client = offline_owner().await;
+        let subscription = client.subscribe_direct_message_recovery(42).await.unwrap();
+        assert!(matches!(
+            subscription.next().await.unwrap(),
+            Some(FfiDirectMessageRecoveryStatus {
+                state: FfiDirectMessageRecoveryState::Unavailable,
+                gap_id: None,
+            })
+        ));
+        assert!(client
+            .accept_direct_message_gap(42, i64::MAX)
+            .await
+            .is_err());
+        subscription.stop();
+        subscription.stop();
+        assert!(subscription.next().await.unwrap().is_none());
+        client.stop().await;
     }
 
     #[tokio::test]

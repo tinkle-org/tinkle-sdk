@@ -52,7 +52,7 @@ database can carry the same identity, and a principal wipe preserves it. It
 does not establish ownership, enrollment, or the current cache incarnation.
 
 Retained reopen requires a matching, nonempty file database with compatible
-media encoding and schema 11–14. Both openers check metadata and required
+media encoding and schema 11–15. Both openers check metadata and required
 tables before switching journal mode and again under the write lock. Migration
 and the version stamp commit together. Missing required state is an error, not
 evidence of an empty outbox. See [storage checks](sdk-coverage.md#storage-and-restart).
@@ -195,8 +195,8 @@ a grant. A missing checkpoint does not establish a fresh installation. The
 these identities with the original cut. `start_foreground_sync()` selects
 the [ordinary scan](reconnect-sync.md#foreground-scan). Both public raw paths
 reject `UpdatesService`. Recipient catch-up does not replace authoritative reads,
-keyed command recovery, or negotiated incoming DM recovery. The latter has a
-separate stream and checkpoint. This SDK does not negotiate that stream.
+keyed command recovery, or [incoming text DM recovery](reconnect-sync.md#incoming-text-dms).
+The latter negotiates a separate stream and checkpoint and adds no application RPC.
 
 | Internal method | Trigger and verification |
 |---|---|

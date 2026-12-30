@@ -30,6 +30,11 @@ and observe domain updates after Rust reconciles and commits changes to scoped
 SQLite state. Rust owns request keys, checkpoints, and recovery; it supplies no
 screens, navigation, or screen-specific presentation logic.
 
+[Incoming text DMs](docs/reconnect-sync.md#incoming-text-dms) can use a separately
+negotiated recovery stream. A native host opts in after foreground startup.
+Read the same committed chat data on every delivery path. A
+[headless bot](docs/community.md#headless-bot-runtime) uses its own durable inbox.
+
 For purchases, native providers own store UI and transaction evidence. Rust
 reconciles the client operation. The current iOS lab path submits evidence via
 `VerifyStorePurchase`. The server verifies it and determines current entitlements;

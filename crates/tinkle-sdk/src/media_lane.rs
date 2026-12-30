@@ -78,34 +78,7 @@ impl MediaLane {
                 if !join_retained_transport(&mut slot).await {
                     return Err(TinkleError::NetworkUnavailable);
                 }
-                let budget = syntra_net::EstablishmentBudget::new(
-                    syntra_runtime::elapsed::ElapsedClock::new(),
-                    Duration::from_secs(15),
-                )
-                .map_err(TinkleError::from_network)?;
-                // No DNS reroll or port fallback: dial the authenticated interactive peer.
-                let stream = budget
-                    .run(tokio::time::timeout(
-                        client.config.connect_timeout,
-                        tokio::net::TcpStream::connect(peer),
-                    ))
-                    .await
-                    .map_err(TinkleError::from_network)?
-                    .map_err(|_| TinkleError::NetworkUnavailable)?
-                    .map_err(|_| TinkleError::NetworkUnavailable)?;
-                stream
-                    .set_nodelay(true)
-                    .map_err(|_| TinkleError::NetworkUnavailable)?;
-                let handle = syntra_net::tcp::connect_stream_with_budget(
-                    stream,
-                    security,
-                    Vec::new(),
-                    client.config.connection.clone(),
-                    Default::default(),
-                    budget,
-                )
-                .await
-                .map_err(|err| client.classify_establishment(err))?;
+                let handle = client.connect_sibling(peer, security).await?;
                 let channel = (handle.conn.clone(), Arc::default());
                 // Retain for joined shutdown before publishing readiness, with no intervening await.
                 *slot = Some(handle);
@@ -125,6 +98,41 @@ impl MediaLane {
 }
 
 impl Client {
+    /// No DNS reroll or port fallback: dial the authenticated interactive peer.
+    pub(super) async fn connect_sibling(
+        &self,
+        peer: SocketAddr,
+        security: syntra_core::secure_channel::ClientConfig,
+    ) -> Result<ClientHandle, TinkleError> {
+        let budget = syntra_net::EstablishmentBudget::new(
+            syntra_runtime::elapsed::ElapsedClock::new(),
+            Duration::from_secs(15),
+        )
+        .map_err(TinkleError::from_network)?;
+        let stream = budget
+            .run(tokio::time::timeout(
+                self.config.connect_timeout,
+                tokio::net::TcpStream::connect(peer),
+            ))
+            .await
+            .map_err(TinkleError::from_network)?
+            .map_err(|_| TinkleError::NetworkUnavailable)?
+            .map_err(|_| TinkleError::NetworkUnavailable)?;
+        stream
+            .set_nodelay(true)
+            .map_err(|_| TinkleError::NetworkUnavailable)?;
+        syntra_net::tcp::connect_stream_with_budget(
+            stream,
+            security,
+            Vec::new(),
+            self.config.connection.clone(),
+            Default::default(),
+            budget,
+        )
+        .await
+        .map_err(|err| self.classify_establishment(err))
+    }
+
     pub(crate) fn with_transfer_pin(mut self) -> Self {
         self.media_pin.get_or_insert_with(Default::default);
         self

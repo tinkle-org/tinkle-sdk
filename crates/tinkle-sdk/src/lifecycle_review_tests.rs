@@ -589,6 +589,7 @@ async fn rc5_incomplete_carrier_report_keeps_original_deadline() {
 fn live_owner(client: &Client, handle: syntra_net::tcp::ClientHandle) -> Live {
     Live {
         cloud_task: None,
+        incoming: incoming::Lane::new(([127, 0, 0, 1], client.config.primary_port).into()),
         media: media_lane::MediaLane::new(([127, 0, 0, 1], client.config.primary_port).into()),
         connection_id: handle.connection_id.clone(),
         version: handle.version,

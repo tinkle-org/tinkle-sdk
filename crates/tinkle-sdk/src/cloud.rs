@@ -22,6 +22,7 @@ mod boost_repair;
 
 #[path = "sync_status.rs"]
 mod sync_status;
+pub(super) use sync_status::Scope as SyncScope;
 pub use sync_status::SyncStatusSubscription;
 
 const PAGE_TIME: Duration = Duration::from_secs(5);

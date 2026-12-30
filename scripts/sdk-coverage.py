@@ -8154,12 +8154,60 @@ def update_rows(sdk):
     return rows
 
 
+def incoming_evidence(sdk):
+    """Track the negotiated stream independently of unary and recipient coverage."""
+    owner_operation(sdk, 'client::supervise', 'Box::pin(self.supervise_incoming())')
+    owner_operation(sdk, 'client::call_raw_cancellable', 'method.starts_with("/syntra.v1.UpdateRecovery/")')
+    owner_operation(sdk, 'incoming::start_direct_message_recovery',
+                    'caller.check_owner_read(Some(owner))?', 'Inbox::claim(', 'DirectMessageStart::NewConsumer')
+    owner_operation(sdk, 'incoming::subscribe_direct_message_recovery', 'SyncScope::capture(self,owner)?',
+                    forbidden=('request_sync(', 'start_direct_message_recovery(', 'Stream::open('))
+    owner_operation(sdk, 'incoming::accept_direct_message_gap',
+                    'registration.status(&caller).gap_id!=Some(gap_id)', '.accept_gap(db,gap_id,')
+    owner_operation(sdk, 'incoming/wire::open', 'stream.client.negotiate().await?', 'timeout(Duration::from_secs(60),stream.resume())')
+    owner_operation(sdk, 'incoming/wire::install', 'SubscribeIntent::SnapshotCurrentGeneration',
+                    '.pin_offer(', 'matchdirect_messages::baseline(&bytes){Ok(received)ifreceived==reason=>()',
+                    'self.client.install_and_confirm(handle,state).await.map_err(|e|operation_failure(&mutself.client,handle,e))?')
+    owner_operation(sdk, 'incoming/wire::resume', 'SubscribeIntent::ResumeDurable', '.replay_page(&self.handle)',
+                    'current.checkpoint!=upper', 'RecoveryEvent::CaughtUp')
+    owner_operation(sdk, 'incoming/wire::apply', 'batch.predecessor_checkpoint!=prior.checkpoint',
+                    'direct_messages::entry(&batch.batch_payload,self.store.binding.owner)',
+                    '.persist_and_confirm(&self.handle,state).await.map_err(|e|operation_failure(&mutself.client,&self.handle,e))?')
+    owner_operation(sdk, 'incoming/wire::commit', 'b.inbox.commit(', 'Delivery::Human(', 'Delivery::Bot(', sync=True)
+    storage = sdk.parent / 'tinkle-sdk-storage'
+    owner_operation(storage, 'incoming::commit', 'record.position.as_ref()!=expected',
+                    'self.project(&tx,proof,repairs,ops)?', 'bot::enqueue(&tx,self,m)?', 'tx.commit()?', sync=True)
+    owner_operation(sdk, 'enrollment/bot/inbox::reply',
+                    'inbox.prepare_reply(db,&pending,&text,key)).await?;self.dispatch(work).await')
+    owner_operation(sdk, 'enrollment/bot/inbox::dispatch',
+                    'inbox.pending_reply(db,&pending)).await?;', '.send_text(work.peer,reply.text,key)=>result?',
+                    'inbox.confirm_reply(db,&work,key)')
+    tests = 'src/incoming/tests.rs::'
+    bot = 'src/enrollment/bot/inbox/tests.rs::'
+    return dict(
+        human=test_anchor(sdk, tests + 'recipient_live_and_paged_replay_share_one_arrival_without_a_reader',
+                          calls=('client.start_committed_sync()', 'peer.notify(', 'peer.publish(', 'peer.append(',
+                                 'assert_eq!(cache.arrivals(), 1)', 'offline.subscribe_chat_revisions(')),
+        baseline=test_anchor(sdk, tests + 'retry_of_lost_offer_keeps_the_original_cut_and_recovers_its_suffix',
+                             calls=('assert_eq!(trace.selectors[0], trace.selectors[1])',)),
+        gap=test_anchor(sdk, tests + 'missing_and_expired_positions_require_the_current_gap_decision',
+                        calls=('client.accept_direct_message_gap(42, second)', 'assert_ne!(first, second)')),
+        durable=test_anchor(storage, tests + 'process_exit_cannot_separate_bot_work_from_the_checkpoint',
+                            calls=('std::process::exit(71)', 'std::process::exit(72)')),
+        reply=test_anchor(sdk, bot + 'uncertain_bot_reply_is_durable_before_dispatch_and_only_retries_the_original_key',
+                          calls=('second.retry_reply(&pending)', 'sent[0] == sent[1]')),
+        overflow=test_anchor(sdk, bot + 'overflow_resumes_from_the_last_commit_without_rebasing_or_repeating_work',
+                             calls=('queue.data_messages <= 32', 'trace.pages.contains(&(1, 42))')),
+    )
+
+
 def check(root=ROOT) -> dict:
     sdk = root / "crates/tinkle-sdk"
     ledger = dict(schema=VERSION, rpcs=rpc_rows(sdk, inventory(root)),
                 mutation_validation=mutation_evidence(sdk),
                 call_delivery=call_delivery(sdk),
                 chat_revisions=chat_revisions(sdk),
+                incoming_direct_messages=incoming_evidence(sdk),
                 publication_viewer=publication_viewer(sdk),
                 recipient_scope="test-only: src/updates.rs::Page::project",
                 recipient_updates=update_rows(sdk),

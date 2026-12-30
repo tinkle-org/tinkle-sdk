@@ -8,6 +8,7 @@
 
 pub mod activity;
 pub mod dialog_index;
+pub mod direct_messages;
 pub mod message_index;
 pub mod methods;
 pub mod proto;
