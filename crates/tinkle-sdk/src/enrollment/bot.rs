@@ -300,11 +300,12 @@ impl BotHost {
 
     /// Withdraw admission synchronously on first poll. Retry if shutdown is
     /// incomplete; the retained transport must join before any subsequent dial.
+    /// Report a retained inbox claim failure if the transport joined.
     pub async fn close(&mut self) -> Result<(), BotError> {
         self.admitted = None;
-        let result = self.transport.close().await;
-        let _ = self.inbox_claims.finish().await;
-        result
+        let transport = self.transport.close().await;
+        let claim = self.inbox_claims.finish().await;
+        transport.and(claim.map(drop))
     }
 
     async fn bootstrap(&mut self, version: u64) -> Result<(), BotError> {

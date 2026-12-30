@@ -27,6 +27,7 @@ pub struct BotInboxStorage(BotInboxDatabase);
 
 impl BotInboxStorage {
     /// Create the journal at a new file path. Never replaces an existing file.
+    /// A failure after publication leaves the initialized journal in place.
     /// This is blocking I/O.
     pub fn create(path: &Path) -> Result<Self, BotError> {
         tinkle_sdk_storage::create_bot_inbox(path)

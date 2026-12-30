@@ -13,8 +13,6 @@ publish = false
 tinkle-sdk-schema.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["sync"] }
-
-[dev-dependencies]
-tempfile.workspace = true

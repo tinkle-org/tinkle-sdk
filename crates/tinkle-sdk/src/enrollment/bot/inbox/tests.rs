@@ -159,6 +159,31 @@ async fn failed_first_claim_does_not_consume_new_consumer() {
 }
 
 #[tokio::test]
+async fn close_reports_failure_of_a_cancelled_inbox_claim() {
+    let peer = Peer::for_user(17).await;
+    let mut bot = host(&peer).await;
+    let (dir, db) = storage();
+    let writer = rusqlite::Connection::open(dir.path().join("inbox")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    {
+        let open = bot.direct_messages(db, DirectMessageStart::NewConsumer);
+        tokio::pin!(open);
+        assert!(futures_util::poll!(&mut open).is_pending());
+    }
+    assert!(bot.inbox_claims.pending.is_some());
+    writer.execute_batch("ROLLBACK").unwrap();
+
+    assert_eq!(bot.close().await, Err(BotError::Storage));
+    let claims: i64 = writer
+        .query_row("SELECT count(*) FROM incoming_stream_v1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(claims, 0);
+    assert!(bot.inbox_claims.pending.is_none());
+    bot.close().await.unwrap();
+    peer.close().await;
+}
+
+#[tokio::test]
 async fn uncertain_bot_reply_is_durable_before_dispatch_and_only_retries_the_original_key() {
     use DirectMessageStart::*;
     let peer = Peer::for_user(17).await;
