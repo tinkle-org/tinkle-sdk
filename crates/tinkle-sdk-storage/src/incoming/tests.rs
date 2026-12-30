@@ -399,19 +399,97 @@ fn migration_preserves_journals_and_refuses_missing_recovery_tables() {
 }
 
 #[test]
+fn claims_reject_wrong_database_purpose_before_any_consumer_exists() {
+    let cache = Storage::open_in_memory().unwrap();
+    let (_dir, bot) = test_bot_db();
+    let bot = bot.storage();
+    assert!(matches!(
+        Inbox::claim(
+            &cache,
+            42,
+            "test",
+            Consumer::Bot(Arc::new(|| true)),
+            0,
+            true,
+            || true
+        ),
+        Err(StorageError::CacheScopeChanged)
+    ));
+    assert!(matches!(
+        human(bot, "first", true),
+        Err(StorageError::CacheScopeChanged)
+    ));
+    assert_eq!(count(&cache, "incoming_stream_v1"), 0);
+    assert_eq!(count(bot, "incoming_stream_v1"), 0);
+}
+
+#[test]
 fn a_position_without_its_wire_identity_cannot_reopen_as_empty() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inbox");
-    let path = path.to_str().unwrap();
-    let db = Storage::open(path).unwrap();
-    let inbox = test_bot(&db);
-    install_cut(&db, &inbox, b"empty-cut");
+    let database = create_bot_inbox(&path).unwrap();
+    let db = database.storage();
+    let inbox = test_bot(db);
+    install_cut(db, &inbox, b"empty-cut");
     db.lock()
         .unwrap()
         .execute("DELETE FROM meta WHERE key='media_encoding'", [])
         .unwrap();
-    drop(db);
-    assert!(matches!(Storage::open(path), Err(StorageError::Corrupt(_))));
+    assert!(matches!(
+        inbox.record(db),
+        Err(StorageError::CacheScopeChanged)
+    ));
+    assert!(matches!(
+        inbox.next_work(db),
+        Err(StorageError::CacheScopeChanged)
+    ));
+    assert!(matches!(
+        Inbox::claim(
+            db,
+            42,
+            "test",
+            Consumer::Bot(Arc::new(|| true)),
+            0,
+            false,
+            || true
+        ),
+        Err(StorageError::CacheScopeChanged)
+    ));
+    drop(database);
+    assert!(matches!(
+        reopen_bot_inbox(&path),
+        Err(StorageError::Corrupt(_))
+    ));
+    assert!(matches!(
+        Storage::open(path.to_str().unwrap()),
+        Err(StorageError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn an_inbox_without_its_purpose_marker_cannot_be_used_or_reopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox");
+    let database = create_bot_inbox(&path).unwrap();
+    let db = database.storage();
+    let inbox = test_bot(db);
+    db.lock()
+        .unwrap()
+        .execute("DELETE FROM meta WHERE key='bot_inbox_purpose'", [])
+        .unwrap();
+    assert!(matches!(
+        inbox.record(db),
+        Err(StorageError::CacheScopeChanged)
+    ));
+    drop(database);
+    assert!(matches!(
+        reopen_bot_inbox(&path),
+        Err(StorageError::Corrupt(_))
+    ));
+    assert!(matches!(
+        Storage::open(path.to_str().unwrap()),
+        Err(StorageError::Corrupt(_))
+    ));
 }
 
 #[test]
@@ -468,11 +546,12 @@ fn rotation_reclaims_only_direct_repairs_for_the_same_session() {
 #[test]
 fn retirement_before_transaction_commit_cannot_acknowledge_or_settle_work() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let db = Storage::open_in_memory().unwrap();
+    let (_dir, database) = test_bot_db();
+    let db = database.storage();
     let live = Arc::new(AtomicBool::new(true));
     let guard = live.clone();
     let inbox = Inbox::claim(
-        &db,
+        db,
         42,
         "test",
         Consumer::Bot(Arc::new(move || guard.load(Ordering::SeqCst))),
@@ -481,7 +560,7 @@ fn retirement_before_transaction_commit_cannot_acknowledge_or_settle_work() {
         || true,
     )
     .unwrap();
-    let cut = install_cut(&db, &inbox, b"cut");
+    let cut = install_cut(db, &inbox, b"cut");
     let next = Position {
         checkpoint: b"next".to_vec(),
         ..cut.clone()
@@ -494,23 +573,24 @@ fn retirement_before_transaction_commit_cannot_acknowledge_or_settle_work() {
         target: Some(tinkle_sdk_schema::sync::target_from_parts("user", 7).unwrap()),
         ..Default::default()
     };
-    let result = inbox.commit(&db, Some(&cut), &next, Delivery::Bot(&message), || {
+    let result = inbox.commit(db, Some(&cut), &next, Delivery::Bot(&message), || {
         live.store(false, Ordering::SeqCst);
         true
     });
     assert!(matches!(result, Err(StorageError::CacheScopeChanged)));
-    assert_eq!(count(&db, "bot_inbox_v1"), 0);
-    let replacement = test_bot(&db);
-    assert!(replacement.record(&db).unwrap().position == Some(cut));
+    assert_eq!(count(db, "bot_inbox_v1"), 0);
+    let replacement = test_bot(db);
+    assert!(replacement.record(db).unwrap().position == Some(cut));
 }
 
 #[test]
 fn process_exit_cannot_separate_bot_work_from_the_checkpoint() {
     const KEY: &str = "TINKLE_TEST_BOT_COMMIT_EXIT";
     if let Ok(phase) = std::env::var(KEY) {
-        let db = Storage::open("bot.db").unwrap();
-        let inbox = test_bot(&db);
-        let cut = install_cut(&db, &inbox, b"cut");
+        let database = create_bot_inbox(Path::new("bot.db")).unwrap();
+        let db = database.storage();
+        let inbox = test_bot(db);
+        let cut = install_cut(db, &inbox, b"cut");
         let next = Position {
             checkpoint: b"end".into(),
             ..cut.clone()
@@ -524,7 +604,7 @@ fn process_exit_cannot_separate_bot_work_from_the_checkpoint() {
             ..Default::default()
         };
         inbox
-            .commit(&db, Some(&cut), &next, Delivery::Bot(&message), || {
+            .commit(db, Some(&cut), &next, Delivery::Bot(&message), || {
                 if phase == "before" {
                     std::process::exit(71);
                 }
@@ -545,14 +625,15 @@ fn process_exit_cannot_separate_bot_work_from_the_checkpoint() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(code));
-        let db = Storage::open(dir.path().join("bot.db").to_str().unwrap()).unwrap();
-        let inbox = test_bot(&db);
-        let pos = inbox.record(&db).unwrap().position.unwrap();
+        let database = reopen_bot_inbox(&dir.path().join("bot.db")).unwrap();
+        let db = database.storage();
+        let inbox = test_bot(db);
+        let pos = inbox.record(db).unwrap().position.unwrap();
         assert_eq!(
             pos.checkpoint,
             if phase == "before" { b"cut" } else { b"end" }
         );
-        assert_eq!(inbox.next_work(&db).unwrap().is_some(), phase == "after");
-        assert_eq!(count(&db, "messages"), 0);
+        assert_eq!(inbox.next_work(db).unwrap().is_some(), phase == "after");
+        assert_eq!(count(db, "messages"), 0);
     }
 }

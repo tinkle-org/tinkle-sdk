@@ -208,6 +208,45 @@ async fn retry_of_lost_offer_keeps_the_original_cut_and_recovers_its_suffix() {
 }
 
 #[tokio::test]
+async fn retry_of_failed_claim_preserves_first_use() {
+    bounded(async {
+        let peer = Peer::new().await;
+        let cache = Cache::new();
+        let client = cache.open(&peer).await;
+        client.start_foreground_sync().await.unwrap();
+        let db = Connection::open(cache.0.path().join("messages.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER interrupt_claim BEFORE INSERT ON incoming_stream_v1
+             BEGIN SELECT RAISE(ABORT,'interrupted claim'); END;",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            client
+                .start_direct_message_recovery(42, Start::NewConsumer)
+                .await,
+            Err(TinkleError::CursorStore(_))
+        ));
+        assert_eq!(cache.scalar("SELECT count(*) FROM incoming_stream_v1"), 0);
+
+        db.execute_batch("DROP TRIGGER interrupt_claim").unwrap();
+        client
+            .start_direct_message_recovery(42, Start::NewConsumer)
+            .await
+            .unwrap();
+        assert_eq!(
+            cache.scalar("SELECT count(*) FROM incoming_stream_v1 WHERE gap IS NOT NULL"),
+            0
+        );
+        until(&client, State::Ready).await;
+        assert_eq!(peer.trace().offers, [(Reason::Initial, 0)]);
+        close(client).await;
+        peer.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn lost_confirmation_reopens_after_the_commit_not_the_last_ack() {
     bounded(async {
         let peer = Peer::new().await;
@@ -717,6 +756,7 @@ async fn stopping_the_client_withdraws_opt_in_until_a_new_host_request() {
         let before = peer.trace().selectors.len();
         client.stop().await;
         peer.append(text(8, 1));
+        client.reconnect().await.unwrap();
         client.start_foreground_sync().await.unwrap();
         caught_up(&client).await;
         let observer = client.subscribe_direct_message_recovery(42).await.unwrap();

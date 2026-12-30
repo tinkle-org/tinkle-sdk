@@ -36,7 +36,7 @@ launch store UI, and the calling methods do not implement media capture or ICE.
 
 ### Opening SQLite storage
 
-[Rust storage](../crates/tinkle-sdk-storage/src/lib.rs) owns schema **14**.
+[Rust storage](../crates/tinkle-sdk-storage/src/lib.rs) owns schema **15**.
 Choose the opener according to whether the host expects an existing allocation:
 
 | Purpose | Rust | [UniFFI source](../bindings/tinkle-sdk-ffi/src/sqlite.rs) |

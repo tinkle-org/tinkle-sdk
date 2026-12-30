@@ -79,13 +79,92 @@ async fn receive(inbox: &mut BotInbox<'_>) -> BotMessage {
     }
 }
 
+fn storage() -> (tempfile::TempDir, BotInboxStorage) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = BotInboxStorage::create(&dir.path().join("inbox")).unwrap();
+    (dir, db)
+}
+
+#[test]
+fn bot_inbox_rejects_human_files_and_missing_retained_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let human_path = dir.path().join("human");
+    let human = Storage::open(human_path.to_str().unwrap()).unwrap();
+    let human_id = human.authored_cache_identity().unwrap();
+    assert!(BotInboxStorage::create(&human_path).is_err());
+    assert!(BotInboxStorage::open_existing(&human_path).is_err());
+    assert!(Storage::open_existing(human_path.to_str().unwrap(), &human_id).is_ok());
+
+    let bot_path = dir.path().join("bot");
+    assert!(BotInboxStorage::open_existing(&bot_path).is_err());
+    assert!(!bot_path.exists());
+    let bot = BotInboxStorage::create(&bot_path).unwrap();
+    let bot_id = bot.0.storage().authored_cache_identity().unwrap();
+    drop(bot);
+    assert!(Storage::open(bot_path.to_str().unwrap()).is_err());
+    assert!(Storage::open_existing(bot_path.to_str().unwrap(), &bot_id).is_err());
+    assert_eq!(
+        BotInboxStorage::open_existing(&bot_path)
+            .unwrap()
+            .0
+            .storage()
+            .authored_cache_identity()
+            .unwrap(),
+        bot_id,
+    );
+    rusqlite::Connection::open(&bot_path)
+        .unwrap()
+        .execute("DELETE FROM meta WHERE key='media_encoding'", [])
+        .unwrap();
+    assert!(BotInboxStorage::open_existing(&bot_path).is_err());
+    assert!(Storage::open(bot_path.to_str().unwrap()).is_err());
+}
+
+#[tokio::test]
+async fn failed_first_claim_does_not_consume_new_consumer() {
+    use DirectMessageStart::*;
+    let peer = Peer::for_user(17).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox");
+    let db = BotInboxStorage::create(&path).unwrap();
+    let injector = rusqlite::Connection::open(&path).unwrap();
+    injector
+        .execute_batch(
+            "CREATE TRIGGER fail_claim BEFORE INSERT ON incoming_stream_v1
+             BEGIN SELECT RAISE(ABORT, 'test claim failure'); END;",
+        )
+        .unwrap();
+    let mut bot = host(&peer).await;
+    assert!(matches!(
+        bot.direct_messages(db.clone(), NewConsumer).await,
+        Err(BotError::Storage)
+    ));
+    injector.execute_batch("DROP TRIGGER fail_claim").unwrap();
+    let inbox = bot.direct_messages(db, NewConsumer).await.unwrap();
+    assert!(matches!(
+        inbox.binding.record().await.unwrap().phase,
+        Phase::Setup(p::DirectMessageRecoveryBaselineReason::Initial, _)
+    ));
+    drop(inbox);
+
+    let replacement = BotInboxStorage::create(&dir.path().join("replacement")).unwrap();
+    let mut inbox = bot.direct_messages(replacement, NewConsumer).await.unwrap();
+    assert!(matches!(
+        inbox.next().await.unwrap(),
+        BotDelivery::Gap { .. }
+    ));
+    drop(inbox);
+    bot.close().await.unwrap();
+    peer.close().await;
+}
+
 #[tokio::test]
 async fn uncertain_bot_reply_is_durable_before_dispatch_and_only_retries_the_original_key() {
     use DirectMessageStart::*;
     let peer = Peer::for_user(17).await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inbox");
-    let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+    let db = BotInboxStorage::create(&path).unwrap();
     let sends = Arc::new(Mutex::new(Vec::new()));
     let observed = sends.clone();
     let file = path.clone();
@@ -130,7 +209,7 @@ async fn uncertain_bot_reply_is_durable_before_dispatch_and_only_retries_the_ori
         }));
     });
     let mut original = host(&peer).await;
-    let mut first = original.direct_messages(open(), NewConsumer).await.unwrap();
+    let mut first = original.direct_messages(db, NewConsumer).await.unwrap();
     let job = receive(&mut first).await;
     assert_eq!(
         (job.message_id(), job.peer_id(), job.text()),
@@ -143,7 +222,10 @@ async fn uncertain_bot_reply_is_durable_before_dispatch_and_only_retries_the_ori
     drop(first);
     original.close().await.unwrap();
     let mut replacement = host(&peer).await;
-    let mut second = replacement.direct_messages(open(), Resume).await.unwrap();
+    let mut second = replacement
+        .direct_messages(BotInboxStorage::open_existing(&path).unwrap(), Resume)
+        .await
+        .unwrap();
     assert!(second.retry_reply(&job).await.is_err());
     let pending = receive(&mut second).await;
     assert!(pending.reply_pending());
@@ -179,7 +261,7 @@ async fn uncertain_bot_reply_is_durable_before_dispatch_and_only_retries_the_ori
 #[tokio::test]
 async fn worker_replacement_fences_late_delivery_and_confirmation() {
     let peer = Peer::for_user(17).await;
-    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (_dir, db) = storage();
     let mut first = host(&peer).await;
     let mut consumer = first
         .direct_messages(db.clone(), DirectMessageStart::NewConsumer)
@@ -216,7 +298,7 @@ async fn worker_replacement_fences_late_delivery_and_confirmation() {
 async fn a_gap_is_not_bot_work_and_only_an_explicit_reset_skips_the_missed_interval() {
     let peer = Peer::for_user(17).await;
     let mut host = host(&peer).await;
-    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (_dir, db) = storage();
     let mut consumer = host
         .direct_messages(db, DirectMessageStart::Resume)
         .await
@@ -251,7 +333,7 @@ async fn a_gap_is_not_bot_work_and_only_an_explicit_reset_skips_the_missed_inter
 #[tokio::test]
 async fn overflow_resumes_from_the_last_commit_without_rebasing_or_repeating_work() {
     let peer = Peer::for_user(17).await;
-    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (_dir, db) = storage();
     let mut first = host(&peer).await;
     let mut inbox = first
         .direct_messages(db.clone(), DirectMessageStart::NewConsumer)
@@ -304,11 +386,9 @@ async fn overflow_resumes_from_the_last_commit_without_rebasing_or_repeating_wor
 async fn invalid_live_delivery_retires_the_offer_without_consuming_the_next_message() {
     let peer = Peer::for_user(17).await;
     let mut first = host(&peer).await;
+    let (_dir, db) = storage();
     let mut inbox = first
-        .direct_messages(
-            Arc::new(Storage::open_in_memory().unwrap()),
-            DirectMessageStart::NewConsumer,
-        )
+        .direct_messages(db, DirectMessageStart::NewConsumer)
         .await
         .unwrap();
     peer.configure(|c| {
@@ -337,11 +417,9 @@ async fn invalid_live_delivery_retires_the_offer_without_consuming_the_next_mess
 async fn unresolved_reply_after_withdrawal_allows_explicit_dismissal_but_no_send() {
     let peer = Peer::for_user(17).await;
     let mut owner = host(&peer).await;
+    let (_dir, db) = storage();
     let mut inbox = owner
-        .direct_messages(
-            Arc::new(Storage::open_in_memory().unwrap()),
-            DirectMessageStart::NewConsumer,
-        )
+        .direct_messages(db, DirectMessageStart::NewConsumer)
         .await
         .unwrap();
     peer.configure(|c| {
@@ -379,7 +457,7 @@ async fn unresolved_reply_after_withdrawal_allows_explicit_dismissal_but_no_send
 async fn denied_lookup_can_be_finished_without_granting_a_reply_or_blocking_new_arrivals() {
     let peer = Peer::for_user(17).await;
     let mut owner = host(&peer).await;
-    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (_dir, db) = storage();
     let mut inbox = owner
         .direct_messages(db, DirectMessageStart::NewConsumer)
         .await
@@ -414,7 +492,7 @@ async fn denied_lookup_can_be_finished_without_granting_a_reply_or_blocking_new_
 #[tokio::test]
 async fn cancelled_stream_wait_requires_a_fresh_connection_and_keeps_the_durable_cut() {
     let peer = Peer::for_user(17).await;
-    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (_dir, db) = storage();
     let mut first = host(&peer).await;
     let mut inbox = first
         .direct_messages(db.clone(), DirectMessageStart::NewConsumer)

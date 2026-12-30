@@ -93,6 +93,17 @@ struct Live {
     liveness: Option<LivenessTask>,
 }
 
+impl Live {
+    async fn shutdown_transports(&mut self) -> bool {
+        let (incoming, media, interactive) = tokio::join!(
+            self.incoming.shutdown(),
+            self.media.shutdown(),
+            crate::liveness::transport_joined(&mut self.handle),
+        );
+        incoming && media && interactive
+    }
+}
+
 /// One connection's snapshot gate and initializer cutoff.
 #[derive(Default)]
 struct Initialization {
@@ -971,10 +982,7 @@ impl Client {
             if let Some(task) = live.cloud_task.as_mut() {
                 task.shutdown().await;
             }
-            if !live.incoming.shutdown().await
-                || !live.media.shutdown().await
-                || !crate::liveness::transport_joined(&mut live.handle).await
-            {
+            if !live.shutdown_transports().await {
                 return false;
             }
             live.sync_mgr.on_disconnect().await;
@@ -1245,9 +1253,7 @@ impl Client {
         self.transport_ok.store(false, Ordering::SeqCst);
         self.session_state.network(generation.clone(), false);
         // Keep Live and its handle even if this bounded attempt is incomplete.
-        let _incoming_joined = live.incoming.shutdown().await;
-        let _media_joined = live.media.shutdown().await;
-        let _joined = crate::liveness::transport_joined(&mut live.handle).await;
+        live.shutdown_transports().await;
         generation.classified.store(true, Ordering::SeqCst);
         let manager = live.sync_mgr.clone();
         drop(current);
@@ -5401,10 +5407,7 @@ impl Client {
             if let Some(task) = live.cloud_task.as_mut() {
                 task.shutdown().await;
             }
-            if !live.incoming.shutdown().await
-                || !live.media.shutdown().await
-                || !crate::liveness::transport_joined(&mut live.handle).await
-            {
+            if !live.shutdown_transports().await {
                 return false;
             }
             live.sync_mgr.on_disconnect().await;

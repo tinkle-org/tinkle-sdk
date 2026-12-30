@@ -124,15 +124,16 @@ impl Transport {
         let stream = Client::dial_pinned(config, &self.port, &budget)
             .await
             .map_err(|_| BotError::Transport)?;
+        // Keep the establishment future out of the nested enrollment polls in debug builds.
         self.handle = Some(
-            syntra_net::tcp::connect_stream_with_budget(
+            Box::pin(syntra_net::tcp::connect_stream_with_budget(
                 stream,
                 security,
                 Vec::new(),
                 config.connection.clone(),
                 Default::default(),
                 budget,
-            )
+            ))
             .await
             .map_err(|error| {
                 // A failed proof cannot switch routes or expose capabilities

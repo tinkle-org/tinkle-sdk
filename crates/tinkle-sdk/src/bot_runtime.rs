@@ -36,7 +36,7 @@
 //!     host.call_raw("/tinkle.v1.MessagesService/GetHistory", vec![], 30000).await;
 //! }
 //! ```
-pub use crate::enrollment::bot::inbox::{BotDelivery, BotInbox, BotMessage};
+pub use crate::enrollment::bot::inbox::{BotDelivery, BotInbox, BotInboxStorage, BotMessage};
 pub use crate::enrollment::bot::{BotCheckpoint, BotHost, BotSnapshot, BotStore, BotToken};
 use crate::sending::direct::bots as validate;
 use tinkle_sdk_schema::{

@@ -46,6 +46,11 @@ impl MediaLane {
         join_retained_transport(&mut *self.transport.lock().await).await
     }
 
+    #[cfg(test)]
+    pub(super) async fn install_test_transport(&self, handle: ClientHandle) {
+        *self.transport.lock().await = Some(handle);
+    }
+
     fn generation(
         &mut self,
         client: &Client,

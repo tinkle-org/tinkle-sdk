@@ -2,6 +2,7 @@
 
 use super::Inbox;
 use crate::{Storage, StorageError};
+use rusqlite::TransactionBehavior::Immediate;
 use rusqlite::{params, OptionalExtension, Transaction};
 use tinkle_sdk_schema::proto::Message;
 
@@ -98,14 +99,14 @@ pub(super) fn enqueue(
 }
 
 impl Inbox {
-    /// Keep the worker fence, FIFO selection and operation in one database snapshot.
+    /// Exclude replacement claims through commit, even for a read-only operation.
     fn with_bot_head<T>(
         &self,
         db: &Storage,
         operation: impl FnOnce(&Transaction<'_>, Option<(i64, Work)>) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         let mut conn = db.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(Immediate)?;
         self.check_bot(&tx)?;
         let head = tx
             .query_row(
@@ -167,6 +168,7 @@ impl Inbox {
     }
 
     /// Recover the exact input for an explicit decision about an uncertain send.
+    /// The worker fence covers this read, not a subsequent network dispatch.
     pub fn pending_reply(&self, db: &Storage, work: &Work) -> Result<Reply, StorageError> {
         self.with_bot_head(db, |tx, head| {
             let id = work.arrival(head, true)?;

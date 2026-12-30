@@ -172,7 +172,9 @@ The default scan works without recovery support. A trusted native host calls
 `start_foreground_sync`. Use `DirectMessageStart::NewConsumer` only with
 independent evidence of first use. Use `Resume` on every restore. A missing
 position on resume requires a gap decision, even if no messages are visible.
-`stop` withdraws the opt-in; reconnect resumes the selected installation.
+Reconnect resumes recovery if the opt-in is still active. `Client::stop()`
+withdraws it. After stopping, reconnect, restart foreground sync, and call
+`start_direct_message_recovery(owner, DirectMessageStart::Resume)` again.
 
 `subscribe_direct_message_recovery(owner)` observes current status and distinct
 changes without waking the supervisor. `Unavailable` includes no opt-in or no

@@ -476,8 +476,15 @@ def chat_exports(ffi, ledger):
     exported(client, 'DirectMessageRecoverySubscription',
              'pub async fn next(&self)->Result<Option<FfiDirectMessageRecoveryStatus>,FfiError>'
              '{Ok(self.inner.next().await?.map(Into::into))}', 'pub fn stop(&self){self.inner.stop();}')
-    require('pubstructFfiDirectMessageRecoveryStatus{pubstate:FfiDirectMessageRecoveryState,pubgap_id:Option<i64>,}'
-            in compact(client), 'review direct message status and gap decision')
+    client_code = compact(SDK['RUST_TOKENS'].sub(' ', client))
+    for derive, kind, name, fields in [
+        ('Enum', 'enum', 'DirectMessageStart', 'NewConsumer,Resume,'),
+        ('Enum', 'enum', 'FfiDirectMessageRecoveryState', 'Unavailable,Connecting,CatchingUp,Ready,Gap,Failed,'),
+        ('Record', 'struct', 'FfiDirectMessageRecoveryStatus',
+         'pubstate:FfiDirectMessageRecoveryState,pubgap_id:Option<i64>,'),
+    ]:
+        require(f'#[derive(Debug,Clone,Copy,uniffi::{derive})]pub{kind}{name}{{{fields}}}' in client_code,
+                f'review direct message recovery shape: {name}')
     require('pubusechats::activity::*;' in lib and 'pubusechats::ChannelHistoryScope;' in lib and
             all(f'mod{name};' in chats for name in ('activity', 'local', 'mutations')) and
             '#[path="channel.rs"]modchannel;pubusechannel::ChannelHistoryScope;' in compact(source('chats/mutations')),

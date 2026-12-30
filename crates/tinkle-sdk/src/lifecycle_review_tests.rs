@@ -604,6 +604,51 @@ fn live_owner(client: &Client, handle: syntra_net::tcp::ClientHandle) -> Live {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incomplete_recovery_shutdown_still_joins_other_transports() {
+    let mut fixture = Fixture::new(vec![Mode::Bootstrap; 3], false).await;
+    let client = &fixture.client;
+    let incoming = Arc::new(DropGate::default());
+    let _release = ReleaseOnDrop(incoming.clone());
+    let media = Arc::new(DropGate::default());
+    let main = Arc::new(DropGate::default());
+    media.release();
+    main.release();
+
+    let live = live_owner(client, held_handle(client, main.clone()).await);
+    live.incoming
+        .install_test_transport(held_handle(client, incoming.clone()).await)
+        .await;
+    live.media
+        .install_test_transport(held_handle(client, media.clone()).await)
+        .await;
+    let auxiliary = Arc::new(AuxiliaryConnection {
+        live: Arc::new(RwLock::new(Some(live))),
+        retiring: Arc::new(tokio::sync::Mutex::new(vec![])),
+        caller_gone: abandoned_caller(),
+        closing: AtomicBool::new(false),
+    });
+    *client.connect_lock.auxiliary.lock().unwrap() = Some(auxiliary.clone());
+
+    assert!(!client.teardown_connection().await);
+    assert!(incoming.entered.load(Ordering::SeqCst));
+    assert!(media.entered.load(Ordering::SeqCst));
+    assert!(main.entered.load(Ordering::SeqCst));
+    assert_eq!(auxiliary.retiring.lock().await.len(), 1);
+
+    incoming.release();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !client.teardown_connection().await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(auxiliary.retiring.lock().await.is_empty());
+    assert!(client.connect_lock.auxiliary.lock().unwrap().is_none());
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 /// Main, provisioning and status owners must survive ShutdownIncomplete and forbid another dial.
 async fn incomplete_carrier_shutdown_retains_all_socket_barriers() {
     for lane in ["main", "provisioning", "status", "establishing"] {

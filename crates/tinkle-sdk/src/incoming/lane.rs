@@ -25,6 +25,11 @@ impl Lane {
         join_retained_transport(&mut *self.transport.lock().await).await
     }
 
+    #[cfg(test)]
+    pub(in crate::client) async fn install_test_transport(&self, handle: ClientHandle) {
+        *self.transport.lock().await = Some(handle);
+    }
+
     pub(super) async fn open(&self, client: &Client, owner: i64) -> Result<Initiator, Failure> {
         let conn = {
             let mut slot = self.transport.lock().await;

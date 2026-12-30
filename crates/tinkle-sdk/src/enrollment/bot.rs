@@ -229,7 +229,7 @@ pub struct BotHost {
     store: Arc<dyn BotStore>,
     transport: Transport,
     admitted: Option<(u64, DeviceEnrollmentStatus)>,
-    inbox_owner: Option<i64>,
+    inbox_claims: inbox::Claims,
 }
 
 impl BotHost {
@@ -254,7 +254,7 @@ impl BotHost {
             store,
             transport: Transport::default(),
             admitted: None,
-            inbox_owner: None,
+            inbox_claims: inbox::Claims::default(),
         })
     }
 
@@ -302,7 +302,9 @@ impl BotHost {
     /// incomplete; the retained transport must join before any subsequent dial.
     pub async fn close(&mut self) -> Result<(), BotError> {
         self.admitted = None;
-        self.transport.close().await
+        let result = self.transport.close().await;
+        let _ = self.inbox_claims.finish().await;
+        result
     }
 
     async fn bootstrap(&mut self, version: u64) -> Result<(), BotError> {

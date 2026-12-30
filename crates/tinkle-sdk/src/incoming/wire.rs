@@ -20,7 +20,7 @@ use tinkle_sdk_schema::{
 };
 use tinkle_sdk_storage::{
     incoming::{Delivery, Position, Record},
-    DialogCacheFence,
+    BotInboxDatabase, DialogCacheFence,
 };
 use tokio::time::timeout;
 
@@ -66,8 +66,13 @@ pub(crate) enum Recipient {
     },
 }
 
+pub(crate) enum Database {
+    Human(Arc<Storage>),
+    Bot(BotInboxDatabase),
+}
+
 pub(crate) struct Binding {
-    pub(crate) db: Arc<Storage>,
+    pub(crate) db: Database,
     pub(crate) inbox: Inbox,
     pub(crate) owner: i64,
     pub(crate) scope: Vec<u8>,
@@ -75,6 +80,13 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
+    pub(crate) fn storage(&self) -> &Storage {
+        match &self.db {
+            Database::Human(db) => db,
+            Database::Bot(db) => db.storage(),
+        }
+    }
+
     fn current(&self) -> bool {
         match &self.recipient {
             Recipient::Human {
@@ -105,7 +117,7 @@ impl Binding {
 
     pub(crate) async fn record(self: &Arc<Self>) -> Result<Record, Failure> {
         let binding = self.clone();
-        crate::cache_read::read_db(move || binding.inbox.record(&binding.db))
+        crate::cache_read::read_db(move || binding.inbox.record(binding.storage()))
             .await
             .map_err(|_| Failure::Storage)
     }
@@ -117,7 +129,7 @@ impl Binding {
         crate::cache_read::read_db(move || {
             binding
                 .inbox
-                .require_gap(&binding.db, &record, || binding.current())
+                .require_gap(binding.storage(), &record, || binding.current())
         })
         .await
         .map_err(|_| Failure::Storage)
@@ -211,7 +223,7 @@ impl RecoveryPersistence for Persistence {
     fn load(&self, scope: &PersistenceScope) -> Result<Option<DurableRecord>, PersistenceError> {
         self.0.check(scope)?;
         let b = &self.0.binding;
-        let loaded = b.inbox.record(&b.db).map_err(persistence_error)?;
+        let loaded = b.inbox.record(b.storage()).map_err(persistence_error)?;
         self.0.check(scope)?;
         Ok(loaded.position.map(durable))
     }
@@ -271,9 +283,13 @@ impl RecoveryPersistence for Persistence {
         store.check(scope)?;
         let refresh = b
             .inbox
-            .commit(&b.db, offer.before.as_ref(), &offer.after, delivery, || {
-                store.current()
-            })
+            .commit(
+                b.storage(),
+                offer.before.as_ref(),
+                &offer.after,
+                delivery,
+                || store.current(),
+            )
             .map_err(persistence_error)?;
         store.check(scope)?;
         if let Recipient::Human {
@@ -395,7 +411,7 @@ impl Stream {
         let original = cut.clone();
         let pinned = crate::cache_read::read_db(move || {
             b.inbox
-                .pin_offer(&b.db, &record, generation, &original, || b.current())
+                .pin_offer(b.storage(), &record, generation, &original, || b.current())
         })
         .await
         .map_err(|_| Failure::Storage)?;

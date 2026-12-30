@@ -102,16 +102,23 @@ raw dispatcher, history traversal, room messaging, recipient-wide catch-up or pu
 The human owner's [session review and revocation](rpc-inventory.md#bot-settings-and-sessions)
 operations are separate and never confer bot authority.
 
-After activation or restore, call `host.direct_messages(db, start)` with a
-dedicated protected SQLite database. Apply the same [first-use and gap rules](reconnect-sync.md#incoming-text-dms)
-as for humans. One operator owns this bot's durable state across restarts.
+After activation or restore, call `host.direct_messages(db, start)` with
+`BotInboxStorage`. For a new inbox, use `BotInboxStorage::create(path)` in a
+fresh host-protected directory. On restore, verify the original file and use
+`BotInboxStorage::open_existing(path)`; do not fall back to creation. Bot
+journals and human caches cannot be opened interchangeably. The host protects
+the file, SQLite sidecars and backups and maintains exclusive ownership across
+worker restarts. Apply the same [first-use and gap rules](reconnect-sync.md#incoming-text-dms)
+as for humans.
 The host implements `BotStore::inbox_retirement` for each active revision
 and cancels that token **before** replacing or releasing the protected slot.
-Without the token the SDK refuses to open the inbox.
-`BotInbox::next()` negotiates the stream on the initialized bot connection,
-or returns outstanding work first. Only an incoming stream entry can enqueue
-work. Each checkpoint commits with the arrival identity, not a copy of its
-text. At 1,024 pending items, application stops rather than dropping work.
+Without the token the SDK refuses to open the inbox. A database claim does not
+cancel a reply that the previous worker has already submitted.
+`BotInbox::next()` reports a persisted gap even when unfinished work is queued.
+After the operator accepts the gap, it returns existing work before waiting for
+more arrivals on the initialized bot connection. Only an incoming stream entry
+can enqueue work. Each checkpoint commits with the arrival identity, not a copy
+of its text. At 1,024 pending items, application stops rather than dropping work.
 `BotError::RecoveryNeeded` calls for a fresh connection and resume; it does
 not authorize a reset or another send.
 

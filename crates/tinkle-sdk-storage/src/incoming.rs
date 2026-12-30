@@ -116,6 +116,7 @@ impl Inbox {
         };
         let mut conn = db.lock()?;
         let tx = conn.transaction_with_behavior(Immediate)?;
+        bot_database::require_inbox_purpose(&tx, bot_current.is_some())?;
         if !valid_account_scope_key(deployment)
             || Storage::cache_incarnation(&tx, &principal)? != cache
         {
@@ -182,6 +183,7 @@ impl Inbox {
         if !self.active() || Storage::cache_incarnation(tx, &self.principal)? != self.cache {
             return Err(CacheScopeChanged);
         }
+        bot_database::require_inbox_purpose(tx, self.bot_current.is_some())?;
         let mut query = tx.prepare(
             "SELECT gap,attempt,setup,reason,baseline,generation,checkpoint FROM incoming_stream_v1
              WHERE principal=?1 AND deployment=?2 AND consumer=?3 AND worker=?4 AND cache=?5
@@ -506,6 +508,13 @@ fn reconcile(tx: &Transaction<'_>, p: &str, repairs: &str) -> Result<(), Storage
         [p],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+fn test_bot_db() -> (tempfile::TempDir, BotInboxDatabase) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_bot_inbox(&dir.path().join("bot.sqlite")).unwrap();
+    (dir, db)
 }
 
 #[cfg(test)]

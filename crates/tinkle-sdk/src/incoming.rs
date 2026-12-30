@@ -68,7 +68,7 @@ type Status = DirectMessageRecoveryStatus;
 #[derive(Default)]
 pub(super) struct Controller {
     // A cache wipe or stop cannot turn a known enrollment back into first use.
-    activation: Mutex<Option<String>>,
+    activation: Arc<Mutex<Option<String>>>,
     active: watch::Sender<Option<Arc<Registration>>>,
 }
 
@@ -139,7 +139,7 @@ impl Client {
         start: DirectMessageStart,
     ) -> Result<(), TinkleError> {
         let scope = SyncScope::capture(self, owner)?;
-        let mut previous = self.incoming.activation.lock().await;
+        let mut previous = self.incoming.activation.clone().lock_owned().await;
         let generation = self.session_generation()?;
         let cache = scope.cache().await?;
         let caller = scope.client.for_session_generation(generation.clone());
@@ -195,9 +195,8 @@ impl Client {
         let binding = format!("{}:human:{owner}:{session}", caller.cloud_namespace).into_bytes();
         let (epoch, _) = caller.transfer_application_fence()?;
         let first = previous.as_ref() != Some(&session) && start == DirectMessageStart::NewConsumer;
-        *previous = Some(session.clone());
         let check = caller.background_clone();
-        let (inbox, phase) = caller
+        let (inbox, phase, _activation) = caller
             .cloud_db(move |db| {
                 let inbox = Inbox::claim(
                     db,
@@ -211,8 +210,11 @@ impl Client {
                     first,
                     || check.check_owner_read(Some(owner)).is_ok(),
                 )?;
+                // Keep the first-use decision serialized with the committed
+                // claim, even if the caller stops awaiting this transaction.
+                *previous = Some(session);
                 let phase = inbox.record(db)?.phase;
-                Ok((inbox, phase))
+                Ok((inbox, phase, previous))
             })
             .await?;
         let registration = Arc::new(Registration {
@@ -412,7 +414,7 @@ impl Client {
             .filter(|(_, proof)| proof.incarnation() == active.cache)
             .ok_or(Failure::Storage)?;
         let binding = Arc::new(Binding {
-            db,
+            db: wire::Database::Human(db),
             inbox: active.inbox.clone(),
             owner: active.owner,
             scope: active.scope.clone(),

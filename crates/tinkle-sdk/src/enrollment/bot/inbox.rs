@@ -1,18 +1,48 @@
 //! One protected host processes one FIFO. Reading work never sends a reply.
 use super::{BotError, BotHost};
 use crate::{
-    client::incoming::wire::{Binding, Failure, Recipient, Stream},
+    client::incoming::wire::{Binding, Database, Failure, Recipient, Stream},
     DirectMessageStart, Storage,
 };
-use std::sync::{Arc, Weak};
+use std::{
+    path::Path,
+    sync::{Arc, Weak},
+};
 use tinkle_sdk_schema::direct_messages;
 use tinkle_sdk_storage::{
     incoming::{bot::Work, Consumer, Inbox, Phase},
-    StorageError,
+    BotInboxDatabase, StorageError,
 };
+use tokio::task::JoinHandle;
 
 #[cfg(test)]
 mod tests;
+
+/// Dedicated SQLite work journal for one protected bot installation.
+///
+/// The host must protect the database directory (including SQLite sidecars)
+/// and retain the same file and exclusive host lease across worker restarts.
+#[derive(Clone)]
+pub struct BotInboxStorage(BotInboxDatabase);
+
+impl BotInboxStorage {
+    /// Create the journal at a new file path. Never replaces an existing file.
+    /// This is blocking I/O.
+    pub fn create(path: &Path) -> Result<Self, BotError> {
+        tinkle_sdk_storage::create_bot_inbox(path)
+            .map(Self)
+            .map_err(|_| BotError::Storage)
+    }
+
+    /// Reopen the journal without creating or relabelling it. The host must
+    /// verify that this is the retained file for this bot; the format marker
+    /// cannot detect a copied or replaced bot file. This is blocking I/O.
+    pub fn open_existing(path: &Path) -> Result<Self, BotError> {
+        tinkle_sdk_storage::reopen_bot_inbox(path)
+            .map(Self)
+            .map_err(|_| BotError::Storage)
+    }
+}
 
 /// An unresolved interval requires a conscious decision by the bot operator.
 /// A message stays at the head until explicitly finished or its reply succeeds.
@@ -66,6 +96,29 @@ impl Drop for Worker {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Claims {
+    owner: Option<i64>,
+    pending: Option<(i64, JoinHandle<Result<Inbox, StorageError>>)>,
+}
+
+impl Claims {
+    /// Keep ownership if the waiter is dropped: the commit may already have won.
+    pub(super) async fn finish(&mut self) -> Result<Option<Inbox>, BotError> {
+        let Some((owner, pending)) = self.pending.as_mut() else {
+            return Ok(None);
+        };
+        let owner = *owner;
+        let result = pending.await;
+        self.pending = None;
+        let inbox = result
+            .map_err(|_| BotError::Storage)?
+            .map_err(|_| BotError::Storage)?;
+        self.owner = Some(owner);
+        Ok(Some(inbox))
+    }
+}
+
 impl Drop for BotInbox<'_> {
     fn drop(&mut self) {
         // A recovery route cannot be replaced on an initialized connection.
@@ -90,13 +143,14 @@ fn error(failure: Failure) -> BotError {
 }
 
 impl BotHost {
-    /// Open this bot's dedicated, host-protected work database. Never pass
-    /// a human cache. `NewConsumer` is only for the first logical worker.
+    /// Claim this bot's dedicated, host-protected work database.
+    /// `NewConsumer` is only for the first logical worker; restore with `Resume`.
     pub async fn direct_messages(
         &mut self,
-        db: Arc<Storage>,
+        db: BotInboxStorage,
         start: DirectMessageStart,
     ) -> Result<BotInbox<'_>, BotError> {
+        let _ = self.inbox_claims.finish().await;
         let owner = self.owner()?;
         let (version, status) = self.admitted.as_ref().ok_or(BotError::NotAdmitted)?;
         let (version, expires) = (*version, status.expires_at);
@@ -120,13 +174,15 @@ impl BotHost {
         };
         let deployment = self.trust.outbox_namespace();
         let scope = format!("{deployment}:bot:{owner}").into_bytes();
-        let fresh = self.inbox_owner.replace(owner) != Some(owner)
-            && start == DirectMessageStart::NewConsumer;
+        let fresh =
+            self.inbox_claims.owner != Some(owner) && start == DirectMessageStart::NewConsumer;
+        let db = db.0;
         let storage = db.clone();
-        let inbox = tokio::task::spawn_blocking(move || {
+        let claim = tokio::task::spawn_blocking(move || {
+            let storage = storage.storage();
             let cache = storage.cache_principal_incarnation(&format!("user:{owner}"))?;
             Inbox::claim(
-                &storage,
+                storage,
                 owner,
                 &deployment,
                 Consumer::Bot(current),
@@ -134,13 +190,12 @@ impl BotHost {
                 fresh,
                 || !conn.is_closed() && crate::enrollment::unexpired(expires),
             )
-        })
-        .await
-        .map_err(|_| BotError::Storage)?
-        .map_err(|_| BotError::Storage)?;
+        });
+        self.inbox_claims.pending = Some((owner, claim));
+        let inbox = self.inbox_claims.finish().await?.ok_or(BotError::Storage)?;
         self.current(version).await?;
         let binding = Arc::new(Binding {
-            db,
+            db: Database::Bot(db),
             inbox,
             owner,
             scope,
@@ -178,7 +233,7 @@ impl BotInbox<'_> {
     ) -> Result<T, BotError> {
         self.check().await?;
         let binding = self.binding.clone();
-        let result = tokio::task::spawn_blocking(move || op(&binding.inbox, &binding.db))
+        let result = tokio::task::spawn_blocking(move || op(&binding.inbox, binding.storage()))
             .await
             .map_err(|_| BotError::Storage)?
             .map_err(|e| match e {
@@ -218,8 +273,9 @@ impl BotInbox<'_> {
         Ok(Some(body.message))
     }
 
-    /// Return unfinished work before waiting for another arrival. Redelivery is
-    /// intentional: effects outside the journal require application deduplication.
+    /// Return a persisted gap first, then unfinished work before waiting for
+    /// another arrival. Redelivery is intentional: effects outside the journal
+    /// require application deduplication.
     /// After cancellation during stream processing, restore the host and resume.
     pub async fn next(&mut self) -> Result<BotDelivery, BotError> {
         let revoked = self.revoked.clone();
