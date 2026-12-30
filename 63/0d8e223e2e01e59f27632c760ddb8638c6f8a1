@@ -1,0 +1,21 @@
+scripts/sdk-coverage.py
+  s_0ca5e217a7514a::t_6539ad5f6bf4e2 5042
+tests/test_sdk_coverage.py
+  s_0ca5e217a7514a::t_0d20d0134c5c0d 419-436
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "630d8e223e2e01e59f27632c760ddb8638c6f8a1",
+  "prompts": {},
+  "sessions": {
+    "s_0ca5e217a7514a": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d39ce77b5ffe32Be64vLihVP9g",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
