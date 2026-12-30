@@ -159,9 +159,9 @@ python3 scripts/schema-candidate.py --schema /absolute/schema --async-actions \
 
 `scripts/schema-candidate.py` snapshots the schema and Buf configuration outside
 the checkout, then builds the descriptor and generates Rust from that same
-snapshot. It rejects source changes during snapshot or generation. It uses
-`buf.build/community/neoeinstein-prost:v0.5.0`, revision 2, with `bytes=.`, and
-prost `=0.14.6` and prost-types `=0.14.4`.
+snapshot. It rejects changes during generation or verification. The general
+path requires a local `protoc-gen-prost` with `bytes=.`, prost `=0.14.6` and
+prost-types `=0.14.4`. There is no remote generator fallback.
 
 The helper checks that the registry patch resolves to the generated manifest in
 the copied workspace. The patch, generated prost files, and candidate lockfile
@@ -179,6 +179,36 @@ Pass `--room-queries` to exercise the typed adapters for `GetRoomMembers` and
 
 See [device enrollment](docs/device-enrollment.md#published-schema-checks) for
 SDK checks and their verification boundaries.
+
+### Offline Boosts receipt checks
+
+Use a new, disposable directory outside both checkouts. Run this from the
+SDK root with the schema checkout beside it:
+
+```sh
+set -eu
+run=$(mktemp -d "${TMPDIR:?}/boost-receipt.XXXXXX")
+trap 'rm -rf -- "$run"' EXIT
+trap 'exit 130' INT TERM HUP
+TMPDIR="$run" CARGO_BUILD_JOBS=2 python3 -B scripts/schema-candidate.py \
+  --async-actions --room-queries --offline-boosts --output "$run/check"
+```
+
+This mode requires local Buf, Python protobuf, `protoc-gen-go`, Go, and cached
+dependencies including the published prost archive and Go protobuf v1.36.12.
+The [offline generator](scripts/offline_boosts.py) checks the archive against
+`Cargo.lock`. It compares the complete application descriptor, excluding
+source locations, against the published one plus exactly two reviewed additions:
+the stale first-execution outcome and the channel username snapshot. It
+generates the new prost fields and messages on the unchanged declarations.
+Other changes fail rather than producing partial bindings. This is a narrow
+descriptor-based generator, not a fresh registry build.
+
+The local Go plugin consumes the same descriptor. The encrypted Rust tests
+pass synthetic requests to the [Go codec fixture](scripts/fixtures/boost_receipt.go)
+and check responses against the original journal. The fixture is not a
+payment issuer or a Room decision store. The ordinary build does not compile
+the rejection branch and cannot retire an intent from an unknown tag.
 
 ## Published artifact integration
 

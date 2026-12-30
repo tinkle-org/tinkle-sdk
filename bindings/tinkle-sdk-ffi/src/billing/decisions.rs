@@ -1,10 +1,12 @@
 use super::{classify, core, error, BillingSecureStore, FfiError, Host};
 use core::{checkout, refund};
+#[cfg(test)]
 use prost::Message;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+#[cfg(test)]
 use tinkle_sdk_schema::proto as p;
 
 #[derive(uniffi::Enum)]
@@ -122,9 +124,7 @@ impl BillingRefundReview {
     }
     /// Both CreateRefund and GetRefund carry the same refund in field one.
     pub fn status(&self, response: Vec<u8>) -> Result<BillingRefundStatus, FfiError> {
-        let r = p::GetRefundResponse::decode(response.as_slice())
-            .map_err(|_| error(core::DecisionError::Invalid))?;
-        Ok(match self.review.status(r.refund).map_err(error)? {
+        Ok(match self.review.status_reply(&response).map_err(error)? {
             refund::Status::Pending => BillingRefundStatus::Pending,
             refund::Status::Succeeded => BillingRefundStatus::Refunded,
             refund::Status::Failed => BillingRefundStatus::Failed,
@@ -151,6 +151,11 @@ fn rejected_submission_can_be_corrected_but_success_is_final() {
             settled_at: 9,
             payment: Some(p::Payment {
                 payment_id: "p".into(),
+                product_id: "order".into(),
+                amount: Some(p::PaymentAmount {
+                    currency: "USD".into(),
+                    minor_units: 100,
+                }),
                 origin: p::PaymentOrigin::OtherInvoice.into(),
                 environment: p::PaymentEnvironment::Lab.into(),
                 state: p::PaymentState::Succeeded.into(),

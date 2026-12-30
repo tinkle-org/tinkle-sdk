@@ -1,6 +1,7 @@
 //! Exact revalidation runs only inside the admitted session. No consumer drives this queue.
 use super::*;
 use tinkle_sdk_schema::methods::channelsservice::GET_CHANNEL_MESSAGES;
+use tinkle_sdk_schema::methods::messagesservice::GET_MESSAGES;
 use tinkle_sdk_storage::updates::ChannelRepair;
 
 impl Client {
@@ -38,27 +39,42 @@ impl Client {
         }
     }
 
-    async fn refresh_channel(&self, owner: i64, job: ChannelRepair) -> Result<(), TinkleError> {
+    pub(super) async fn refresh_channel(
+        &self,
+        owner: i64,
+        job: ChannelRepair,
+    ) -> Result<(), TinkleError> {
         let caller = self.background_clone();
-        // Only a positively identified group can retire the request without a read.
-        if !crate::chats::is_channel(job.room()).ok_or_else(invalid)? {
-            return self
-                .cloud_db(move |db| {
-                    job.finish(db, None, || caller.check_owner_read(Some(owner)).is_ok())
-                })
-                .await;
-        }
-        let request = p::GetChannelMessagesRequest {
-            channel_id: job.room().chat_id,
-            message_ids: job.ids(),
-        };
-        let ids = &request.message_ids;
+        let principal = format!("user:{owner}");
+        let ids = job.ids();
         if !(1..=tinkle_sdk_schema::MAX_MESSAGE_IDS_PER_REQUEST).contains(&ids.len())
             || ids.iter().any(|&id| id <= 0)
         {
             return Err(invalid());
         }
-        let principal = format!("user:{owner}");
+        // A marker can precede discovery. The recent history window need not
+        // include it. Recheck both admission and the selected room at commit.
+        if !crate::chats::is_channel(job.room()).ok_or_else(invalid)? {
+            let key = format!("target:room:{}", job.room().chat_id);
+            let (ops, _, _) = self
+                .exact_messages(owner, &key, &ids, 2 * 1024 * 1024)
+                .await?;
+            return self
+                .cloud_db(move |db| {
+                    job.finish(db, Some(ops), || {
+                        caller.check_owner_read(Some(owner)).is_ok()
+                            && caller
+                                .cache_read_admission(GET_MESSAGES, &principal)
+                                .is_ok()
+                    })
+                })
+                .await;
+        }
+        let request = p::GetChannelMessagesRequest {
+            channel_id: job.room().chat_id,
+            message_ids: ids,
+        };
+        let ids = &request.message_ids;
         self.check_owner_read(Some(owner))?;
         self.cache_read_admission(GET_CHANNEL_MESSAGES, &principal)?;
         let wire = match self.update_rpc(GET_CHANNEL_MESSAGES, &request).await {

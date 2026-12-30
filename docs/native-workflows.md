@@ -62,7 +62,7 @@ assertions to inspect, not run results.
 
 All three mutations use [`service_catalog::session_command`](../crates/tinkle-sdk/src/service_catalog.rs). On Active Returning, entry fences older reads and exit requests a full review even on error, drop, or an empty update list, provided the generation is still Active. Decoded sibling [hints](sdk-coverage.md#response-updates) target only the original live scope. Neither a hint nor a receipt installs rows. Socket closure alone need not discard a commit result; denial, sign-out, and replacement fence delivery.
 
-[Review fixtures](../crates/tinkle-sdk/src/session_review_tests.rs): `session_commands_route_mixed_updates_and_refresh_from_full_reads_only`, `dropped_command_fences_older_read_and_leaves_review_due_without_replay`, `confirmation_success_survives_generation_closure`, and `replacement_fences_late_reply_and_inherited_caller`. **Open:** installed delivery and recipient replay. See [host review rules](device-enrollment.md#session-review-and-state).
+[Review fixtures](../crates/tinkle-sdk/src/session_review_tests.rs): `session_commands_route_mixed_updates_and_refresh_from_full_reads_only`, `dropped_command_fences_older_read_and_leaves_review_due_without_replay`, `confirmation_success_survives_generation_closure`, and `replacement_fences_late_reply_and_inherited_caller`. [Source withdrawal](reconnect-sync.md#account-state-and-session-review) invalidates unread reviews and fences late command replies even on an open socket. [Recipient worker fixtures](sdk-coverage.md#account-recipient-fixtures-tags-2835) do not establish installed delivery. See [host review rules](device-enrollment.md#session-review-and-state).
 
 ### Push and sign-out
 
@@ -208,6 +208,17 @@ counts. Read the [committed results](#supervised-chat-reads) after a revision ch
 
 ### Channel history and live activity
 
+The [channel management reader](../crates/tinkle-sdk/src/sending/direct/rooms/channels.rs)
+checks the original request and receipt before handing the result to a caller.
+These are single attempts. An uncertain creation cannot be recovered by matching
+a name. An administrative acknowledgment does not prove current membership,
+visibility or rights. A current channel read may repair the title; the caller's
+requested text cannot. Invitation success identifies a requested active user
+without granting access to their profile. For wrapped participant-history
+results, a nonempty outer list takes precedence over ordinary nested hints.
+Independent withdrawals still apply. A count does not select any message or
+authorize a continuation.
+
 These [channel](../bindings/tinkle-sdk-ffi/src/chats/channel.rs) and
 [activity](../bindings/tinkle-sdk-ffi/src/chats/activity.rs) commands use the
 account bound to `Chat`. They require SQLite and the original Active Returning
@@ -257,23 +268,136 @@ for transient samples.
 
 ### Foreground mutations
 
-Except for the separate history owner above, [community exports](../bindings/tinkle-sdk-ffi/src/community.rs) share [Attempt](../crates/tinkle-sdk/src/community.rs): owner and store scopes, one flight per subject, retain UUID and request before dispatch, compare reconstructed bytes on explicit retry, and finish the matching slot only after the method checks below. No startup replay. Drop or error can leave the slot pending; do not substitute a changed request. Finishing the slot is not a local entity update.
+Except for the separate history owner above, [community exports](../bindings/tinkle-sdk-ffi/src/community.rs) share [Attempt](../crates/tinkle-sdk/src/community.rs): owner and store scopes, one flight per subject, retain UUID and request before dispatch, compare reconstructed bytes on explicit retry, and finish the matching slot only after the method checks below. No startup replay. Drop or error can leave the slot pending; do not substitute a changed request.
 
 The eight [community fixtures](../crates/tinkle-sdk/tests/support/community.rs) after the first row share `exercise`. It checks wrong-owner rejection before storage or dispatch, exact stored request bytes, and duplicate suppression while busy. `PermissionDenied` leaves the request pending. After SQLite reopen, the fixture checks no automatic replay, identical bytes on explicit retry, retention after malformed replies, and slot removal on confirmation.
 
 | RPCs | Method-specific checks | Fixture in `tests/support/community.rs` |
 | --- | --- | --- |
 | `Messages/DeleteHistory`, `Social/SetPostLike` | Own history only (`revoke=false`): check success, echoed operation, and completion flag; retain incomplete work. Like sends a positive post ID and explicit boolean. Covers late acknowledgment, conflict, continuation, and exact retry. | `community_scope_change_late_ack_and_exact_reopen` |
-| `Messages/CreateChat` | Trim title, sort distinct non-self members, and reject a foreign group owner or duplicate or unrequested missing members. | `community_create_group_checks_owner_and_missing_members` |
-| `Messages/StartBot` | Require a positive message ID and the same private bot target. | `community_start_bot_requires_private_message` |
-| `Messages/SendReaction` | Set or remove a plain reaction; require matching target and message ID. Removal cannot save to recents. | `community_reaction_set_and_remove_require_matching_message` |
-| `Boosts/ApplyBoosts` | Release or assign to group/channel. Require accepted revision ≥ positive requested revision and personal revision ≥ accepted. | `community_boost_release_and_assignment_check_both_revisions` |
+| `Messages/CreateChat` | Match the trimmed title and owner. Sort distinct non-self invitees. Returned users and missing IDs must be disjoint subsets of the request. | `community_create_group_checks_owner_and_missing_members` |
+| `Messages/StartBot` | Match the private bot, sender, positive message ID and acceptance position. Verify the original command text unless a current edit is disclosed. | `community_start_bot_requires_private_message` |
+| `Messages/SendReaction` | Set or remove a plain reaction. Require the exact chosen set, empty for removal. Removal cannot save to recents. | `community_reaction_set_and_remove_require_matching_message` |
+| `Boosts/ApplyBoosts` | Release or assign to group/channel. Require accepted revision ≥ positive requested revision and personal revision ≥ accepted. At equal revisions require the exact target or a free, eligible slot after release. | `community_boost_release_and_assignment_check_both_revisions` |
 | `Social/EditDaily`, `Social/EditPost` | The fixture checks an audience-only Daily edit with sorted IDs and a caption-only Post edit. Both reject empty edits, self-selection, oversized text, and changed pending requests. | `community_edit_daily_and_post_preserve_caption_and_audience` |
 | `Social/DeleteDaily`, `Social/DeletePost` | Require a positive item ID and a decodable success reply. | `community_delete_daily_and_post_require_decoded_success` |
 | `Social/SaveDailyAsPost` | Omit post audience; require positive Daily and returned post IDs. | `community_save_daily_as_post_requires_positive_receipt` |
 | `Social/MarkDailySeen` | Require a positive Daily ID and a decodable success reply. | `community_mark_daily_seen_requires_decoded_success` |
 
-**Limits:** edits, deletes, likes, and seen markers do not verify resulting item state. Drop during slot removal and recipient updates remain open. [FFI](../bindings/tinkle-sdk-ffi/src/service_catalog.rs) `community_raw_adapters_require_scoped_commands` checks refusal for all 12 raw names separately.
+The [room reply owner](../crates/tinkle-sdk/src/sending/direct/rooms.rs) consumes
+updates internally. User sidecars are not part of a command result. Direct calls
+can publish basic users through the directory's original scope; retained group
+creation and private bot starts do not publish those profiles. A successful
+command does not authorize a roster, history, or files. Room management returns
+one acknowledgment or the requested invitation outcome. Retrieve current state
+through its authorized owner, never by repeating an unconfirmed change.
+
+`set_message_reaction` shares a retained slot with `Chat.replaceReactions`, which requires a cached subject. On a miss, [the community writer](../crates/tinkle-sdk/src/community/engagement.rs) reserves reaction and optional recents reads before dispatch. It checks the original wire, a visible message with matching target and ID, positive sender and body revision, and a valid reaction summary. A matching removal or target access change defeats confirmation.
+
+For a cached subject, SQLite commits the checked message and clears the intent together. For an uncached ID, it clears only the matching intent without creating a stream or caching the receipt body. Repair requires independent visibility. Both paths recheck the owner, scope, and waiting caller before commit; [positive sidecars and sibling bodies](sdk-coverage.md#exact-acknowledgments) wait for settlement.
+
+The [boost receipt](../crates/tinkle-sdk/src/sending/direct/boosts.rs) can have
+newer owner inventory than the original acceptance. A later move or expiry
+does not undo that acceptance. A room count or its revision is not an owner
+snapshot. Check each room independently; an assignment never grants access to
+contributors. Lost replies leave the original UUID and exact arguments in the
+community slot. The pinned contract has no dedicated stale-revision rejection
+that safely distinguishes a failed first execution from an uncertain attempt.
+Do not retire an intent merely because the inventory has changed.
+
+The [isolated receipt checks](../PROTO_PINNING.md#offline-boosts-receipt-checks)
+exercise a distinct stale-first-execution result. It must be the sole field
+in the original envelope and echo the exact UUID and expected owner revision.
+The [managed writer](../crates/tinkle-sdk/src/community.rs) compares the retained
+body and key under the original account and cache incarnation before removing
+the intent and its origin. Rejection creates no room repairs. A journal
+replacement stops settlement. A new user action requires fresh preflight
+and a new UUID. These checks do not enable that response on the published pin.
+
+`Boosts/GetBoostConfiguration` is managed by the configuration worker.
+The optional policy read has at most five seconds and cannot outlive the
+configuration that started it. Failure leaves the [local allowance](chat-queries.md#boost-policy)
+unknown without blocking the next configuration refresh.
+
+`Boosts/GetMyBoosts` supplies the [local owner inventory](chat-queries.md#owner-boost-inventory).
+The foreground reader checks coverage independently of policy. Dispatching an
+assignment withdraws the display snapshot first. The worker rereads after the
+attempt, even when the reply is lost. It cannot retire the pending command.
+
+The named contributor requests pass a local page basis or an exact account ID
+to Rust. A page requires a positive room revision and strictly increasing positive IDs
+within the requested limit. A continuation must differ from the supplied
+token and fit a new request for that room. A negative lookup still needs a
+positive room revision. A denial, malformed reply or assignment during the
+read cannot stand in for a negative lookup. Room access, permissions and
+privacy hints invalidate overlapping reads on that session, even without a
+change in the aggregate count. The [management window](chat-queries.md#boost-contributors)
+also checks continuation order and revision across requests. An access change
+while the connection is initializing prevents dispatch of the old continuation.
+A later denial fences outstanding replies. Neither a page nor an exact lookup
+discloses billing details.
+
+Before the first [managed assignment](../crates/tinkle-sdk/src/community/boosts.rs),
+Rust checks that `GetMyBoosts` still has an eligible slot at the selected
+revision. A mismatch here sends no mutation. An explicit retry instead compares
+the original request bytes, even if the slot has since expired. The
+[journal](../crates/tinkle-sdk-storage/src/community/boosts.rs) distinguishes
+a known free slot from a legacy intent without a recorded origin. A move
+must advance the owner revision; a no-op must not. A legacy retry cannot
+recover a missing source room from the current inventory.
+
+Acceptance atomically replaces the intent with independent room read work.
+The [foreground scan](../crates/tinkle-sdk/src/boost_repair.rs) rotates
+the selected room before dispatch so a connection-ending denial cannot
+starve the other room on reconnect. A scoped miss settles only that read.
+Repair settlement and the room revision, count and pin limit commit together
+as comparison evidence. A repair can retire an older total but cannot issue
+or renew a display grant. Only the [room status reader](chat-queries.md#room-boost-status)
+can publish a visible snapshot. Neither path submits an assignment. These
+checks do not establish a complete rebuild of room benefits.
+
+The [Social command owner](../crates/tinkle-sdk/src/sending/direct/social.rs)
+checks the original UUID and item kind, including the difference between
+`liked=false` and an omitted decision. An edit or deletion stops the matching
+armed viewer before dispatch. This is a local safety measure, not a server
+deletion revision. Saving a Daily returns the historical Post ID, which can
+outlive the Post. Edits, deletes, likes and seen markers do not establish
+resulting item state. The [FFI refusal test](../bindings/tinkle-sdk-ffi/src/service_catalog.rs)
+`community_raw_adapters_require_scoped_commands` covers all 12 raw names.
+
+### Original non-store payment lookup
+
+The Rust-only [LAB recovery helper](../crates/tinkle-sdk/src/billing/submission.rs)
+requires an already dispatched, ambiguous `OTHER_INVOICE` record from a
+protected host journal. It makes one `GetPayment` read with the original submit
+UUID, not the validation UUID, payment ID or store verification selector.
+It checks the active owner, configured trust and product, original invoice,
+environment, currency and amount. Replacing the journal record or account
+invalidates a held result. A miss never authorizes a new charge.
+
+The [loopback fixtures](../crates/tinkle-sdk/src/billing/submission/tests.rs)
+use synthetic protected records. They do not invoke a payment provider,
+validate tokens, submit funds, update entitlements or expose a new JS command.
+
+### Bot settings and consent
+
+The [human-only settings owner](../crates/tinkle-sdk/src/sending/direct/bots.rs)
+checks the active account, positive bot ID, exact scope and language before
+dispatch. The named byte adapters preserve field order and explicit defaults.
+Command lists accept at most 100 distinct names. Language selectors support
+the default empty string or a bounded language, optional script and region,
+and variants (63 bytes total), without normalization or extension fallback.
+Mini-app URLs require HTTPS with a plain ASCII hostname, no explicit port or
+credentials. Ordered usernames use at most 100 case-insensitively distinct
+ASCII names of 1–64 letters, digits or underscores. Unsupported selectors fail
+locally; the server checks ownership and the full active set.
+
+An acknowledgment never applies a command list, grants chat rights, opens a
+launch target or proves current DM permission. Requested scopes may be unknown.
+Only `CanMessageMe` reports the recipient's current permission. A concurrent
+settings write or block invalidates held reads on that connection. A missing
+reply does not authorize automatic resubmission. The five compatibility reads
+still use the network; they are not local snapshots.
 
 ### Publication submission
 
@@ -286,7 +410,14 @@ The [prepared exports](../bindings/tinkle-sdk-ffi/src/publications.rs) use the s
 
 1. `stagePreparedPublication(owner, kind, items)` stores the whole selection without sending: one item for Daily, 1–10 for Post. [Rust](../crates/tinkle-sdk/src/publications.rs) uses owner and store scopes and a revisioned SQLite slot per kind. Restaging the same ordered draft is a no-op; a different draft or pending original conflicts.
 2. `submitPreparedPublication(owner, kind, items, caption, audience, also_post)` matches every staged occurrence once, allowing reordered Posts and repeated sources. A plain caption must be under 65,536 bytes; empty differs from absent. `PublicationAudience` requires `Contacts`, `Everyone`, or `Selected` with nonempty, distinct, positive non-self IDs in supplied order. Only Daily accepts `also_post`; the Post inherits its audience. The encoded request must fit 256 KiB.
-3. `Slot::binding` checks UUID, policy, caption, staged media, and wire layout before saving for dispatch. `call_raw` sends the frozen original. Positive matching IDs replace the draft and original with a `PublicationReceipt` containing the request UUID and returned IDs. RPC errors retain status with `publication request failed`; definite first-submit `InvalidArgument` or `PermissionDenied` can clear the original.
+3. `Slot::binding` checks UUID, policy, caption, staged media, and wire layout before saving for dispatch. A tracked attempt sends the frozen original without invoking the direct receipt owner. RPC errors retain status with `publication request failed`; definite first-submit `InvalidArgument` or `PermissionDenied` can clear the original.
+4. On submit or explicit retry, Rust validates the exact receipt and required positive IDs. SQLite compares the cache incarnation, slot revision and original bytes in one transaction before replacing the draft with the receipt. Only then can [finish_reply](../crates/tinkle-sdk/src/publications.rs) release positive live sibling bodies.
+
+The [direct caller](../crates/tinkle-sdk/src/publications/direct.rs) makes one
+attempt using caller-provided intent bytes and returns IDs only. It does not
+adopt, settle or retry a prepared slot. Neither path proves current visibility.
+
+Independent withdrawals and invalidations can survive failed settlement on the original Active scope. Reading a stored receipt never replays siblings.
 
 After interruption, inspect the slot. A pending original blocks fresh submit; `publicationCommand:Daily:Retry` and `publicationCommand:Post:Retry` take no replacements. The encoded Submit alternatives still require one known audience mode, allow packed and unpacked IDs, and reject unknown fields. Legacy stage/import checks a single source selector and exact re-encoding; retained requests must be canonical or the legacy header followed by media.
 
@@ -294,7 +425,7 @@ Online submission checks Active authorization on the captured connection. `publi
 
 - [Core tests](../crates/tinkle-sdk/src/publications.rs): `prepared_publications_bind_owner_order_and_retry_only_frozen_media` checks both kinds, wrong owners, reordered duplicate Post sources, pending conflicts, and redacted `Unimplemented` on submit and retry with unchanged retained bytes. `publication_validation_never_widens_or_confirms_partial_dual_receipts` rejects incomplete Daily receipts. `retry_rejects_ambiguous_retained_wire_before_save_and_redacts_rpc_errors` covers legacy Post wire.
 - [FFI tests](../bindings/tinkle-sdk-ffi/src/publications/tests.rs): `typed_audience_preserves_explicit_mode_and_selected_order`, `typed_publications_reject_malformed_input_and_require_returning` (disconnected). Encoded alternatives: `submit_rejects_ambiguous_or_unknown_audience_before_admission`, `stage_and_import_reject_ambiguous_or_unknown_sources_before_admission`, `publication_inputs_preserve_video_selectors_and_mixed_audience_id_order`.
-- [Reopen fixture](../crates/tinkle-sdk/tests/support/publications.rs): `publication_loss_reopen_inspect_explicit_retry_and_receipt` exercises Post submission and **imported** Daily retry. **Open:** successful fresh prepared receipts through FFI for both kinds, interrupted receipt writes, and response hints on the raw path.
+- [Reopen fixture](../crates/tinkle-sdk/tests/support/publications.rs): `publication_loss_reopen_inspect_explicit_retry_and_receipt` exercises Post submission and **imported** Daily retry. [Prepared reply tests](../crates/tinkle-sdk/src/publication_reply_tests.rs) cover both kinds in Rust, not successful delivery through FFI.
 
 ## Sends, actions, and files
 
@@ -315,7 +446,22 @@ Online submission checks Active authorization on the captured connection. `publi
   - [Sticker fixtures](../crates/tinkle-sdk/tests/support/attachment_sends.rs): `save_recent_sticker_follows_committed_send_once` and `save_recent_sticker_denial_preserves_send_success` check committed success during the save and after reopen, even on `PermissionDenied`. `failed_sticker_send_skips_save_recent_sticker` and `sticker_lost_reply_reopens_without_lookup_or_resend` check no save after failed or interrupted submission. **Open:** actual recents readback and cancellation during the save.
 - `Messages/GetSendStatus`, `Messages/CancelSend` — [chat_attachment](../crates/tinkle-sdk/src/sending/attachments.rs#L315) returns terminal state locally; prepared query is local and prepared cancel changes SQLite. Otherwise query or request cancellation using retained selectors. Selector-only imports cannot send. A cancel reply cannot remain pending but may report processing or success. Hint changes can cause one extra full-job read, not another cancellation. [Selector test](../crates/tinkle-sdk/tests/support/attachment_sends.rs#L17): `selector_only_rejects_reordered_receipts_and_accepts_withheld_cancel_decision` ends in success, not cancellation. [Core tests](../crates/tinkle-sdk/tests/domain_actions.rs): `lost_album_and_single_send_recover_current_bodies_and_all_ordered_receipts`, `delayed_action_status_is_fenced_by_account_replacement`. **Open:** interrupted remote cancel and confirmed cancellation through both attachment lanes.
 
+### Scheduled cancellation
+
+The [named adapters](../bindings/tinkle-sdk-ffi/src/services.rs) preserve the original
+request for Rust validation. `messagesCancelScheduledMessages` accepts explicit job
+IDs for one target. It can return more members of a selected album, or omit a job.
+After an uncertain outcome, `messagesGetScheduledMessages` accepts the original
+IDs or signed submission keys. An empty result is not cancellation or delivery.
+Do not dismiss the local submission or repeat it on that basis. The
+[host fixtures](../crates/tinkle-sdk/src/sending/scheduled_tests.rs) exercise
+explicit recovery after loss and reject inconsistent terminal album decisions.
+
 ### Photo and asset actions
+
+For an existing profile replacement, `localProfilePhotoIntent(owner, jobId, request)` checks the original request bytes and returns a [single-use native operation](../bindings/tinkle-sdk-ffi/src/photo_replacement/operation.rs). Read `state()` locally. `retry()` submits only an undispatched preparation; `discard()` removes only that preparation from durable storage. `check()` queries the original operation. `cancel()` requests a decision for unresolved dispatched work. Consume one action per inspection and inspect again after a conflict. Acceptance does not establish current gallery selection or file access.
+
+`adoptProfilePhoto(record)` requires a drained writer and independently protected original owner, trust, endpoint, wire epoch, database identity and cache incarnation. [Rust](../crates/tinkle-sdk/src/actions/profile_operation.rs) checks the record against the enrolled owner and retains the original bytes and nonterminal progress without sending. An absent mirror does not authorize submission. Keep the protected record on conflict, unknown origin or interrupted adoption. Do not pass the record or operation handle to application JavaScript.
 
 Under `tinkle_async_actions`, the [typed exports](../bindings/tinkle-sdk-ffi/src/photo_replacement/visual.rs) separate local preparation from first dispatch. Both return `VisualActionSummary` (job ID, local revision, and outgoing state), not a server revision, disclosed body, or file grant.
 
@@ -324,18 +470,63 @@ Under `tinkle_async_actions`, the [typed exports](../bindings/tinkle-sdk-ffi/src
 
 | RPC | `VisualActionCommand` case for both steps | Encoded `mixed_path` | [Request and receipt checks](../crates/tinkle-sdk/src/actions.rs#L534) |
 | --- | --- | --- | --- |
-| `Messages/EditChatPhoto` | `EditChatPhoto` | `sendingEnqueueChatPhoto` | Positive chat and operation IDs; file shorthand or full photo, not removal. |
+| `Messages/EditChatPhoto` | `EditChatPhoto` | `sendingEnqueueChatPhoto` | Positive chat and actor-wide operation IDs; file shorthand or full photo, not removal. |
 | `Channels/EditPhoto` | `EditChannelPhoto` | `sendingEnqueueChannelPhoto` | Positive channel ID, request UUID, same photo choices. |
 | `Account/SetProfilePhoto` | `SetProfilePhoto` | `sendingEnqueueProfilePhoto` | Request UUID, static PNG/WebP, positive expected revision. Successful gallery revision must be at least that high. |
 | `Stickers/CreateStickerAsset` | `CreateStickerAsset` | `sendingEnqueueCreateAsset` | Request UUID and source. Custom emoji requires 1–64 bytes of fallback text; stickers omit it. |
-| `Stickers/UpdateStickerAsset` | `UpdateStickerAsset` | `sendingEnqueueUpdateAsset` | Request UUID, positive asset ID and expected version. Require source or fallback (present empty differs from absent); a disclosed accepted version must advance. |
+| `Stickers/UpdateStickerAsset` | `UpdateStickerAsset` | `sendingEnqueueUpdateAsset` | Request UUID, positive asset ID and expected version. Require source or fallback (present empty differs from absent). Source replacement advances the version; a metadata-only no-op can retain it. |
 
 These commands declare completed uploads without inline previews. Profile and [asset metadata](../crates/tinkle-sdk/src/services.rs#L1012) declare strict lossless v1; assets allow PNG, WebP, or animated WebP with duration and frame count. Optional thumbnails need a distinct positive file ID and dimensions 1–160 for photos or 1–128 for assets. Server rights and content checks still apply.
+
+For a group photo, [lost replies](../crates/tinkle-sdk/tests/domain_actions/chat_photo.rs)
+recover by the original chat and numeric operation. A key collision rejects the
+local input; it does not give that job permission to query or cancel the winning
+operation. Status success alone never restores a cached photo. A direct status
+read can disclose the original photo only after checking the current group.
+
+For a channel photo, SQLite [reserves the actor's request UUID](../crates/tinkle-sdk-storage/src/authored_outbox/profile_photo.rs)
+under the original trust scope. Discarding the job does not free its UUID.
+An older retained job can supply the original key during migration; a job
+discarded before migration cannot. Conflicting retained claims do not select
+a winner. Do not switch to a direct Get or Cancel to bypass a rejected or
+disposed claim. A hint with no matching retained operation cannot authorize
+a lookup or advance recovery.
+Direct `GetPhotoUpdate` exposes only the validated status: a channel and UUID
+alone cannot prove the original main file or current photo. The retained
+reader checks an optional body against the original source before reducing
+the receipt. Neither result authorizes file retrieval.
+
+Sticker create and update share an actor-scoped UUID namespace. A keyed
+direct call requires SQLite and an active Returning owner. The SDK retains
+the original bytes before sending, including field order. After a lost reply,
+query the original UUID with no asset ID for a create, or with the original
+asset ID for an update. Never substitute a newly accepted ID or current head.
+An ambiguous submission or cancellation does not authorize a retry. A
+confirmed UUID collision cannot authorize Get or Cancel for the winning
+request. The [recovery fixture](../crates/tinkle-sdk/tests/domain_actions/asset_change.rs)
+uses reopened databases for both decisions. Synchronous unkeyed metadata
+edits do not acquire a recovery UUID.
 
 The [encoded enqueue alternatives](../bindings/tinkle-sdk-ffi/src/actions.rs) take request bytes and a job ID, not a displayed owner. Generic `sendingResume` is separate from the typed compare-and-dispatch step. After interruption inspect retained state; dropping a waiter does not cancel a domain action. Once dispatched, use [status or cancellation](native-adapters.md#durable-status-and-cancellation-8--actionsrun_action), not resubmission. Those eight dependencies remain compatibility-only.
 
 - [FFI tests](../bindings/tinkle-sdk-ffi/src/actions/tests/visual.rs): `five_commands_preserve_keys_targets_and_original_versions` checks all five stored requests, disconnected dispatch, and mismatches. `wrong_owner_bootstrap_and_invalid_commands_do_not_create_work` checks rejection without jobs. [Encoded test](../bindings/tinkle-sdk-ffi/src/actions.rs): `profile_adapter_preserves_request_and_rejects_unknown_fields`.
 - [Typed dispatch](../crates/tinkle-sdk/src/actions/visual_tests.rs): `prepared_dispatch_uses_stored_request_once_even_if_waiter_drops` covers chat photo only: exact bytes, busy overlap, pending versus interrupted dispatch, and no second submission. [Shared action tests](../crates/tinkle-sdk/tests/domain_actions.rs): `all_photo_and_asset_owners_persist_original_keys_and_cancel_claimed_work`, `invalid_domain_inputs_and_unknown_fields_never_create_jobs`, `durable_sticker_update_requires_source_or_fallback_and_validates_present_source`. **Open:** connected typed dispatch through settlement for all five, lost cancel replies, and update consumption.
+
+### Protected profile photo writes
+
+`prepareProfilePhotoWrite` binds a completed upload and displayed gallery revision to
+the admitted owner. Rust creates both identifiers and claims the outstanding slot
+in a [SQLite transaction](../crates/tinkle-sdk-storage/src/authored_outbox/profile_photo.rs).
+The [native provider](../bindings/tinkle-sdk-ffi/src/photo_replacement/operation.rs)
+can save the original record before consuming the write. A missing or changed
+mirror cannot authorize a retry. Only an exact prepared operation may submit.
+
+Use `reopenProfilePhotoWrite` for an existing mirror. `adoptProfilePhoto` accepts
+independently proven records after competing writers have drained; it does not
+send. A successful status lookup withdraws the gallery for a current read.
+The historical receipt is neither a gallery snapshot nor a new expected revision.
+The [held-write tests](../crates/tinkle-sdk/src/actions/visual_tests/profile_lookup.rs)
+cover a caller leaving before SQLite commits.
 
 ### Representation refresh
 
@@ -388,11 +579,17 @@ build, linkage, original protected restore, Linked Devices, and device delivery 
 - **Host** `Calls/NegotiateGroupCallConnection` — [synchronize](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/GroupCallController.swift#L306) validates offered streams, track bindings, SDP, session, sequence, and answer subset. One identical retry on classified ambiguity. [Tests](../../messenger-mobile/modules/react-native-tinkle-sdk/tests/group/GroupCallTests.swift#L374): `testFullExchangeExactRetriesThenMuteAndLeave`, `testDeniedPermissionAndMalformedAnswerNeverStartCapture`, `testLeaveFencesSuspendedAnswer`. **Open:** real peer recovery after lost second reply.
 - **Host** `Calls/ListCallPresentations` — [refreshShares](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/GroupCallController.swift#L44) reads once for screen-enabled video. Require nondecreasing revision, ≤32 rows, matching call, unique participants and presentation IDs. Replace visible mappings or clear when disabled; reevaluate local sharing. [Tests](../../messenger-mobile/modules/react-native-tinkle-sdk/tests/group/GroupCallTests.swift#L156): `testScreenConsentMappingAndExactStop`, `testScreenPermissionRevocationStopsWithoutReenablingOnRelaxation` cover surrounding behavior, not explicit list validation. **Open:** direct positive mapping, duplicate/regressing replies, and cancellation during refresh.
 
-### Store verification
+### Private billing
 
-**Host** `Payments/VerifyStorePurchase` — [session](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/TinkleSession.swift#L654) authorizes checkout and scopes its journal by user. [Store processing](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/PremiumStoreKit.swift#L38) requires verified sandbox/Xcode subscription evidence, matching SKU, and expected token when supplied. [Checkout](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/PremiumCheckout.swift#L123) uses [Rust decisions](../crates/tinkle-sdk/src/billing.rs#L74) via [FFI](../bindings/tinkle-sdk-ffi/src/billing.rs): retain original UUID, intent, and signed evidence before submit. On redelivery look up by original request ID; only definitive `NotFound` permits exact replay. Check task cancellation before submission or replay. Pending and not completed do not finish. Verified Apple lab payment plus lab entitlement revision permits a processed marker before finish; a valid marker permits finishing again.
+[Private ledger receipts](../crates/tinkle-sdk/src/sending/direct/payments.rs) validate the original wire for typed, raw and named native calls. The SDK requires LAB snapshots. A held lookup that loses its scope or overlaps a later billing command cannot authorize retry, even if the old reply says `NotFound`.
 
-**[Tests](../../messenger-mobile/modules/react-native-tinkle-sdk/tests/storekit/BillingTests.swift#L126):** `testLostVerifyReplaysExactInputAndPendingDoesNotFinish`, `testLostVerifyAndUnresolvedLookupNeverResubmitFinishOrLaunch` (includes cancellation). **Open:** owner change after dispatch, crash between marker and finish, and production store policy.
+`CreateInvoice` returns only a quote. [Checkout](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/PremiumCheckout.swift) checks the reservation against fresh coverage, the selected product and the original deadline. Only a fresh `ClaimStoreCheckout` response can supply a one-shot launch permit. An empty duplicate response or an unresolved checkout does not permit a launch. If a command is already saved with the same inputs, the iOS caller does not send it again.
+
+`CreateRefund` needs an explicit confirmation and a second matching other-invoice receipt, including amount, revision and settlement time. A linked refund or original UUID is resolved through `GetRefund`. Only a definitive miss and renewed confirmation permit reuse of the original request. Pending acceptance is not reversal.
+
+`VerifyStorePurchase` retains the UUID, intent and signed evidence before dispatch. [Store processing](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/PremiumStoreKit.swift) requires verified sandbox/Xcode evidence and the owner’s token binding. Redelivery on iOS only looks up the original UUID. The separate native exact-retry decision requires both an authoritative miss and the unchanged protected record. A verified historical occurrence is not current coverage. Pending and not-completed results do not finish the transaction.
+
+[Scripted Rust hosts](../crates/tinkle-sdk/src/sending/payment_command_tests.rs) and [Swift fixtures](../../messenger-mobile/modules/react-native-tinkle-sdk/tests/storekit/BillingTests.swift) are not purchase, fulfillment, provider or installed-device evidence.
 
 ## Rust call coordinators
 
@@ -400,7 +597,7 @@ build, linkage, original protected restore, Linked Devices, and device delivery 
 
 [Direct exports](../bindings/tinkle-sdk-ffi/src/direct_calls.rs) use [Commands](../crates/tinkle-sdk/src/direct_calls.rs) with owner and store scopes. SQLite retains a dial or selected ID, not peer credentials. The [direct fixture](../crates/tinkle-sdk/tests/support/direct_calls.rs) `direct_call_lost_dial_engine_receipt_redelivery_and_socket_fence` covers wrong owner, discovery, lost dial, signal checks, replacement, and terminal races. It is caller-side evidence, not every branch below.
 
-- `Calls/StartCall`, **managed** `Calls/GetCallConfiguration` — new non-self dial checks profile, media, and signal limit, persists a keyed request before sending, and selects a positive ID. Unknown failure looks up by key; recovery alone does not dial. Explicit matching start after a miss may reuse the request under 24 hours. Drop can leave the dial pending. **Open:** expired key and invalid configuration tests.
+- `Calls/StartCall`, **managed** `Calls/GetCallConfiguration` — a new non-self dial checks profile, media, and signal limit, persists a keyed request before sending, and selects a positive ID. A pending dial allows lookup by its original key only. A miss never sends another invitation, even within the first-use window. Drop can leave the dial pending.
 - `Calls/AcceptCall`, **managed** `Calls/AcknowledgeIncomingCall` — [answer](../crates/tinkle-sdk/src/direct_calls.rs) checks exact call, callee, profile, unexpired ringing, and configuration. Acknowledge before selection and accept. Validate the returned session; on accept error reread state and, if connecting/active, the private connection rather than resending. Drop may leave selection.
   - [Answer tests](../crates/tinkle-sdk/tests/support/direct_calls.rs): `answer_acknowledges_before_accept_and_opens_fresh_callee_lane` checks RPC order and a fresh callee lane without restart. `answer_denied_acknowledgement_never_selects_or_accepts` stops at acknowledgment; `answer_denied_accept_releases_selection_after_ringing_readback` checks release after a denied accept. [Swift lab source](../../messenger-mobile/modules/react-native-tinkle-sdk/tests/direct/Acceptance.swift) `testReturningDevicesAnswerRelayMediaAndHangUp` includes late sibling rejection. **Open:** cancellation between steps and ambiguous accept recovery.
 #### Typed discovery and terminal actions
@@ -418,7 +615,7 @@ The [summary exports](../bindings/tinkle-sdk-ffi/src/direct_calls.rs) require po
 
 - `discoverDirectCallSummary(owner, exact, known)` returns at most one summary. **Managed** `Calls/GetCall` checks an exact ID first, then a selected ID if no exact ID was supplied. Otherwise `discover` validates all list rows (≤256, unique IDs, participant, profile, revision, media, and state), skipping expired ringing/connecting and ended rows. Prefer the first live incoming invitation, then the first other eligible row. Only an empty selection permits a known-ID lookup or `None`. No selection write or retry. [Regression](../crates/tinkle-sdk/tests/support/direct_calls.rs): `incoming_call_cannot_hide_a_malformed_or_duplicate_row`.
 - `finishDirectCall(owner, call, intent, lane)` serializes read, dispatch, and readback on the socket. An already ended call releases matching selection without a mutation. After dispatch, confirmation requires an ended readback with higher revision and unchanged call ID, participants, requested media, and creation time. Both paths retire only the [matching lane](../crates/tinkle-sdk/src/direct_calls/terminal_tests.rs). Rediscover after interruption.
-  - A [per-socket set](../crates/tinkle-sdk/src/liveness.rs) records `(call ID, intent)` before dispatch. Duplicate pairs and new attempts at 256 entries are refused. Definite RPC refusal removes that pair; an ended read clears the call's entries and releases matching selection. An ambiguous attempt survives unrelated actions on that socket, not reconnect.
+  - A [per-socket map](../crates/tinkle-sdk/src/liveness.rs) records the original call observation and selection revision for `(call ID, intent)` before dispatch. Duplicate pairs and new attempts at 256 entries are refused. A definite RPC refusal removes that pair. Even a later ended read must match the original observation before clearing a pending entry. Release compares the original selection revision. An ambiguous attempt survives unrelated actions on that socket, not reconnect.
   - [Terminal tests](../crates/tinkle-sdk/tests/support/direct_calls.rs): `cancel_call_releases_selected_caller_after_ended_readback` checks selection and release. `decline_call_releases_selection_only_after_ended_readback`, `decline_call_rejects_caller_and_preserves_ringing_selection_on_denial`, and `intervening_decline_does_not_rearm_an_uncertain_cancel` cover Decline and duplicate suppression. `direct_call_lost_dial_engine_receipt_redelivery_and_socket_fence` rejects a stale lane and checks two concurrent End attempts cause one hangup. **Open:** set saturation and lost reply across reconnect.
 - [Core checks](../crates/tinkle-sdk/src/direct_calls/control.rs): `late_success_requires_original_active_owner_and_socket`, `denial_preserves_rpc_status_without_peer_text`, `exact_identity_and_terminal_revision_must_match` (helper-level identity and revision checks).
 - [FFI tests](../bindings/tinkle-sdk-ffi/src/direct_calls/tests.rs): `summary_round_trips_identity_media_and_deadlines`, `terminal_summary_uses_server_outcome_not_intent`, `malformed_summaries_fail_closed`, `typed_methods_reject_invalid_ids_and_missing_sessions`. **Open:** connected summary delivery, including wrong-ID replies and stale End lanes through generated bindings.
@@ -427,9 +624,9 @@ The [summary exports](../bindings/tinkle-sdk-ffi/src/direct_calls.rs) require po
 
 [Lane](../crates/tinkle-sdk/src/direct_calls/signals.rs) inherits direct scope. Session, cursor, and reports are in memory. `retire`, replacement, and socket loss invalidate use; dropping one operation does not retire the lane. The direct fixture above supplies positive and negative evidence where noted.
 
-- **Managed** `Calls/GetCallConnection`, `Calls/RestartCallConnection` — require selected connecting/active participant, matching session, positive generation, relay-only connection, and bounded signal size. Repair or nonfresh recovery can restart once then reread for a higher generation. Fixture checks generation advance and stale lane. **Open:** lost restart response and cancellation before reread.
+- **Managed** `Calls/GetCallConnection`, `Calls/RestartCallConnection` — require the original selection, a live participant, matching session, positive generation, unexpired relay-only credentials and bounded signal size. A saved session alone cannot resume a generation. After a restart, reread once for a higher generation. If the restart returned a valid receipt, the private read must match it. [Host cases](../crates/tinkle-sdk/src/sending/call_command_tests.rs) include lost reply, refused or interrupted preparation, and competing publication.
 - **Managed** `Calls/SendCallSignal`, `Calls/ListCallSignals`, `Calls/AcknowledgeCallSignals` — check payload size, direction, sequence echo, and first listed position/session/expiry. Reserve outbound bytes before dispatch; one identical transient retry. `nextEffect` loops at most three times, one outstanding effect. `acceptEffect` records application before ACK; redelivery can re-ACK without reapplying. Fixture checks duplicate offer, missing candidate target, and lost ACK; [unit test](../crates/tinkle-sdk/src/direct_calls/signals.rs#L497) `direct_signal_receipt_requires_the_issued_effect`. **Open:** host drop between engine application and acceptance.
-- `Calls/SetCallMediaState`, **managed** `Calls/ReportCallConnectionState` — [reportMedia](../crates/tinkle-sdk/src/direct_calls/signals.rs#L179) forwards caller sequence and booleans; `observeConnection` checks states 1–4 and increments its own counter. Check lane before and after, no automatic replay. [Fixture](../crates/tinkle-sdk/tests/support/direct_calls.rs) checks corrective media delivery; `direct_call_denied_media_requires_local_stop` covers denial through the report helper. **Open:** direct export sequencing and paired connection-report tests; [Swift use](../../messenger-mobile/modules/react-native-tinkle-sdk/ios/DirectCallEndpoint.swift#L79) is not an assertion.
+- `Calls/SetCallMediaState`, **managed** `Calls/ReportCallConnectionState` — [lane reports](../crates/tinkle-sdk/src/direct_calls/signals.rs) share monotonic counters between explicit and managed writers, with independent sequences for media and connection observations. A report belongs to one lane and may be submitted once. Voice-only calls reject camera enablement. The [host fixture](../crates/tinkle-sdk/tests/support/direct_calls.rs) checks corrective media delivery and denial. These tests do not establish capture or media transport.
 
 ### Group management and membership
 
@@ -440,10 +637,16 @@ SQLite journals are scoped by principal, device, and cache incarnation; relay cr
 - `Calls/CreateGroupCall`, `Calls/InviteGroupCallParticipants` — [management confirmation](../crates/tinkle-sdk/src/group_membership/management.rs#L222) checks legacy clearance and group owner or channel owner/admin with video-chat scope. Save reviewed evidence by revision before dispatch. Create checks optional schedule within a year and looks up returned ID. Invite checks exact displayed scheduled/live revision, one non-self user, cleared invite slot, and one positive receipt. Explicit recovery can repeat the keyed request; known created ID needs lookup only.
 - `Calls/StartScheduledGroupCall`, `Calls/CancelScheduledGroupCall` — same authority and journal, exact scheduled revision for dispatch. [Resolution](../crates/tinkle-sdk/src/group_membership/management.rs#L450) uses reread state, not the mutation reply. Recovery never resends these transitions. Dropping the handle does not cancel a scheduled call, and cancellation does not end a live call.
   - [Group management tests](../crates/tinkle-sdk/tests/support/group_management.rs): `scheduled_start_and_cancel_require_exact_revision_and_read_back_once` checks wrong owner, revision mismatch without dispatch, and one mutation followed by one readback (`Live` or `Cancelled`). The opposite command cannot reverse the observed transition. `scheduled_start_denial_reads_back_scheduled_without_retry` returns `Scheduled` after denial and clears pending evidence; this is not a successful Start.
-  - `group_management_confirm_restart_race_and_stale_handles` checks exact create/invite recovery, rejection of stale handles, and one Cancel losing to a concurrent start. **Open:** channel manager cases and explicit Cancel denial. [Raw refusal](../bindings/tinkle-sdk-ffi/src/service_catalog.rs) `group_management_raw_commands_are_refused_before_transport` covers seven names, not these outcomes.
+  - `group_management_confirm_restart_race_and_stale_handles` checks exact create/invite recovery, rejection of stale handles, and one Cancel losing to a concurrent start. Channel manager checks reject merged grants. A lost transition and an unchanged schedule remain unresolved. [Raw refusal](../bindings/tinkle-sdk-ffi/src/service_catalog.rs) `group_management_raw_commands_are_refused_before_transport` covers seven names, not these outcomes.
 - `Calls/JoinGroupCall`, `Calls/LeaveGroupCall` — [join](../crates/tinkle-sdk/src/group_membership.rs#L298) checks started call and media, stores selection, previous participant, and key before sending. Require changed participant and valid session. Existing selection recovers instead of rejoining; retained pending intent can support explicit retry. [Leave](../crates/tinkle-sdk/src/group_membership.rs#L554) verifies selected endpoint and private session, advances the journal and consumes the endpoint before sending, then clears selection on success. Lost waiter requires rediscovery. Local retirement is not Leave.
 - **Managed** `Calls/ListGroupCallParticipants`, `Calls/GetGroupCallConnection`, `Calls/RestartGroupCallConnection` — [refresh](../crates/tinkle-sdk/src/group_membership.rs#L192) requires one positive roster revision, ordered participants including self, bounded pages and distinct continuation tokens. Recheck exact private session and relay grants; reread once if none usable. [Recovery](../crates/tinkle-sdk/src/group_membership.rs#L380) can restart an existing peer; explicit repair consumes the old endpoint. On restart error other than definitive membership loss, reread rather than repeat. Require same participant/session and increased generation. Refresh error retires the endpoint; definite membership loss can clear selection.
-  - **[Membership fixture](../crates/tinkle-sdk/tests/support/group_membership.rs#L124):** `group_membership_disconnect_between_join_and_reply` checks wrong owner, recovery without duplicate join, refresh, restart, stale leave, and successful leave. **Open:** roster revision drift, invalid relay pages, and interrupted departure. [FFI roster test](../bindings/tinkle-sdk-ffi/src/group_membership.rs#L109) `roster_distinguishes_missing_state_from_explicit_false` is projection only.
+  - The [membership fixture](../crates/tinkle-sdk/tests/support/group_membership.rs) checks lost Join, stale Leave, revision drift, held permissions and disconnected restart. The [repair journal](../crates/tinkle-sdk-storage/src/group_membership.rs) stores a predecessor generation and binding digest, never a private session or relay credentials. When a restart was interrupted, recovery reads the still-unpublished winner; it does not restart that winner. A predecessor or mismatched binding remains unresolved. Dropping an undispatched reservation schedules a revision-checked rollback; process loss or a storage error can leave it unresolved. [FFI roster checks](../bindings/tinkle-sdk-ffi/src/group_membership.rs) cover projection only.
+
+### Group controls, presentations and history
+
+[Call control](../crates/tinkle-sdk/src/sending/direct/group_calls.rs) validates original request and response fields, including ordered invite IDs, exact participant incarnations, mandatory full replacements and media sequence/MID bounds. Acknowledgements do not grant permissions or prove current settings. The authenticated server must enforce room management, participant rank, media mappings and access. iOS keeps End disabled; a desktop host must review and confirm a current live call explicitly.
+
+The [visibility checks](../crates/tinkle-sdk/src/call_updates.rs) distinguish group and direct calls with equal numeric IDs. Replacing an endpoint retires overlapping older reports for its participation. A later Stop can withdraw the same presentation across a negotiation restart. Recovery never treats an admission response as capture consent. A deletion receipt must partition every requested history reference into deleted or unavailable in relative input order. Neither list removes messages. Held pages lose to deletion even when the response omits updates. [Returning fixtures](../crates/tinkle-sdk/src/sending/group_command_tests.rs) use scripted peers.
 
 ## Compatibility backlog and review boundary
 

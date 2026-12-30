@@ -1,9 +1,7 @@
 //! Native-only decisions; no evidence or RPC diagnostics in bridge-facing errors.
 use crate::FfiError;
-use prost::Message;
 use std::sync::Arc;
 use tinkle_sdk::billing as core;
-use tinkle_sdk_schema::proto as p;
 mod decisions;
 pub use decisions::*;
 
@@ -35,28 +33,9 @@ pub fn billing_verification_outcome(
     bytes: Vec<u8>,
     sku: String,
 ) -> Result<BillingOutcome, FfiError> {
-    let invalid = || error(core::DecisionError::Invalid);
-    let (result, entitlements) = match reply {
-        BillingReply::Submission => {
-            let r =
-                p::VerifyStorePurchaseResponse::decode(bytes.as_slice()).map_err(|_| invalid())?;
-            (r.result, r.entitlements)
-        }
-        BillingReply::Recovery => {
-            let r = p::GetPaymentResponse::decode(bytes.as_slice()).map_err(|_| invalid())?;
-            let Some(p::get_payment_response::Outcome::Verification(v)) = r.outcome else {
-                return Err(invalid());
-            };
-            (Some(v), r.entitlements)
-        }
-    };
     Ok(
-        match core::verification_outcome(
-            result.ok_or_else(invalid)?,
-            entitlements.ok_or_else(invalid)?,
-            &sku,
-        )
-        .map_err(error)?
+        match core::verification_reply(&bytes, &sku, matches!(reply, BillingReply::Recovery))
+            .map_err(error)?
         {
             core::VerificationOutcome::Pending => BillingOutcome::Pending,
             core::VerificationOutcome::NotCompleted => BillingOutcome::NotCompleted,
@@ -142,7 +121,7 @@ pub enum BillingVerificationPlan {
 }
 
 #[derive(uniffi::Object)]
-pub struct BillingOriginalVerification(core::OriginalVerification);
+pub struct BillingOriginalVerification(core::OriginalVerification, Host);
 
 #[uniffi::export]
 impl BillingOriginalVerification {
@@ -150,7 +129,7 @@ impl BillingOriginalVerification {
         self.0.lookup()
     }
     pub fn exact_retry(&self, failure: FfiError) -> Result<Vec<u8>, FfiError> {
-        self.0.replay(classify(&failure)).ok_or(failure)
+        self.0.replay(&self.1, classify(&failure)).ok_or(failure)
     }
 }
 
@@ -162,8 +141,9 @@ pub fn billing_plan_verification(
     intent_id: Option<String>,
     signed_transaction: String,
 ) -> Result<BillingVerificationPlan, FfiError> {
+    let host = Host(host);
     match core::plan_verification(
-        &Host(host),
+        &host,
         &transaction_key,
         request_id,
         intent_id,
@@ -173,7 +153,7 @@ pub fn billing_plan_verification(
     {
         core::VerificationPlan::Submit(request) => Ok(BillingVerificationPlan::Submit { request }),
         core::VerificationPlan::Recover(original) => Ok(BillingVerificationPlan::Recover {
-            original: Arc::new(BillingOriginalVerification(original)),
+            original: Arc::new(BillingOriginalVerification(original, host)),
         }),
     }
 }

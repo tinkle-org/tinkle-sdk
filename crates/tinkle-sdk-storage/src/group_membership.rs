@@ -5,6 +5,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior};
 pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS group_membership_v1(
  principal TEXT NOT NULL, device TEXT NOT NULL, revision INTEGER NOT NULL,
  selected INTEGER CHECK(selected>0), receipt TEXT, digest BLOB,
+ repair BLOB CHECK(repair IS NULL OR (length(repair)=40 AND selected IS NOT NULL)),
  PRIMARY KEY(principal,device));
  CREATE TABLE IF NOT EXISTS group_join_v1(principal TEXT NOT NULL, device TEXT NOT NULL,
  call INTEGER NOT NULL CHECK(call>0), previous INTEGER NOT NULL CHECK(previous>=0),
@@ -21,11 +22,20 @@ pub struct JoinIntent {
     pub key: String,
 }
 
+/// A pending compare-and-replace that has not been handed to a peer. The
+/// binding is a digest, never the device's private session or relay grants.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Repair {
+    pub generation: u64,
+    pub binding: [u8; 32],
+}
+
 #[derive(Default)]
 pub struct State {
     pub revision: i64,
     pub selected: Option<i64>,
     pub pending: Option<JoinIntent>,
+    pub repair: Option<Repair>,
 }
 
 /// All journal operations compare the captured incarnation *inside* their SQLite transaction.
@@ -108,14 +118,34 @@ impl Journal<'_> {
         Ok(value)
     }
     fn state(&self, tx: &rusqlite::Transaction<'_>, call: i64) -> Result<State, StorageError> {
-        let (revision, selected) = tx
-            .query_row(
-                "SELECT revision,selected FROM group_membership_v1 WHERE principal=? AND device=?",
-                (self.principal, self.device),
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+        let query = if Storage::has_column(tx, "group_membership_v1", "repair")? {
+            "SELECT revision,selected,repair FROM group_membership_v1 WHERE principal=? AND device=?"
+        } else {
+            "SELECT revision,selected,NULL FROM group_membership_v1 WHERE principal=? AND device=?"
+        };
+        let (revision, selected, marker): (i64, Option<i64>, Option<Vec<u8>>) = tx
+            .query_row(query, (self.principal, self.device), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?
             .unwrap_or_default();
+        let repair = if let Some(bytes) = marker {
+            let (generation, binding) = bytes
+                .split_first_chunk::<8>()
+                .ok_or(StorageError::IntentConflict)?;
+            let generation = u64::from_be_bytes(*generation);
+            if generation == 0 || generation == u64::MAX || selected.is_none() {
+                return Err(StorageError::IntentConflict);
+            }
+            Some(Repair {
+                generation,
+                binding: binding
+                    .try_into()
+                    .map_err(|_| StorageError::IntentConflict)?,
+            })
+        } else {
+            None
+        };
         let pending = tx
             .query_row(
                 "SELECT previous,key FROM group_join_v1 WHERE principal=? AND device=? AND call=?",
@@ -133,6 +163,7 @@ impl Journal<'_> {
             revision,
             selected,
             pending,
+            repair,
         })
     }
     pub fn read(&self, call: i64) -> Result<State, StorageError> {
@@ -167,10 +198,39 @@ impl Journal<'_> {
                 for j in joins {if self.state(tx,j.call)?.pending.as_ref()!=Some(j){return Err(StorageError::IntentConflict)}}
                 tx.execute("UPDATE group_membership_v1 SET receipt=?,digest=? WHERE principal=? AND device=?",(token,digest.as_slice(),p.0,p.1))?;
             } else {
-                tx.execute("INSERT INTO group_membership_v1 VALUES(?,?,1,?,?,?)",(p.0,p.1,selected,token,digest.as_slice()))?;
+                tx.execute("INSERT INTO group_membership_v1(principal,device,revision,selected,receipt,digest) VALUES(?,?,1,?,?,?)",(p.0,p.1,selected,token,digest.as_slice()))?;
                 for j in joins {self.insert(tx,j)?;}
             }
             Ok(())
+        })
+    }
+    /// Claim one restart before dispatch. Do not consume a pending Join key or
+    /// replace a previous unresolved generation, including after reconnect.
+    pub fn begin_repair(
+        &self,
+        expected: i64,
+        call: i64,
+        repair: Repair,
+    ) -> Result<i64, StorageError> {
+        self.transaction(TransactionBehavior::Immediate, |tx| {
+            if !Storage::has_column(tx, "group_membership_v1", "repair")? {
+                // Upgrade an existing v1 cache under the same writer as the first repair.
+                tx.execute_batch("ALTER TABLE group_membership_v1 ADD COLUMN repair BLOB CHECK(repair IS NULL OR (length(repair)=40 AND selected IS NOT NULL));")?;
+            }
+            let state = self.state(tx, call)?;
+            if state.revision != expected || state.repair.is_some()
+                || state.selected.is_some_and(|id| id != call)
+                || call <= 0 || repair.generation == 0 || repair.generation == u64::MAX {
+                return Err(StorageError::IntentConflict);
+            }
+            let next = expected.checked_add(1).ok_or(StorageError::IntentConflict)?;
+            let mut bytes = [0; 40];
+            bytes[..8].copy_from_slice(&repair.generation.to_be_bytes());
+            bytes[8..].copy_from_slice(&repair.binding);
+            tx.execute("INSERT INTO group_membership_v1(principal,device,revision,selected,repair) VALUES(?,?,?,?,?)
+                ON CONFLICT(principal,device) DO UPDATE SET revision=excluded.revision,selected=excluded.selected,repair=excluded.repair",
+                (self.principal,self.device,next,call,bytes.as_slice()))?;
+            Ok(next)
         })
     }
     /// Compare the slot version, then atomically replace the selection and just this call's job.
@@ -183,7 +243,12 @@ impl Journal<'_> {
         pending: Option<&JoinIntent>,
     ) -> Result<i64, StorageError> {
         self.transaction(TransactionBehavior::Immediate,|tx|{
-            if self.state(tx,call)?.revision!=expected || pending.is_some_and(|j|j.call!=call){return Err(StorageError::IntentConflict)}
+            let state = self.state(tx,call)?;
+            if state.revision!=expected || pending.is_some_and(|j|j.call!=call){return Err(StorageError::IntentConflict)}
+            if state.repair.is_some() {
+                if state.selected != Some(call) { return Err(StorageError::IntentConflict); }
+                tx.execute("UPDATE group_membership_v1 SET repair=NULL WHERE principal=? AND device=?", (self.principal,self.device))?;
+            }
             let next=expected.checked_add(1).ok_or(StorageError::IntentConflict)?;
             tx.execute("INSERT INTO group_membership_v1(principal,device,revision,selected) VALUES(?,?,?,?) ON CONFLICT(principal,device) DO UPDATE SET revision=excluded.revision,selected=excluded.selected",(self.principal,self.device,next,selected))?;
             tx.execute("DELETE FROM group_join_v1 WHERE principal=? AND device=? AND call=?",(self.principal,self.device,call))?;
@@ -196,6 +261,50 @@ impl Journal<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn group_repair_upgrades_legacy_selection_and_consumes_marker_with_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repair.sqlite");
+        let open = || Storage::open(path.to_str().unwrap()).unwrap();
+        let repair = Repair {
+            generation: u64::MAX - 1,
+            binding: [4; 32],
+        };
+        let job = JoinIntent {
+            call: 17,
+            previous: 8,
+            key: "018bcfe5-6800-7000-8000-000000000001".into(),
+        };
+        {
+            let db = open();
+            db.lock().unwrap().execute_batch("DROP TABLE group_membership_v1;
+                CREATE TABLE group_membership_v1(principal TEXT NOT NULL,device TEXT NOT NULL,
+                revision INTEGER NOT NULL,selected INTEGER CHECK(selected>0),receipt TEXT,digest BLOB,
+                PRIMARY KEY(principal,device));").unwrap();
+            let j = db.group_journal("user:1", "device", 0);
+            j.import("legacy", &[2; 32], Some(17), std::slice::from_ref(&job))
+                .unwrap();
+            assert!(j.read(17).unwrap().repair.is_none());
+            assert_eq!(j.begin_repair(1, 17, repair).unwrap(), 2);
+        }
+        let db = open();
+        let j = db.group_journal("user:1", "device", 0);
+        let row = j.read(17).unwrap();
+        assert!(row.repair == Some(repair));
+        assert_eq!(row.pending, Some(job));
+        assert!(j.begin_repair(2, 17, repair).is_err());
+        assert!(j.replace(1, 17, None, None).is_err());
+        assert!(j.replace(2, 18, Some(18), None).is_err());
+        assert!(j.read(17).unwrap().repair == Some(repair));
+        j.replace(2, 17, Some(17), None).unwrap();
+        let row = j.read(17).unwrap();
+        assert!(row.repair.is_none() && row.pending.is_none());
+        assert_eq!(row.selected, Some(17));
+        j.begin_repair(3, 17, repair).unwrap();
+        db.clear_principal("user:1").unwrap();
+        assert!(j.read(17).is_err());
+    }
+
     #[test]
     fn transient_group_journal_cannot_acknowledge_legacy_import_or_stage_a_mutation() {
         let db = Storage::open_in_memory().unwrap();

@@ -117,7 +117,7 @@ pub mod store;
 
 pub use client::{
     FfiCloudSyncStatus, FfiDialogsRequest, FfiHistoryRequest, FfiLoadPolicy, FfiReconcileStatus,
-    FfiSubscribeResponse, FfiSyncEvent, TargetSub, TinkleClient,
+    FfiSubscribeResponse, FfiSyncEvent, SyncStatusSubscription, TargetSub, TinkleClient,
 };
 pub use config::{
     ClientConfigFfi, ClientInfoFfi, ClientOptionsFfi, ServerTrustFfi, TrustSourceFfi,

@@ -66,7 +66,7 @@ pub struct ServerTrustFfi {
 
 impl ServerTrustFfi {
     /// Require a 32-byte public pin and validate its value and scope before construction.
-    fn core(self) -> Result<tinkle_sdk::ServerTrust, FfiError> {
+    pub(crate) fn core(self) -> Result<tinkle_sdk::ServerTrust, FfiError> {
         let trust = tinkle_sdk::ServerTrust {
             server_public_key: self
                 .server_public_key

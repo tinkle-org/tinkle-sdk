@@ -30,6 +30,8 @@ pub(crate) mod authorization;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod billing;
 #[cfg(not(target_arch = "wasm32"))]
+mod boost_inventory;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod cache_projector;
 #[cfg(not(target_arch = "wasm32"))]
 mod cache_search;
@@ -132,6 +134,8 @@ pub mod thread_messages;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use chats::{Chat, ChatId, MessageThread};
+#[cfg(not(target_arch = "wasm32"))]
+pub use client::cloud::SyncStatusSubscription;
 #[cfg(not(target_arch = "wasm32"))]
 pub use client::content_settings::{SensitiveContentOutcome, SensitiveContentPreference};
 #[cfg(not(target_arch = "wasm32"))]

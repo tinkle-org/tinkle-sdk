@@ -50,6 +50,11 @@ asynchronous enqueue. Host copies of secret bytes must be erased. See
 retirement-observation, and cleanup contracts.
 
 Use `SqliteStorage` for shared cache/cursor commits, or supply `FfiCursorStore`.
+For a new private allocation only, call `openAsync` and persist `databaseIdentity()`
+with independent file proof in protected storage. On restart verify that proof and
+pass the original identity to `openExistingAsync`. Never fall back to creation on
+failure: missing work is not an empty outbox. The identity survives a principal
+wipe; it does not authorize a user or detect a copy of the original database.
 Authorization keys must not enter the application database. Hosts supply
 `FfiPlatformMediaPreparer` for platform codecs and retain each invocation's
 input/output leases until native work actually completes. These implementations

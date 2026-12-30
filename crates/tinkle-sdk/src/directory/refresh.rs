@@ -12,6 +12,13 @@ use tinkle_sdk_storage::directory::DirectoryChange as Write;
 #[path = "tests.rs"]
 mod tests;
 
+#[cfg(test)]
+impl super::UserIngress {
+    pub(crate) async fn drain_sidecar_peers(&mut self) -> Result<(), E> {
+        self.scope.drain_peers().await
+    }
+}
+
 impl Scope {
     /// Both basic refresh and domain sidecars consume the original directory CAS.
     pub(super) async fn commit_basic(&mut self, mut rows: Vec<DirectoryPeer>) -> Result<(), E> {
@@ -108,22 +115,19 @@ impl Scope {
             .bound_transfer_generation()
             .ok_or_else(changed)?
             .account_updates;
-        let mut ids = demand.take_peers();
-        ids.retain(|&id| id != self.owner);
-        if ids.is_empty() {
+        let Some(mut batch) = demand.claim_peers(self.owner) else {
             return Ok(());
-        }
+        };
         // Only rebase over our own removals. A command, other client or wipe
         // still rejects the entire scan. Never reuse the affected replies.
-        let mut retry = RetryPeers(demand, ids);
         let key = self.key.clone();
-        let peers = retry.1.clone();
+        let peers = batch.ids.clone();
         self.check().await?;
         self.key = self
             .client
             .cloud_db(move |db| db.withdraw_during_scan(key, peers))
             .await?;
-        self.withdrawn.extend(retry.1.drain(..));
+        self.withdrawn.extend(batch.ids.drain(..));
         if self.withdrawn.len() > 128 {
             return Err(changed());
         }
@@ -149,13 +153,6 @@ impl Scope {
         };
         self.check().await?;
         Ok(result)
-    }
-}
-
-struct RetryPeers<'a>(&'a crate::account_sync::Demand, Vec<i64>);
-impl Drop for RetryPeers<'_> {
-    fn drop(&mut self) {
-        self.0.retry_peers(&self.1);
     }
 }
 

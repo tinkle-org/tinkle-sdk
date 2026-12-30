@@ -87,7 +87,7 @@ pub struct ChatRevisionSubscription {
     db: Arc<Storage>,
     incarnation: u64,
     wake: watch::Receiver<()>,
-    delivered: Mutex<Option<i64>>,
+    delivered: Mutex<(Option<i64>, Option<u128>)>,
     reading: Arc<Mutex<()>>,
     stop: CancelToken,
 }
@@ -186,24 +186,39 @@ impl ChatRevisionSubscription {
             self.check()?;
             // Mark hints seen *before* the read. A commit during it remains observable.
             wake.borrow_and_update();
-            let seen = *last;
+            let session = self
+                .client
+                .session_generation()
+                .ok()
+                .and_then(|g| self.client.session_state.preference_epoch(&g).map(|v| v.0));
+            let retired = last.1.filter(|&old| Some(old) != session);
+            let seen = last.0;
             let revision = self
-                .read(move |db, p, i| db.chat_revision(p, i, seen))
+                .read(move |db, p, i| {
+                    if let Some(original) = retired {
+                        db.retire_call_session(p, original)?;
+                        db.retire_daily_session(p, original)?;
+                        db.retire_billing_session(p, original)?;
+                    }
+                    db.chat_revision(p, i, seen)
+                })
                 .await?;
+            last.1 = session;
             #[cfg(test)]
             if first_probe {
                 first_probe = false;
                 super::snapshots::tests::after_selection().await;
             }
             if let Some(revision) = revision {
-                if !self
-                    .read(move |db, p, i| db.chat_still_current(p, i, Some(revision)))
+                if self
+                    .read(move |db, p, i| db.chat_revision(p, i, Some(revision)))
                     .await?
+                    .is_some()
                 {
                     continue;
                 }
                 self.check()?;
-                *last = Some(revision);
+                last.0 = Some(revision);
                 return Ok(Some(ChatRevision { revision }));
             }
             tokio::select! {

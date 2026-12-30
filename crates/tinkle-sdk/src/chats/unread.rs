@@ -5,6 +5,7 @@ use super::{
     Chat, ChatMessage, LocalCoverage, MessageThread,
 };
 use crate::TinkleError;
+use std::sync::Arc;
 use tinkle_sdk_schema::{methods::messagesservice as rpc, proto as p};
 use tinkle_sdk_storage::{
     unread::{Kind, Request},
@@ -279,7 +280,11 @@ impl Chat {
         {
             return Err(invalid());
         }
-        let generation = self.client.session_generation()?;
+        let generation = self
+            .client
+            .bound_transfer_generation()
+            .cloned()
+            .map_or_else(|| self.client.session_generation(), Ok)?;
         let caller = self.client.for_session_generation(generation.clone());
         caller.check_read_owner(owner)?;
         let request = self.read_request(root, kind);
@@ -296,15 +301,26 @@ impl Chat {
             .await?;
         self.scope.check(&caller)?;
         let (result, repair) = caller.dispatch_read(owner, request, id, proof).await?;
-        repair?;
-        caller.check_read_owner(owner)?;
-        self.scope.check(&caller)?;
-        result.map_err(|mut err| {
+        // Denial withdraws ACTIVE and a lost reply can close the socket. Only a
+        // sanitized failure may still be delivered on the original identity.
+        if let Err(mut err) = result {
+            self.scope.check_identity(&caller)?;
+            if !caller
+                .session_state
+                .generation()
+                .is_some_and(|current| Arc::ptr_eq(&current, &generation))
+            {
+                return Err(super::closed());
+            }
             if let TinkleError::Syntra(syntra_core::SyntraError::Rpc { message, .. }) = &mut err {
                 message.clear();
             }
-            err
-        })
+            return Err(err);
+        }
+        repair?;
+        caller.check_read_owner(owner)?;
+        self.scope.check(&caller)?;
+        result
     }
 }
 
@@ -379,6 +395,9 @@ impl crate::Client {
         // boundary; the original database, enrollment and wipe fence still apply.
         let (done, completion) = oneshot::channel::<()>();
         let socket = generation.clone();
+        let incarnation = proof.incarnation();
+        let caller = self.with_command_cache(owner, proof.clone(), None);
+        let cache = db.clone();
         let finish = tokio::spawn(async move {
             let _keep = (permit, producer);
             tokio::select! {
@@ -393,7 +412,12 @@ impl crate::Client {
             Ok::<_, TinkleError>(())
         });
         self.check_read_owner(owner)?;
-        let api = self.messages();
+        #[cfg(test)]
+        if let Ok((entered, release)) = RESERVED.try_with(Clone::clone) {
+            entered.notify_one();
+            release.notified().await;
+        }
+        let api = caller.messages();
         let target = Some(t);
         let result = match (kind, root, id) {
             (Kind::Markers, None, Some(max_id)) => api
@@ -426,8 +450,20 @@ impl crate::Client {
         };
         drop(done);
         let repair = finish.await.unwrap_or_else(|_| Err(super::closed()));
+        // Repair may have finished on socket closure. A wipe is not a best-effort
+        // repair failure: neither caller may deliver into the replacement cache.
+        let principal = format!("user:{owner}");
+        let current = super::read_db(move || cache.cache_principal_incarnation(&principal)).await?;
+        if current != incarnation {
+            return Err(super::closed());
+        }
         Ok((result, repair))
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static RESERVED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 macro_rules! read_api {

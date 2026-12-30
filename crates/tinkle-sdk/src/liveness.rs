@@ -52,21 +52,44 @@ impl Drop for ClientOwner {
 
 /// Local identity of exactly one socket/Core generation, never a credential.
 pub(crate) struct LiveGeneration {
-    /// An admission on this socket that has never handed a peer to the host. Never persisted.
-    pub(crate) fresh_direct_call: std::sync::atomic::AtomicI64,
+    /// Socket-only admission and last issued endpoint. Never persisted.
+    pub(crate) fresh_direct_call: std::sync::Mutex<Option<crate::direct_calls::Admission>>,
     pub(crate) direct_peer: std::sync::atomic::AtomicU64,
-    pub(crate) direct_terminal: tokio::sync::Mutex<
-        std::collections::HashSet<(i64, crate::direct_calls::control::Terminal)>,
-    >,
+    pub(crate) direct_terminal: tokio::sync::Mutex<crate::direct_calls::control::Attempts>,
     /// Journal version of the endpoint handed to the group media host on this socket.
     pub(crate) group_endpoint: std::sync::atomic::AtomicI64,
+    pub(crate) call_visibility: crate::call_updates::Visibility,
+    display_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
+    pub(crate) daily_revision: std::sync::atomic::AtomicU64,
+    pub(crate) daily_confirmed: std::sync::atomic::AtomicU64,
+    pub(crate) daily_unsupported: AtomicBool,
     pub(crate) dialogs: crate::chats::DialogDemand,
     pub(crate) activity: crate::chats::LiveActivity,
     pub(crate) engagement_dispatch: Arc<tokio::sync::RwLock<()>>,
     pub(crate) channel_dispatch: Arc<tokio::sync::RwLock<()>>,
+    /// Invalidates an overlapping private recents read, not a catalog revision.
+    pub(crate) sticker_recents: std::sync::atomic::AtomicU64,
+    /// Supersedes collection reads without turning a receipt into catalog state.
+    pub(crate) sticker_catalog: std::sync::atomic::AtomicU64,
+    pub(crate) sticker_confirmed: std::sync::atomic::AtomicU64,
+    pub(crate) sticker_pending: AtomicBool,
+    pub(crate) sticker_unsupported: AtomicBool,
+    /// Local overlap fence only. Bot replies carry no settings revision.
+    pub(crate) bot_settings: std::sync::atomic::AtomicU64,
+    /// Invalidates committed observations only when exact withdrawal is insufficient.
+    pub(crate) bot_observations: std::sync::atomic::AtomicU64,
+    pub(crate) bot_writers: std::sync::atomic::AtomicUsize,
+    /// Local invalidation only. Never compare an inventory revision with a room revision.
+    pub(crate) boost_changes: std::sync::atomic::AtomicU64,
+    pub(crate) boost_writers: std::sync::atomic::AtomicUsize,
+    pub(crate) inventory: std::sync::OnceLock<Arc<crate::boost_inventory::Scope>>,
+    /// Odd while a private billing command is in flight. Hints advance by two.
+    pub(crate) billing_changes: std::sync::atomic::AtomicU64,
+    pub(crate) billing_supply: crate::billing::display::Supply,
     pub(crate) cloud: crate::cloud_config::RefreshState,
     pub(crate) account_updates: crate::account_sync::Demand,
     pub(crate) account_incarnation: std::sync::OnceLock<u64>,
+    pub(crate) message_deployment: std::sync::OnceLock<String>,
     pub(crate) profile: std::sync::OnceLock<Arc<crate::client::self_profile::ProfileDemand>>,
     pub(crate) open: AtomicBool,
     /// Local lifecycle retirement must never masquerade as unexpected authenticated loss.
@@ -80,6 +103,40 @@ pub(crate) struct LiveGeneration {
     pub(crate) terminal_failure: AtomicBool,
 }
 impl LiveGeneration {
+    pub(crate) fn bind_display(&self) {
+        self.display_runtime
+            .get_or_init(tokio::runtime::Handle::current);
+    }
+
+    /// Retire exactly the previous display lease. Observers independently
+    /// check for a missed retirement before serving their next revision.
+    pub(crate) fn retire_displays(&self, session: u128) {
+        let (Some(runtime), Some(profile)) = (self.display_runtime.get(), self.profile.get())
+        else {
+            return;
+        };
+        let db = profile.db.clone();
+        let principal = format!("user:{}", profile.owner);
+        runtime.spawn_blocking(move || {
+            let _ = db.retire_call_session(&principal, session);
+            let _ = db.retire_daily_session(&principal, session);
+            let _ = db.retire_billing_session(&principal, session);
+        });
+    }
+
+    pub(crate) fn daily_pending(&self) -> bool {
+        self.profile.get().is_some()
+            && self.daily_revision.load(Ordering::SeqCst)
+                != self.daily_confirmed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn sticker_work_pending(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.profile.get().is_some()
+            && (self.sticker_pending.load(SeqCst)
+                || self.sticker_catalog.load(SeqCst) != self.sticker_confirmed.load(SeqCst))
+    }
+
     /// Allocate fresh open/closed fences with failure classification still pending.
     pub(crate) fn new(returning: bool, source_revision: u64) -> Arc<Self> {
         Arc::new(Self {
@@ -87,13 +144,32 @@ impl LiveGeneration {
             direct_peer: Default::default(),
             direct_terminal: Default::default(),
             group_endpoint: Default::default(),
+            call_visibility: Default::default(),
+            display_runtime: Default::default(),
+            daily_revision: Default::default(),
+            daily_confirmed: Default::default(),
+            daily_unsupported: Default::default(),
             dialogs: Default::default(),
             activity: Default::default(),
             engagement_dispatch: Default::default(),
             channel_dispatch: Default::default(),
+            sticker_recents: Default::default(),
+            sticker_catalog: Default::default(),
+            sticker_confirmed: Default::default(),
+            sticker_pending: Default::default(),
+            sticker_unsupported: Default::default(),
+            bot_settings: Default::default(),
+            bot_observations: Default::default(),
+            bot_writers: Default::default(),
+            boost_changes: Default::default(),
+            boost_writers: Default::default(),
+            inventory: Default::default(),
+            billing_changes: Default::default(),
+            billing_supply: Default::default(),
             cloud: Default::default(),
             account_updates: Default::default(),
             account_incarnation: Default::default(),
+            message_deployment: Default::default(),
             profile: Default::default(),
             open: AtomicBool::new(true),
             retiring: AtomicBool::new(false),

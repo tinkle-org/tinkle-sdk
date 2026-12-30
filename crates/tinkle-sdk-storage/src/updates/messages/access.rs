@@ -54,12 +54,63 @@ impl Storage {
         proof.message_admission = MessageAdmission::Live {
             boundary,
             floor: Self::generation_floor(&tx, p)?,
+            entity_epoch: Self::entity_read_epoch(&tx, p)?,
         };
         Ok(Some(proof))
     }
 }
 
 impl DialogCacheFence {
+    /// Bind only this receipt to the original live epoch. Its withdrawal worker
+    /// shares the counter, never a new snapshot of the principal or target.
+    #[doc(hidden)]
+    pub fn track_reply_room(&mut self, id: i64) {
+        if let MessageAdmission::Live { entity_epoch, .. } = self.message_admission {
+            self.reply_room = Some(ReplyRoomEpoch {
+                id,
+                expected: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(entity_epoch)),
+            });
+        }
+    }
+
+    /// Creation does not name its room until the reply. Check that room against
+    /// the pre-dispatch access boundary, even if no cache row existed at the time.
+    #[doc(hidden)]
+    pub fn check_reply_room(&self, db: &Storage, id: i64) -> Result<(), StorageError> {
+        let MessageAdmission::Live {
+            boundary,
+            floor,
+            entity_epoch,
+        } = self.message_admission
+        else {
+            return Err(StorageError::CacheScopeChanged);
+        };
+        let entity_epoch = self
+            .reply_room
+            .as_ref()
+            .filter(|r| r.id == id)
+            .map_or(entity_epoch, |r| {
+                r.expected.load(std::sync::atomic::Ordering::SeqCst)
+            });
+        let p = &self.snapshot.principal;
+        let target = format!("target:room:{id}");
+        let mut conn = db.lock()?;
+        let tx = conn.transaction()?;
+        let now = Storage::message_scope_tx(&tx, p, &target)?;
+        if id <= 0 || !now.valid || now.database_id != self.snapshot.database_id
+            || now.incarnation != self.incarnation || now.entity_epoch != entity_epoch
+            || Storage::generation_floor(&tx, p)? != floor
+            || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversation_quarantine WHERE principal=?1 AND target=?2)
+                    OR EXISTS(SELECT 1 FROM message_access_v1 WHERE principal=?1 AND target=?2 AND boundary>?3)",
+                params![p, target, boundary], |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        Ok(())
+    }
+
     /// A proof captured after a socket could have queued notifications can
     /// authorize withdrawals and repair demand, but never a queued body.
     pub fn for_message_repair(mut self) -> Self {
@@ -124,6 +175,7 @@ impl DialogCacheFence {
         for target in hidden {
             withdraw(&tx, p, deployment, target)?;
         }
+        recovery::disarm(&tx, p, deployment, denied, removed.iter())?;
         if !current() {
             return Err(StorageError::CacheScopeChanged);
         }
@@ -142,7 +194,9 @@ impl DialogCacheFence {
         let (boundary, floor) = match self.message_admission {
             MessageAdmission::Snapshot => return Ok(scope.snapshot == self.snapshot),
             MessageAdmission::RepairOnly => return Ok(false),
-            MessageAdmission::Live { boundary, floor } => (boundary, floor),
+            MessageAdmission::Live {
+                boundary, floor, ..
+            } => (boundary, floor),
         };
         let p = &self.snapshot.principal;
         // Stream authority is absolute. For a body-only withdrawal an older
@@ -170,8 +224,9 @@ pub(super) fn retry(
     after: &str,
 ) -> Result<(), StorageError> {
     let mut stmt = tx.prepare(
-        "SELECT DISTINCT target FROM message_retry_v1 WHERE principal=? AND deployment=? AND target>?
-         ORDER BY target LIMIT 100",
+        "SELECT target FROM message_retry_v1 WHERE principal=?1 AND deployment=?2 AND target>?3
+         UNION SELECT target FROM message_negative_v1
+         WHERE principal=?1 AND deployment=?2 AND target>?3 AND hidden=1 ORDER BY target LIMIT 100",
     )?;
     let targets = stmt
         .query_map(params![p, deployment, after], |r| r.get::<_, String>(0))?
@@ -181,7 +236,9 @@ pub(super) fn retry(
         tx.execute(
             "INSERT INTO message_tombstones(principal,conversation_key,message_id)
              SELECT principal,target,message_id FROM message_retry_v1
-             WHERE principal=? AND deployment=? AND target=? AND message_id>0
+             WHERE principal=?1 AND deployment=?2 AND target=?3 AND message_id>0
+             UNION ALL SELECT principal,target,message_id FROM message_negative_v1
+             WHERE principal=?1 AND deployment=?2 AND target=?3 AND hidden=1 AND message_id>0
              ON CONFLICT(principal,conversation_key,message_id) DO NOTHING",
             key,
         )?;
@@ -192,6 +249,10 @@ pub(super) fn retry(
         )?;
         tx.execute(
             "DELETE FROM message_retry_v1 WHERE principal=? AND deployment=? AND target=?",
+            key,
+        )?;
+        tx.execute(
+            "DELETE FROM message_negative_v1 WHERE principal=? AND deployment=? AND target=? AND hidden=1",
             key,
         )?;
     }
@@ -285,7 +346,8 @@ impl Pass {
             "SELECT EXISTS(SELECT 1 FROM message_access_v1 a JOIN message_repairs_v1 r
                 USING(principal,target,deployment) JOIN conversation_quarantine USING(principal,target)
                 WHERE a.principal=?1 AND a.target=?2 AND a.deployment=?3 AND r.pass=?4)
-             AND NOT EXISTS(SELECT 1 FROM message_retry_v1 WHERE principal=?1 AND target=?2)",
+             AND NOT EXISTS(SELECT 1 FROM message_retry_v1 WHERE principal=?1 AND target=?2)
+             AND NOT EXISTS(SELECT 1 FROM message_negative_v1 WHERE principal=?1 AND target=?2)",
             params![self.principal, target, deployment, self.id], |row| row.get(0),
         )?)
     }

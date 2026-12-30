@@ -75,7 +75,7 @@ async fn assert_withdrawn(client: &Client) {
 }
 
 #[tokio::test]
-async fn text_sidecars_finish_before_failed_outbox_settlement() {
+async fn failed_outbox_settlement_withholds_text_sidecars() {
     let f = Fixture::new().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("send-cas.sqlite");
@@ -113,11 +113,7 @@ async fn text_sidecars_finish_before_failed_outbox_settlement() {
                 .await,
             Err(SendError::Storage)
         ));
-        if matches {
-            assert_basic(&client, &f, "live reply").await;
-        } else {
-            assert_withdrawn(&client).await;
-        }
+        assert_withdrawn(&client).await;
         let calls = f.state.lock().unwrap().application_calls;
         let job = client
             .sending()
@@ -132,16 +128,74 @@ async fn text_sidecars_finish_before_failed_outbox_settlement() {
 }
 
 #[tokio::test]
+async fn failed_media_settlement_does_not_release_a_matching_user() {
+    let f = Fixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("media-cas.sqlite");
+    let (client, _) = manual(&f, &path).await;
+    seed(&client, &f).await;
+    enqueue_media(&client, "media").await;
+    let sql = rusqlite::Connection::open(path).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER reject_media BEFORE UPDATE ON outgoing_jobs
+         WHEN NEW.state=16 BEGIN SELECT RAISE(ABORT,'blocked'); END;",
+    )
+    .unwrap();
+    let mut message = body();
+    message.message.clear();
+    message.media = Some(Media {
+        media: Some(media::Media::Photo(Photo {
+            file_id: 81,
+            ..Default::default()
+        })),
+    });
+    reply(
+        &f,
+        messages::SEND_MEDIA,
+        SendMediaResponse {
+            message: Some(message),
+            send_status: Some(status()),
+            users: vec![data("not committed", None)],
+            ..Default::default()
+        },
+    );
+    let sending = client.sending();
+    assert!(matches!(
+        sending.resume("media".into(), SendRetry::Never, None).await,
+        Err(SendError::Storage)
+    ));
+    assert_eq!(
+        sending.get("media".into()).await.unwrap().state,
+        S::ActionDispatching
+    );
+    assert_withdrawn(&client).await;
+    client.stop().await;
+}
+
+#[tokio::test]
 async fn action_sidecars_are_bound_and_finished_before_hydration_or_query_settlement() {
     let f = Fixture::new().await;
     let dir = tempfile::tempdir().unwrap();
     let (client, _) = manual(&f, &dir.path().join("send-status.sqlite")).await;
 
-    for id in ["missing", "wrong-key", "wrong-body", "matching"] {
+    for id in [
+        "missing",
+        "wrong-key",
+        "wrong-body",
+        "wrong-file",
+        "matching",
+    ] {
         seed(&client, &f).await;
         enqueue_media(&client, id).await;
         let mut receipt = status();
         let mut message = body();
+        message.message.clear();
+        message.media = Some(Media {
+            media: Some(media::Media::Photo(Photo {
+                file_id: if id == "wrong-file" { 82 } else { 81 },
+                ..Default::default()
+            })),
+        });
         if id == "wrong-key" {
             receipt.idempotency_key += 1;
             receipt.accepted[0].idempotency_key += 1;

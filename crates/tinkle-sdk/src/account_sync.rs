@@ -1,4 +1,4 @@
-//! Refresh only on the originating socket. Unfinished withdrawals belong to the enrollment.
+//! Withdrawals belong to the enrollment. Only its current socket can retrieve replacements.
 use crate::{
     client::self_profile::ProfileDemand, directory, liveness::LiveGeneration, preferences, Client,
     TinkleError,
@@ -6,7 +6,10 @@ use crate::{
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::Duration,
 };
 use tinkle_sdk_schema::proto::{update::Change, Update};
@@ -23,9 +26,14 @@ struct Pending {
 #[derive(Default)]
 pub(crate) struct Demand {
     users: Queue,
+    profile_pending: AtomicBool,
     peers: Mutex<Vec<i64>>,
+    peer_flights: AtomicU64,
     peer_wake: watch::Sender<()>,
+    #[cfg(test)]
+    pub(crate) directory_sweep: watch::Sender<u64>,
     settings: Queue,
+    session_repair: tokio::sync::Notify,
     disconnected: OnceLock<Disconnected>,
 }
 
@@ -52,12 +60,40 @@ impl Default for DirectoryRefresh {
 #[derive(Default)]
 struct Queue {
     pending: Mutex<Pending>,
+    // Taking a batch transfers responsibility to the worker, not completion.
+    requested: AtomicU64,
+    completed: AtomicU64,
     wake: watch::Sender<()>,
     // A repair wake requests another turn without discarding current progress.
     withdrawal: watch::Sender<()>,
 }
 
 impl Demand {
+    // Reopening an existing checkpoint still requires this socket's first
+    // directory, preference and profile reads. No cached value is withdrawn
+    // merely because a new reader has started.
+    pub(crate) fn require_initial_reads(&self) {
+        self.profile_pending.store(true, Ordering::SeqCst);
+        self.users.requested.fetch_add(1, Ordering::SeqCst);
+        self.settings.requested.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn profile_refreshed(&self) {
+        self.profile_pending.store(false, Ordering::SeqCst);
+    }
+
+    /// Snapshot both lanes without taking directory publication locks under SQLite.
+    pub(crate) fn revision(&self) -> [u64; 2] {
+        [&self.users, &self.settings].map(|q| q.requested.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn current(&self, revision: [u64; 2]) -> bool {
+        self.disconnected.get().is_none()
+            && [&self.users, &self.settings].map(|q| q.completed.load(Ordering::SeqCst)) == revision
+            && self.revision() == revision
+            && !self.profile_pending.load(Ordering::SeqCst)
+    }
+
     // Called only on the blocking commit path. A late hint must either exclude
     // its row from publication or be ordered after the completed transaction.
     pub(crate) fn publish_users<T>(
@@ -76,8 +112,22 @@ impl Demand {
         self.peer_wake.subscribe()
     }
 
-    pub(crate) fn take_peers(&self) -> Vec<i64> {
+    fn take_peers(&self) -> Vec<i64> {
         std::mem::take(&mut *self.peers.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Register before the worker can observe an empty queue. Self has its own reader.
+    pub(crate) fn claim_peers(&self, owner: i64) -> Option<PeerBatch<'_>> {
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        peers.retain(|&id| id != owner);
+        if peers.is_empty() {
+            return None;
+        }
+        self.peer_flights.fetch_add(1, Ordering::SeqCst);
+        Some(PeerBatch {
+            demand: self,
+            ids: std::mem::take(&mut *peers),
+        })
     }
 
     pub(crate) fn retry_peers(&self, ids: &[i64]) {
@@ -134,6 +184,7 @@ impl Demand {
                             change: Some(Change::ReconciliationRequired(Default::default())),
                         });
                     } else {
+                        self.users.requested.fetch_add(1, Ordering::SeqCst);
                         peers.push(v.user_id);
                         self.peer_wake.send_replace(());
                         self.users.wake.send_replace(());
@@ -185,7 +236,22 @@ impl Demand {
         let Some(target) = self.disconnected.get() else {
             return;
         };
-        target.submit(self.take(true), self.take(false));
+        target.submit(self.take(true), self.take(false), Some(self));
+    }
+}
+
+/// Undrained IDs still need withdrawal, even if a cancelled SQL task later commits.
+pub(crate) struct PeerBatch<'a> {
+    demand: &'a Demand,
+    pub(crate) ids: Vec<i64>,
+}
+
+impl Drop for PeerBatch<'_> {
+    fn drop(&mut self) {
+        self.demand.retry_peers(&self.ids);
+        if self.demand.peer_flights.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.demand.repair(true, false);
+        }
     }
 }
 
@@ -235,6 +301,7 @@ impl Queue {
         if !pending.push(item) {
             return;
         }
+        self.requested.fetch_add(1, Ordering::SeqCst);
         self.withdrawal.send_replace(());
         self.wake.send_replace(());
     }
@@ -285,14 +352,12 @@ pub(crate) fn retain_account(
             slots: slots.iter().copied().collect(),
             ..Default::default()
         },
+        Some(&generation.account_updates),
     );
-    generation
-        .account_updates
-        .repair(!directory.is_empty(), !slots.is_empty());
 }
 
 impl Disconnected {
-    fn submit(&self, users: Pending, settings: Pending) {
+    fn submit(&self, users: Pending, settings: Pending, origin: Option<&Demand>) {
         let mut state = self.profile.withdrawals.lock();
         // A wipe supersedes queued work; late producers retain their original incarnation.
         if self.cache < state.cache {
@@ -300,8 +365,31 @@ impl Disconnected {
         }
         if self.cache != state.cache {
             state.cache = self.cache;
+            state.reader = Default::default();
             state.users = Pending::default();
             state.settings = Pending::default();
+        }
+        // Publish demand under the backlog lock. A sweep that sees it must pass
+        // account_scope's withdrawal barrier before it can read a replacement.
+        if let Some(reader) = state.reader.upgrade() {
+            let demand = &reader.account_updates;
+            // Live replies already dirty their own coordinator. Only a predecessor
+            // needs the successor to take over the session-specific wake.
+            if origin.is_some_and(|old| !std::ptr::eq(old, demand))
+                && (settings.all
+                    || settings.slots.contains(&12)
+                    || !settings.changes.is_empty()
+                        && preferences::affected(self.profile.owner, &settings.changes)
+                            .contains(&12))
+            {
+                demand.session_repair.notify_one();
+            }
+            for (queue, pending) in [(&demand.users, &users), (&demand.settings, &settings)] {
+                if !pending.empty() {
+                    queue.requested.fetch_add(1, Ordering::SeqCst);
+                    queue.wake.send_replace(());
+                }
+            }
         }
         state.users.merge(users);
         state.settings.merge(settings);
@@ -318,12 +406,26 @@ pub(crate) struct Disconnect(Arc<LiveGeneration>, tokio::runtime::Handle);
 
 impl Disconnect {
     pub(crate) fn arm(generation: &Arc<LiveGeneration>) -> Self {
+        // Installation is serialized. Teardown of an older producer must never
+        // unbind the successor or redirect its reads back to the retired socket.
+        if let (Some(profile), Some(&cache)) = (
+            generation.profile.get(),
+            generation.account_incarnation.get(),
+        ) {
+            let mut state = profile.withdrawals.lock();
+            if state.cache == cache {
+                state.reader = Arc::downgrade(generation);
+            }
+        }
         Self(generation.clone(), tokio::runtime::Handle::current())
     }
 }
 
 impl Drop for Disconnect {
     fn drop(&mut self) {
+        if let Some(rooms) = self.0.activity.boost_status.get() {
+            rooms.retire(&self.1);
+        }
         self.0.activity.clear();
         let (Some(profile), Some(&cache)) =
             (self.0.profile.get(), self.0.account_incarnation.get())
@@ -343,6 +445,7 @@ impl Drop for Disconnect {
 #[derive(Default)]
 struct Backlog {
     cache: u64,
+    reader: std::sync::Weak<LiveGeneration>,
     task: Option<Shared<BoxFuture<'static, bool>>>,
     users: Pending,
     settings: Pending,
@@ -375,7 +478,7 @@ impl Withdrawals {
             cache,
             runtime: tokio::runtime::Handle::current(),
         }
-        .submit(Pending::default(), Pending::default());
+        .submit(Pending::default(), Pending::default(), None);
     }
 
     /// A local read can retry negative SQLite work, never retrieval. Retain the
@@ -507,7 +610,22 @@ pub(crate) async fn run(client: &Client, generation: &Arc<LiveGeneration>, owner
     let demand = &generation.account_updates;
     tokio::join!(
         drive(client, generation, owner, &demand.users, true),
-        drive(client, generation, owner, &demand.settings, false)
+        drive(client, generation, owner, &demand.settings, false),
+        async {
+            // Independent of the settings RPC lane; cancelled with this socket.
+            loop {
+                demand.session_repair.notified().await;
+                if client.committed_sync_enabled()
+                    && !client.owner_gone().is_cancelled()
+                    && !client.is_locally_suspended()
+                    && !generation.closed.is_cancelled()
+                    && client.transfer_application_fence().is_ok()
+                    && client.session_state.active_on(generation)
+                {
+                    client.session_state.dirty(Some(generation.clone()));
+                }
+            }
+        }
     );
 }
 
@@ -523,13 +641,18 @@ async fn drive(
     let mut delay = 1;
     let mut directory = DirectoryRefresh::default();
     let mut preference = 0;
+    let account = &generation.account_updates;
     loop {
         wake.borrow_and_update();
         withdrawal.borrow_and_update();
-        let pending = generation.account_updates.take(users);
+        let revision = demand.requested.load(Ordering::SeqCst);
+        let pending = account.take(users);
+        // Check after dequeue but before reading: a sidecar may finish mid-sweep.
+        // Its last guard wakes a fresh sweep after withdrawal or requeue.
+        let can_complete = !users || account.peer_flights.load(Ordering::SeqCst) == 0;
         if !pending.empty() {
             let mut batch = Batch {
-                demand: &generation.account_updates,
+                demand: account,
                 users,
                 pending,
             };
@@ -566,6 +689,17 @@ async fn drive(
         };
         if result.is_ok() {
             delay = 1;
+            // Both readers self-wake after each nonempty turn. Only the final
+            // successful sweep covers the whole batch, never a partial repair.
+            if matches!(wake.has_changed(), Ok(false)) {
+                if can_complete {
+                    demand.completed.store(revision, Ordering::SeqCst);
+                }
+                #[cfg(test)]
+                if users {
+                    account.directory_sweep.send_replace(revision);
+                }
+            }
             if wake.changed().await.is_err() {
                 return;
             }
@@ -580,6 +714,25 @@ async fn drive(
 mod tests {
     use super::*;
     use tinkle_sdk_schema::proto::UserChanged;
+
+    #[test]
+    fn empty_queues_do_not_credit_taken_withdrawals() {
+        let demand = Demand::default();
+        let before = demand.revision();
+        demand.repair(true, true);
+        assert!(demand.current(before));
+        demand.hints(&[Update {
+            change: Some(Change::UserChanged(UserChanged { user_id: 7 })),
+        }]);
+        let peers = demand.claim_peers(42).unwrap();
+        assert_eq!(peers.ids, [7]);
+        assert!(demand.queues_empty());
+        assert!(!demand.current(before));
+        assert!(!demand.current(demand.revision()));
+        drop(peers);
+        assert!(!demand.take(true).empty());
+        assert!(!demand.current(demand.revision()));
+    }
 
     #[test]
     fn repair_wakes_preserve_progress_and_overflow_withdraws_only_the_affected_domain() {

@@ -14,6 +14,14 @@ pub(super) const SCHEMA: &str = "
         principal TEXT NOT NULL, deployment TEXT NOT NULL, enrollment TEXT NOT NULL,
         revision INTEGER NOT NULL, username TEXT, about TEXT,
         PRIMARY KEY(principal,deployment,enrollment));
+    CREATE TABLE IF NOT EXISTS self_profile_hidden_v1(
+        principal TEXT NOT NULL, deployment TEXT NOT NULL, enrollment TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK(revision>0),
+        created_at INTEGER NOT NULL DEFAULT (unixepoch()), updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+        PRIMARY KEY(principal,deployment,enrollment),
+        FOREIGN KEY(principal,deployment,enrollment) REFERENCES self_profile_v1 ON DELETE CASCADE);
+    CREATE TRIGGER IF NOT EXISTS self_profile_hidden_retire AFTER UPDATE ON self_profile_v1
+        BEGIN DELETE FROM self_profile_hidden_v1 WHERE principal=OLD.principal AND deployment=OLD.deployment AND enrollment=OLD.enrollment; END;
     CREATE TRIGGER IF NOT EXISTS self_details_replace AFTER UPDATE ON self_profile_v1
         BEGIN DELETE FROM self_details_v1 WHERE principal=OLD.principal AND deployment=OLD.deployment AND enrollment=OLD.enrollment; END;
     CREATE TRIGGER IF NOT EXISTS self_details_clear AFTER DELETE ON self_profile_v1
@@ -63,13 +71,33 @@ impl Storage {
         deployment: &str,
         enrollment: &str,
     ) -> Result<(), StorageError> {
+        self.invalidate_profile_fenced(principal, deployment, enrollment, None)
+    }
+
+    /// A queued withdrawal belongs to the cache that received the hint. `None`
+    /// preserves unconditional invalidation for callers without a bound cache.
+    pub fn invalidate_profile_fenced(
+        &self,
+        principal: &str,
+        deployment: &str,
+        enrollment: &str,
+        expected: Option<u64>,
+    ) -> Result<(), StorageError> {
         check_profile_scope(principal, deployment, enrollment)?;
-        self.lock()?.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(cache) = expected {
+            if Self::cache_incarnation(&tx, principal)? != cache {
+                return Err(StorageError::CacheScopeChanged);
+            }
+        }
+        tx.execute(
             "INSERT INTO self_profile_v1(principal,deployment,enrollment,revision) VALUES(?1,?2,?3,1)
              ON CONFLICT(principal,deployment,enrollment) DO UPDATE SET
              revision=revision+1,phone=NULL,display_name=NULL",
             (principal, deployment, enrollment),
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -140,6 +168,28 @@ impl Storage {
         slot: ProfileSlot,
         row: Option<ProfileRow>,
     ) -> Result<(), StorageError> {
+        self.write_profile(slot, row, false, || true)
+    }
+
+    /// Commit an authoritative owner read. None means a verified non-disclosure,
+    /// never a failed read or a local invalidation. Recheck demand after SQLite waits.
+    pub fn commit_profile_read(
+        &self,
+        slot: ProfileSlot,
+        row: Option<ProfileRow>,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        let hidden = row.is_none();
+        self.write_profile(slot, row, hidden, current)
+    }
+
+    fn write_profile(
+        &self,
+        slot: ProfileSlot,
+        row: Option<ProfileRow>,
+        hidden: bool,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
         if row.as_ref().is_some_and(|r| {
             r.phone.len() > PHONE_BYTES
                 || r.display_name.len() > NAME_BYTES
@@ -184,6 +234,15 @@ impl Storage {
         if let Some(row) = row.filter(|r| r.username.is_some() || r.about.is_some()) {
             tx.execute("INSERT INTO self_details_v1(principal,deployment,enrollment,revision,username,about) VALUES(?,?,?,?,?,?)",
                 (p,d,e,next,row.username,row.about))?;
+        }
+        if hidden && tx.execute(
+            "INSERT INTO self_profile_hidden_v1(principal,deployment,enrollment,revision) VALUES(?,?,?,?)",
+            (p, d, e, next),
+        )? != 1 {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        if !current() {
+            return Err(StorageError::CacheScopeChanged);
         }
         tx.commit()?;
         Ok(())
@@ -288,6 +347,44 @@ mod tests {
             Err(StorageError::CacheScopeChanged)
         ));
         assert_eq!(slot(&db).row.unwrap().display_name, "fresh");
+    }
+
+    #[test]
+    fn delayed_profile_invalidation_cannot_withdraw_same_key_after_wipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite");
+        let path = path.to_str().unwrap();
+        let writer = Storage::open(path).unwrap();
+        let db = Storage::open(path).unwrap();
+        let invalidate =
+            |cache| writer.invalidate_profile_fenced("user:1", "a", "first", Some(cache));
+        db.commit_profile(slot(&db), Some(profile("original")))
+            .unwrap();
+        let old = slot(&db);
+        db.clear_principal("user:1").unwrap();
+        assert!(matches!(
+            invalidate(old.incarnation),
+            Err(StorageError::CacheScopeChanged)
+        ));
+        assert_eq!(slot(&db).revision, 0);
+        let replacement = ProfileRow {
+            about: Some("new details".into()),
+            ..profile("replacement")
+        };
+        db.commit_profile(slot(&db), Some(replacement)).unwrap();
+        assert!(matches!(
+            invalidate(old.incarnation),
+            Err(StorageError::CacheScopeChanged)
+        ));
+        let current = slot(&db);
+        assert_eq!(current.revision, old.revision);
+        let row = current.row.unwrap();
+        assert_eq!(row.display_name, "replacement");
+        assert_eq!(row.about.as_deref(), Some("new details"));
+        invalidate(current.incarnation).unwrap();
+        let cleared = slot(&db);
+        assert_eq!(cleared.revision, current.revision + 1);
+        assert!(cleared.row.is_none());
     }
 
     #[test]

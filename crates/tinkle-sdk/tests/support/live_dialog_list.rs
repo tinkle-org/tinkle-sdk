@@ -122,6 +122,7 @@ async fn paging_server(
                         .encode_to_vec()
                     }
                     methods::accountservice::GET_SESSIONS
+                    | methods::paymentsservice::GET_MY_ENTITLEMENTS
                     | methods::helpservice::GET_CONFIG
                     | methods::helpservice::GET_APP_CONFIG
                     | methods::messagesservice::SET_DIALOG_PIN => vec![],

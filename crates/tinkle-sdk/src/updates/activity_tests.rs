@@ -5,6 +5,9 @@ use p::room_query_target::Room;
 use prost_types::{Any, Timestamp};
 use std::time::SystemTime;
 use tinkle_sdk_schema::methods::messagesservice::GET_ROOM_ONLINE_COUNT;
+use tinkle_sdk_schema::methods::{
+    boostsservice::GET_BOOST_STATUS, paymentsservice::GET_MY_ENTITLEMENTS,
+};
 use tinkle_sdk_storage::{ChatRow, DialogRow};
 
 fn typing(root: Option<i64>) -> p::TypingChanged {
@@ -384,7 +387,9 @@ async fn next_sample(calls: &mut Calls) -> (RpcRequest, oneshot::Sender<Vec<u8>>
         let (req, tx) = calls.recv().await.unwrap();
         match req.method.as_str() {
             GET_ROOM_ONLINE_COUNT => return (req, tx),
-            helpservice::GET_CONFIG
+            GET_MY_ENTITLEMENTS
+            | GET_BOOST_STATUS
+            | helpservice::GET_CONFIG
             | helpservice::GET_APP_CONFIG
             | messagesservice::GET_DIALOGS => {
                 tx.send(vec![]).unwrap();
@@ -392,6 +397,156 @@ async fn next_sample(calls: &mut Calls) -> (RpcRequest, oneshot::Sender<Vec<u8>>
             method => panic!("unexpected {method}"),
         }
     }
+}
+
+async fn next_boost_status(calls: &mut Calls, room: Room) -> oneshot::Sender<Vec<u8>> {
+    use tinkle_sdk_schema::methods::{helpservice, messagesservice};
+    loop {
+        let (req, tx) = calls.recv().await.unwrap();
+        match req.method.as_str() {
+            GET_BOOST_STATUS => {
+                let query = p::GetBoostStatusRequest::decode(&*req.payload).unwrap();
+                assert_eq!(query.target.unwrap().room, Some(room));
+                return tx;
+            }
+            GET_ROOM_ONLINE_COUNT
+            | GET_MY_ENTITLEMENTS
+            | helpservice::GET_CONFIG
+            | helpservice::GET_APP_CONFIG
+            | messagesservice::GET_DIALOGS => {
+                tx.send(vec![]).unwrap();
+            }
+            method => panic!("unexpected {method}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn boost_status_follows_authorized_room_reads_and_never_reopens_an_old_grant() {
+    let mut f = Fixture::new().await;
+    seed_room(&f, 7, p::ChatType::Group);
+    seed_room(&f, 8, p::ChatType::Channel);
+    let group = f.client.chat(ChatId::Room(7)).unwrap();
+    let channel = f.client.chat(ChatId::Room(8)).unwrap();
+    let changes = f.client.subscribe_chat_revisions(42).await.unwrap();
+    let initial = changes.next().await.unwrap().unwrap();
+    let unknown = group.local_boost_status(false).await.unwrap();
+    assert_eq!(unknown.revision, initial.revision);
+    assert_eq!(
+        (
+            unknown.room_revision,
+            unknown.active_boost_count,
+            unknown.shared_pin_limit
+        ),
+        (None, None, None)
+    );
+    assert!(f
+        .client
+        .chat(ChatId::User(7))
+        .unwrap()
+        .local_boost_status(false)
+        .await
+        .is_err());
+    assert!(f.calls.is_empty());
+    let reply = |revision, active_boost_count| {
+        p::GetBoostStatusResponse {
+            revision,
+            active_boost_count,
+            shared_pin_limit: 8,
+        }
+        .encode_to_vec()
+    };
+    let observed = async |chat: &crate::Chat, kind, count| loop {
+        let revision = changes.next().await.unwrap().unwrap();
+        if let Ok(total) = chat.local_boost_status(kind).await {
+            if total.revision == revision.revision && total.active_boost_count == count {
+                return total;
+            }
+        }
+    };
+    timeout(PAGE_TIME, async {
+        f.client.start_foreground_sync().await.unwrap();
+        let first = next_boost_status(&mut f.calls, Room::ChatId(7)).await;
+        first.send(reply(12, 0)).unwrap();
+        let status = observed(&group, false, Some(0)).await;
+        assert_eq!(
+            (status.room_revision, status.shared_pin_limit),
+            (Some(12), Some(8))
+        );
+        assert!(group
+            .local_boost_status(true)
+            .await
+            .unwrap()
+            .room_revision
+            .is_none());
+        next_boost_status(&mut f.calls, Room::ChannelId(8))
+            .await
+            .send(reply(u64::MAX, u64::MAX))
+            .unwrap();
+        let other = observed(&channel, true, Some(u64::MAX)).await;
+        assert_eq!(other.room_revision, Some(u64::MAX));
+        let hint = |revision| {
+            Change::BoostStatusChanged(p::BoostStatusChanged {
+                target: Some(p::RoomQueryTarget {
+                    room: Some(Room::ChatId(7)),
+                }),
+                revision,
+            })
+        };
+        live(&f, hint(13)).await;
+        let held = next_boost_status(&mut f.calls, Room::ChatId(7)).await;
+        observed(&group, false, None).await;
+        assert_eq!(
+            channel
+                .local_boost_status(true)
+                .await
+                .unwrap()
+                .room_revision,
+            Some(u64::MAX)
+        );
+        live(&f, hint(14)).await;
+        let scope = f.reader.session_generation().unwrap();
+        let key = scope.activity.boost_status.get().unwrap();
+        while !key.saw_floor(tinkle_sdk_storage::boosts::Room::Group(7), 14) {
+            tokio::task::yield_now().await;
+        }
+        held.send(reply(13, 1)).unwrap();
+        let replacement = next_boost_status(&mut f.calls, Room::ChatId(7)).await;
+        assert!(group
+            .local_boost_status(false)
+            .await
+            .unwrap()
+            .room_revision
+            .is_none());
+        replacement.send(reply(14, 2)).unwrap();
+        observed(&group, false, Some(2)).await;
+        live(&f, Change::ChatRemoved(p::ChatRemoved { chat_id: 7 })).await;
+        observed(&group, false, None).await;
+        assert_eq!(
+            channel
+                .local_boost_status(true)
+                .await
+                .unwrap()
+                .room_revision,
+            Some(u64::MAX)
+        );
+    })
+    .await
+    .unwrap();
+    changes.stop();
+    f.client.close().await;
+    f.host.close().await;
+    let reopened = Fixture::open(f.dir, 42).await;
+    let read = reopened
+        .client
+        .chat(ChatId::Room(8))
+        .unwrap()
+        .local_boost_status(true)
+        .await
+        .unwrap();
+    assert_eq!(read.room_revision, None);
+    assert!(reopened.calls.is_empty());
+    reopened.close().await;
 }
 
 async fn assert_no_more_samples(f: &mut Fixture) {
@@ -675,6 +830,146 @@ async fn sampled_zero_expires_at_observation_time_and_invalid_replies_are_ignore
     .unwrap();
     assert_no_more_samples(&mut f).await;
     f.close().await;
+}
+
+#[tokio::test]
+async fn live_only_siblings_block_complete_and_partial_pages_without_losing_withdrawals() {
+    use p::list_updates_response::Result::{CaughtUp, Complete, Partial};
+    for transient in [
+        Change::TypingChanged(typing(None)),
+        Change::RoomOnlineCountChanged(online(Room::ChatId(7), 3)),
+    ] {
+        let mut f = Fixture::new().await;
+        seed_room(&f, 7, p::ChatType::Group);
+        f.seed(&[body(DM, ROOT, 1)]);
+        let add = Change::MessageAdded(p::MessageAdded {
+            message: Some(body(ROOM, ROOT, 1)),
+        });
+        let config = Change::ConfigurationChanged(Default::default());
+        let revoke =
+            Change::ConversationAccessChanged(p::ConversationAccessChanged { target: target(DM) });
+        let state = |bytes: &'static [u8]| p::UpdateState {
+            checkpoint: bytes.into(),
+        };
+        for partial in [false, true] {
+            let mut changes = vec![
+                add.clone(),
+                config.clone(),
+                transient.clone(),
+                transient.clone(),
+                revoke.clone(),
+            ];
+            if partial {
+                changes.reverse();
+            }
+            let batch = p::UpdateBatch {
+                updates: changes
+                    .into_iter()
+                    .map(|change| p::Update {
+                        change: Some(change),
+                    })
+                    .collect(),
+                next_state: Some(state(b"untrusted")),
+            };
+            let page = if partial {
+                Partial(batch)
+            } else {
+                Complete(batch)
+            };
+            let result = replay(&mut f, page).await;
+            assert!(matches!(result, Err(TinkleError::Codec(_))));
+            let pos = f.reader.position(&f.pass).await.unwrap();
+            assert_eq!(pos.checkpoint(), Some(&b"cut"[..]));
+            assert!(!pos.partial() && pos.pending() == Pending::None);
+            assert!(pos.targets(&f.db).unwrap().is_empty());
+            let demand = pos.demand();
+            assert!(!demand.config && !demand.sessions && !demand.actions);
+            assert!(f.db.cached_message_ids(USER, ROOM).unwrap().is_empty());
+            assert!(f.db.cached_message_ids(USER, DM).unwrap().is_empty());
+            assert!(!f.db.stream_state(USER, DM).unwrap().valid);
+            assert_eq!(f.db.load_journal(USER, DM).unwrap(), Some(71));
+            assert_ne!(f.client.cloud_sync_status().await, Status::CaughtUp);
+            let counts = f
+                .client
+                .chat(ChatId::Room(7))
+                .unwrap()
+                .observe_online_count()
+                .await
+                .unwrap();
+            assert!(counts.next().await.unwrap().unwrap().sample.is_none());
+        }
+        let mut f = Fixture::open(f.close().await, 42).await;
+        f.checkpoint(b"cut").await;
+        assert!(!f.db.stream_state(USER, DM).unwrap().valid);
+        assert!(f.db.cached_message_ids(USER, ROOM).unwrap().is_empty());
+        assert_eq!(f.db.load_journal(USER, DM).unwrap(), Some(71));
+        assert!(matches!(
+            replay(&mut f, CaughtUp(state(b"fixed"))).await,
+            Ok(Step::Done)
+        ));
+        f.checkpoint(b"fixed").await;
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn recipient_reset_drops_live_observations_even_after_the_same_room_returns() {
+    let mut f = Fixture::new().await;
+    seed_room(&f, 7, p::ChatType::Group);
+    let dm = f.client.chat(ChatId::User(7)).unwrap();
+    let room = f.client.chat(ChatId::Room(7)).unwrap();
+    let actors = dm.observe_activity().await.unwrap();
+    let counts = room.observe_online_count().await.unwrap();
+    let (held, sample) = timeout(PAGE_TIME, async {
+        actors.next().await.unwrap().unwrap();
+        counts.next().await.unwrap().unwrap();
+        live(&f, Change::TypingChanged(typing(None))).await;
+        live(
+            &f,
+            Change::RoomOnlineCountChanged(online(Room::ChatId(7), 3)),
+        )
+        .await;
+        (
+            actors.next().await.unwrap().unwrap(),
+            counts.next().await.unwrap().unwrap(),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(held.activities.len(), 1);
+    assert_eq!(sample.sample.as_ref().unwrap().count, 3);
+    let reset = p::list_updates_response::Result::ResetRequired(p::UpdateResetRequired {
+        baseline: Some(p::UpdateState {
+            checkpoint: b"reset".as_slice().into(),
+        }),
+    });
+    assert!(matches!(replay(&mut f, reset).await, Ok(Step::Rescan)));
+    assert!(!actors.is_current(&held) && !counts.is_current(&sample));
+    seed_room(&f, 7, p::ChatType::Group);
+    let actors = dm.observe_activity().await.unwrap();
+    let counts = room.observe_online_count().await.unwrap();
+    assert!(actors.next().await.unwrap().unwrap().activities.is_empty());
+    assert!(counts.next().await.unwrap().unwrap().sample.is_none());
+    f.close().await;
+}
+
+async fn replay(
+    f: &mut Fixture,
+    page: p::list_updates_response::Result,
+) -> Result<Step, TinkleError> {
+    timeout(PAGE_TIME, async {
+        let (step, ()) = tokio::join!(f.reader.update_step(&f.pass, true), async {
+            let (r, tx) = f.calls.recv().await.unwrap();
+            assert_eq!(r.method, LIST_UPDATES);
+            let request = p::ListUpdatesRequest::decode(r.payload.as_slice()).unwrap();
+            assert_eq!(request.after_checkpoint.as_ref(), b"cut");
+            tx.send(p::ListUpdatesResponse { result: Some(page) }.encode_to_vec())
+                .unwrap();
+        });
+        step
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

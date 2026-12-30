@@ -242,6 +242,8 @@ impl Chat {
         // Only this future can dispatch. If it disappears before the receipt
         // transaction commits, the supervisor may already have drained the queue.
         let (committed, receipt) = oneshot::channel::<()>();
+        let caller =
+            caller.with_command_cache(owner, proof.clone(), Some(operation.processed_count));
         let repair = self.message_repair(deployment.clone(), proof);
         let finish = tokio::spawn(async move {
             let _keep = (permit, producer);
@@ -258,11 +260,23 @@ impl Chat {
             Ok::<_, TinkleError>(())
         });
         let reply = caller.messages().delete_history(request).await;
+        // The pending operation is already durable. Socket loss must not mask
+        // an ambiguous dispatch or turn it into a rejection.
+        if let Err(error) = &reply {
+            if error.is_unknown_outcome() {
+                return Err(error.clone().into());
+            }
+        }
         scope.check()?;
         let result = operation.apply(attempt, reply);
         record(&operation).await?;
         committed.send(()).map_err(|_| SendError::ScopeChanged)?;
         finish.await.map_err(|_| SendError::ScopeChanged)??;
+        #[cfg(test)]
+        super::snapshots::tests::after_selection().await;
+        if caller.dialog_incarnation(owner).await? != Some(inc) {
+            return Err(SendError::ScopeChanged);
+        }
         scope.check()?;
         self.scope.check_identity(&self.client)?;
         result?;

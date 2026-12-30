@@ -7,7 +7,10 @@ use std::sync::{
     Mutex,
 };
 use syntra_runtime::HandlerOutcome;
-use tinkle_sdk_schema::{methods::messagesservice as m, proto::*};
+use tinkle_sdk_schema::{
+    methods::{boostsservice, messagesservice as m},
+    proto::*,
+};
 
 const DM: target::Kind = target::Kind::UserId(71);
 const ROOM: target::Kind = target::Kind::ChatId(71);
@@ -71,6 +74,18 @@ pub fn reply(
 ) -> Option<HandlerOutcome> {
     let data = (|| {
         Some(match method {
+            boostsservice::GET_BOOST_STATUS => {
+                let req = GetBoostStatusRequest::decode(bytes).ok()?;
+                if req.target?.room != Some(room_query_target::Room::ChatId(71)) {
+                    return None;
+                }
+                GetBoostStatusResponse {
+                    revision: 1,
+                    active_boost_count: 0,
+                    shared_pin_limit: 2,
+                }
+                .encode_to_vec()
+            }
             m::BATCH_GET_MESSAGE_REACTIONS => {
                 let req = BatchGetMessageReactionsRequest::decode(bytes).ok()?;
                 req.target?.kind.filter(|k| matches!(*k, DM | ROOM))?;
@@ -183,7 +198,8 @@ pub fn reply(
         })
     })();
     match method {
-        m::BATCH_GET_MESSAGE_REACTIONS
+        boostsservice::GET_BOOST_STATUS
+        | m::BATCH_GET_MESSAGE_REACTIONS
         | m::GET_ROOM_ONLINE_COUNT
         | m::GET_DIALOGS
         | m::GET_HISTORY

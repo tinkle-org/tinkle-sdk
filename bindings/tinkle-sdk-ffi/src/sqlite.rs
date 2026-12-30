@@ -118,6 +118,33 @@ impl SqliteStorage {
         }))
     }
 
+    /// Reopen a host-verified protected allocation without creating a database.
+    /// Supply the protected original identity, never one read from the path on restore.
+    #[uniffi::constructor]
+    pub async fn open_existing_async(
+        path: String,
+        identity: String,
+    ) -> Result<Arc<Self>, FfiError> {
+        let storage = tokio::task::spawn_blocking(move || {
+            tinkle_sdk_storage::Storage::open_existing(&path, &identity)
+        })
+        .await
+        .map_err(|_| FfiError::Storage("storage task failed".into()))?
+        .map_err(|_| FfiError::Storage("cannot reopen retained database".into()))?;
+        Ok(Arc::new(Self {
+            inner: Arc::new(storage),
+        }))
+    }
+
+    /// Persist with the host's file proof on first allocation. Not a principal or a wipe fence.
+    pub async fn database_identity(&self) -> Result<String, FfiError> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || inner.authored_cache_identity())
+            .await
+            .map_err(|_| FfiError::Storage("storage task failed".into()))?
+            .map_err(|_| FfiError::Storage("database identity unavailable".into()))
+    }
+
     #[uniffi::constructor]
     pub fn open_in_memory() -> Result<Arc<Self>, FfiError> {
         let inner = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().map_err(map_err)?);
@@ -355,6 +382,47 @@ mod tests {
             ..Default::default()
         }
         .encode_to_vec()
+    }
+
+    #[tokio::test]
+    async fn retained_database_refuses_loss_and_preserves_principal_wipe() {
+        let dir = std::env::temp_dir().join(format!("tinkle-reopen-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("cache.sqlite");
+        let path = file.to_str().unwrap().to_owned();
+        let db = SqliteStorage::open_async(path.clone()).await.unwrap();
+        let identity = db.database_identity().await.unwrap();
+        assert!(!identity.is_empty());
+        for p in ["user:1", "user:2"] {
+            db.save_user_proto(p.into(), 42, user_bytes(Some(42)))
+                .await
+                .unwrap();
+        }
+        drop(db);
+        let reopen = || SqliteStorage::open_existing_async(path.clone(), identity.clone());
+        for wrong in [String::new(), "wrong".into()] {
+            assert!(matches!(
+                SqliteStorage::open_existing_async(path.clone(), wrong).await,
+                Err(FfiError::Storage(_))
+            ));
+        }
+        let db = reopen().await.unwrap();
+        let row = Some(user_bytes(Some(42)));
+        assert_eq!(db.get_user_proto("user:1".into(), 42).await.unwrap(), row);
+        db.clear_principal("user:1".into()).await.unwrap();
+        drop(db);
+        let db = reopen().await.unwrap();
+        assert_eq!(db.database_identity().await.unwrap(), identity);
+        assert_eq!(db.get_user_proto("user:1".into(), 42).await.unwrap(), None);
+        assert_eq!(db.get_user_proto("user:2".into(), 42).await.unwrap(), row);
+        drop(db);
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(reopen().await, Err(FfiError::Storage(_))));
+        assert!(!file.exists());
+        std::fs::write(&file, []).unwrap();
+        assert!(matches!(reopen().await, Err(FfiError::Storage(_))));
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

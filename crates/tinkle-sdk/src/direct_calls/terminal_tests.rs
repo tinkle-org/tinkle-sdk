@@ -8,6 +8,17 @@ use syntra_core::{
 };
 use tinkle_sdk_schema::methods::accountservice;
 
+fn at(seconds: i64) -> Option<prost_types::Timestamp> {
+    Some(prost_types::Timestamp { seconds, nanos: 0 })
+}
+
+fn terminal() -> State {
+    State::Ended(p::CallEnded {
+        ended_at: at(4),
+        ..Default::default()
+    })
+}
+
 struct Keys;
 impl sc::KeyStore for Keys {
     fn lookup(&self, _: &sc::Context) -> Result<sc::Secret32, sc::Error> {
@@ -18,6 +29,7 @@ impl sc::KeyStore for Keys {
 async fn connected(
     row: Arc<Mutex<p::Call>>,
 ) -> (Client, syntra_net::tcp::HostHandle, Commands, Lane) {
+    let original = *row.lock().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut enrollment = Enrollment::new([9; 32], [8; 8], 1).unwrap();
     enrollment.active_user_id = Some(42);
@@ -53,14 +65,22 @@ async fn connected(
                             session_id: "fixture".into(),
                         }),
                         relay_only: true,
-                        ..Default::default()
+                        ice_servers: vec![p::call_connection::IceServer {
+                            urls: vec!["turn:relay.invalid".into()],
+                            username: "fixture".into(),
+                            credential: "fixture".into(),
+                            expires_at: Some(prost_types::Timestamp {
+                                seconds: 4_000_000_000,
+                                nanos: 0,
+                            }),
+                        }],
                     }),
                 }
                 .encode_to_vec(),
                 callsservice::DECLINE_CALL | callsservice::END_CALL => {
                     assert!(!matches!(row.state, Some(State::Ended(_))));
                     row.revision += 1;
-                    row.state = Some(State::Ended(Default::default()));
+                    row.state = Some(terminal());
                     vec![]
                 }
                 other => panic!("unexpected RPC: {other}"),
@@ -80,7 +100,19 @@ async fn connected(
     result.unwrap();
     let cmd = client.direct_commands(42).await.unwrap();
     cmd.select(7).await.unwrap();
-    cmd.mark_fresh(7).unwrap();
+    cmd.mark_fresh(
+        7,
+        cmd.row().await.unwrap().revision,
+        crate::direct_calls::EndpointState::Answer(
+            original,
+            p::CallSession {
+                call_id: 7,
+                session_id: "fixture".into(),
+                generation: 1,
+            },
+        ),
+    )
+    .unwrap();
     let lane = client
         .direct_commands(42)
         .await
@@ -101,11 +133,20 @@ async fn finish_closes_only_the_matching_lane_on_both_terminal_paths() {
         revision: 1,
         requested_media: 1,
         profile: 1,
-        state: Some(State::Active(Default::default())),
+        created_at: at(1),
+        state: Some(State::Active(p::CallActive { started_at: at(3) })),
         ..Default::default()
     };
     let row = Arc::new(Mutex::new(active));
     let (client, host, cmd, lane) = connected(row.clone()).await;
+    assert!(lane.report_media(1, true, true).await.is_err());
+    *row.lock().unwrap() = p::Call {
+        state: Some(terminal()),
+        caller_media: Some(Default::default()),
+        ..active
+    };
+    assert!(cmd.finish(7, Terminal::End, Some(&lane)).await.is_err());
+    lane.check().unwrap();
     let (other, peer, foreign_cmd, foreign) = connected(Arc::new(Mutex::new(active))).await;
     let mut ringing = p::CallRinging::default();
     ringing.expires_at.get_or_insert_default().seconds = 4_000_000_000;
@@ -122,7 +163,7 @@ async fn finish_closes_only_the_matching_lane_on_both_terminal_paths() {
     }
     let ended = p::Call {
         revision: 2,
-        state: Some(State::Ended(Default::default())),
+        state: Some(terminal()),
         ..active
     };
     // Same call ID but a different peer, and a different socket with identical IDs.
@@ -133,9 +174,12 @@ async fn finish_closes_only_the_matching_lane_on_both_terminal_paths() {
             ..active
         };
         for _ in 0..2 {
-            cmd.finish(7, Terminal::Decline, Some(candidate))
-                .await
-                .unwrap();
+            assert_eq!(
+                cmd.finish(7, Terminal::Decline, Some(candidate))
+                    .await
+                    .is_ok(),
+                caller_id == 73
+            );
             candidate.check().unwrap();
         }
     }

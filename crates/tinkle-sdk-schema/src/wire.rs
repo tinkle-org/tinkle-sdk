@@ -1,10 +1,14 @@
 //! Bounded descriptor-driven unknown-field rejection without reserializing original request bytes.
 use crate::{proto, sync::SyncError};
-use prost::Message;
+use prost::{encoding::WireType, Message};
 use prost_types::{
     field_descriptor_proto::Type, DescriptorProto, FieldDescriptorProto, FileDescriptorSet,
 };
 use std::{collections::HashMap, sync::OnceLock};
+
+pub(crate) const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_DEPTH: usize = 32;
+pub(crate) const MAX_FIELDS: usize = 65_536;
 
 fn descriptors() -> Result<&'static FileDescriptorSet, SyncError> {
     static DESCRIPTORS: OnceLock<Result<FileDescriptorSet, prost::DecodeError>> = OnceLock::new();
@@ -16,7 +20,7 @@ fn descriptors() -> Result<&'static FileDescriptorSet, SyncError> {
 
 /// Validate recursive known field numbers/types while preserving byte-order and explicit presence.
 pub fn validate_request(method: &str, bytes: &[u8]) -> Result<(), SyncError> {
-    if bytes.len() > 262144 {
+    if bytes.len() > MAX_MESSAGE_BYTES {
         return Err(invalid());
     }
     let descriptors = descriptors()?;
@@ -47,15 +51,72 @@ pub fn validate_request(method: &str, bytes: &[u8]) -> Result<(), SyncError> {
 
 /// Reject unknown/reserved fields in an exact schema type before any source assembly.
 pub fn validate_message(name: &str, bytes: &[u8]) -> Result<(), SyncError> {
-    if bytes.len() > 262144 {
+    if bytes.len() > MAX_MESSAGE_BYTES {
         return Err(invalid());
     }
-    // Sidecars validate once per user. Share only the pinned schema, never the field budget.
+    let mut fields = 0usize;
+    validate(name, bytes, 0, &mut fields)
+}
+
+/// Reserve every possible UUID in an older channel photo intent, even if its
+/// singular fields were repeated. This negative-only scan never admits a request.
+pub fn channel_photo_keys(bytes: &[u8]) -> Result<Vec<&str>, SyncError> {
+    validate_message(".tinkle.v1.EditPhotoRequest", bytes)?;
+    request_keys(bytes, 3)
+}
+
+/// A sticker create and update share one actor UUID namespace. Parse the
+/// original method, never infer which field carries the key from its value.
+pub fn asset_change_key(method: &str, bytes: &[u8]) -> Result<String, SyncError> {
+    crate::sync::validate_action_selector(method, bytes)?;
+    match retained_asset_keys(method, bytes)?.as_slice() {
+        [id] => Ok((*id).to_owned()),
+        _ => Err(invalid()),
+    }
+}
+
+/// Negative-only migration input. Repeated fields reserve all possible keys,
+/// but never authorize the corresponding legacy request for submission.
+pub fn retained_asset_keys<'a>(method: &str, bytes: &'a [u8]) -> Result<Vec<&'a str>, SyncError> {
+    use crate::methods::stickersservice as s;
+    validate_request(method, bytes)?;
+    let field = match method {
+        s::CREATE_STICKER_ASSET => 4,
+        s::UPDATE_STICKER_ASSET => 5,
+        _ => return Err(invalid()),
+    };
+    request_keys(bytes, field)
+}
+
+fn request_keys(mut bytes: &[u8], field: u32) -> Result<Vec<&str>, SyncError> {
+    use prost::encoding::{decode_key, skip_field};
+    let mut keys = Vec::new();
+    while !bytes.is_empty() {
+        let (tag, kind) = decode_key(&mut bytes).map_err(|_| invalid())?;
+        if tag == field {
+            let len = usize::try_from(varint(&mut bytes)?).map_err(|_| invalid())?;
+            let (key, rest) = bytes.split_at_checked(len).ok_or_else(invalid)?;
+            let key = std::str::from_utf8(key).map_err(|_| invalid())?;
+            if crate::sync::session_id(key) {
+                keys.push(key);
+            }
+            bytes = rest;
+        } else {
+            skip_field(kind, tag, &mut bytes, Default::default()).map_err(|_| invalid())?;
+        }
+    }
+    Ok(keys)
+}
+
+/// Share the pinned registry across requests and updates, never the traversal budget.
+pub(crate) fn descriptor(name: &str) -> Result<&'static DescriptorProto, SyncError> {
     static TYPES: OnceLock<HashMap<String, &'static DescriptorProto>> = OnceLock::new();
     let descriptors = descriptors()?;
-    let types = TYPES.get_or_init(|| message_types(descriptors));
-    let mut fields = 0usize;
-    validate(types, name, bytes, 0, &mut fields)
+    TYPES
+        .get_or_init(|| message_types(descriptors))
+        .get(name)
+        .copied()
+        .ok_or_else(invalid)
 }
 
 fn message_types(descriptors: &FileDescriptorSet) -> HashMap<String, &DescriptorProto> {
@@ -86,6 +147,11 @@ fn message_types(descriptors: &FileDescriptorSet) -> HashMap<String, &Descriptor
     types
         .entry(".google.protobuf.Timestamp".into())
         .or_insert(timestamp);
+    // A release is an explicit, empty oneof arm, never a missing selection.
+    static EMPTY: OnceLock<DescriptorProto> = OnceLock::new();
+    types
+        .entry(".google.protobuf.Empty".into())
+        .or_insert_with(|| EMPTY.get_or_init(Default::default));
     types
 }
 
@@ -102,21 +168,30 @@ fn register<'a>(
     }
 }
 
+/// Wire type of one unpacked proto3 value.
+pub(crate) fn wire_type(ty: Type) -> WireType {
+    match ty {
+        Type::Double | Type::Fixed64 | Type::Sfixed64 => WireType::SixtyFourBit,
+        Type::Float | Type::Fixed32 | Type::Sfixed32 => WireType::ThirtyTwoBit,
+        Type::String | Type::Message | Type::Bytes => WireType::LengthDelimited,
+        _ => WireType::Varint,
+    }
+}
+
 /// Traverse bounded wire fields, allowing protobuf's legal packed/unpacked numeric encodings.
 fn validate(
-    types: &HashMap<String, &DescriptorProto>,
     name: &str,
     mut bytes: &[u8],
     depth: usize,
     fields: &mut usize,
 ) -> Result<(), SyncError> {
-    if depth > 32 {
+    if depth > MAX_DEPTH {
         return Err(invalid());
     }
-    let message = types.get(name).ok_or_else(invalid)?;
+    let message = descriptor(name)?;
     while !bytes.is_empty() {
         *fields += 1;
-        if *fields > 65536 {
+        if *fields > MAX_FIELDS {
             return Err(invalid());
         }
         let key = varint(&mut bytes)?;
@@ -127,14 +202,9 @@ fn validate(
             .iter()
             .find(|f| f.number == Some(number))
             .ok_or_else(invalid)?;
-        let ty = field.r#type.ok_or_else(invalid)?;
-        let expected = match ty {
-            1 | 6 | 16 => 1,
-            2 | 7 | 15 => 5,
-            9 | 11 | 12 => 2,
-            _ => 0,
-        };
-        let packed = wire == 2 && field.label == Some(3) && !matches!(ty, 9 | 11 | 12);
+        let ty = Type::try_from(field.r#type.ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let expected = wire_type(ty) as u64;
+        let packed = wire == 2 && field.label == Some(3) && expected != 2;
         if wire != expected && !packed {
             return Err(invalid());
         }
@@ -150,9 +220,8 @@ fn validate(
                 let n = usize::try_from(varint(&mut bytes)?).map_err(|_| invalid())?;
                 let body = bytes.get(..n).ok_or_else(invalid)?;
                 bytes = bytes.get(n..).ok_or_else(invalid)?;
-                if ty == 11 {
+                if ty == Type::Message {
                     validate(
-                        types,
                         field.type_name.as_deref().ok_or_else(invalid)?,
                         body,
                         depth + 1,

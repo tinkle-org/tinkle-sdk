@@ -75,7 +75,19 @@ async fn selector_only_rejects_reordered_receipts_and_accepts_withheld_cancel_de
                     if cancel {
                         p::CancelSendResponse {
                             send_status,
-                            ..Default::default()
+                            updates: vec![p::Update {
+                                change: Some(p::update::Change::MessageAdded(p::MessageAdded {
+                                    message: Some(p::Message {
+                                        target: Some(t),
+                                        message_id: 77,
+                                        from_id: 3,
+                                        accept_seq: Some(7),
+                                        body_revision: Some(1),
+                                        message: "independent".into(),
+                                        ..Default::default()
+                                    }),
+                                })),
+                            }],
                         }
                         .encode_to_vec()
                     } else {
@@ -166,6 +178,12 @@ async fn selector_only_rejects_reordered_receipts_and_accepts_withheld_cancel_de
         Some(S::ActionSucceeded)
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let db = tinkle_sdk::Storage::open(path.to_str().unwrap()).unwrap();
+    let snap = db.capture_search_snapshot("user:42").unwrap();
+    assert!(db
+        .search_reference(&snap, "target:room:42", 77)
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]
@@ -447,7 +465,7 @@ async fn failed_sticker_send_skips_save_recent_sticker() {
 async fn exercise_sticker(case: StickerCase) -> S {
     use methods::{
         messagesservice::SEND_MEDIA,
-        stickersservice::{GET_STICKER_ASSETS, SAVE_RECENT_STICKER},
+        stickersservice::{GET_RECENT_STICKERS, GET_STICKER_ASSETS, SAVE_RECENT_STICKER},
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = support::config(listener.local_addr().unwrap());
@@ -470,6 +488,9 @@ async fn exercise_sticker(case: StickerCase) -> S {
     let arrived = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let gates = (arrived.clone(), release.clone());
+    let reading = Arc::new(tokio::sync::Notify::new());
+    let stale = Arc::new(tokio::sync::Notify::new());
+    let reads = (reading.clone(), stale.clone());
     let server = tokio::spawn(async move {
         let mut sec = support::server_security();
         sec.mode = Mode::Returning;
@@ -477,6 +498,7 @@ async fn exercise_sticker(case: StickerCase) -> S {
         support::accept_with_security(listener.accept().await.unwrap().0, sec, move |r, _| {
             let wire = wire.clone();
             let gates = gates.clone();
+            let reads = reads.clone();
             if r.method != methods::accountservice::GET_SESSIONS {
                 recorded.lock().unwrap().push(r.method.clone());
             }
@@ -537,6 +559,13 @@ async fn exercise_sticker(case: StickerCase) -> S {
                             Payload(sticker_receipt(t, req.idempotency_key, case).encode_to_vec())
                         }
                     }
+                    GET_RECENT_STICKERS => {
+                        assert!(matches!(case, StickerCase::Saved));
+                        assert!(r.payload.is_empty());
+                        reads.0.notify_one();
+                        reads.1.notified().await;
+                        Payload(vec![])
+                    }
                     SAVE_RECENT_STICKER => {
                         assert_eq!(
                             p::SaveRecentStickerRequest::decode(r.payload.as_slice()).unwrap(),
@@ -555,7 +584,17 @@ async fn exercise_sticker(case: StickerCase) -> S {
                                 message: String::new(),
                             })
                         } else {
-                            Payload(p::SaveRecentStickerResponse::default().encode_to_vec())
+                            Payload(
+                                p::SaveRecentStickerResponse {
+                                    success: true,
+                                    updates: vec![p::Update {
+                                        change: Some(p::update::Change::RecentStickersChanged(
+                                            p::RecentStickersChanged {},
+                                        )),
+                                    }],
+                                }
+                                .encode_to_vec(),
+                            )
                         }
                     }
                     methods::accountservice::GET_SESSIONS => Payload(vec![]),
@@ -598,10 +637,28 @@ async fn exercise_sticker(case: StickerCase) -> S {
                     .unwrap(),
                 Some(expected)
             );
-            release.notify_one();
+            if matches!(case, StickerCase::Saved) {
+                // A held private read predating the managed save cannot return
+                // obsolete membership. The SDK must not retry either call.
+                let stickers = a.stickers();
+                let read = stickers.get_recent_stickers(p::GetRecentStickersRequest {});
+                tokio::pin!(read);
+                tokio::select! {
+                    _ = reading.notified() => (),
+                    _ = &mut read => panic!("recents returned before release"),
+                }
+                release.notify_one();
+                assert_eq!((&mut send).await.unwrap(), expected);
+                stale.notify_one();
+                assert!(matches!(read.await, Err(tinkle_sdk::TinkleError::Sync(_))));
+            } else {
+                release.notify_one();
+            }
         }
         if !matches!(case, StickerCase::LostReply) {
-            assert_eq!(send.await.unwrap(), expected);
+            if !matches!(case, StickerCase::Saved) {
+                assert_eq!(send.await.unwrap(), expected);
+            }
             assert_eq!(
                 s.chat_attachment(42, t, Lane::Sticker, Command::Retry)
                     .await
@@ -641,6 +698,9 @@ async fn exercise_sticker(case: StickerCase) -> S {
     let mut sequence = vec![GET_STICKER_ASSETS, SEND_MEDIA];
     if matches!(case, StickerCase::Saved | StickerCase::SaveDenied) {
         sequence.push(SAVE_RECENT_STICKER);
+    }
+    if matches!(case, StickerCase::Saved) {
+        sequence.push(GET_RECENT_STICKERS);
     }
     assert_eq!(*calls.lock().unwrap(), sequence);
     job.state

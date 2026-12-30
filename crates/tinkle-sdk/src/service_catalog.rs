@@ -11,6 +11,39 @@ use tinkle_sdk_schema::{methods, proto as p};
 
 pub(crate) mod mutation_response;
 
+/// Nested typed calls must use the same proof as the original command reservation.
+pub(crate) struct CommandCache {
+    owner: i64,
+    proof: tinkle_sdk_storage::DialogCacheFence,
+    pub(crate) history_progress: Option<Option<u64>>,
+}
+
+impl Client {
+    pub(crate) fn with_command_cache(
+        &self,
+        owner: i64,
+        proof: tinkle_sdk_storage::DialogCacheFence,
+        history_progress: Option<Option<u64>>,
+    ) -> Self {
+        let mut caller = self.background_clone();
+        caller.command_cache = Some(Arc::new(CommandCache {
+            owner,
+            proof,
+            history_progress,
+        }));
+        caller
+    }
+
+    async fn check_command_cache(&self, cache: Option<(i64, u64)>) -> Result<(), TinkleError> {
+        if let Some((owner, incarnation)) = cache {
+            if self.dialog_incarnation(owner).await? != Some(incarnation) {
+                return Err(crate::cache_read::closed());
+            }
+        }
+        Ok(())
+    }
+}
+
 macro_rules! facades {
     ($($name:ident: $get:ident),+) => {$(
         pub struct $name<'a> { pub(crate) client: &'a Client }
@@ -29,9 +62,25 @@ pub(crate) async fn invoke<Req: Message, Resp: Message + Default>(
     require_returning: bool,
     updates: fn(&Resp) -> &[p::Update],
 ) -> Result<Resp, TinkleError> {
-    invoke_with_updates(client, path, req, require_returning, |r| {
-        Cow::Borrowed(updates(r))
-    })
+    // These commands capture the original proof and handle their own siblings.
+    // Do not add another unfenced wait after checking a private snapshot.
+    if matches!(
+        path,
+        methods::messagesservice::GET_SCHEDULED_MESSAGES
+            | methods::messagesservice::CANCEL_SCHEDULED_MESSAGES
+    ) || crate::sending::direct::rooms::owns(path)
+        || crate::sending::direct::stickers::owns(path)
+    {
+        return call_typed(client, path, req, 30_000).await;
+    }
+    invoke_with_updates(
+        client,
+        path,
+        req,
+        require_returning,
+        |r| Cow::Borrowed(updates(r)),
+        |_, _| true,
+    )
     .await
 }
 
@@ -41,13 +90,42 @@ async fn invoke_with_updates<Req: Message, Resp: Message + Default>(
     req: &Req,
     require_returning: bool,
     updates: impl FnOnce(&Resp) -> Cow<'_, [p::Update]>,
+    valid_receipt: fn(&Req, &Resp) -> bool,
 ) -> Result<Resp, TinkleError> {
     if require_returning && req.encoded_len() > methods::UNARY_REQUEST_LIMIT {
         return Err(TinkleError::Codec("request exceeds service budget".into()));
     }
+    // The direct owner already captures the original proof and consumes both
+    // receipt and siblings. Do not acquire a second scope around that call.
+    if methods::is_boost_snapshot(path) {
+        return call_typed(client, path, req, 30_000).await;
+    }
+    if matches!(
+        path,
+        methods::helpservice::GET_USER_INFO | methods::helpservice::EDIT_USER_INFO
+    ) {
+        return call_typed(client, path, req, 30_000).await;
+    }
+    if methods::is_billing_operation(path) || methods::is_direct_call_command(path) {
+        return call_typed(client, path, req, 30_000).await;
+    }
+    if methods::is_call_control(path) {
+        return call_typed(client, path, req, 30_000).await;
+    }
+    if methods::is_bot_setting(path)
+        || crate::publications::owns(path)
+        || methods::is_social_edit(path)
+    {
+        return call_typed(client, path, req, 30_000).await;
+    }
+    if methods::is_channel_command(path) {
+        return call_typed(client, path, req, 30_000).await;
+    }
     let generation = match client.session_generation() {
         Ok(generation) => generation,
-        Err(_) if !require_returning => return call_typed(client, path, req, 30_000).await,
+        Err(_) if !require_returning && client.bound_transfer_generation().is_none() => {
+            return call_typed(client, path, req, 30_000).await
+        }
         Err(e) => return Err(e),
     };
     if client
@@ -63,10 +141,41 @@ async fn invoke_with_updates<Req: Message, Resp: Message + Default>(
         .for_application_scope(epoch, revision)
         .for_session_generation(generation.clone());
     let _producer = caller.account_producer()?;
-    let message_scope = caller.message_update_scope().await?;
+    let message_scope = if let Some(origin) = &caller.command_cache {
+        caller
+            .check_command_cache(Some((origin.owner, origin.proof.incarnation())))
+            .await?;
+        caller.check_read_owner(origin.owner)?;
+        Some((origin.owner, origin.proof.clone()))
+    } else {
+        caller.message_update_scope().await?
+    };
+    // Account replies must not wait behind their own asynchronous withdrawal writer.
+    let cache = message_scope.as_ref().and_then(|(owner, proof)| {
+        (path.starts_with("/tinkle.v1.MessagesService/")
+            || path.starts_with("/tinkle.v1.ChannelsService/"))
+        .then_some((*owner, proof.incarnation()))
+    });
     let mut negatives = Vec::new();
-    let result =
-        crate::services::call_with_withdrawals(&caller, path, req, 30_000, &mut negatives).await;
+    let result = Box::pin(crate::services::call_with_withdrawals(
+        &caller,
+        path,
+        req,
+        30_000,
+        &mut negatives,
+    ))
+    .await;
+    // Structural validation already checked the original wire. A contradictory
+    // count must take the same withdrawal-only path, before routing any bodies.
+    let result = result.and_then(|reply: Resp| {
+        if !valid_receipt(req, &reply) {
+            negatives = mutation_response::channel_negatives(path, &reply.encode_to_vec());
+            return Err(TinkleError::Codec(
+                "invalid channel deletion receipt".into(),
+            ));
+        }
+        Ok(reply)
+    });
     let result = match result {
         Ok(reply) => reply,
         Err(error) => {
@@ -81,6 +190,8 @@ async fn invoke_with_updates<Req: Message, Resp: Message + Default>(
             return Err(error);
         }
     };
+    // A held response cannot schedule work or deliver a receipt into a reopened cache.
+    caller.check_command_cache(cache).await?;
     let entries = updates(&result);
     if !entries.is_empty() {
         if let Ok(mgr) = caller.live_mgr().await {
@@ -91,6 +202,7 @@ async fn invoke_with_updates<Req: Message, Resp: Message + Default>(
     }
     route_hints(&caller, &generation, Reply::Ordinary(path), &entries).await?;
     drop(entries);
+    caller.check_command_cache(cache).await?;
     caller.transfer_application_fence()?;
     if !Arc::ptr_eq(&client.session_generation()?, &generation) {
         return Err(TinkleError::NotConnected(
@@ -154,6 +266,53 @@ enum Reply<'a> {
     Domain,
 }
 
+/// Durable commands have no authority over sibling bodies on a rejected receipt.
+/// Retain independent withdrawals on the original enrollment before any waits.
+#[cfg(tinkle_async_actions)]
+pub(crate) async fn route_action_reply(
+    caller: &Client,
+    (owner, proof): (i64, tinkle_sdk_storage::DialogCacheFence),
+    mut entries: Vec<p::Update>,
+    valid: bool,
+) -> Result<(), TinkleError> {
+    use p::update::Change;
+    let generation = caller
+        .bound_transfer_generation()
+        .ok_or_else(|| TinkleError::NotConnected("missing action connection".into()))?;
+    check_domain(caller, generation)?;
+    // Reject malformed selectors before even transient activity or broad account
+    // invalidation. Message and call projections perform their own deeper checks.
+    entries.retain(|entry| crate::response_updates::valid_action_sibling(owner, entry));
+    if !valid {
+        entries.retain(|entry| {
+            !matches!(
+                entry.change,
+                Some(
+                    Change::MessageAdded(_)
+                        | Change::MessageEdited(_)
+                        | Change::PollChanged(_)
+                        | Change::MessageReactionsChanged(_)
+                )
+            )
+        });
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let account = crate::preferences::reply_account_hints(caller, owner, &entries);
+    let messages = async {
+        let manager = caller.live_mgr().await?;
+        check_domain(caller, generation)?;
+        caller
+            .apply_message_updates(Some((owner, proof)), &entries, &manager)
+            .await;
+        Ok::<_, TinkleError>(())
+    };
+    // Failure to publish a sibling cannot change the private operation decision.
+    let _ = tokio::join!(biased; Box::pin(account), Box::pin(messages));
+    check_domain(caller, generation)
+}
+
 /// Alternate account writers settle account state themselves, not through this router.
 pub(crate) async fn route_domain_hints(
     caller: &Client,
@@ -187,6 +346,22 @@ pub(crate) async fn route_message_hints(
 ) -> Result<(), TinkleError> {
     check_domain(caller, generation)?;
     route_hints(caller, generation, Reply::Domain, entries).await
+}
+
+/// The retained reaction writer has already checked the receipt and handled sidecars.
+pub(crate) async fn route_reaction_hints(
+    caller: &Client,
+    generation: &Arc<LiveGeneration>,
+    entries: &[p::Update],
+) -> Result<(), TinkleError> {
+    check_domain(caller, generation)?;
+    route_hints(
+        caller,
+        generation,
+        Reply::Ordinary(methods::messagesservice::SEND_REACTION),
+        entries,
+    )
+    .await
 }
 
 /// Hints only target the original managers; they never settle a mutation or move a cursor.
@@ -251,6 +426,16 @@ async fn route_hints(
 }
 
 macro_rules! validate {
+    (DeleteChannelMessages, $r:ident) => {{
+        if $r.channel_id <= 0
+            || !(1..=tinkle_sdk_schema::MAX_MESSAGE_IDS_PER_REQUEST).contains(&$r.message_ids.len())
+            || $r.message_ids.iter().any(|&id| id <= 0)
+        {
+            return Err(TinkleError::Codec(
+                "invalid channel deletion selection".into(),
+            ));
+        }
+    }};
     (SetDraft, $r:ident) => {{
         crate::services::validate_target($r.target.as_ref())?;
         match ($r.expected_dialog_id, $r.expected_draft_revision) {
@@ -273,6 +458,28 @@ macro_rules! validate {
     ($other:ident, $r:ident) => {};
 }
 
+fn valid_channel_deletion(
+    request: &p::DeleteChannelMessagesRequest,
+    reply: &p::DeleteChannelMessagesResponse,
+) -> bool {
+    let selected = request
+        .message_ids
+        .iter()
+        .collect::<std::collections::HashSet<_>>();
+    reply.affected.as_ref().is_some_and(|affected| {
+        usize::try_from(affected.deleted_count).is_ok_and(|n| n <= selected.len())
+    })
+}
+
+macro_rules! receipt_check {
+    (DeleteChannelMessages) => {
+        valid_channel_deletion
+    };
+    ($other:ident) => {
+        |_, _| true
+    };
+}
+
 // The compatibility facade must route both lists without changing the returned protobuf.
 macro_rules! response_entries {
     (DeleteChannelMessagesResponse, $r:ident) => {{
@@ -292,7 +499,8 @@ macro_rules! impl_services {
             #[doc = concat!("Call `", stringify!($service), "/", stringify!($wire), "` once. A lost reply is not rollback.")]
             pub async fn $name(&self, request: p::$req) -> Result<p::$resp, TinkleError> {
                 validate!($wire, request);
-                invoke_with_updates(self.client, methods::$module::$constant, &request,true,|_r: &p::$resp| response_entries!($resp,_r)).await
+                invoke_with_updates(self.client, methods::$module::$constant, &request, true,
+                    |_r: &p::$resp| response_entries!($resp, _r), receipt_check!($wire)).await
             }
         }
     )?)*)* };

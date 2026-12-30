@@ -640,9 +640,11 @@ Superseded, Unavailable, Parked or Unsupported independently of authorization,
 network availability and cleanup acknowledgement. Unconditional stores cannot enable
 automatic observation or attest restart-safe cleanup.
 
-Integration coverage uses encrypted SDK accept/connect fixtures, including held
-responses during rotation and a separate-process restart reading a fsynced
-test-only private-file namespace. That fixture asserts CAS/tombstone persistence;
+Integration coverage uses encrypted SDK accept/connect fixtures. The
+[enrollment tests](../crates/tinkle-sdk/tests/enrollment_integration.rs) verify
+that the first Bootstrap request wraps `SendCode` without establishing a user
+principal. They also cover held responses during rotation and a separate-process
+restart reading a fsynced test-only private-file namespace. That fixture asserts CAS/tombstone persistence;
 its presence does not establish execution, platform Keychain/Keystore security,
 or production authority acceptance.
 

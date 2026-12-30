@@ -1,6 +1,6 @@
 //! Preparation and retained selectors for the native photo replacement writer.
 
-pub use crate::sending::actions::VisualAction;
+pub use crate::sending::actions::{profile_operation::*, VisualAction};
 use crate::SendError;
 use prost::encoding::{decode_key, decode_varint, WireType};
 use prost::Message as _;
@@ -135,21 +135,29 @@ enum Source {
 pub struct PreparedPhotoReplacement(Source);
 
 impl PreparedPhotoReplacement {
+    pub(crate) fn profile_request(
+        &self,
+        revision: &str,
+    ) -> Result<p::SetProfilePhotoRequest, SendError> {
+        let Source::Profile(source) = &self.0 else {
+            return Err(SendError::InvalidRequest);
+        };
+        Ok(p::SetProfilePhotoRequest {
+            source: Some(source.clone()),
+            expected_revision: decimal(revision)?.get(),
+            request_id: crate::publications::key().map_err(|_| SendError::Random)?,
+        })
+    }
+
     /// Encode a new intent. Retries use the original bytes, not a second call here.
     pub fn request(&self, revision: &str) -> Result<Vec<u8>, SendError> {
-        let fresh_uuid = || crate::publications::key().map_err(|_| SendError::Random);
         let photo = |file_id| {
             Some(p::ChatPhotoSource {
                 input: Some(p::chat_photo_source::Input::FileId(file_id)),
             })
         };
         Ok(match &self.0 {
-            Source::Profile(source) => p::SetProfilePhotoRequest {
-                source: Some(source.clone()),
-                expected_revision: decimal(revision)?.get(),
-                request_id: fresh_uuid()?,
-            }
-            .encode_to_vec(),
+            Source::Profile(_) => self.profile_request(revision)?.encode_to_vec(),
             Source::Room { id, file_id } if revision.is_empty() => p::EditChatPhotoRequest {
                 chat_id: *id,
                 photo: photo(*file_id),
@@ -159,7 +167,7 @@ impl PreparedPhotoReplacement {
             Source::Channel { id, file_id } if revision.is_empty() => p::EditPhotoRequest {
                 channel_id: *id,
                 photo: photo(*file_id),
-                request_id: fresh_uuid()?,
+                request_id: crate::publications::key().map_err(|_| SendError::Random)?,
             }
             .encode_to_vec(),
             _ => return Err(SendError::InvalidRequest),

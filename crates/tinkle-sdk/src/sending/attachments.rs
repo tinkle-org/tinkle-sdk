@@ -182,7 +182,7 @@ fn album_generation(client: &Client) -> Result<Option<Arc<LiveGeneration>>, Send
     Ok(generation)
 }
 
-fn check_album_authority(
+pub(super) fn check_album_authority(
     client: &Client,
     generation: Option<&Arc<LiveGeneration>>,
 ) -> Result<(), SendError> {
@@ -377,7 +377,11 @@ impl Sending<'_> {
         } else {
             Ok(None)
         };
-        let c = Context::capture(self.client, owner, target, lane).await?;
+        let socket = self
+            .client
+            .bound_send_generation()
+            .or_else(|| self.client.session_state.generation());
+        let mut c = Context::capture(self.client, owner, target, lane).await?;
         let Some((job, keys)) = c.current().await? else {
             return Ok(None);
         };
@@ -406,6 +410,10 @@ impl Sending<'_> {
                 OutgoingState::ActionCanceled
             }
             Command::Query | Command::Cancel => {
+                c.scope = c
+                    .scope
+                    .with_generation(socket.ok_or(SendError::ScopeChanged)?);
+                c.scope.check_action()?;
                 let _permit = SEND_ATTEMPTS.try_acquire().map_err(|_| SendError::Busy)?;
                 let cancel = matches!(command, Command::Cancel);
                 if job.method == SELECTOR_ONLY {
@@ -477,35 +485,29 @@ async fn query_selector(
     cancel: bool,
 ) -> Result<OutgoingState, SendError> {
     let target = Some(c.target);
-    let active = c.scope.client.outgoing_active.clone();
-    let key = format!("{}:{}:{}", c.scope.principal, c.scope.source, job.job_id);
-    if !active
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key.clone())
-    {
-        return Err(SendError::Busy);
-    }
-    let _flight = Flight { active, key };
+    let _flight = c.scope.flight(&job.job_id)?;
     let idempotency_key = *keys.first().ok_or(SendError::Storage)?;
-    let scope = c
-        .scope
-        .with_generation(c.scope.client.session_generation()?);
+    let scope = c.scope.clone();
     let caller = scope.caller();
-    let status = if cancel {
-        caller
-            .messages()
-            .cancel_send(
-                p::CancelSendRequest {
-                    target,
-                    idempotency_key,
-                },
-                None,
-            )
-            .await?
-            .send_status
+    let budget = caller.call_budget(30_000)?;
+    let (status, delivery) = if cancel {
+        actions::ActionReply::capture_command(
+            &scope,
+            tinkle_sdk_schema::methods::messagesservice::CANCEL_SEND,
+            &budget,
+            &crate::CancelToken::new(),
+        )
+        .await?
+        .cancel_send(
+            p::CancelSendRequest {
+                target,
+                idempotency_key,
+            },
+            keys,
+        )
+        .await?
     } else {
-        caller
+        let status = caller
             .messages()
             .get_send_status(
                 p::GetSendStatusRequest {
@@ -516,28 +518,23 @@ async fn query_selector(
             )
             .await?
             .send_status
-    }
-    .ok_or(SendError::InvalidRequest)?;
-    status.validate()?;
-    if !actions::send_bound(&status, target, keys) || cancel && status.state == 1 {
-        return Err(SendError::InvalidRequest);
-    }
-    if !job.response.is_empty() {
-        let old = p::SendStatus::decode(job.response.as_slice()).map_err(|_| SendError::Storage)?;
-        if !status.follows(&old) {
-            return Err(SendError::Conflict);
-        }
-    }
-    let state = match status.state {
-        1 => OutgoingState::ActionPending,
-        2 => OutgoingState::ActionProcessing,
-        3 => OutgoingState::ActionSucceeded,
-        4 => OutgoingState::ActionFailed,
-        5 => OutgoingState::ActionCanceled,
-        _ => return Err(SendError::InvalidRequest),
+            .ok_or(SendError::InvalidRequest)?;
+        (status, None)
     };
-    scope
-        .transition(&mut job, state, status.encode_to_vec(), None)
-        .await?;
-    Ok(state)
+    let commit = scope.commit_action(&mut job, |job, known| {
+        scope.check_action()?;
+        status.validate()?;
+        if !actions::send_bound(&status, target, keys) || cancel && status.state == 1 {
+            return Err(SendError::InvalidRequest);
+        }
+        let old = (!job.response.is_empty())
+            .then(|| p::SendStatus::decode(job.response.as_slice()))
+            .transpose()
+            .map_err(|_| SendError::Storage)?;
+        actions::reduce_status(&status, old, known, false, |s| s.encode_to_vec())
+    });
+    let committed = actions::wait_for_reply(cancel.then_some(&budget), commit).await;
+    actions::Delivery::resolve(delivery, committed).await?;
+    scope.check_action()?;
+    Ok(job.state)
 }

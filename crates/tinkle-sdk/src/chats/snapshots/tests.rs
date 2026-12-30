@@ -470,6 +470,176 @@ async fn rejects_invalid_scope_limits_and_mismatched_cached_identity() {
 }
 
 #[tokio::test]
+async fn held_sticker_library_does_not_escape_replacement_or_reset() {
+    use tinkle_sdk_storage::{
+        cloud::Pass,
+        updates::{Applied, Transition},
+    };
+    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let c = client(db.clone()).await;
+    let deployment = c.recipient_deployment().await.unwrap();
+    let pass = Pass {
+        id: 7,
+        principal: OWNER.into(),
+        incarnation: 0,
+    };
+    pass.begin(&db).unwrap();
+    let position = || pass.position(&db, &deployment).unwrap();
+    for change in [Transition::Cut(b"cut"), Transition::Scanned] {
+        position().commit(&db, change, || true).unwrap();
+    }
+    let mut views = position().sticker_refresh(&db, &pass, &deployment).unwrap();
+    views.recent = Some(Vec::new());
+    let applied = Applied {
+        stickers: Some(Box::new(views)),
+        ..Default::default()
+    };
+    position()
+        .commit(
+            &db,
+            Transition::Page {
+                next: b"known",
+                partial: false,
+                applied: &applied,
+            },
+            || true,
+        )
+        .unwrap();
+    assert_eq!(
+        c.local_sticker_library().await.unwrap().recent,
+        Some(vec![])
+    );
+    for reset in [false, true] {
+        let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let read = HOLD.scope(gates.clone(), c.local_sticker_library());
+        let change = async {
+            gates.0.notified().await;
+            if reset {
+                position()
+                    .commit(&db, Transition::Reset(b"new"), || true)
+                    .unwrap();
+            } else {
+                c.set_principal_user_id(43).await;
+                c.set_principal_user_id(42).await;
+            }
+            gates.1.notify_one();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(read, change) })
+                .await
+                .unwrap();
+        assert!(matches!(result, Err(TinkleError::Sync(_))));
+    }
+    assert!(c.local_sticker_library().await.unwrap().recent.is_none());
+}
+
+#[tokio::test]
+async fn held_boost_inventory_rejects_withdrawal_and_account_replacement() {
+    use tinkle_sdk_storage::boosts::{Inventory, InventorySlot, Room};
+    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let c = client(db.clone()).await;
+    let source = support::trust().outbox_namespace();
+    for replace in [false, true] {
+        let proof = db.boost_inventory_read(OWNER, &source).unwrap();
+        let incarnation = proof.incarnation();
+        proof
+            .commit(
+                &db,
+                Inventory {
+                    revision: u64::MAX,
+                    coverage_revision: 8,
+                    slot: Some(InventorySlot {
+                        expires_at: 4_000_000_000,
+                        target: Some(Room::Group(7)),
+                    }),
+                },
+                || true,
+            )
+            .unwrap();
+        assert_eq!(
+            c.local_boost_inventory().await.unwrap().state,
+            BoostInventoryState::Assigned {
+                owner_revision: u64::MAX,
+                expires_at: 4_000_000_000,
+                room: BoostRoom::Group(7),
+            }
+        );
+        let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let read = HOLD.scope(gates.clone(), c.local_boost_inventory());
+        let change = async {
+            gates.0.notified().await;
+            if replace {
+                c.set_principal_user_id(43).await;
+                c.set_principal_user_id(42).await;
+            } else {
+                db.withdraw_boost_inventory(OWNER, &source, incarnation, 0, 0)
+                    .unwrap();
+            }
+            gates.1.notify_one();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(read, change) })
+                .await
+                .unwrap();
+        assert!(matches!(result, Err(TinkleError::Sync(_))));
+        assert_eq!(
+            c.local_boost_inventory().await.unwrap().state,
+            BoostInventoryState::Unknown
+        );
+    }
+}
+
+#[tokio::test]
+async fn held_boost_policy_cannot_survive_replacement_or_scope_loss() {
+    use tinkle_sdk_storage::cloud_config::ConfigRow;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.sqlite");
+    let open = || Storage::open(path.to_str().unwrap()).unwrap();
+    let writer = open();
+    let c = client(Arc::new(open())).await;
+    let source = support::trust().outbox_namespace();
+    let publish = |revision| {
+        let slot = writer.config_slot(OWNER, &source).unwrap();
+        let config = ConfigRow {
+            revision,
+            service: vec![16, 60],
+            app_response: vec![18, 0],
+        };
+        let proof = writer.commit_config_fenced(slot, config, || true).unwrap();
+        proof.commit_boost_policy(&writer, 2, || true).unwrap();
+    };
+    publish(1);
+    for replace in [true, false] {
+        assert_eq!(
+            c.local_boost_policy().await.unwrap().extra_shared_pins,
+            Some(2)
+        );
+        let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let read = HOLD.scope(gates.clone(), c.local_boost_policy());
+        let change = async {
+            gates.0.notified().await;
+            if replace {
+                publish(2);
+            } else {
+                c.set_principal_user_id(43).await;
+                c.set_principal_user_id(42).await;
+            }
+            gates.1.notify_one();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(read, change) })
+                .await
+                .unwrap();
+        assert!(matches!(result, Err(TinkleError::Sync(_))));
+    }
+    assert_eq!(
+        c.local_boost_policy().await.unwrap().extra_shared_pins,
+        None
+    );
+    assert!(!c.is_connected().await);
+}
+
+#[tokio::test]
 async fn held_snapshots_reject_cross_handle_tombstone_and_owner_aba() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cache.sqlite");

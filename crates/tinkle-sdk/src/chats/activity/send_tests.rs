@@ -1,6 +1,9 @@
 use super::*;
 use crate::chats::ChatActivityAction as Action;
 
+#[path = "send_tests/contributors.rs"]
+mod contributors;
+
 fn request(action: p::TypingAction, thread_root_id: Option<i64>) -> p::SetTypingRequest {
     p::SetTypingRequest {
         target: Some(canonical(KEY).unwrap()),
@@ -95,6 +98,8 @@ async fn room_request(calls: &mut Calls, id: i64) -> oneshot::Sender<Outcome> {
                 return reply;
             }
             rpc::GET_DIALOGS
+            | methods::paymentsservice::GET_MY_ENTITLEMENTS
+            | methods::boostsservice::GET_BOOST_STATUS
             | methods::helpservice::GET_CONFIG
             | methods::helpservice::GET_APP_CONFIG => {
                 reply.send(Outcome::Payload(vec![])).unwrap();
@@ -102,6 +107,109 @@ async fn room_request(calls: &mut Calls, id: i64) -> oneshot::Sender<Outcome> {
             method => panic!("unexpected {method}"),
         }
     }
+}
+
+#[tokio::test]
+async fn boost_status_exact_denial_retires_a_held_local_read_but_not_the_other_room() {
+    use crate::chats::snapshots::tests::HOLD;
+    use methods::boostsservice::GET_BOOST_STATUS;
+    use tinkle_sdk_storage::boosts::{Inventory, InventorySlot, Room};
+    use tokio::sync::Notify;
+    let db = Arc::new(Storage::open_in_memory().unwrap());
+    seed_group(&db, 7);
+    seed_group(&db, 8);
+    let (c, host, mut calls) = connect(db.clone()).await;
+    db.boost_inventory_read(OWNER, &c.cloud_namespace)
+        .unwrap()
+        .commit(
+            &db,
+            Inventory {
+                revision: 11,
+                coverage_revision: 3,
+                slot: Some(InventorySlot {
+                    expires_at: 4_102_444_800,
+                    target: Some(Room::Group(7)),
+                }),
+            },
+            || true,
+        )
+        .unwrap();
+    let inventory = c.local_boost_inventory().await.unwrap();
+    let socket = c.session_generation().unwrap();
+    let reader = c.for_session_generation(socket.clone());
+    let first = c.chat(ChatId::Room(7)).unwrap();
+    let other = c.chat(ChatId::Room(8)).unwrap();
+    let changes = c.subscribe_chat_revisions(42).await.unwrap();
+    changes.next().await.unwrap().unwrap();
+    let query = |id| p::GetBoostStatusRequest {
+        target: Some(p::RoomQueryTarget {
+            room: Some(p::room_query_target::Room::ChatId(id)),
+        }),
+    };
+    let scenario = async {
+        for id in [7, 8] {
+            let (request, send) = calls.recv().await.unwrap();
+            assert_eq!(request.method, GET_BOOST_STATUS);
+            assert_eq!(request.payload, query(id).encode_to_vec());
+            reply(
+                send,
+                p::GetBoostStatusResponse {
+                    revision: 3,
+                    active_boost_count: id as u64,
+                    shared_pin_limit: 8,
+                },
+            );
+            changes.next().await.unwrap().unwrap();
+        }
+        let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let read = HOLD.scope(gates.clone(), first.local_boost_status(false));
+        let denied = async {
+            gates.0.notified().await;
+            let api = c.boosts();
+            let mut call = Box::pin(api.get_boost_status(query(7)));
+            let tx = held(&mut calls, &mut call, GET_BOOST_STATUS, query(7)).await;
+            tx.send(Outcome::Error(RpcError {
+                code: ErrorCode::NotFound as i32,
+                message: "withdrawn".into(),
+            }))
+            .unwrap();
+            assert_eq!(call.await.unwrap_err().code(), ErrorCode::NotFound);
+            changes.next().await.unwrap().unwrap();
+            gates.1.notify_one();
+        };
+        let (late, ()) = tokio::join!(read, denied);
+        assert!(late.is_err());
+        assert!(first
+            .local_boost_status(false)
+            .await
+            .unwrap()
+            .room_revision
+            .is_none());
+        assert_eq!(
+            other
+                .local_boost_status(false)
+                .await
+                .unwrap()
+                .active_boost_count,
+            Some(8)
+        );
+        assert_eq!(
+            c.local_boost_inventory().await.unwrap().state,
+            inventory.state
+        );
+        assert!(calls.is_empty());
+    };
+    timeout(WAIT, async {
+        tokio::select! {
+            _ = reader.boost_status_loop(&socket, 42) => panic!("reader retired"),
+            _ = scenario => (),
+        }
+    })
+    .await
+    .unwrap();
+    changes.stop();
+    c.close().await;
+    host.close().await;
 }
 
 #[tokio::test]

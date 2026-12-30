@@ -4,9 +4,32 @@ use tinkle_sdk::direct_calls::{control::Terminal, signals::MediaChange};
 use tinkle_sdk_schema::methods::callsservice as m;
 use tinkle_sdk_schema::proto::call_signal_payload::{Candidate, IceTarget, Kind};
 
+fn at(seconds: i64) -> Option<prost_types::Timestamp> {
+    Some(prost_types::Timestamp { seconds, nanos: 0 })
+}
+
+fn ringing() -> p::call::State {
+    p::call::State::Ringing(p::CallRinging {
+        expires_at: at(4_000_000_000),
+        received_at: None,
+    })
+}
+
+fn active() -> p::call::State {
+    p::call::State::Active(p::CallActive { started_at: at(3) })
+}
+
+fn ended() -> p::call::State {
+    p::call::State::Ended(p::CallEnded {
+        ended_at: at(4),
+        ..Default::default()
+    })
+}
+
 #[derive(Default)]
 struct Peer {
     start: Option<p::StartCallRequest>,
+    lookup_override: Option<p::Call>,
     sends: Vec<p::SendCallSignalRequest>,
     acks: Vec<u64>,
     candidate: Option<Candidate>,
@@ -41,18 +64,13 @@ impl Peer {
             revision: if self.declined || self.accepted { 2 } else { 1 },
             profile: 1,
             requested_media: 1,
+            created_at: at(1),
             state: Some(if self.declined {
-                p::call::State::Ended(Default::default())
+                ended()
             } else if self.accepted {
-                p::call::State::Active(Default::default())
+                active()
             } else {
-                p::call::State::Ringing(p::CallRinging {
-                    expires_at: Some(prost_types::Timestamp {
-                        seconds: 4_000_000_000,
-                        nanos: 0,
-                    }),
-                    ..Default::default()
-                })
+                ringing()
             }),
             ..Default::default()
         }
@@ -118,7 +136,10 @@ impl Peer {
                     }
                     Selector::CallId(id) => assert_eq!(id, 83),
                     Selector::IdempotencyKey(k) => {
-                        assert_eq!(k, self.start.as_ref().unwrap().idempotency_key)
+                        assert_eq!(k, self.start.as_ref().unwrap().idempotency_key);
+                        if let Some(call) = self.lookup_override {
+                            return p::GetCallResponse { call: Some(call) }.encode_to_vec();
+                        }
                     }
                 }
                 p::GetCallResponse {
@@ -128,19 +149,20 @@ impl Peer {
                         callee_id: 71,
                         profile: 1,
                         requested_media: 2,
-                        revision: if self.ended { 2 } else { 1 },
-                        state: Some(if self.ended {
-                            p::call::State::Ended(Default::default())
-                        } else if self.ringing {
-                            p::call::State::Ringing(p::CallRinging {
-                                expires_at: Some(prost_types::Timestamp {
-                                    seconds: 4_000_000_000,
-                                    nanos: 0,
-                                }),
-                                ..Default::default()
-                            })
+                        created_at: at(1),
+                        revision: if self.ringing {
+                            1
+                        } else if self.ended && !self.cancel_succeeds {
+                            3
                         } else {
-                            p::call::State::Active(Default::default())
+                            2
+                        },
+                        state: Some(if self.ended {
+                            ended()
+                        } else if self.ringing {
+                            ringing()
+                        } else {
+                            active()
                         }),
                         ..Default::default()
                     }),
@@ -175,7 +197,15 @@ impl Peer {
                     connection: Some(p::CallConnection {
                         session: Some(self.session()),
                         relay_only: true,
-                        ..Default::default()
+                        ice_servers: vec![p::call_connection::IceServer {
+                            urls: vec!["turns:relay.invalid".into()],
+                            username: "fixture".into(),
+                            credential: "fixture".into(),
+                            expires_at: Some(prost_types::Timestamp {
+                                seconds: 4_000_000_000,
+                                nanos: 0,
+                            }),
+                        }],
                     }),
                 }
                 .encode_to_vec()
@@ -288,6 +318,70 @@ async fn connected(peer: Arc<Mutex<Peer>>) -> (Client, syntra_net::tcp::HostHand
     c.set_principal_user_id(42).await;
     c.connect().await.unwrap();
     (c, server.await.unwrap())
+}
+
+#[tokio::test]
+async fn malformed_lifecycle_does_not_consume_the_original_dial_key() {
+    use p::call::State;
+    let outgoing = p::Call {
+        call_id: 83,
+        caller_id: 42,
+        callee_id: 71,
+        requested_media: 2,
+        profile: 1,
+        revision: 2,
+        state: Some(active()),
+        ..Default::default()
+    };
+    let peer = Arc::new(Mutex::new(Peer {
+        lookup_override: Some(outgoing),
+        ..Peer::default()
+    }));
+    let (c, host) = connected(peer.clone()).await;
+    let cmd = c.direct_commands(42).await.unwrap();
+    assert!(cmd.start(71, true).await.is_err());
+    assert_eq!(cmd.selected().await.unwrap(), None);
+    for state in [
+        State::Ringing(Default::default()),
+        State::Ringing(p::CallRinging {
+            expires_at: at(3),
+            received_at: at(3),
+        }),
+        State::Connecting(p::CallConnecting {
+            accepted_at: None,
+            expires_at: at(4_000_000_000),
+        }),
+        State::Connecting(p::CallConnecting {
+            accepted_at: at(3),
+            expires_at: None,
+        }),
+        State::Connecting(p::CallConnecting {
+            accepted_at: at(3),
+            expires_at: at(3),
+        }),
+        State::Active(Default::default()),
+        State::Active(p::CallActive { started_at: at(1) }),
+        State::Ended(Default::default()),
+        State::Ended(p::CallEnded {
+            ended_at: Some(prost_types::Timestamp {
+                seconds: 4,
+                nanos: 1_000_000_000,
+            }),
+            ..Default::default()
+        }),
+    ] {
+        peer.lock().unwrap().lookup_override = Some(p::Call {
+            created_at: at(2),
+            state: Some(state),
+            ..outgoing
+        });
+        assert!(cmd.recover().await.is_err(), "{state:?}");
+        assert_eq!(cmd.selected().await.unwrap(), None);
+    }
+    peer.lock().unwrap().lookup_override = None;
+    assert_eq!(cmd.recover().await.unwrap(), Some(83));
+    c.close().await;
+    host.close().await;
 }
 
 #[tokio::test]

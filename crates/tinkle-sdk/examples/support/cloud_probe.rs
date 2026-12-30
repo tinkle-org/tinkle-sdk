@@ -4,19 +4,16 @@
 mod retirement_store;
 use super::{serve_control, tests::control};
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tinkle_sdk::{Client, ClientConfig, ClientInfo, ServerTrust, SignInDetails, TrustSource};
 use tinkle_sdk_schema::proto::SendCodeRequest;
 use tokio::{
     net::TcpListener,
-    process::Command,
     time::{sleep, timeout},
 };
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires TINKLE_MOBILE_E2E pointing to messenger-mobile/e2e/ios and Node with node:sqlite"]
-async fn cloud_host_oracle() -> anyhow::Result<()> {
-    let e2e = PathBuf::from(std::env::var("TINKLE_MOBILE_E2E")?).canonicalize()?;
+#[tokio::test]
+async fn reconnect_resumes_journals_and_withdraws_only_the_room_message() -> anyhow::Result<()> {
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
     let addr = tcp.local_addr()?;
     let server = tokio::spawn(serve_control(tcp));
@@ -27,41 +24,131 @@ async fn cloud_host_oracle() -> anyhow::Result<()> {
     .await;
     let ctl = |op| control(addr, json!({"op":op,"id":f["id"]}));
     let dir = tempfile::tempdir()?;
-    let cache = dir
-        .path()
-        .join("Library/Application Support/TinkleCache/host/probe");
-    std::fs::create_dir_all(&cache)?;
-    let client = sqlite_client(&f, &cache.join("cache.sqlite"))?;
-    let result = timeout(Duration::from_secs(120), async {
-        enroll(&client,dir.path()).await?;
+    let path = dir.path().join("cache.sqlite");
+    let client = sqlite_client(&f, &path)?;
+    let result = timeout(Duration::from_secs(30), async {
+        enroll(&client, dir.path()).await?;
         client.start_foreground_sync().await?;
-        for rev in ["1","2"] {
-            let status = Command::new("node").arg(e2e.join("cloud-cache.mjs")).arg(dir.path()).arg(rev).kill_on_drop(true).status().await?;
-            if !status.success() {
-                let trace=ctl("requests").await;
-                anyhow::bail!("mobile cache oracle rejected phase {rev}: admissions={}, cloud={}",trace["admissions"],trace["cloud"]);
+        wait_for_snapshot(&client, 1).await?;
+        check_cloud_rows(&client.sqlite_storage().unwrap(), 1)?;
+        anyhow::ensure!(ctl("cloud_disconnect").await["offline"] == true);
+        let port = serde_json::from_value::<u16>(f["port"].clone())?;
+        let dial = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+        anyhow::ensure!(
+            matches!(dial,Err(e) if e.kind()==std::io::ErrorKind::ConnectionRefused),
+            "offline gateway still accepted TCP"
+        );
+        loop {
+            let reply = ctl("cloud_advance").await;
+            if reply["rev"] == 2 {
+                break;
             }
-            if rev == "1" {
-                anyhow::ensure!(ctl("cloud_disconnect").await["offline"] == true);
-                let dial = tokio::net::TcpStream::connect(("127.0.0.1",serde_json::from_value::<u16>(f["port"].clone())?)).await;
-                anyhow::ensure!(matches!(dial,Err(e) if e.kind()==std::io::ErrorKind::ConnectionRefused),"offline gateway still accepted TCP");
-                loop {
-                    let reply = ctl("cloud_advance").await;
-                    if reply["rev"] == 2 {break;}
-                    anyhow::ensure!(reply["draining"] == true);
-                    sleep(Duration::from_millis(50)).await;
-                }
-            }
+            anyhow::ensure!(reply["draining"] == true);
+            sleep(Duration::from_millis(50)).await;
         }
-        let status = Command::new("python3").current_dir(e2e).args(["-B","-c","from run import control,verify_cloud; import sys; verify_cloud(control('requests',id=int(sys.argv[1])))"]).arg(f["id"].to_string()).env("TINKLE_NATIVE_FIXTURE_CONTROL_PORT",addr.port().to_string()).kill_on_drop(true).status().await?;
-        anyhow::ensure!(status.success(), "mobile gateway trace oracle rejected run");
-        anyhow::Ok(())
-    }).await;
+        wait_for_snapshot(&client, 2).await
+    })
+    .await;
     client.close().await;
+    let trace = ctl("requests").await;
     anyhow::ensure!(ctl("close").await["closed"] == true);
     server.abort();
     let _ = server.await;
-    result?
+    result??;
+    check_cloud_rows(
+        &tinkle_sdk_storage::Storage::open(path.to_str().unwrap())?,
+        2,
+    )?;
+    assert_ne!(trace["cloud_overflow"], true);
+    let events = trace["cloud"].as_array().unwrap();
+    for rev in [1, 2] {
+        let reads = |name: &str| {
+            events
+                .iter()
+                .filter(|e| e["rev"] == rev && e["name"] == name)
+                .inspect(|e| assert!(e["returning"] == true && e["ok"] == true))
+                .collect::<Vec<_>>()
+        };
+        let pages: Vec<_> = reads("GetDialogs")
+            .iter()
+            .map(|e| e["page"].as_i64())
+            .collect();
+        assert_eq!(pages, [Some(1), Some(2)]);
+        let config = reads("GetAppConfig");
+        assert_eq!(
+            config[0]["hash"],
+            if rev == 1 { json!(null) } else { json!(901) }
+        );
+        for (name, cursor) in [("Cloud peer", 8), ("Cloud room", 27)] {
+            let journal = reads("ListMessageChanges");
+            let first = journal.iter().find(|e| e["target"] == name).unwrap();
+            assert_eq!(first["after"], if rev == 1 { 0 } else { cursor });
+            assert!(reads("GetHistory")
+                .iter()
+                .any(|e| e["target"] == name && e["offset"].is_null()));
+        }
+    }
+    Ok(())
+}
+
+async fn wait_for_snapshot(client: &Client, rev: u32) -> anyhow::Result<()> {
+    loop {
+        if client.cloud_sync_status().await == tinkle_sdk::CloudSyncStatus::CaughtUp
+            && local(async || client.cloud_config(42).await)
+                .await?
+                .is_some_and(|config| {
+                    config.fresh
+                        && config.enabled_features == rev - 1
+                        && config.settings == 1
+                        && config.data_centers == 1
+                })
+        {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn check_cloud_rows(db: &tinkle_sdk_storage::Storage, rev: i64) -> anyhow::Result<()> {
+    use prost::Message;
+    use tinkle_sdk_schema::proto::Dialog;
+    let owner = "user:42";
+    let rows = db.list_dialogs(owner, 10)?;
+    assert_eq!(rows.len(), 2);
+    for (row, kind, id, cursor, title) in [
+        (&rows[0], "user", 71, 8, "Cloud peer"),
+        (&rows[1], "room", 81, 27, "Cloud room"),
+    ] {
+        let peer = kind == "user";
+        let key = format!("target:{kind}:{id}");
+        assert_eq!(
+            (row.peer_kind.as_str(), row.peer_id, row.pinned),
+            (kind, id, peer)
+        );
+        assert_eq!(row.top_message, 101 + rev);
+        assert_eq!(row.unread_count, i32::from(rev == 1));
+        let dialog = Dialog::decode(row.proto.as_slice())?;
+        assert_eq!(dialog.read_inbox_max_id, if rev == 1 { 0 } else { 103 });
+        assert_eq!(dialog.read_outbox_max_id, peer.then_some(101));
+        assert_eq!(dialog.draft_revision, Some(rev));
+        assert_eq!(
+            dialog.draft.map(|d| d.message),
+            (peer || rev == 1).then(|| format!("{title} draft {rev}"))
+        );
+        assert_eq!(db.load_journal(owner, &key)?, Some(cursor + 5 * (rev - 1)));
+        let first = if peer || rev == 1 { 101 } else { 102 };
+        assert_eq!(
+            db.cached_message_ids(owner, &key)?,
+            (first..=101 + rev).collect::<Vec<_>>()
+        );
+        for message in db.get_messages(owner, &key, 10, None)? {
+            assert_eq!(
+                message.body,
+                format!("{title} message {}", message.message_id)
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn sqlite_client(
@@ -329,7 +416,12 @@ async fn list_probe(pin: bool) -> anyhow::Result<()> {
         "list subscription timed out; fixture events: {}",
         trace["list"]
     );
-    result??;
+    if let Err(error) = result? {
+        anyhow::bail!(
+            "list subscription failed: {error}; fixture events: {}",
+            trace["list"]
+        );
+    }
     let events = trace["list"].as_array().unwrap();
     let attempts: Vec<_> = events
         .iter()

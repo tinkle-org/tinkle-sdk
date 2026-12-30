@@ -19,6 +19,10 @@ CREATE TRIGGER IF NOT EXISTS account_runtime_clear_update AFTER UPDATE OF incarn
 
 pub(super) fn install(tx: &Transaction<'_>, migrate: bool) -> Result<(), StorageError> {
     tx.execute_batch(SCHEMA)?;
+    // Offline chat reads need not bind an account runtime. Recover under the
+    // open transaction, before even an offline handle can escape.
+    Storage::recover_message_negatives(tx)?;
+    Storage::recover_engagement_dispatches(tx)?;
     if migrate {
         // Fence legacy revision-zero misses, which have no row to invalidate.
         // Keep wipe incarnations intact for retained work. The outbox installer has

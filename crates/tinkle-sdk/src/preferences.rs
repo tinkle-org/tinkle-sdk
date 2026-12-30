@@ -275,13 +275,15 @@ async fn local_preparation<T>(
     read_db(move || db.check_preference_slot(&snapshot, slot)).await?;
     scope.check().await?;
     let fresh = generation(&scope.client).is_some_and(|g| entry.fresh(&stamp(g, slot)));
-    if scope
+    let profile = scope
         .client
         .retirement
         .current()
-        .and_then(|b| b.profile.get().cloned())
-        .is_some_and(|p| !p.withdrawals.settled())
-    {
+        .and_then(|b| b.profile.get().cloned());
+    if slot == GALLERY && profile.as_ref().is_some_and(|p| p.gallery_changing()) {
+        return Ok((scope, None));
+    }
+    if profile.is_some_and(|p| !p.withdrawals.settled()) {
         return Err(TinkleError::CursorStore(
             "preference withdrawal pending".into(),
         ));

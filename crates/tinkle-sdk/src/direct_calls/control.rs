@@ -11,6 +11,10 @@ pub enum Terminal {
     End,
 }
 
+/// Keep the pre-dispatch observation until the original terminal decision
+/// has a consistent readback. No endpoint material is retained here.
+pub(crate) type Attempts = std::collections::HashMap<(i64, Terminal), (p::Call, Option<i64>)>;
+
 pub fn timestamp_ms(t: prost_types::Timestamp) -> Result<i64, TinkleError> {
     if !(1..=253_402_300_799).contains(&t.seconds) || !(0..1_000_000_000).contains(&t.nanos) {
         return Err(invalid());
@@ -27,8 +31,16 @@ pub(super) fn live_invitation(row: &p::Call) -> Result<bool, TinkleError> {
     }
 }
 
+pub(crate) fn check_endpoint_lifetime(row: &p::Call) -> Result<(), TinkleError> {
+    match row.state {
+        Some(State::Active(_)) => Ok(()),
+        Some(State::Connecting(r)) if !expired(r.expires_at)? => Ok(()),
+        _ => Err(invalid()),
+    }
+}
+
 impl Commands {
-    fn check_active(&self) -> Result<(), TinkleError> {
+    pub(super) fn check_active(&self) -> Result<(), TinkleError> {
         let _install = self
             .client
             .enrollment_lock
@@ -101,16 +113,8 @@ impl Commands {
         Ok(())
     }
     fn validate_row(&self, row: p::Call, exact: Option<i64>) -> Result<p::Call, TinkleError> {
-        if row.call_id <= 0
+        if !super::valid_call_identity(&row, self.owner)
             || exact.is_some_and(|id| row.call_id != id)
-            || row.revision == 0
-            || row.caller_id <= 0
-            || row.callee_id <= 0
-            || row.caller_id == row.callee_id
-            || ![row.caller_id, row.callee_id].contains(&self.owner)
-            || row.profile != 1
-            || !matches!(row.requested_media, 1 | 2)
-            || row.state.is_none()
         {
             return Err(invalid());
         }
@@ -190,32 +194,57 @@ impl Commands {
     ) -> Result<p::Call, TinkleError> {
         let socket = self.client.bound_send_generation().ok_or_else(conflict)?;
         let mut dispatched = socket.direct_terminal.lock().await;
+        let initial = self.row().await?;
+        let selected = (initial.selected == Some(id)).then_some(initial.revision);
         let row = self.exact(id).await?;
         self.check_active()?;
-        let retire_lane = || {
-            if let Some(lane) = lane.filter(|l| l.matches_call(self, &row)) {
-                lane.close();
+        if lane.is_some_and(|l| {
+            l.on_socket(self) && l.previous(self.owner, id).is_ok() && !l.matches_call(self, &row)
+        }) {
+            return Err(conflict());
+        }
+        let settle = async |revision: i64| {
+            // Once termination is established, storage failure may leave a
+            // selection to clear, never an endpoint that can keep publishing.
+            {
+                let mut slot = socket.fresh_direct_call.lock().map_err(|_| conflict())?;
+                if slot.as_ref().is_some_and(|(_, rev, _)| *rev > revision) {
+                    return Err(conflict());
+                }
+                // A restored selection may already have a pending private
+                // read but no installed lane. Fence that preparation too.
+                *slot = Some((id, revision, super::EndpointState::Ended));
+                socket
+                    .direct_peer
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             }
+            self.release_revision(revision).await
         };
         if matches!(row.state, Some(State::Ended(_))) {
-            dispatched.retain(|(call, _)| *call != id);
-            retire_lane();
-            self.release(id).await?;
+            for (&(call, _), (original, _)) in dispatched.iter() {
+                if call == id {
+                    validate_terminal_readback(original, &row)?;
+                }
+            }
+            // Only this new read may settle its own selection. A previous
+            // waiter may have been dropped after the tombstone committed.
+            if let Some(revision) = selected {
+                settle(revision).await?;
+            }
+            dispatched.retain(|(call, _), _| *call != id);
             return Ok(row);
         }
-        if dispatched.contains(&(id, intent)) || dispatched.len() >= 256 {
+        if dispatched.contains_key(&(id, intent)) || dispatched.len() >= 256 {
             return Err(conflict());
         }
         let api = self.client.calls();
         match intent {
             Terminal::Cancel
-                if row.caller_id == self.owner
-                    && self.selected().await? == Some(id)
-                    && live_invitation(&row)? => {}
+                if row.caller_id == self.owner && selected.is_some() && live_invitation(&row)? => {}
             Terminal::Decline if row.callee_id == self.owner && live_invitation(&row)? => (),
             Terminal::End
                 if matches!(row.state, Some(State::Connecting(_) | State::Active(_)))
-                    && self.selected().await? == Some(id) =>
+                    && selected.is_some() =>
             {
                 let lane = lane.ok_or_else(conflict)?;
                 let session = api
@@ -231,9 +260,12 @@ impl Commands {
             }
             _ => return Err(conflict()),
         }
+        if self.row().await?.revision != initial.revision {
+            return Err(conflict());
+        }
         self.check_active()?;
         // A second call must not overwrite an unresolved terminal attempt.
-        dispatched.insert((id, intent));
+        dispatched.insert((id, intent), (row, selected));
         let result = match intent {
             Terminal::Cancel => api
                 .cancel_call(p::CancelCallRequest { call_id: id })
@@ -267,9 +299,10 @@ impl Commands {
         };
         if matches!(current.state, Some(State::Ended(_))) {
             validate_terminal_readback(&row, &current)?;
-            dispatched.retain(|(call, _)| *call != id);
-            retire_lane();
-            self.release(id).await?;
+            if let Some(revision) = selected {
+                settle(revision).await?;
+            }
+            dispatched.retain(|(call, _), _| *call != id);
             return Ok(current);
         }
         Err(result.err().unwrap_or_else(conflict))
@@ -277,13 +310,7 @@ impl Commands {
 }
 
 fn validate_terminal_readback(before: &p::Call, after: &p::Call) -> Result<(), TinkleError> {
-    if after.call_id != before.call_id
-        || after.revision <= before.revision
-        || after.caller_id != before.caller_id
-        || after.callee_id != before.callee_id
-        || after.requested_media != before.requested_media
-        || after.created_at != before.created_at
-    {
+    if !super::follows(before, after) {
         return Err(invalid());
     }
     Ok(())
@@ -369,6 +396,7 @@ mod tests {
     #[tokio::test]
     async fn exact_identity_and_terminal_revision_must_match() {
         let (_client, cmd) = active().await;
+        let at = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
         let row = p::Call {
             call_id: 7,
             caller_id: 42,
@@ -376,14 +404,18 @@ mod tests {
             revision: 9,
             profile: 1,
             requested_media: 2,
-            state: Some(State::Active(Default::default())),
+            created_at: at(1),
+            state: Some(State::Active(p::CallActive { started_at: at(3) })),
             ..Default::default()
         };
         assert!(cmd.validate_row(row, Some(8)).is_err());
         assert!(cmd.validate_row(row, Some(7)).is_ok());
         let ended = p::Call {
             revision: 10,
-            state: Some(State::Ended(Default::default())),
+            state: Some(State::Ended(p::CallEnded {
+                ended_at: at(4),
+                ..Default::default()
+            })),
             ..row
         };
         validate_terminal_readback(&row, &ended).unwrap();

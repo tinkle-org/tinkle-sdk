@@ -290,6 +290,24 @@ async fn unknown_rooms_survive_reopen_but_confirmed_groups_retire() {
             .unwrap();
     }
     c.start(vec![]).await.unwrap();
+    timeout(WAIT, async {
+        loop {
+            let (req, tx) = calls.recv().await.unwrap();
+            match req.method.as_str() {
+                rpc::GET_MESSAGES => {
+                    let request = p::GetMessagesRequest::decode(&*req.payload).unwrap();
+                    assert_eq!(request.target, Some(canonical("target:room:11").unwrap()));
+                    assert_eq!(request.message_ids, [ID]);
+                    reply(tx, p::GetMessagesResponse::default());
+                    break;
+                }
+                rpc::GET_DIALOGS => reply(tx, p::GetDialogsResponse::default()),
+                other => answer_history(other, tx),
+            }
+        }
+    })
+    .await
+    .unwrap();
     // The last room's request proves every earlier selector had a supervisor turn.
     let held = exact(&mut calls, &[ID]).await;
     c.close().await;

@@ -1,4 +1,5 @@
 //! Pre-existing room data lives only on the gateway. Synchronization needs no reader.
+use crate::client::cloud::empty_inventory_reply;
 use crate::session_review_tests::support;
 use prost::Message;
 use std::{sync::Arc, time::Duration};
@@ -71,6 +72,10 @@ async fn encrypted_manual_admission_resume_and_hintless_reconnect() {
                             let unknown = unknown.clone();
                             async move {
                                 let payload = match r.method.as_str() {
+                                    methods::paymentsservice::GET_MY_ENTITLEMENTS
+                                    | methods::boostsservice::GET_MY_BOOSTS => {
+                                        empty_inventory_reply(&r.method, &r.payload).unwrap()
+                                    }
                                     methods::accountservice::GET_SESSIONS
                                     | methods::helpservice::GET_CONFIG
                                     | methods::helpservice::GET_APP_CONFIG => vec![],
@@ -256,6 +261,14 @@ async fn encrypted_manual_admission_resume_and_hintless_reconnect() {
                                                     target: r.target,
                                                     accept_seq: Some(301 - n),
                                                     message: format!("room {id}/{n}"),
+                                                    media: (n == 42).then_some(p::Media {
+                                                        media: Some(p::media::Media::Photo(
+                                                            p::Photo {
+                                                                file_id: 1000 + id,
+                                                                ..Default::default()
+                                                            },
+                                                        )),
+                                                    }),
                                                     ..Default::default()
                                                 })
                                                 .collect(),
@@ -311,6 +324,7 @@ async fn encrypted_manual_admission_resume_and_hintless_reconnect() {
     })
     .await
     .unwrap();
+    assert_eq!(db.file_refcount("user:42", "", 1008).unwrap(), 1);
     c.close().await;
     drop(c);
     drop(db);
@@ -354,6 +368,10 @@ async fn encrypted_manual_admission_resume_and_hintless_reconnect() {
         let bodies = db.cached_message_ids("user:42", &t).unwrap();
         assert_eq!(bodies.len(), 299);
         assert_eq!(bodies.contains(&42), id != 8);
+        assert_eq!(
+            db.file_refcount("user:42", "", 1000 + id).unwrap(),
+            i64::from(id != 8)
+        );
         assert!(!bodies.contains(&7));
         assert_eq!(c.target_cursor(&t).await, Some(seq));
     }
@@ -375,10 +393,17 @@ async fn encrypted_manual_admission_resume_and_hintless_reconnect() {
         .unwrap()
         .contains(&501));
     for (id, seq) in [(7, 70), (8, 80)] {
-        assert!(db
+        // The rebuilt history still contains ID 42 in both rooms. Only room
+        // 8 has a recipient tombstone; neither its body nor its file may return.
+        let ids = db
             .cached_message_ids("user:42", &format!("target:room:{id}"))
-            .unwrap()
-            .contains(&301));
+            .unwrap();
+        assert!(ids.contains(&301));
+        assert_eq!(ids.contains(&42), id != 8);
+        assert_eq!(
+            db.file_refcount("user:42", "", 1000 + id).unwrap(),
+            i64::from(id != 8)
+        );
         assert!(log.lock().unwrap().contains(&(3, "j", id, Some(seq))));
         assert_eq!(
             c.target_cursor(&format!("target:room:{id}")).await,
@@ -465,6 +490,10 @@ async fn failed_target_does_not_starve_polling_or_mixed_page_quarantine() {
                 let failed = failed.clone();
                 async move {
                     let payload = match req.method.as_str() {
+                        methods::paymentsservice::GET_MY_ENTITLEMENTS
+                        | methods::boostsservice::GET_MY_BOOSTS => {
+                            empty_inventory_reply(&req.method, &req.payload).unwrap()
+                        }
                         methods::updatesservice::GET_UPDATE_STATE => {
                             tx.send((None, None)).await.unwrap();
                             p::GetUpdateStateResponse {

@@ -5,6 +5,7 @@ use crate::{
     own_dialog::{Command, Outcome},
     session_review_tests::support,
 };
+use p::update::Change;
 use syntra_core::{
     proto::{frame, rpc_result, Frame, RpcError, RpcRequest, RpcResult},
     secure_channel::{self, Secret32},
@@ -16,6 +17,9 @@ use tokio::sync::{mpsc, oneshot};
 const OWNER: &str = "user:42";
 const ROOM: &str = "target:room:7";
 const SOURCE: i64 = i64::MAX;
+
+#[path = "dialog_delivery_tests.rs"]
+mod delivery;
 
 fn peer() -> p::Target {
     parse_target_key(ROOM).unwrap()
@@ -45,14 +49,14 @@ fn changed(d: &p::Dialog) -> p::Update {
     }
 }
 
-struct Keys;
+pub(super) struct Keys;
 impl secure_channel::KeyStore for Keys {
     fn lookup(&self, _: &secure_channel::Context) -> Result<Secret32, secure_channel::Error> {
         Ok(Secret32::new([9; 32]))
     }
 }
 
-fn client(config: crate::ClientConfig, db: Arc<Storage>, handle: u8) -> Client {
+pub(super) fn client(config: crate::ClientConfig, db: Arc<Storage>, handle: u8) -> Client {
     let mut enrollment = crate::Enrollment::new([9; 32], [handle; 8], 1).unwrap();
     enrollment.active_user_id = Some(42);
     Client::new_sqlite(
@@ -66,14 +70,29 @@ fn client(config: crate::ClientConfig, db: Arc<Storage>, handle: u8) -> Client {
 }
 
 type Reply = oneshot::Sender<rpc_result::Outcome>;
-struct Gateway {
+pub(super) struct Gateway {
     host: syntra_net::tcp::HostHandle,
     requests: mpsc::Receiver<(RpcRequest, Reply)>,
 }
 
-async fn connected(db: Arc<Storage>) -> (Client, Gateway) {
+pub(super) async fn connected(db: Arc<Storage>) -> (Client, Gateway) {
+    connected_as(db, 8).await
+}
+
+pub(super) async fn connected_as(db: Arc<Storage>, handle: u8) -> (Client, Gateway) {
+    connected_with_replies(db, handle, |r| {
+        (r.method == accountservice::GET_SESSIONS).then(Vec::new)
+    })
+    .await
+}
+
+pub(super) async fn connected_with_replies(
+    db: Arc<Storage>,
+    handle: u8,
+    automatic: impl Fn(&RpcRequest) -> Option<Vec<u8>> + Send + Sync + 'static,
+) -> (Client, Gateway) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let c = client(support::config(listener.local_addr().unwrap()), db, 8);
+    let c = client(support::config(listener.local_addr().unwrap()), db, handle);
     c.set_principal_user_id(42).await;
     let (tx, requests) = mpsc::channel(4);
     let server = async {
@@ -82,9 +101,10 @@ async fn connected(db: Arc<Storage>) -> (Client, Gateway) {
         security.store = Some(Arc::new(Keys));
         support::accept_with_security(listener.accept().await.unwrap().0, security, move |r, _| {
             let tx = tx.clone();
+            let response = automatic(&r);
             async move {
-                let outcome = if r.method == accountservice::GET_SESSIONS {
-                    rpc_result::Outcome::Payload(vec![])
+                let outcome = if let Some(payload) = response {
+                    rpc_result::Outcome::Payload(payload)
                 } else {
                     let (reply, rx) = oneshot::channel();
                     tx.send((r, reply)).await.unwrap();
@@ -107,21 +127,21 @@ async fn connected(db: Arc<Storage>) -> (Client, Gateway) {
 }
 
 impl Gateway {
-    async fn next(&mut self) -> (RpcRequest, Reply) {
+    pub(super) async fn next(&mut self) -> (RpcRequest, Reply) {
         timeout(PAGE_TIME, self.requests.recv())
             .await
             .unwrap()
             .unwrap()
     }
 
-    async fn request(&mut self, method: &str, req: impl Message) -> Reply {
+    pub(super) async fn request(&mut self, method: &str, req: impl Message) -> Reply {
         let (r, reply) = self.next().await;
         assert_eq!(r.method, method);
         assert_eq!(r.payload, req.encode_to_vec());
         reply
     }
 
-    async fn dialogs(&mut self, cursor: Option<&str>) -> Reply {
+    pub(super) async fn dialogs(&mut self, cursor: Option<&str>) -> Reply {
         self.request(
             rpc::GET_DIALOGS,
             p::GetDialogsRequest {
@@ -133,11 +153,11 @@ impl Gateway {
         .await
     }
 
-    async fn readback(&mut self, d: &p::Dialog) {
+    pub(super) async fn readback(&mut self, d: &p::Dialog) {
         respond(self.dialogs(None).await, page(d));
     }
 
-    async fn close(self, c: Client) {
+    pub(super) async fn close(self, c: Client) {
         c.close().await;
         self.host.close().await;
         assert!(self.requests.is_empty());
@@ -560,6 +580,379 @@ async fn transport_loss_after_move_does_not_replay_on_a_fresh_session() {
     server.close(c).await;
 }
 
+async fn recipient_pass(reader: &Client, db: &Storage) -> Pass {
+    let pass = Pass {
+        id: 5,
+        principal: OWNER.into(),
+        incarnation: db.cache_principal_incarnation(OWNER).unwrap(),
+    };
+    pass.begin(db).unwrap();
+    for transition in [Transition::Cut(b"prior"), Transition::Scanned] {
+        reader
+            .position(&pass)
+            .await
+            .unwrap()
+            .commit(db, transition, || true)
+            .unwrap();
+    }
+    pass
+}
+
+impl Gateway {
+    pub(super) async fn page(
+        &mut self,
+        after: &'static [u8],
+        next: &'static [u8],
+        updates: Vec<p::Update>,
+    ) {
+        let request = p::ListUpdatesRequest {
+            after_checkpoint: after.into(),
+            limit: LIMIT,
+        };
+        let batch = p::UpdateBatch {
+            updates,
+            next_state: Some(p::UpdateState {
+                checkpoint: next.into(),
+            }),
+        };
+        let response = p::ListUpdatesResponse {
+            result: Some(p::list_updates_response::Result::Complete(batch)),
+        };
+        respond(
+            self.request(LIST_UPDATES, request).await,
+            response.encode_to_vec(),
+        );
+    }
+
+    async fn updates(&mut self, updates: Vec<p::Update>) {
+        self.page(b"prior", b"next", updates).await;
+    }
+
+    pub(super) async fn reset(&mut self, reader: &Client, pass: &Pass) {
+        let request = p::ListUpdatesRequest {
+            after_checkpoint: b"next".as_slice().into(),
+            limit: LIMIT,
+        };
+        let reset = p::UpdateResetRequired {
+            baseline: Some(p::UpdateState {
+                checkpoint: b"reset".as_slice().into(),
+            }),
+        };
+        let response = p::ListUpdatesResponse {
+            result: Some(p::list_updates_response::Result::ResetRequired(reset)),
+        };
+        let (step, ()) = tokio::join!(reader.update_step(pass, false), async {
+            respond(
+                self.request(LIST_UPDATES, request).await,
+                response.encode_to_vec(),
+            );
+        });
+        assert!(matches!(step, Ok(Step::Rescan)));
+        let position = reader.position(pass).await.unwrap();
+        assert!(position.pending() == Pending::Build);
+        assert_eq!(position.checkpoint(), None);
+        assert!(matches!(
+            reader.update_step(pass, false).await,
+            Ok(Step::Scan)
+        ));
+    }
+
+    async fn continuation(&mut self) -> Reply {
+        let empty = p::GetDialogsResponse {
+            next_cursor: Some(" next /+ ".into()),
+            ..Default::default()
+        };
+        respond(self.dialogs(None).await, empty.encode_to_vec());
+        self.dialogs(Some(" next /+ ")).await
+    }
+}
+
+pub(super) fn deny(reply: Reply) {
+    reply
+        .send(rpc_result::Outcome::Error(RpcError {
+            code: ErrorCode::PermissionDenied as i32,
+            message: "denied".into(),
+        }))
+        .unwrap();
+}
+
+pub(super) fn fail_checkpoint(sql: &rusqlite::Connection) {
+    sql.execute_batch(
+        "CREATE TRIGGER fail_cut BEFORE UPDATE OF checkpoint ON recipient_updates_v1
+         BEGIN SELECT RAISE(ABORT,'checkpoint'); END;",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recipient_dialog_changed_14_rereads_current_placement_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("placement");
+    let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+    let db = open();
+    let (c, mut server) = connected(db.clone()).await;
+    let reader = c.own_dialog_scope(42).await.unwrap();
+    let pass = recipient_pass(&reader, &db).await;
+    let old = row(SOURCE, 6, Some("private"));
+    let (loaded, ()) = tokio::join!(c.load_own_dialog(42, peer()), server.readback(&old));
+    assert_eq!(loaded.unwrap().dialog, old);
+    let g = c.session_generation().unwrap();
+    let before = g.dialogs.revision();
+    let hint = |target| p::Update {
+        change: Some(Change::DialogChanged(p::DialogChanged { target })),
+    };
+    let (step, ()) = tokio::join!(
+        reader.update_step(&pass, true),
+        server.updates(vec![hint(Some(peer())), hint(None)])
+    );
+    assert!(step.is_err());
+    assert_eq!(g.dialogs.revision(), before);
+    let position = reader.position(&pass).await.unwrap();
+    assert_eq!(position.checkpoint(), Some(b"prior".as_slice()));
+    assert!(position.pending() == Pending::None);
+
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    fail_checkpoint(&sql);
+    let (step, ()) = tokio::join!(
+        reader.update_step(&pass, true),
+        server.updates(vec![hint(Some(peer()))])
+    );
+    assert!(matches!(step, Err(TinkleError::CursorStore(_))));
+    assert_eq!(g.dialogs.revision(), before);
+    assert!(reader.position(&pass).await.unwrap().pending() == Pending::None);
+    sql.execute_batch("DROP TRIGGER fail_cut").unwrap();
+    drop(sql);
+    let (step, ()) = tokio::join!(
+        reader.update_step(&pass, true),
+        server.updates(vec![hint(Some(peer())), hint(Some(peer()))])
+    );
+    assert!(matches!(step, Ok(Step::Rescan)));
+    assert_eq!(g.dialogs.revision(), before + 1);
+    assert_eq!(local(&c).await.dialog, old);
+    let mut moved = old.clone();
+    moved.space_id = i64::MAX;
+    moved.pinned = true;
+    let (late, ()) = tokio::join!(reader.repair_dialogs(&g, 42, g.dialogs.revision()), async {
+        let held = server.dialogs(None).await;
+        g.dialogs.hint(&[]);
+        respond(held, page(&moved));
+    });
+    assert!(late.is_err());
+    assert_eq!(local(&c).await.dialog, old);
+    let (scan, ()) = tokio::join!(reader.repair_dialogs(&g, 42, g.dialogs.revision()), async {
+        deny(server.dialogs(None).await);
+    });
+    assert!(scan.is_err());
+    assert!(c.session_state.denied());
+    assert!(c.local_own_dialog(42, peer()).await.is_err());
+    server.close(c).await;
+    drop((reader, g, db));
+
+    let db = open();
+    let (c, mut server) = connected(db.clone()).await;
+    let reader = c.own_dialog_scope(42).await.unwrap();
+    let g = c.session_generation().unwrap();
+    let position = reader.position(&pass).await.unwrap();
+    assert_eq!(position.checkpoint(), Some(b"next".as_slice()));
+    assert!(position.pending() == Pending::Refresh);
+    // An exhausted scan without a removal hint cannot withdraw the old row.
+    let (scan, ()) = tokio::join!(reader.repair_dialogs(&g, 42, g.dialogs.revision()), async {
+        respond(server.dialogs(None).await, vec![]);
+    });
+    scan.unwrap();
+    assert_eq!(local(&c).await.dialog, old);
+    let (scan, ()) = tokio::join!(reader.repair_dialogs(&g, 42, g.dialogs.revision()), async {
+        respond(server.continuation().await, page(&moved));
+    });
+    scan.unwrap();
+    assert_eq!(local(&c).await.dialog, moved);
+    assert!(c.local_own_dialog(43, peer()).await.is_err());
+    assert_eq!(db.load_journal(OWNER, ROOM).unwrap(), None);
+    let position = reader.position(&pass).await.unwrap();
+    assert_eq!(position.checkpoint(), Some(b"next".as_slice()));
+    assert!(position.pending() == Pending::Refresh);
+    server.reset(&reader, &pass).await;
+    assert!(c.local_own_dialog(42, peer()).await.unwrap().is_none());
+    server.close(c).await;
+}
+
+#[tokio::test]
+async fn recipient_dialog_removed_15_confirms_only_explicit_absence_with_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("absence");
+    let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+    let db = open();
+    let (c, mut server) = connected(db.clone()).await;
+    let reader = c.own_dialog_scope(42).await.unwrap();
+    let pass = recipient_pass(&reader, &db).await;
+    let deployment = reader.recipient_deployment().await.unwrap();
+    let mut old = row(SOURCE, 4, Some("prior"));
+    old.top_message = 31;
+    let other = p::Dialog {
+        target: Some(parse_target_key("target:user:7").unwrap()),
+        ..Default::default()
+    };
+    let original = p::GetDialogsResponse {
+        dialogs: vec![old.clone(), other.clone()],
+        messages: vec![p::Message {
+            target: Some(peer()),
+            message_id: 31,
+            from_id: 8,
+            message: "retained".into(),
+            accept_seq: Some(71),
+            body_revision: Some(1),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    db.save_journal(OWNER, ROOM, 71).unwrap();
+    let (loaded, ()) = tokio::join!(c.load_own_dialog(42, peer()), async {
+        respond(server.dialogs(None).await, original.encode_to_vec());
+    });
+    assert_eq!(loaded.unwrap().dialog, old);
+    assert_eq!(
+        c.local_history(42, ROOM.into(), 1).await.unwrap()[0].message_id,
+        31
+    );
+    let remove = |target| p::Update {
+        change: Some(Change::DialogRemoved(p::DialogRemoved { target })),
+    };
+    let hints = || vec![remove(Some(peer())), remove(Some(peer()))];
+    let (step, ()) = tokio::join!(
+        reader.update_step(&pass, true),
+        server.updates(vec![remove(Some(peer())), remove(None)])
+    );
+    assert!(step.is_err());
+    let (step, ()) = tokio::join!(reader.update_step(&pass, true), async {
+        server.updates(hints()).await;
+        let cycle = p::GetDialogsResponse {
+            next_cursor: Some(" next /+ ".into()),
+            ..Default::default()
+        };
+        respond(server.continuation().await, cycle.encode_to_vec());
+    });
+    assert!(matches!(step, Err(TinkleError::Codec(_))));
+    assert_eq!(local(&c).await.dialog, old);
+    let (step, ()) = tokio::join!(reader.update_step(&pass, true), async {
+        server.updates(hints()).await;
+        deny(server.continuation().await);
+    });
+    assert!(step.is_err());
+    assert!(c.session_state.denied());
+    assert!(c.local_own_dialog(42, peer()).await.is_err());
+    let position = pass.position(&db, &deployment).unwrap();
+    assert_eq!(position.checkpoint(), Some(b"prior".as_slice()));
+    assert!(position.pending() == Pending::None);
+    server.close(c).await;
+    drop((reader, db));
+
+    let db = open();
+    let (c, mut server) = connected(db.clone()).await;
+    let reader = c.own_dialog_scope(42).await.unwrap();
+    assert_eq!(local(&c).await.dialog, old);
+    let g = c.session_generation().unwrap();
+    let before = g.dialogs.revision();
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    fail_checkpoint(&sql);
+    let absent = async |server: &mut Gateway| {
+        server.updates(hints()).await;
+        let held = server.continuation().await;
+        assert_eq!(local(&c).await.dialog, old);
+        assert_eq!(
+            pass.position(&db, &deployment).unwrap().checkpoint(),
+            Some(b"prior".as_slice())
+        );
+        respond(held, vec![]);
+    };
+    let (step, ()) = tokio::join!(reader.update_step(&pass, true), absent(&mut server));
+    assert!(matches!(step, Err(TinkleError::CursorStore(_))));
+    assert_eq!(g.dialogs.revision(), before);
+    assert_eq!(local(&c).await.dialog, old);
+    let position = reader.position(&pass).await.unwrap();
+    assert_eq!(position.checkpoint(), Some(b"prior".as_slice()));
+    assert!(position.pending() == Pending::None);
+    sql.execute_batch("DROP TRIGGER fail_cut").unwrap();
+    drop(sql);
+    let (step, ()) = tokio::join!(reader.update_step(&pass, true), absent(&mut server));
+    assert!(matches!(step, Ok(Step::Rescan)));
+    assert_eq!(g.dialogs.revision(), before + 1);
+    assert!(c.local_own_dialog(42, peer()).await.unwrap().is_none());
+    server.close(c).await;
+    drop((reader, g, db));
+
+    let db = open();
+    let position = pass.position(&db, &deployment).unwrap();
+    assert_eq!(position.checkpoint(), Some(b"next".as_slice()));
+    assert!(position.pending() == Pending::Refresh);
+    let (c, mut server) = connected(db.clone()).await;
+    assert!(c.local_own_dialog(42, peer()).await.unwrap().is_none());
+    assert_eq!(
+        db.own_dialog_proto(OWNER, "user", 7).unwrap(),
+        Some(other.encode_to_vec())
+    );
+    assert_eq!(
+        c.local_history(42, ROOM.into(), 1).await.unwrap()[0].message_id,
+        31
+    );
+    assert_eq!(db.load_journal(OWNER, ROOM).unwrap(), Some(71));
+    let fresh = row(3, 0, None);
+    let reader = c.own_dialog_scope(42).await.unwrap();
+    let g = c.session_generation().unwrap();
+    let (scan, ()) = tokio::join!(
+        reader.repair_dialogs(&g, 42, g.dialogs.revision()),
+        server.readback(&fresh)
+    );
+    scan.unwrap();
+    assert_eq!(local(&c).await.dialog, fresh);
+    assert_eq!(db.load_journal(OWNER, ROOM).unwrap(), Some(71));
+    server.reset(&reader, &pass).await;
+    assert!(c.local_own_dialog(42, peer()).await.unwrap().is_none());
+    assert_eq!(db.load_journal(OWNER, ROOM).unwrap(), Some(71));
+    server.close(c).await;
+}
+
+#[tokio::test]
+async fn recipient_late_removal_cannot_hide_a_recreated_dialog() {
+    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (c, mut server) = connected(db.clone()).await;
+    let reader = c.own_dialog_scope(42).await.unwrap();
+    let pass = recipient_pass(&reader, &db).await;
+    let old = row(SOURCE, 6, Some("old"));
+    let (loaded, ()) = tokio::join!(c.load_own_dialog(42, peer()), server.readback(&old));
+    let basis = loaded.unwrap().basis;
+    let fresh = row(3, 6, Some("current"));
+    let removal = p::Update {
+        change: Some(Change::DialogRemoved(p::DialogRemoved {
+            target: Some(peer()),
+        })),
+    };
+    let hints = || vec![removal.clone(), changed(&old)];
+    let (step, ()) = tokio::join!(reader.update_step(&pass, true), async {
+        server.updates(hints()).await;
+        let held = server.continuation().await;
+        let (loaded, ()) = tokio::join!(c.load_own_dialog(42, peer()), server.readback(&fresh));
+        assert_ne!(loaded.unwrap().basis, basis);
+        respond(held, vec![]);
+    });
+    assert!(matches!(step, Err(TinkleError::CursorStore(_))));
+    assert_eq!(
+        reader.position(&pass).await.unwrap().checkpoint(),
+        Some(b"prior".as_slice())
+    );
+    assert_eq!(local(&c).await.dialog, fresh);
+    let (step, ()) = tokio::join!(reader.update_step(&pass, true), async {
+        server.updates(hints()).await;
+        respond(server.continuation().await, page(&fresh));
+    });
+    assert!(matches!(step, Ok(Step::Rescan)));
+    assert_eq!(
+        reader.position(&pass).await.unwrap().checkpoint(),
+        Some(b"next".as_slice())
+    );
+    assert_eq!(local(&c).await.dialog, fresh);
+    server.close(c).await;
+}
+
 #[tokio::test]
 async fn recipient_draft_changed_17_commits_only_refresh_then_rereads_recreated_source() {
     let dir = tempfile::tempdir().unwrap();
@@ -569,26 +962,25 @@ async fn recipient_draft_changed_17_commits_only_refresh_then_rereads_recreated_
     let (c, mut server) = connected(db.clone()).await;
     let g = c.session_generation().unwrap();
     let reader = c.own_dialog_scope(42).await.unwrap();
-    let pass = Pass {
-        id: 5,
-        principal: OWNER.into(),
-        incarnation: db.cache_principal_incarnation(OWNER).unwrap(),
-    };
-    pass.begin(&db).unwrap();
+    let pass = recipient_pass(&reader, &db).await;
     let deployment = reader.recipient_deployment().await.unwrap();
-    for transition in [Transition::Cut(b"prior"), Transition::Scanned] {
-        reader
-            .position(&pass)
-            .await
-            .unwrap()
-            .commit(&db, transition, || true)
-            .unwrap();
-    }
     let old = row(SOURCE, 6, Some("prior"));
     let (loaded, ()) = tokio::join!(c.load_own_dialog(42, peer()), server.readback(&old));
     let basis = loaded.unwrap().basis;
     let before = g.dialogs.revision();
     let fresh = row(3, 0, None);
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    fail_checkpoint(&sql);
+    let (step, ()) = tokio::join!(
+        reader.update_step(&pass, true),
+        server.updates(vec![changed(&fresh)])
+    );
+    assert!(matches!(step, Err(TinkleError::CursorStore(_))));
+    assert_eq!(g.dialogs.revision(), before);
+    assert!(reader.position(&pass).await.unwrap().pending() == Pending::None);
+    assert_eq!(local(&c).await.dialog, old);
+    sql.execute_batch("DROP TRIGGER fail_cut").unwrap();
+    drop(sql);
     for valid in [false, true] {
         let mut updates = vec![changed(&fresh), changed(&fresh), changed(&old)];
         if !valid {
@@ -626,8 +1018,14 @@ async fn recipient_draft_changed_17_commits_only_refresh_then_rereads_recreated_
         }
         assert_eq!(local(&c).await.dialog, old);
     }
+    let (scan, ()) = tokio::join!(reader.repair_dialogs(&g, 42, g.dialogs.revision()), async {
+        deny(server.dialogs(None).await);
+    });
+    assert!(scan.is_err());
+    assert!(c.session_state.denied());
+    assert!(c.local_own_dialog(42, peer()).await.is_err());
     server.close(c).await;
-    drop((reader, db));
+    drop((reader, g, db));
 
     let db = open();
     let position = pass.position(&db, &deployment).unwrap();
@@ -643,10 +1041,15 @@ async fn recipient_draft_changed_17_commits_only_refresh_then_rereads_recreated_
     result.unwrap();
     let repaired = local(&c).await;
     assert_eq!(repaired.dialog, fresh);
+    assert!(repaired.basis.is_some());
     assert_ne!(repaired.basis, basis);
+    assert!(c.local_own_dialog(43, peer()).await.is_err());
+    assert!(db.own_dialog_proto("user:43", "room", 7).unwrap().is_none());
     assert_eq!(db.load_journal(OWNER, ROOM).unwrap(), None);
     let position = reader.position(&pass).await.unwrap();
     assert_eq!(position.checkpoint(), Some(b"next".as_slice()));
     assert!(position.pending() == Pending::Refresh);
+    server.reset(&reader, &pass).await;
+    assert!(c.local_own_dialog(42, peer()).await.unwrap().is_none());
     server.close(c).await;
 }

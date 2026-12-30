@@ -3,9 +3,38 @@ use super::*;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 
+#[path = "actions/reply.rs"]
+mod reply;
+pub(crate) use reply::ActionReply;
+pub(super) use reply::{wait_for_reply, Delivery};
+#[path = "actions/chat_photo.rs"]
+pub(crate) mod chat_photo;
+#[path = "actions/profile_operation.rs"]
+pub(crate) mod profile_operation;
+#[path = "actions/profile_receipt.rs"]
+pub(crate) mod profile_receipt;
+#[path = "actions/send_evidence.rs"]
+pub(crate) mod send_evidence;
 #[path = "actions/visual.rs"]
 mod visual;
 pub use visual::VisualAction;
+
+enum PhotoClaim {
+    Profile(String),
+    Chat(i64),
+    Channel(String),
+}
+
+impl PhotoClaim {
+    fn conflicts(&self, other: &[u8]) -> bool {
+        match self {
+            Self::Profile(uuid) => profile_receipt::conflicts(other, uuid),
+            Self::Chat(id) => chat_photo::operation_id(other).map_or(true, |key| key == *id),
+            Self::Channel(id) => tinkle_sdk_schema::wire::channel_photo_keys(other)
+                .map_or(true, |ids| ids.contains(&id.as_str())),
+        }
+    }
+}
 
 /// Private static dispatch keeps each owner's request, status and recovery types together.
 trait Action: prost::Message + Default + Clone {
@@ -14,14 +43,44 @@ trait Action: prost::Message + Default + Clone {
     const GET: &'static str;
     const CANCEL: &'static str;
     const SEND: bool = false;
+    /// Validate original bytes before decoding can merge singular fields.
+    fn original(bytes: &[u8]) -> Result<Self, SendError> {
+        tinkle_sdk_schema::wire::validate_request(Self::METHOD, bytes)
+            .map_err(|_| SendError::InvalidRequest)?;
+        let request: Self = decode(bytes)?;
+        request.validate()?;
+        Ok(request)
+    }
+    fn photo_claim(&self) -> Option<PhotoClaim> {
+        None
+    }
     fn target(&self, actor: i64) -> p::Target;
     fn validate(&self) -> Result<(), SendError>;
     fn query(&self, cancel: bool) -> Vec<u8>;
     fn submitted(&self, bytes: &[u8]) -> Result<Self::Status, SendError>;
+    fn retained_status(
+        &self,
+        job: &OutgoingJob,
+        _known: Option<&[u8]>,
+    ) -> Result<Option<Self::Status>, SendError> {
+        (!job.response.is_empty())
+            .then(|| self.submitted(&job.response))
+            .transpose()
+    }
+    /// Check fresh submission disclosure without treating a stored receipt as a live reply.
+    fn submitted_live(&self, bytes: &[u8], _scope: &Scope) -> Result<Self::Status, SendError> {
+        self.submitted(bytes)
+    }
     fn submission_body_bound(&self, _bytes: &[u8], _status: &Self::Status) -> bool {
         false
     }
     fn queried(&self, bytes: &[u8], cancel: bool) -> Result<Self::Status, SendError>;
+    /// Check a network status read, including any domain-specific optional disclosure.
+    fn looked_up(&self, bytes: &[u8], _scope: &Scope) -> Result<Self::Status, SendError> {
+        crate::service_catalog::mutation_response::check_status(Self::GET, bytes)
+            .map_err(|_| SendError::InvalidRequest)?;
+        self.queried(bytes, false)
+    }
     fn receipt(status: Self::Status) -> Vec<u8>;
     fn bound(&self, status: &Self::Status) -> bool;
     async fn notify_status(&self, _scope: &Scope, _status: &Self::Status) {}
@@ -475,12 +534,13 @@ fn validate_chat_source(source: Option<&p::ChatPhotoSource>) -> Result<(), SendE
 macro_rules! owner_action {
     ($request:ty, $response:ty, $status:ty, $field:ident, $service:literal, $method:literal,
      $get:ident, $get_response:ty, $cancel:ident, $cancel_response:ty,
-     $selector:expr, $target:expr, $validate:expr, $bound:expr) => {
+     $selector:expr, $target:expr, $validate:expr, $bound:expr $(, { $($extra:item)* })?) => {
         impl Action for $request {
             type Status = $status;
             const METHOD: &'static str = concat!("/tinkle.v1.", $service, "/", $method);
             const GET: &'static str = concat!("/tinkle.v1.", $service, "/", stringify!($get));
             const CANCEL: &'static str = concat!("/tinkle.v1.", $service, "/", stringify!($cancel));
+            $($($extra)*)?
             fn target(&self, actor: i64) -> p::Target {
                 ($target)(self, actor)
             }
@@ -491,9 +551,10 @@ macro_rules! owner_action {
                 ($selector)(self, cancel)
             }
             fn submitted(&self, bytes: &[u8]) -> Result<Self::Status, SendError> {
-                decode::<$response>(bytes)?
-                    .$field
-                    .ok_or(SendError::InvalidRequest)
+                let response = decode::<$response>(bytes)?;
+                response
+                    .check_commit(response.$field.as_ref().ok_or(SendError::InvalidRequest)?)?;
+                response.$field.ok_or(SendError::InvalidRequest)
             }
             fn queried(&self, bytes: &[u8], cancel: bool) -> Result<Self::Status, SendError> {
                 if cancel {
@@ -516,8 +577,16 @@ macro_rules! owner_action {
 /// Owning-method receipt envelopes preserve truthful commit flags without retaining stale bodies.
 trait OwnerReceipt<S>: prost::Message {
     fn retain(status: S) -> Self;
+    fn check_commit(&self, _: &S) -> Result<(), SendError> {
+        Ok(())
+    }
 }
 impl OwnerReceipt<p::ChatPhotoUpdate> for p::EditChatPhotoResponse {
+    fn check_commit(&self, status: &p::ChatPhotoUpdate) -> Result<(), SendError> {
+        (self.success == (status.state == 3))
+            .then_some(())
+            .ok_or(SendError::InvalidRequest)
+    }
     fn retain(status: p::ChatPhotoUpdate) -> Self {
         Self {
             success: status.state == 3,
@@ -527,6 +596,11 @@ impl OwnerReceipt<p::ChatPhotoUpdate> for p::EditChatPhotoResponse {
     }
 }
 impl OwnerReceipt<p::ChannelPhotoUpdate> for p::EditPhotoResponse {
+    fn check_commit(&self, status: &p::ChannelPhotoUpdate) -> Result<(), SendError> {
+        (self.success == (status.state == 3))
+            .then_some(())
+            .ok_or(SendError::InvalidRequest)
+    }
     fn retain(status: p::ChannelPhotoUpdate) -> Self {
         Self {
             success: status.state == 3,
@@ -536,6 +610,11 @@ impl OwnerReceipt<p::ChannelPhotoUpdate> for p::EditPhotoResponse {
     }
 }
 impl OwnerReceipt<p::ProfilePhotoUpdate> for p::SetProfilePhotoResponse {
+    fn check_commit(&self, status: &p::ProfilePhotoUpdate) -> Result<(), SendError> {
+        (self.gallery_revision == status.gallery_revision)
+            .then_some(())
+            .ok_or(SendError::InvalidRequest)
+    }
     fn retain(status: p::ProfilePhotoUpdate) -> Self {
         Self {
             gallery_revision: status.gallery_revision,
@@ -563,40 +642,28 @@ impl OwnerReceipt<p::AssetChange> for p::UpdateStickerAssetResponse {
         }
     }
 }
-owner_action!(
-    p::EditChatPhotoRequest,
-    p::EditChatPhotoResponse,
-    p::ChatPhotoUpdate,
-    photo_update,
-    "MessagesService",
-    "EditChatPhoto",
-    GetChatPhotoUpdate,
-    p::GetChatPhotoUpdateResponse,
-    CancelChatPhotoUpdate,
-    p::CancelChatPhotoUpdateResponse,
-    |r: &p::EditChatPhotoRequest, cancel| if cancel {
-        p::CancelChatPhotoUpdateRequest {
-            chat_id: r.chat_id,
-            operation_id: r.operation_id,
-        }
-        .encode_to_vec()
-    } else {
-        p::GetChatPhotoUpdateRequest {
-            chat_id: r.chat_id,
-            operation_id: r.operation_id,
-        }
-        .encode_to_vec()
-    },
-    |r: &p::EditChatPhotoRequest, _| room(r.chat_id),
-    |r: &p::EditChatPhotoRequest| {
-        if r.chat_id <= 0 || r.operation_id <= 0 {
-            return Err(SendError::InvalidRequest);
-        }
-        validate_chat_source(r.photo.as_ref())
-    },
-    |r: &p::EditChatPhotoRequest, s: &p::ChatPhotoUpdate| r.chat_id == s.chat_id
-        && r.operation_id == s.operation_id
-);
+pub(crate) fn channel_request(bytes: &[u8]) -> Result<p::EditPhotoRequest, SendError> {
+    tinkle_sdk_schema::sync::validate_action_selector(p::EditPhotoRequest::METHOD, bytes)
+        .map_err(|_| SendError::InvalidRequest)?;
+    let request: p::EditPhotoRequest = decode(bytes)?;
+    request.validate()?;
+    Ok(request)
+}
+
+pub(crate) fn retained_channel_request(
+    job: &OutgoingJob,
+    known: Option<&[u8]>,
+) -> Result<p::EditPhotoRequest, SendError> {
+    let request = channel_request(&job.payload)?;
+    if job.method != p::EditPhotoRequest::METHOD
+        || job.target_key != format!("target:room:{}", request.channel_id)
+    {
+        return Err(SendError::Conflict);
+    }
+    request.retained_status(job, known)?;
+    Ok(request)
+}
+
 owner_action!(
     p::EditPhotoRequest,
     p::EditPhotoResponse,
@@ -630,60 +697,58 @@ owner_action!(
     },
     |r: &p::EditPhotoRequest, s: &p::ChannelPhotoUpdate| r.channel_id == s.channel_id
         && r.request_id == s.request_id
-);
-owner_action!(
-    p::SetProfilePhotoRequest,
-    p::SetProfilePhotoResponse,
-    p::ProfilePhotoUpdate,
-    photo_update,
-    "AccountService",
-    "SetProfilePhoto",
-    GetProfilePhotoUpdate,
-    p::GetProfilePhotoUpdateResponse,
-    CancelProfilePhotoUpdate,
-    p::CancelProfilePhotoUpdateResponse,
-    |r: &p::SetProfilePhotoRequest, cancel| if cancel {
-        p::CancelProfilePhotoUpdateRequest {
-            request_id: r.request_id.clone(),
+        && s.photo_id
+            .is_none_or(|id| match r.photo.as_ref().and_then(|v| v.input.as_ref()) {
+                Some(p::chat_photo_source::Input::FileId(main)) => *main != id,
+                Some(p::chat_photo_source::Input::Photo(main)) => main.file_id != id,
+                _ => false,
+            }),
+    {
+        fn original(bytes: &[u8]) -> Result<Self, SendError> {
+            channel_request(bytes)
         }
-        .encode_to_vec()
-    } else {
-        p::GetProfilePhotoUpdateRequest {
-            request_id: r.request_id.clone(),
-        }
-        .encode_to_vec()
-    },
-    |_: &p::SetProfilePhotoRequest, actor| user(actor),
-    |r: &p::SetProfilePhotoRequest| {
-        if r.expected_revision == 0 || !uuid(&r.request_id) {
-            return Err(SendError::InvalidRequest);
-        }
-        let s = r.source.as_ref().ok_or(SendError::InvalidRequest)?;
-        let m = s.metadata.as_ref().ok_or(SendError::InvalidRequest)?;
-        if m.width == 0
-            || m.height == 0
-            || m.width > 4096
-            || m.height > 4096
-            || m.animated
-            || !matches!(m.format, 1 | 2)
-            || !m
-                .validation
-                .as_ref()
-                .is_some_and(|v| v.profile == 1 && v.version == 1)
-        {
-            return Err(SendError::InvalidRequest);
-        }
-        validate_visual(
-            s.file_id,
-            s.inline_preview.as_ref(),
-            s.thumbnail.as_ref(),
-            160,
-        )
-    },
-    |r: &p::SetProfilePhotoRequest, s: &p::ProfilePhotoUpdate| r.request_id == s.request_id
-        && (s.state != 3 || s.gallery_revision >= r.expected_revision)
-);
 
+        fn photo_claim(&self) -> Option<PhotoClaim> {
+            Some(PhotoClaim::Channel(self.request_id.clone()))
+        }
+
+        fn looked_up(&self, bytes: &[u8], _scope: &Scope) -> Result<Self::Status, SendError> {
+            crate::service_catalog::mutation_response::exact_fields(
+                ".tinkle.v1.GetPhotoUpdateResponse",
+                bytes,
+            )
+            .map_err(|_| SendError::InvalidRequest)?;
+            let response: p::GetPhotoUpdateResponse = decode(bytes)?;
+            let status = response.photo_update.ok_or(SendError::InvalidRequest)?;
+            if let Some(photo) = response.photo {
+                chat_photo::check_channel_photo(Some(self), &status, &photo)?;
+            }
+            Ok(status)
+        }
+
+        fn retained_status(
+            &self,
+            job: &OutgoingJob,
+            known: Option<&[u8]>,
+        ) -> Result<Option<Self::Status>, SendError> {
+            if job
+                .last_outcome
+                .as_ref()
+                .is_some_and(|v| v.code == crate::ErrorCode::AlreadyExists as i32)
+            {
+                return Err(SendError::Conflict);
+            }
+            let (_, status) = profile_operation::retained(job, self, known)?;
+            if status
+                .as_ref()
+                .is_some_and(|v| Self::receipt(v.clone()) != job.response)
+            {
+                return Err(SendError::Conflict);
+            }
+            Ok(status)
+        }
+    }
+);
 macro_rules! asset_action {
     ($request:ty, $response:ty, $method:literal, $asset:expr, $validate:expr, $accepted:expr) => {
         owner_action!(
@@ -714,7 +779,57 @@ macro_rules! asset_action {
             $validate,
             |r: &$request, s: &p::AssetChange| r.request_id == s.request_id
                 && ($asset)(r) == s.asset_id
-                && ($accepted)(r, s)
+                && ($accepted)(r, s),
+            {
+                fn original(bytes: &[u8]) -> Result<Self, SendError> {
+                    tinkle_sdk_schema::sync::validate_action_selector(Self::METHOD, bytes)
+                        .map_err(|_| SendError::InvalidRequest)?;
+                    let request: Self = decode(bytes)?;
+                    request.validate()?;
+                    Ok(request)
+                }
+                fn submitted_live(
+                    &self,
+                    bytes: &[u8],
+                    scope: &Scope,
+                ) -> Result<Self::Status, SendError> {
+                    let response: $response = decode(bytes)?;
+                    let status = response.asset_change.ok_or(SendError::InvalidRequest)?;
+                    if let Some(view) = response.asset {
+                        check_asset_view(
+                            Self::METHOD,
+                            &self.encode_to_vec(),
+                            actor(scope)?,
+                            &status,
+                            &view,
+                        )?;
+                    }
+                    Ok(status)
+                }
+                fn looked_up(
+                    &self,
+                    bytes: &[u8],
+                    scope: &Scope,
+                ) -> Result<Self::Status, SendError> {
+                    crate::service_catalog::mutation_response::exact_fields(
+                        ".tinkle.v1.GetAssetChangeResponse",
+                        bytes,
+                    )
+                    .map_err(|_| SendError::InvalidRequest)?;
+                    let response: p::GetAssetChangeResponse = decode(bytes)?;
+                    let status = response.asset_change.ok_or(SendError::InvalidRequest)?;
+                    if let Some(view) = response.asset {
+                        check_asset_view(
+                            Self::METHOD,
+                            &self.encode_to_vec(),
+                            actor(scope)?,
+                            &status,
+                            &view,
+                        )?;
+                    }
+                    Ok(status)
+                }
+            }
         );
     };
 }
@@ -760,8 +875,49 @@ asset_action!(
     |r: &p::UpdateStickerAssetRequest, s: &p::AssetChange| s
         .accepted
         .as_ref()
-        .is_none_or(|a| a.asset_version > r.expected_version)
+        .is_none_or(|a| a.asset_version > r.expected_version
+            || r.source.is_none() && a.asset_version == r.expected_version)
 );
+
+/// An asset body is optional current disclosure, not the original selector.
+pub(crate) fn check_asset_view(
+    method: &str,
+    original: &[u8],
+    owner: i64,
+    status: &p::AssetChange,
+    view: &p::StickerView,
+) -> Result<(), SendError> {
+    let accepted = status.accepted.ok_or(SendError::InvalidRequest)?;
+    let (kind, source, fallback) = match method {
+        p::CreateStickerAssetRequest::METHOD => {
+            let r: p::CreateStickerAssetRequest = decode(original)?;
+            (Some(r.kind), r.source, Some(r.fallback_text))
+        }
+        p::UpdateStickerAssetRequest::METHOD => {
+            let r: p::UpdateStickerAssetRequest = decode(original)?;
+            (None, r.source, r.fallback_text)
+        }
+        _ => return Err(SendError::InvalidRequest),
+    };
+    if status.state != 3
+        || status.reference_withheld != Some(false)
+        || view.owner_id != owner
+        || view.file_id <= 0
+        || view.id != accepted.asset_id
+        || view.asset_version != accepted.asset_version
+        || !matches!((view.kind, view.fallback_text.len()), (1, 0) | (2, 1..=64))
+        || kind.is_some_and(|k| k != view.kind)
+        || fallback.is_some_and(|f| f != view.fallback_text)
+        || view.representation_revision == Some(0)
+        || source.is_some_and(|s| {
+            s.file_id != view.file_id || view.metadata.is_some() && view.metadata != s.metadata
+        })
+        || !crate::sending::direct::stickers::valid_media(view)
+    {
+        return Err(SendError::InvalidRequest);
+    }
+    Ok(())
+}
 
 fn validate_asset(source: Option<&p::StickerAssetSource>, kind: i32) -> Result<(), SendError> {
     crate::services::asset(source, kind)?;
@@ -789,21 +945,7 @@ pub(crate) fn validate_direct(method: &str, bytes: &[u8]) -> Result<(), SendErro
                 Ok(())
             }
         }
-        p::EditChatPhotoRequest::METHOD => {
-            let r = decode::<p::EditChatPhotoRequest>(bytes)?;
-            if matches!(
-                r.photo.as_ref().and_then(|p| p.input.as_ref()),
-                Some(p::chat_photo_source::Input::Empty(true))
-            ) {
-                if r.operation_id == 0 {
-                    Ok(())
-                } else {
-                    Err(SendError::InvalidRequest)
-                }
-            } else {
-                r.validate()
-            }
-        }
+        p::EditChatPhotoRequest::METHOD => chat_photo::direct_request(bytes).map(|_| ()),
         _ => Ok(()),
     }
 }
@@ -879,6 +1021,91 @@ fn action_state(state: OutgoingState) -> bool {
 }
 
 impl Sending<'_> {
+    /// Keyed direct calls use the same retained bytes, dispatch CAS and
+    /// uncertainty handling as a prepared job. Never submit an existing claim.
+    pub(crate) async fn direct_asset_attempt(
+        &self,
+        method: &str,
+        bytes: Vec<u8>,
+        token: crate::CancelToken,
+    ) -> Result<Vec<u8>, SendError> {
+        let id = tinkle_sdk_schema::wire::asset_change_key(method, &bytes)
+            .map_err(|_| SendError::InvalidRequest)?;
+        let scope = Scope::capture(self.client).await?;
+        let _permit = SEND_ATTEMPTS.try_acquire().map_err(|_| SendError::Busy)?;
+        let key = format!("asset-change:{id}");
+        let _flight = scope.flight(&key)?;
+        macro_rules! attempt {
+            ($ty:ty) => {{
+                let request = <$ty>::original(&bytes)?;
+                let job = Self::persist_action_scoped(&scope, key, &request, bytes, None).await?;
+                if job.state != OutgoingState::ActionPrepared {
+                    return Err(SendError::Conflict);
+                }
+                self.run_action::<$ty>(&scope, job, false, false, Some(token))
+                    .await?
+            }};
+        }
+        let result = match method {
+            p::CreateStickerAssetRequest::METHOD => attempt!(p::CreateStickerAssetRequest),
+            p::UpdateStickerAssetRequest::METHOD => attempt!(p::UpdateStickerAssetRequest),
+            _ => return Err(SendError::InvalidRequest),
+        };
+        if result.response.is_empty() {
+            return Err(SendError::Conflict);
+        }
+        Ok(result.response)
+    }
+
+    /// Match the original direct job before any recovery RPC. A caller cannot
+    /// turn a create's accepted identity into an update/cancellation selector.
+    pub(crate) async fn direct_asset_status(
+        &self,
+        uuid: &str,
+        asset: Option<i64>,
+        cancel: bool,
+        token: crate::CancelToken,
+    ) -> Result<Option<p::AssetChange>, SendError> {
+        let key = format!("asset-change:{uuid}");
+        let job = match self.get(key.clone()).await {
+            Err(SendError::NotFound) => return Ok(None),
+            other => other?,
+        };
+        if tinkle_sdk_schema::wire::asset_change_key(&job.method, &job.payload)
+            .map_err(|_| SendError::Conflict)?
+            != uuid
+        {
+            return Err(SendError::Conflict);
+        }
+        let original = match job.method.as_str() {
+            p::CreateStickerAssetRequest::METHOD => None,
+            p::UpdateStickerAssetRequest::METHOD => {
+                Some(p::UpdateStickerAssetRequest::original(&job.payload)?.asset_id)
+            }
+            _ => return Err(SendError::Conflict),
+        };
+        if original != asset {
+            return Err(SendError::Conflict);
+        }
+        let settled = if cancel {
+            self.cancel_asset_change(key, Some(token)).await?
+        } else {
+            self.get_asset_change(key, Some(token)).await?
+        };
+        if settled.payload != job.payload
+            || settled.method != job.method
+            || settled.cache_incarnation != job.cache_incarnation
+        {
+            return Err(SendError::Conflict);
+        }
+        let status = if original.is_some() {
+            decode::<p::UpdateStickerAssetResponse>(&settled.response)?.asset_change
+        } else {
+            decode::<p::CreateStickerAssetResponse>(&settled.response)?.asset_change
+        };
+        status.map(Some).ok_or(SendError::Conflict)
+    }
+
     /// Persist an owner's original request, including its UUID/CAS, without transmitting.
     async fn enqueue_action<A: Action>(
         &self,
@@ -900,7 +1127,7 @@ impl Sending<'_> {
         tinkle_sdk_schema::wire::validate_request(A::METHOD, &payload)
             .map_err(|_| SendError::InvalidRequest)?;
         let scope = Scope::capture(self.client).await?;
-        Self::persist_action_scoped(&scope, job_id, &request, payload).await
+        Self::persist_action_scoped(&scope, job_id, &request, payload, None).await
     }
 
     async fn persist_action_scoped<A: Action>(
@@ -908,6 +1135,7 @@ impl Sending<'_> {
         job_id: String,
         request: &A,
         payload: Vec<u8>,
+        protected_database: Option<String>,
     ) -> Result<OutgoingJob, SendError> {
         let target = request.target(actor(scope)?);
         crate::services::validate_target(Some(&target))?;
@@ -931,14 +1159,38 @@ impl Sending<'_> {
             cache_generation: fence.generation(),
             cache_incarnation: fence.incarnation(),
         };
+        if let Some(claim) = request.photo_claim() {
+            return scope
+                .store(move |db, p, _| {
+                    let conflicts = |other: &[u8]| claim.conflicts(other);
+                    if let Some(database) = protected_database {
+                        db.prepare_protected_profile_photo(p, &job, &database, conflicts)
+                    } else if let PhotoClaim::Chat(id) = claim {
+                        db.prepare_chat_photo(p, &job, id, conflicts)
+                    } else if matches!(claim, PhotoClaim::Channel(_)) {
+                        db.prepare_channel_photo(p, &job, conflicts)
+                    } else {
+                        db.prepare_profile_photo(p, &job, conflicts)
+                    }
+                })
+                .await;
+        }
         let copy = job.clone();
         scope
             .store(move |s, p, _| s.insert_outgoing(p, &copy))
             .await?;
-        scope
+        let saved = scope
             .store(move |s, p, source| s.outgoing(p, source, &job_id))
             .await?
-            .ok_or(SendError::NotFound)
+            .ok_or(SendError::NotFound)?;
+        if saved.payload != job.payload
+            || saved.method != job.method
+            || saved.target_key != job.target_key
+            || saved.cache_incarnation != job.cache_incarnation
+        {
+            return Err(SendError::Conflict);
+        }
+        Ok(saved)
     }
 
     /// Caller-owned exact bytes and domain keys are persisted before their first dispatch.
@@ -989,12 +1241,9 @@ impl Sending<'_> {
         method: String,
         payload: Vec<u8>,
     ) -> Result<OutgoingJob, SendError> {
-        tinkle_sdk_schema::wire::validate_request(&method, &payload)
-            .map_err(|_| SendError::InvalidRequest)?;
         macro_rules! owner {
             ($ty:ty) => {{
-                let request: $ty = decode(&payload)?;
-                request.validate()?;
+                let request = <$ty>::original(&payload)?;
                 self.persist_action(job_id, request, payload).await
             }};
         }
@@ -1059,10 +1308,7 @@ impl Sending<'_> {
                 })
                 .await?;
         }
-        tinkle_sdk_schema::wire::validate_request(A::METHOD, &job.payload)
-            .map_err(|_| SendError::InvalidRequest)?;
-        let request: A = decode(&job.payload)?;
-        request.validate()?;
+        let request = A::original(&job.payload)?;
         let target = request.target(actor(scope)?);
         if target
             .kind
@@ -1089,66 +1335,143 @@ impl Sending<'_> {
         if query && job.state == OutgoingState::ActionPrepared {
             return Err(SendError::Conflict);
         }
-        if !query {
-            // Check connection before recording dispatch; no implicit dial or mutation replay.
-            let generation = self
-                .client
-                .session_state
-                .generation()
-                .filter(|g| g.open.load(Ordering::SeqCst))
-                .filter(|g| scope.generation.as_ref().is_none_or(|b| Arc::ptr_eq(b, g)))
-                .ok_or_else(|| {
-                    SendError::Rpc(TinkleError::NotConnected("connect before sending".into()))
-                })?;
-            let receiving_scope = if A::SEND {
-                scope.with_generation(generation.clone())
-            } else {
-                scope.clone()
-            };
-            // Typed visual writers pin a generation before entering run_action. Bootstrap
-            // and unbound compatibility photo/asset submissions keep their own admission.
-            let needs_active = generation.returning
-                && (A::METHOD == p::SendAlbumRequest::METHOD
-                    || (!A::SEND && scope.generation.is_some()));
-            let check_submission = || {
-                if needs_active {
-                    receiving_scope.check()?;
-                    if !self.client.session_state.active_on(&generation)
-                        || self.client.is_locally_suspended()
-                        || self.client.retirement.has_pending_loss()
-                    {
-                        return Err(SendError::ScopeChanged);
+        // A cancel and its optional status reread must never adopt a successor socket.
+        let generation = self
+            .client
+            .session_state
+            .generation()
+            .filter(|g| g.open.load(Ordering::SeqCst))
+            .filter(|g| scope.generation.as_ref().is_none_or(|b| Arc::ptr_eq(b, g)))
+            .ok_or_else(|| {
+                SendError::Rpc(TinkleError::NotConnected("connect before sending".into()))
+            })?;
+        let receiving_scope = scope.with_generation(generation.clone());
+        let caller = receiving_scope.caller();
+        let budget = caller.call_budget(30_000)?;
+        let asset = matches!(
+            A::METHOD,
+            p::CreateStickerAssetRequest::METHOD | p::UpdateStickerAssetRequest::METHOD
+        );
+        if asset && !generation.returning {
+            return Err(SendError::ScopeChanged);
+        }
+        let reply_budget = (A::METHOD == p::SetProfilePhotoRequest::METHOD
+            || A::METHOD == p::EditChatPhotoRequest::METHOD
+            || A::METHOD == p::EditPhotoRequest::METHOD
+            || asset
+            || (A::SEND && cancel_action))
+            .then_some(&budget);
+        let _dispatch_guard = if asset {
+            let expected = job.clone();
+            if expected
+                .last_outcome
+                .as_ref()
+                .is_some_and(|e| e.code == crate::ErrorCode::AlreadyExists as i32)
+            {
+                return Err(SendError::Conflict);
+            }
+            let uuid = tinkle_sdk_schema::wire::asset_change_key(A::METHOD, &job.payload)
+                .map_err(|_| SendError::InvalidRequest)?;
+            wait_for_reply(
+                reply_budget,
+                receiving_scope.store(move |db, p, source| {
+                    if source != expected.source {
+                        return Err(tinkle_sdk_storage::StorageError::IntentConflict);
                     }
+                    let guard = matches!(
+                        expected.state,
+                        OutgoingState::ActionPrepared | OutgoingState::ActionDispatching
+                    )
+                    .then(|| db.asset_dispatch_guard(p, &uuid))
+                    .transpose()?;
+                    db.asset_change_evidence(p, &expected)?;
+                    Ok(guard)
+                }),
+            )
+            .await?
+        } else if let Some(claim) = request.photo_claim() {
+            let expected = job.clone();
+            let check = receiving_scope.store(move |db, p, source| {
+                if source != expected.source {
+                    return Err(tinkle_sdk_storage::StorageError::IntentConflict);
+                }
+                let guard = match claim {
+                    PhotoClaim::Chat(id)
+                        if matches!(
+                            expected.state,
+                            OutgoingState::ActionPrepared | OutgoingState::ActionDispatching
+                        ) =>
+                    {
+                        Some(db.chat_photo_dispatch_guard(p, id)?)
+                    }
+                    PhotoClaim::Channel(ref id)
+                        if matches!(
+                            expected.state,
+                            OutgoingState::ActionPrepared | OutgoingState::ActionDispatching
+                        ) =>
+                    {
+                        Some(db.channel_photo_dispatch_guard(p, id)?)
+                    }
+                    _ => None,
+                };
+                let evidence =
+                    db.check_photo_claim(p, &expected, |other| claim.conflicts(other))?;
+                Ok((evidence, guard))
+            });
+            let (evidence, guard) = wait_for_reply(reply_budget, check).await?;
+            request.retained_status(&job, evidence.as_deref())?;
+            if token.is_cancelled() {
+                return Ok(job);
+            }
+            guard
+        } else {
+            None
+        };
+        if !query {
+            let check_submission = || -> Result<(), SendError> {
+                if !A::SEND {
+                    receiving_scope.check_action()?;
+                } else if generation.returning && A::METHOD == p::SendAlbumRequest::METHOD {
+                    receiving_scope.check()?;
+                    attachments::check_album_authority(self.client, Some(&generation))?;
                 }
                 Ok(())
             };
             check_submission()?;
-            let caller = receiving_scope
-                .caller()
-                .for_session_generation(generation.clone());
-            let budget = A::SEND.then(|| caller.call_budget(30_000)).transpose()?;
-            let ingress = if let Some(budget) = &budget {
-                let ingress = Box::pin(capture_send_ingress(&caller, budget, &token)).await?;
-                Client::remaining_timeout_ms(budget)?;
-                ingress
+            let (ingress, reply) = if A::SEND {
+                (
+                    Box::pin(capture_send_ingress(&caller, &budget, &token)).await?,
+                    None,
+                )
             } else {
-                None
+                (
+                    None,
+                    Some(
+                        ActionReply::capture_command(&receiving_scope, A::METHOD, &budget, &token)
+                            .await?,
+                    ),
+                )
             };
+            Client::remaining_timeout_ms(&budget)?;
             scope
                 .transition(&mut job, OutgoingState::ActionDispatching, vec![], None)
                 .await?;
             // Recheck after the SQLite CAS and any InitConnect wait. A denial withdraws
             // Active itself; only the original scope, not Active, fences its settlement.
-            let timeout = budget
-                .as_ref()
-                .map(Client::remaining_timeout_ms)
-                .transpose();
+            let _gallery = generation
+                .profile
+                .get()
+                .filter(|_| A::METHOD == p::SetProfilePhotoRequest::METHOD)
+                .map(|p| p.begin_gallery_command());
+            let mut gallery = reply::GalleryRepair::arm::<A>(&receiving_scope, true);
+            let timeout = Client::remaining_timeout_ms(&budget);
             let result = match timeout {
                 Ok(timeout) => {
-                    let mut call = std::pin::pin!(caller.call_raw_cancellable(
+                    // Retained dispatch owns the reply until the outbox decision.
+                    let mut call = std::pin::pin!(caller.call_initialized(
                         A::METHOD,
                         job.payload.clone(),
-                        timeout.unwrap_or(30_000),
+                        timeout,
                         &token,
                     ));
                     std::future::poll_fn(|cx| {
@@ -1163,8 +1486,34 @@ impl Sending<'_> {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     let (_, mut outcome) = failure_outcome(&error);
+                    // A visual action key collision belongs to another request. Even a
+                    // successful bodyless lookup would not identify this submission.
+                    if (asset
+                        || matches!(
+                            A::METHOD,
+                            p::EditChatPhotoRequest::METHOD | p::EditPhotoRequest::METHOD
+                        ))
+                        && matches!(
+                            error,
+                            TinkleError::Syntra(syntra_core::SyntraError::Rpc {
+                                code: crate::ErrorCode::AlreadyExists,
+                                ..
+                            })
+                        )
+                    {
+                        outcome.unknown_outcome = false;
+                        let worker = reply.ok_or(SendError::Conflict)?.reject_chat_photo(
+                            job,
+                            outcome,
+                            _dispatch_guard.ok_or(SendError::Conflict)?,
+                        );
+                        wait_for_reply(reply_budget, async {
+                            worker.await.map_err(|_| SendError::Storage)?
+                        })
+                        .await?;
+                        return Err(error.into());
+                    }
                     // Even ResourceExhausted can be a post-admission response-size failure.
-                    // No wire error proves that the owner did not persist this action.
                     outcome.unknown_outcome = true;
                     scope
                         .transition(
@@ -1177,8 +1526,16 @@ impl Sending<'_> {
                     return Err(error.into());
                 }
             };
-            let status = request.submitted(&bytes);
-            if let Some(budget) = &budget {
+            let status = if let Some(reply) = reply {
+                reply
+                    .finish(A::METHOD, &bytes, |receipt| {
+                        let status = request.submitted_live(receipt, &receiving_scope)?;
+                        validate_decision(&request, &status, false)?;
+                        Ok(status)
+                    })
+                    .await
+            } else {
+                let status = request.submitted(&bytes);
                 Box::pin(finish_send_reply(
                     &caller,
                     (A::METHOD, &job.payload),
@@ -1189,31 +1546,52 @@ impl Sending<'_> {
                             && request.bound(status)
                             && request.submission_body_bound(&bytes, status)
                     }),
-                    budget,
+                    &budget,
                     &token,
                 ))
                 .await;
+                status.map(|s| (s, None))
+            };
+            gallery.settle(&status);
+            if !A::SEND && matches!(status, Err(SendError::InvalidRequest)) {
+                wait_for_reply(
+                    reply_budget,
+                    receiving_scope.transition(
+                        &mut job,
+                        OutgoingState::ActionUnconfirmed,
+                        vec![],
+                        Some(tinkle_sdk_storage::OutgoingOutcome {
+                            code: syntra_core::ErrorCode::DataLoss as i32,
+                            raw_code: None,
+                            unknown_outcome: true,
+                        }),
+                    ),
+                )
+                .await?;
             }
             return self
-                .accept_action(&receiving_scope, job, &request, status?, false, token)
+                .accept_action(
+                    &receiving_scope,
+                    job,
+                    &request,
+                    status?,
+                    A::METHOD,
+                    (token, reply_budget),
+                )
                 .await;
         }
-        let caller = scope.caller();
-        let budget = caller.call_budget(30_000)?;
         let mut deciding_cancel = cancel_action;
         // One extra read consumes the original budget. Continued hint churn stays covered by the
         // existing bounded periodic recovery; a notification can never select an outcome.
         for attempt in 0..2 {
-            let receiving_scope = if A::SEND {
-                let generation = caller
-                    .bound_send_generation()
-                    .or_else(|| caller.session_state.generation())
-                    .ok_or(SendError::ScopeChanged)?;
-                scope.with_generation(generation)
+            let reply = if deciding_cancel {
+                Some(
+                    ActionReply::capture_command(&receiving_scope, A::CANCEL, &budget, &token)
+                        .await?,
+                )
             } else {
-                scope.clone()
+                None
             };
-            let caller = receiving_scope.caller();
             let manager = caller.live_mgr().await?;
             let revision = manager.action_hint_revision();
             let ingress = if A::SEND && !deciding_cancel {
@@ -1221,12 +1599,16 @@ impl Sending<'_> {
             } else {
                 None
             };
+            if !A::SEND || cancel_action {
+                receiving_scope.check_action()?;
+            }
+            let mut gallery = reply::GalleryRepair::arm::<A>(&receiving_scope, deciding_cancel);
             let (method, selector) = (
                 if deciding_cancel { A::CANCEL } else { A::GET },
                 request.query(deciding_cancel),
             );
             let result = caller
-                .call_raw_cancellable(
+                .call_initialized(
                     method,
                     selector.clone(),
                     Client::remaining_timeout_ms(&budget)?,
@@ -1234,7 +1616,18 @@ impl Sending<'_> {
                 )
                 .await;
             let bytes = carriers::received(method, result, ingress.as_ref())?;
-            let status = request.queried(&bytes, deciding_cancel);
+            let status = if let Some(reply) = reply {
+                reply
+                    .finish(method, &bytes, |receipt| {
+                        let status = request.queried(receipt, true)?;
+                        Ok(status)
+                    })
+                    .await
+            } else {
+                request
+                    .looked_up(&bytes, &receiving_scope)
+                    .map(|s| (s, None))
+            };
             if A::SEND && !deciding_cancel {
                 Box::pin(finish_send_reply(
                     &caller,
@@ -1242,25 +1635,29 @@ impl Sending<'_> {
                     &bytes,
                     ingress,
                     // GetSendStatus is ID-only in carriers, even for a valid receipt.
-                    status
-                        .as_ref()
-                        .is_ok_and(|status| status.validate().is_ok() && request.bound(status)),
+                    status.as_ref().is_ok_and(|(status, _)| {
+                        status.validate().is_ok() && request.bound(status)
+                    }),
                     &budget,
                     &token,
                 ))
                 .await;
             }
+            gallery.settle(&status);
             job = self
                 .accept_action(
                     &receiving_scope,
                     job,
                     &request,
                     status?,
-                    deciding_cancel,
-                    token.clone(),
+                    method,
+                    (token.clone(), reply_budget),
                 )
                 .await?;
             let current = caller.live_mgr().await?;
+            if !A::SEND || cancel_action {
+                receiving_scope.check_action()?;
+            }
             if attempt == 1
                 || (Arc::ptr_eq(&manager, &current) && revision == manager.action_hint_revision())
             {
@@ -1277,30 +1674,43 @@ impl Sending<'_> {
         scope: &Arc<Scope>,
         mut job: OutgoingJob,
         request: &A,
-        status: A::Status,
-        cancel: bool,
-        token: crate::CancelToken,
+        (status, delivery): (A::Status, Option<Delivery>),
+        method: &str,
+        (token, reply_budget): (
+            crate::CancelToken,
+            Option<&syntra_runtime::elapsed::ElapsedDeadline>,
+        ),
     ) -> Result<OutgoingJob, SendError> {
-        let id = job.job_id.clone();
-        let known = scope
-            .store(move |s, p, source| s.outgoing_action_evidence(p, source, &id))
-            .await?;
-        let reduced = reduce_action(&job, request, &status, known.as_deref(), cancel)?;
-        let Some((state, response, evidence)) = reduced else {
-            // An identical explicit status read also retries interrupted same-receipt hydration.
-            // An older reply never authorizes using its disclosure.
-            if job.state == OutgoingState::ActionSucceeded
-                && request.submitted(&job.response)? == status
-            {
-                request.reconcile(scope, &job, &status, token).await?;
-            }
-            return Ok(job);
-        };
-        scope
-            .transition_inner(&mut job, state, response, None, Some(evidence))
-            .await?;
-        request.notify_status(scope, &status).await;
-        if job.state == OutgoingState::ActionSucceeded {
+        let cancel = method == A::CANCEL;
+        let profile_lookup = method == p::SetProfilePhotoRequest::GET;
+        let committed = wait_for_reply(
+            reply_budget,
+            scope.commit_action_inner(&mut job, profile_lookup, |job, known| {
+                if !A::SEND || cancel {
+                    scope.check_action()?;
+                }
+                reduce_action(job, request, &status, known, cancel)
+            }),
+        )
+        .await;
+        let profile_conflict = A::METHOD == p::SetProfilePhotoRequest::METHOD
+            && matches!(&committed, Err(SendError::Conflict));
+        let delivered = Delivery::resolve(delivery, committed).await;
+        // A failed sibling delivery must not obscure a stale retained decision.
+        if profile_conflict {
+            return Err(SendError::Conflict);
+        }
+        let changed = delivered?;
+        if !A::SEND || cancel {
+            scope.check_action()?;
+        }
+        if changed {
+            request.notify_status(scope, &status).await;
+        }
+        // Retry interrupted hydration only with the same explicit disclosure.
+        if job.state == OutgoingState::ActionSucceeded
+            && (changed || request.submitted(&job.response)? == status)
+        {
             request.reconcile(scope, &job, &status, token).await?;
         }
         Ok(job)
@@ -1364,6 +1774,135 @@ impl Sending<'_> {
 /// Reduce command and exact lookup snapshots without I/O; retained identity is never disclosure.
 type ReducedAction = (OutgoingState, Vec<u8>, Vec<u8>);
 
+impl Scope {
+    pub(super) async fn commit_action(
+        self: &Arc<Self>,
+        job: &mut OutgoingJob,
+        reduce: impl FnOnce(&OutgoingJob, Option<&[u8]>) -> Result<Option<ReducedAction>, SendError>,
+    ) -> Result<bool, SendError> {
+        self.commit_action_inner(job, false, reduce).await
+    }
+
+    /// Validate against both the displayed receipt and remembered disclosures.
+    /// Even an unchanged decision must still refer to the original job revision.
+    async fn commit_action_inner(
+        self: &Arc<Self>,
+        job: &mut OutgoingJob,
+        profile_lookup: bool,
+        reduce: impl FnOnce(&OutgoingJob, Option<&[u8]>) -> Result<Option<ReducedAction>, SendError>,
+    ) -> Result<bool, SendError> {
+        let expected = job.clone();
+        let known = self
+            .store(move |db, p, source| {
+                let evidence = db.outgoing_action_evidence(p, source, &expected.job_id)?;
+                if db.outgoing(p, source, &expected.job_id)?.as_ref() != Some(&expected) {
+                    return Err(tinkle_sdk_storage::StorageError::IntentConflict);
+                }
+                Ok(evidence)
+            })
+            .await?;
+        let next = match (job.method.as_str(), known.as_deref()) {
+            (
+                p::SendAlbumRequest::METHOD | tinkle_sdk_storage::attachment_outbox::SELECTOR_ONLY,
+                Some(bytes),
+            ) => send_evidence::reduce(bytes, |status| reduce(job, Some(status)))?,
+            (_, prior) => reduce(job, prior)?,
+        };
+        if matches!(
+            job.method.as_str(),
+            p::SetProfilePhotoRequest::METHOD
+                | p::EditChatPhotoRequest::METHOD
+                | p::EditPhotoRequest::METHOD
+                | p::CreateStickerAssetRequest::METHOD
+                | p::UpdateStickerAssetRequest::METHOD
+        ) {
+            return self
+                .commit_photo_action(job, known, next, profile_lookup)
+                .await;
+        }
+        let Some((state, response, evidence)) = next else {
+            return Ok(false);
+        };
+        self.transition_inner(job, state, response, None, Some(evidence))
+            .await?;
+        Ok(true)
+    }
+
+    /// Keep the comparison and any write under the existing scoped storage admission.
+    async fn commit_photo_action(
+        self: &Arc<Self>,
+        job: &mut OutgoingJob,
+        prior: Option<Vec<u8>>,
+        next: Option<ReducedAction>,
+        lookup: bool,
+    ) -> Result<bool, SendError> {
+        let claim = match job.method.as_str() {
+            p::EditChatPhotoRequest::METHOD => {
+                Some(PhotoClaim::Chat(chat_photo::operation_id(&job.payload)?))
+            }
+            p::EditPhotoRequest::METHOD => Some(PhotoClaim::Channel(
+                channel_request(&job.payload)?.request_id,
+            )),
+            p::SetProfilePhotoRequest::METHOD => Some(PhotoClaim::Profile(
+                profile_receipt::exact_request(&job.payload)?.request_id,
+            )),
+            // The storage transaction checks both sticker method namespaces.
+            p::CreateStickerAssetRequest::METHOD | p::UpdateStickerAssetRequest::METHOD => None,
+            _ => return Err(SendError::Conflict),
+        };
+        let expected = job.clone();
+        let receiver = self.clone();
+        let next = self
+            .store(move |db, principal, source| {
+                if expected.source != source {
+                    return Err(tinkle_sdk_storage::StorageError::IntentConflict);
+                }
+                let decision = next.as_ref().map(|(state, response, evidence)| {
+                    (*state, response.as_slice(), evidence.as_slice())
+                });
+                db.settle_photo_action(
+                    principal,
+                    &expected,
+                    prior.as_deref(),
+                    decision,
+                    |other| claim.as_ref().is_none_or(|claim| claim.conflicts(other)),
+                    || receiver.check_action().is_ok(),
+                )?;
+                // Set and Cancel own command guards. A Get's waiter can disappear during commit.
+                if lookup
+                    && expected.state != OutgoingState::ActionSucceeded
+                    && matches!(decision, Some((OutgoingState::ActionSucceeded, ..)))
+                {
+                    drop(reply::GalleryRepair::arm::<p::SetProfilePhotoRequest>(
+                        &receiver, true,
+                    ));
+                }
+                Ok(next)
+            })
+            .await?;
+        let Some((state, response, _)) = next else {
+            return Ok(false);
+        };
+        job.state = state;
+        job.response = response;
+        job.last_outcome = None;
+        job.revision += 1;
+        Ok(true)
+    }
+}
+
+fn validate_decision<A: Action>(
+    request: &A,
+    status: &A::Status,
+    cancel: bool,
+) -> Result<(), SendError> {
+    status.validate()?;
+    if !request.bound(status) || (cancel && status.state() == 1) {
+        return Err(SendError::InvalidRequest);
+    }
+    Ok(())
+}
+
 fn reduce_action<A: Action>(
     job: &OutgoingJob,
     request: &A,
@@ -1371,21 +1910,23 @@ fn reduce_action<A: Action>(
     known: Option<&[u8]>,
     cancel: bool,
 ) -> Result<Option<ReducedAction>, SendError> {
-    status.validate()?;
-    if !request.bound(status) || (cancel && status.state() == 1) {
-        return Err(SendError::InvalidRequest);
-    }
-    let old = (!job.response.is_empty())
-        .then(|| request.submitted(&job.response))
-        .transpose()?;
-    let known = known.map(decode::<A::Status>).transpose()?;
+    validate_decision(request, status, cancel)?;
+    let old = request.retained_status(job, known)?;
+    reduce_status(status, old, known, A::SEND && !cancel, A::receipt)
+}
+
+pub(super) fn reduce_status<S: Status>(
+    status: &S,
+    old: Option<S>,
+    known: Option<&[u8]>,
+    allow_older: bool,
+    receipt: impl FnOnce(S) -> Vec<u8>,
+) -> Result<Option<ReducedAction>, SendError> {
+    let known = known.map(decode::<S>).transpose()?;
     if let Some(old) = &old {
         old.validate()?;
-        if A::SEND && status.revision() < old.revision() && old.follows(status) {
+        if allow_older && status.revision() < old.revision() && old.follows(status) {
             return Ok(None);
-        }
-        if !status.follows(old) {
-            return Err(SendError::Conflict);
         }
     }
     let mut evidence = status.clone();
@@ -1396,9 +1937,15 @@ fn reduce_action<A: Action>(
         }
         evidence.remember_disclosed(known);
     }
+    if let Some(old) = &old {
+        if !evidence.follows(old) {
+            return Err(SendError::Conflict);
+        }
+        evidence.remember_disclosed(old);
+    }
     // Alternating partial disclosures can conflict across ordered slots.
     evidence.validate()?;
-    if A::SEND && old.as_ref() == Some(status) && known.as_ref() == Some(&evidence) {
+    if old.as_ref() == Some(status) && known.as_ref() == Some(&evidence) {
         return Ok(None);
     }
     let state = match status.state() {
@@ -1411,7 +1958,7 @@ fn reduce_action<A: Action>(
     };
     Ok(Some((
         state,
-        A::receipt(status.clone()),
+        receipt(status.clone()),
         evidence.encode_to_vec(),
     )))
 }
@@ -1433,12 +1980,17 @@ fn next_recovery_action(queue: &mut VecDeque<String>, due: Vec<String>) -> Optio
 
 /// Domain query/cancel entry points cannot accidentally select another owner's retained job.
 macro_rules! recovery_api {
-    ($get:ident, $cancel:ident, $inspect:ident, $status:ty, $($request:ty),+) => {
+    (@commands $get:ident, $cancel:ident, $($request:ty),+) => {
         impl Sending<'_> {
             /// Query the original durable domain keys without submitting a mutation.
             pub async fn $get(&self, job_id: String, cancel: Option<crate::CancelToken>) -> Result<OutgoingJob, SendError> { self.recover_owned(job_id, false, cancel, Some(&[$(<$request>::METHOD),+])).await }
             /// Request a domain cancellation decision; PROCESSING is not rollback.
             pub async fn $cancel(&self, job_id: String, cancel: Option<crate::CancelToken>) -> Result<OutgoingJob, SendError> { self.recover_owned(job_id, true, cancel, Some(&[$(<$request>::METHOD),+])).await }
+        }
+    };
+    ($get:ident, $cancel:ident, $inspect:ident, $status:ty, $($request:ty),+) => {
+        recovery_api!(@commands $get, $cancel, $($request),+);
+        impl Sending<'_> {
             /// Offline retained identity snapshot, not a fresh body/file disclosure decision.
             pub async fn $inspect(&self, job_id: String) -> Result<Option<$status>, SendError> {
                 let job = self.get(job_id).await?;
@@ -1462,10 +2014,8 @@ recovery_api!(
     p::SendAlbumRequest
 );
 recovery_api!(
-    get_chat_photo_update,
+    @commands get_chat_photo_update,
     cancel_chat_photo_update,
-    retained_chat_photo_update,
-    p::ChatPhotoUpdate,
     p::EditChatPhotoRequest
 );
 recovery_api!(
@@ -1476,10 +2026,8 @@ recovery_api!(
     p::EditPhotoRequest
 );
 recovery_api!(
-    get_profile_photo_update,
+    @commands get_profile_photo_update,
     cancel_profile_photo_update,
-    retained_profile_photo_update,
-    p::ProfilePhotoUpdate,
     p::SetProfilePhotoRequest
 );
 recovery_api!(
@@ -1500,7 +2048,11 @@ impl Sending<'_> {
         methods: Option<&[&str]>,
     ) -> Result<OutgoingJob, SendError> {
         let _admission = SEND_ATTEMPTS.try_acquire().map_err(|_| SendError::Busy)?;
-        let scope = Scope::capture(self.client).await?;
+        let generation = self.client.session_state.generation();
+        let mut scope = Scope::capture(self.client).await?;
+        if cancel_action && scope.generation.is_none() {
+            scope = scope.with_generation(generation.ok_or(SendError::ScopeChanged)?);
+        }
         self.recover_in_scope(&scope, id, cancel_action, cancel, methods)
             .await
     }
@@ -1608,13 +2160,14 @@ async fn reconcile_send(
             .await?;
         return Err(SendError::ScopeChanged);
     }
+    let requested = ids.len();
     let caller = scope.caller();
     let bytes = caller
         .call_raw_cancellable(
             tinkle_sdk_schema::sync::GET_MESSAGES_METHOD,
             p::GetMessagesRequest {
                 target: status.target,
-                message_ids: ids.clone(),
+                message_ids: ids,
             }
             .encode_to_vec(),
             30_000,
@@ -1622,12 +2175,18 @@ async fn reconcile_send(
         )
         .await?;
     let response: p::GetMessagesResponse = decode(&bytes)?;
+    // GetMessages can omit or reorder edited bodies. Only their disclosed identities are stable.
+    let sender = actor(scope)?;
     let mut seen = HashSet::new();
-    if response.messages.len() > ids.len()
+    if response.messages.len() > requested
         || response.messages.iter().any(|m| {
-            !ids.contains(&m.message_id)
-                || !seen.insert(m.message_id)
+            !seen.insert(m.message_id)
+                || m.from_id != sender
                 || m.target != status.target
+                || !status
+                    .accepted
+                    .iter()
+                    .any(|r| r.message_id == Some(m.message_id) && r.album_id == m.album_id)
                 || m.accept_seq.is_none_or(|n| n <= 0)
                 || m.scheduled_state == p::MessageScheduledState::Pending as i32
         })
@@ -1665,6 +2224,77 @@ async fn reconcile_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unchanged_profile_settlement_rejects_a_job_changed_during_reduction() {
+        use crate::session_review_tests::support;
+
+        let db = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
+        let client = Client::new_sqlite(
+            support::config("127.0.0.1:1".parse().unwrap()),
+            support::source(),
+            db.clone(),
+        );
+        client.set_principal_user_id(42).await;
+        // Settlement is exercised without opening a transport.
+        let scope = Scope::capture(&client).await.unwrap();
+        let scope =
+            scope.with_generation(crate::liveness::LiveGeneration::new(false, scope.revision));
+        let prepared = OutgoingJob {
+            job_id: "profile-cas".into(),
+            source: scope.source.clone(),
+            target_key: "target:user:42".into(),
+            method: p::SetProfilePhotoRequest::METHOD.into(),
+            payload: p::SetProfilePhotoRequest {
+                request_id: "11111111-1111-4111-8111-111111111111".into(),
+                expected_revision: 7,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            state: OutgoingState::ActionPrepared,
+            response: vec![],
+            last_outcome: None,
+            revision: 0,
+            cache_generation: 0,
+            cache_incarnation: scope.incarnation,
+        };
+        db.insert_outgoing(&scope.principal, &prepared).unwrap();
+        assert!(db
+            .transition_outgoing_action(
+                &scope.principal,
+                &prepared,
+                OutgoingState::ActionDispatching,
+                &[],
+                None,
+            )
+            .unwrap());
+        let read = || {
+            db.outgoing(&scope.principal, &prepared.source, &prepared.job_id)
+                .unwrap()
+                .unwrap()
+        };
+        let mut job = read();
+        let old = job.clone();
+        let result = scope
+            .commit_action(&mut job, |prior, known| {
+                assert_eq!(prior, &old);
+                assert!(known.is_none());
+                assert!(db
+                    .transition_outgoing_action_with_evidence(
+                        &scope.principal,
+                        prior,
+                        OutgoingState::ActionSucceeded,
+                        &[2],
+                        &[3],
+                    )
+                    .unwrap());
+                Ok(None)
+            })
+            .await;
+        assert!(matches!(result, Err(SendError::Conflict)));
+        assert_eq!(job, old);
+        assert_eq!(read().response, [2]);
+    }
 
     /// Eligibility changes prune stale work without reordering survivors or duplicating slots.
     #[test]
@@ -1709,6 +2339,40 @@ mod tests {
                 nanos: 0,
             }),
         }
+    }
+
+    #[test]
+    fn selector_and_cancel_reducers_keep_local_album_ids_out_of_receipts() {
+        let mut hidden = status();
+        for slot in &mut hidden.accepted {
+            slot.message_id = None;
+            slot.album_id = None;
+            slot.reference_withheld = Some(true);
+        }
+        let plain = hidden.encode_to_vec();
+        let ids = [(19, 11)].into_iter().collect();
+        let prior = send_evidence::encode(hidden.clone(), &ids).unwrap();
+        assert_eq!(send_evidence::read(&prior).unwrap(), (hidden.clone(), ids));
+        assert!(send_evidence::read(&plain).unwrap().1.is_empty());
+        assert!(send_evidence::read(&[b"\0S\x01".as_slice(), &plain].concat()).is_err());
+        assert!(send_evidence::read(&prior[..12]).is_err());
+        let decide = |status: &p::SendStatus| {
+            send_evidence::reduce(&prior, |raw| {
+                // Selector-only and cancellation both reject older decisions.
+                reduce_status(status, Some(hidden.clone()), Some(raw), false, |s| {
+                    s.encode_to_vec()
+                })
+            })
+        };
+        assert!(decide(&hidden).unwrap().is_none());
+        let mut wrong = status();
+        wrong.accepted[1].message_id = Some(12);
+        assert!(matches!(decide(&wrong), Err(SendError::Conflict)));
+        let mut partial = status();
+        partial.accepted[1] = hidden.accepted[1];
+        let (_, receipt, remembered) = decide(&partial).unwrap().unwrap();
+        assert_eq!(receipt, partial.encode_to_vec());
+        assert_eq!(remembered, status().encode_to_vec());
     }
 
     /// Unknown states, partial albums, absent disclosure decisions and terminal regressions fail closed.

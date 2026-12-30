@@ -101,6 +101,8 @@ ENCODED_READS = {'Messages/GetDialogs': 'loadDialogs', 'Messages/GetHistory': 'l
 CURRENT_MESSAGES = {k: v for k, v in BASE_CANDIDATES['Messages'].items()
                     if k != 'GetRecentReactions' and 'Messages/' + k not in ENCODED_READS}
 CANDIDATES = {**BASE_CANDIDATES, 'Messages': {**CURRENT_MESSAGES, **CHAT_COMMANDS, 'GetDialogs': 'openPush'},
+              'Boosts': {**BASE_CANDIDATES['Boosts'], 'ListBoosts': 'Chat.requestBoostContributors',
+                         'GetUserBoosts': 'Chat.requestBoostLookup'},
               'Channels': {**BASE_CANDIDATES['Channels'], **CHANNEL_COMMANDS}}
 
 # Only the pair pinned in REVIEW uses these names. Match the entire operation,
@@ -169,6 +171,10 @@ ARCHIVED_LOCAL = 'Messages/ListThreadMessages'
 LOCAL = 'Messages/Search'
 # Rust owners, not generated operations. A supervisor has no per-query FFI trigger.
 WORKERS = {
+    'Boosts/GetBoostConfiguration': 'cloud_config::refresh_boost_policy',
+    'Boosts/GetMyBoosts': 'boost_inventory::refresh_inventory',
+    'Boosts/GetBoostStatus': 'chats/boost_status::refresh_boost_status',
+    'Calls/ListCallHistory': 'updates/calls/lists::display_lists',
     'Channels/GetChannelMessages': 'updates/channel::refresh_channel',
     'Messages/GetHistory': 'cloud::cloud_history',
     'Messages/GetRoomOnlineCount': 'chats/activity/sampling::sample',
@@ -180,6 +186,13 @@ WORKERS = {
     'Messages/GetPollVotes': 'updates/participants::participant_lists',
     'Messages/ListMessageReactions': 'updates/participants::participant_lists',
     'Messages/BatchGetMessageReactions': 'updates/participants::repair_participants',
+    'Payments/GetMyEntitlements': 'boost_inventory::refresh_inventory',
+    'Payments/ListPayments': 'updates/ledger::collect',
+    'Social/ListDailyFeed': 'updates/daily_tray::collect',
+    'Social/BatchGetDailyAvailability': 'updates/daily_tray::collect',
+    'Stickers/GetInstalledPacks': 'updates/stickers::read',
+    'Stickers/GetRecentStickers': 'updates/stickers::read',
+    'Stickers/GetFavoriteStickers': 'updates/stickers::read',
 }
 MANAGED = {k: v for k, v in ARCHIVED_MANAGED.items() if k != 'Channels/GetChannels'} | WORKERS
 
@@ -222,7 +235,7 @@ def mobile_rows(rpcs, document, *, historical=False):
         require(not rn or scope in ('Mobile', 'Managed', 'Local'), f'restricted RN route: {path}')
         rows[path] = dict(rpcs[path], scope=scope, trigger=trigger, mobile_refs=refs, catalog=bool(rn))
     require(rows.keys() == rpcs.keys(), 'missing mobile paths')
-    mobile, managed = (238, 31) if historical else (228, 41)
+    mobile, managed = (238, 31) if historical else (217, 52)
     require(Counter(r['scope'] for r in rows.values()) == {
         'Mobile': mobile, 'Local': 1, 'Managed': managed, 'Desktop': 2, 'Bot host': 3, 'Gap': 8, 'Sync': 2,
     } and sum(r['catalog'] for r in rows.values()) == 186, 'review mobile scope')
@@ -368,6 +381,14 @@ def refused():
             family = 'calls' if guard == 'group_management_only' else 'boosts' if item.strip() == 'APPLY_BOOSTS' else 'social'
             result.add(family + item.strip().lower().replace('_', ''))
     require(len(result) == 19, 'review scoped refusals')
+    require('if external_only(methods::$module::$constant) {\n                    return Err(' in catalog,
+            'missing restricted native admission')
+    restricted = SDK['flow_source'](catalog).partition('fn external_only(')[2].partition('\n}')[0]
+    families = {'ch': 'channels', 'help': 'help', 'pay': 'payments'}
+    blocked = {families[service] + method.lower().replace('_', '')
+               for service, method in re.findall(r'\b(ch|help|pay)::([A-Z_]+)', restricted)}
+    require(blocked == {key.replace('/', '').lower() for key in GAPS}, 'review external native restrictions')
+    result.update(blocked)
     return result
 
 
@@ -435,6 +456,62 @@ def chat_exports(ffi, ledger):
              '->Result<LocalThreadPage,FfiError>{Ok(self.inner.local_messages(cursor,limit).await?)}')
     exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_recent_reactions(&self)'
              '->Result<LocalRecentReactions,FfiError>{let recent=self.core_client().local_recent_reactions().await?;')
+    exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_sticker_library(&self)'
+             '->Result<LocalStickerLibrary,FfiError>{Ok(self.core_client().local_sticker_library().await?)}')
+    exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_call_lists(&self)'
+             '->Result<LocalCallLists,FfiError>{Ok(self.core_client().local_call_lists().await?)}')
+    exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_daily_tray(&self)'
+             '->Result<LocalDailyTray,FfiError>{Ok(self.core_client().local_daily_tray().await?)}')
+    exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_billing_summary(&self)'
+             '->Result<LocalBillingSummary,FfiError>{Ok(self.core_client().local_billing_summary().await?)}')
+    for record, fields in [
+        ('LocalBillingSummary', 'revision:i64,coverage:Option<LocalPremiumCoverage>,payments:Option<Vec<LocalPayment>>'),
+        ('LocalPremiumCoverage', 'revision:u64,premium_until:Option<i64>,checkout_unresolved:bool,reserved_store:Option<i32>,'
+                                 'reservation_expires_at:Option<i64>,can_request_checkout:bool,sources:Vec<LocalPremiumSource>'),
+        ('LocalPremiumSource', 'origin:i32,product_id:String,state:i32,covered_until:Option<i64>,auto_renews:Option<bool>'),
+        ('LocalPayment', 'payment_id:String,revision:u64,origin:i32,product_id:String,state:i32,currency:Option<String>,'
+                         'minor_units:Option<i64>,invoice_id:Option<String>,billing_source_id:Option<String>,refund_id:Option<String>,'
+                         'refund_revision:Option<u64>,refund_state:Option<i32>'),
+        ('LocalDailyBadge', 'user_id:i64,unseen:bool,expires_at_millis:i64'),
+        ('LocalDailyTray', 'revision:i64,authors:Option<Vec<LocalDailyBadge>>'),
+        ('LocalCallHistoryEntry', 'id:i64,group:bool,peer_id:i64,event:String,ended_at_millis:i64,duration_seconds:Option<u32>'),
+        ('LocalActiveCall', 'id:i64,peer_id:i64,incoming:bool,state:String,expires_at_millis:Option<i64>,video:bool,relay_supported:bool'),
+        ('LocalCallLists', 'revision:i64,history:Option<Vec<LocalCallHistoryEntry>>,active:Option<Vec<LocalActiveCall>>'),
+    ]:
+        require(f'#[uniffi::remote(Record)]struct{record}{{{fields},}}' in compact(source('chats/engagement')),
+                f'review local snapshot shape: {record}')
+    for record, fields in [
+        ('LocalSticker', 'id:i64,version:u64,file:i64,emoji:String'),
+        ('LocalStickerPack', 'id:i64,owner_id:i64,pack_revision:u64,kind:i32,name:String,stickers:Option<Vec<LocalSticker>>'),
+        ('LocalStickerLibrary', 'revision:i64,installed:Option<Vec<LocalStickerPack>>,recent:Option<Vec<LocalSticker>>,'
+                                'favorites:Option<Vec<LocalSticker>>'),
+    ]:
+        require(f'#[uniffi::remote(Record)]struct{record}{{{fields},}}' in compact(source('chats/engagement')),
+                f'review local sticker shape: {record}')
+    exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_boost_policy(&self)'
+             '->Result<LocalBoostPolicy,FfiError>{Ok(self.core_client().local_boost_policy().await?)}')
+    require('#[uniffi::remote(Record)]structLocalBoostPolicy{revision:i64,extra_shared_pins:Option<u32>,}'
+            in compact(source('chats/engagement')), 'review local boost policy')
+    exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_boost_inventory(&self)'
+             '->Result<LocalBoostInventory,FfiError>{Ok(self.core_client().local_boost_inventory().await?.into())}')
+    exported(source('chats/engagement'), 'Chat', 'pub async fn local_boost_status(&self,channel:bool)'
+             '->Result<LocalBoostStatus,FfiError>{Ok(self.inner.local_boost_status(channel).await?)}')
+    exported(source('chats/engagement'), 'Chat',
+             'pub async fn local_boost_contributors(&self,channel:bool,)->Result<LocalBoostContributors,FfiError>'
+             '{Ok(self.inner.local_boost_contributors(channel).await?)}',
+             'pub async fn request_boost_contributors(&self,channel:bool,after:Option<i64>,)->Result<(),FfiError>'
+             '{Ok(self.inner.request_boost_contributors(channel,after).await?)}',
+             'pub async fn request_boost_lookup(&self,channel:bool,user_id:i64)->Result<(),FfiError>'
+             '{Ok(self.inner.request_boost_lookup(channel,user_id).await?)}')
+    require('#[uniffi::remote(Record)]structLocalBoostContributors{revision:i64,room_revision:Option<u64>,'
+            'page_basis:Option<i64>,user_ids:Vec<i64>,has_more:bool,user_id:Option<i64>,boosting:Option<bool>,}'
+            in compact(source('chats/engagement')), 'review local contributor disclosure')
+    require('#[uniffi::remote(Record)]structLocalBoostStatus{revision:i64,room_revision:Option<u64>,'
+            'active_boost_count:Option<u64>,shared_pin_limit:Option<u32>,}'
+            in compact(source('chats/engagement')), 'review local room boost status')
+    require('#[derive(uniffi::Record)]pubstructLocalBoostInventory{pubrevision:i64,pubowner_revision:Option<u64>,'
+            'pubexpires_at:Option<i64>,pubgroup_id:Option<i64>,pubchannel_id:Option<i64>,}'
+            in compact(source('chats/engagement')), 'review local boost inventory')
     activity = source('chats/activity')
     declarations = compact(activity)
     require('#[uniffi::remote(Enum)]enumChatActivityAction{Typing,RecordAudio,UploadPhoto,UploadDocument,'
@@ -473,6 +550,11 @@ def chat_exports(ffi, ledger):
     return dict(scope_test=scope_test, delivery_test=delivery, thread_command='MessageThread.sendActivity',
                 delivery_checks=['ChatActivitySubscription.isCurrent', 'ChatOnlineCountSubscription.isCurrent'],
                 local_search='searchLocalMessages', local_thread='MessageThread.localMessages', recents='localRecentReactions',
+                sticker_library='localStickerLibrary', call_lists='localCallLists', daily_tray='localDailyTray',
+                billing_summary='localBillingSummary',
+                boost_policy='localBoostPolicy', boost_inventory='localBoostInventory',
+                boost_status='Chat.localBoostStatus',
+                boost_contributors='Chat.localBoostContributors',
                 local_lookup='Chat.localMessagesById', observers=['Chat.observeActivity', 'MessageThread.observeActivity',
                                                                   'Chat.observeOnlineCount'])
 
@@ -509,7 +591,7 @@ def mobile_keys(rpcs):
     # Derive the Mobile complement from the same fixed exclusions as mobile_rows/managed_paths.
     excluded = MANAGED.keys() | HOST_MANAGED | ADAPTER_ONLY | PROTECTED.keys() | GAPS | {LOCAL}
     mobile = rpcs.keys() - excluded
-    require(excluded <= rpcs.keys() and len(mobile) == 228, 'review SDK scope inventory')
+    require(excluded <= rpcs.keys() and len(mobile) == 217, 'review SDK scope inventory')
     return mobile
 
 
@@ -518,11 +600,20 @@ def source_audit(ledger, document=None) -> dict:
     ffi = ROOT / 'bindings/tinkle-sdk-ffi/src'
     exports = chat_exports(ffi, ledger)
     check_encoded_reads()
-    require(refused() == ARCHIVED_REFUSALS, 'review current refusal inventory')
+    require(refused() == ARCHIVED_REFUSALS | {key.replace('/', '').lower() for key in GAPS},
+            'review current refusal inventory')
     check_commands(ffi, ledger, 'Channels', CHANNEL_COMMANDS)
     check_commands(ffi, ledger, 'Messages', CHAT_COMMANDS)
     paths = {f'{s}/{m}': path for s, group in CANDIDATES.items() for m, path in group.items()}
     rpcs = {p.removeprefix('/tinkle.v1.').replace('Service/', '/'): row for p, row in ledger['rpcs'].items()}
+    journal = rpcs['Messages/ListMessageChanges']
+    require(MANAGED.get('Messages/ListMessageChanges') == 'reconcileNow' and journal['application'] == 'focused'
+            and journal.get('application_owner') == 'client::reconcile_target_inner'
+            and journal.get('application_scope') == 'target-journal-to-local', 'review managed journal trigger')
+    client = SDK['flow_source']((ffi / 'client.rs').read_text())
+    block = client.partition('#[uniffi::export(async_runtime = "tokio")]\nimpl TinkleClient {')[2].partition('\n}')[0]
+    SDK['check_function'](block, 'reconcile_now', 'pubasyncfnreconcile_now(&self)->Result<(),FfiError>',
+                          'self.inner.reconcile_now().await.map_err(FfiError::from)')
     dialogs = rpcs['Messages/GetDialogs']
     require(dialogs.get('push_owner') == 'mobile_push::mobile_open' and dialogs.get('push_test') == SDK['TOKEN'],
             'missing push route evidence')

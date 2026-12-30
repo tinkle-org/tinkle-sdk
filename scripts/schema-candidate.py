@@ -28,23 +28,29 @@ parser.add_argument("--async-actions", action="store_true", required=True,
                     help="opt in to checking an unpublished replacement for the async-actions contract")
 parser.add_argument("--room-queries", action="store_true",
                     help="enable typed room query bindings for a candidate that contains both new RPCs")
+parser.add_argument("--offline-boosts", action="store_true",
+                    help="check the reviewed additive descriptor and generate local Rust and Go fixtures")
 parser.add_argument("command", nargs=argparse.REMAINDER, help="command executed in the isolated workspace (default: cargo test)")
 args = parser.parse_args()
+if args.offline_boosts and not args.room_queries:
+    parser.error("--offline-boosts requires --room-queries")
 output = (args.output or Path(tempfile.mkdtemp(prefix="tinkle-sdk-schema-candidate-"))).resolve()
 if output.is_relative_to(ROOT) or ROOT.is_relative_to(output):
     raise SystemExit("candidate output must be a separate temporary/build directory")
-schema = args.schema.resolve(strict=True)
+schema = args.schema.resolve()
 if output.is_relative_to(schema) or schema.is_relative_to(output):
     raise SystemExit("candidate output must not overlap schema sources")
-output.mkdir(parents=True, exist_ok=True)
 evidence_path = output / "candidate.json"
+evidence_path.unlink(missing_ok=True)
+if not schema.is_dir():
+    raise SystemExit("candidate schema directory is missing")
+output.mkdir(parents=True, exist_ok=True)
 descriptor = output / "public.binpb"
 snapshot = output / "schema-source"
 crate = output / "prost-candidate"
 workspace = output / "workspace"
 # Keep the build cache, but never let a previous run satisfy generation or evidence checks.
-for path in (evidence_path, descriptor):
-    path.unlink(missing_ok=True)
+descriptor.unlink(missing_ok=True)
 for path in (snapshot, crate, workspace):
     if path.exists():
         shutil.rmtree(path)
@@ -73,11 +79,30 @@ pin = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencie
 (crate / "src").mkdir(parents=True)
 template = output / "buf.gen.yaml"
 template.unlink(missing_ok=True)
-template.write_text("version: v2\nplugins:\n  - remote: buf.build/community/neoeinstein-prost:v0.5.0\n    revision: 2\n    out: src\n    opt:\n      - bytes=.\n")
-subprocess.run(["buf", "build", str(snapshot), "-o", str(descriptor)], check=True)
+env = dict(os.environ, CARGO_TARGET_DIR=str(output / "target"), CARGO_INCREMENTAL="0")
+for key in list(env):
+    if key.startswith("TINKLE_SCHEMA_CANDIDATE_") or key == "TINKLE_BOOST_FIXTURE":
+        del env[key]
+build = ["buf", "build", str(snapshot)]
+if args.offline_boosts:
+    # Only the local tree and built-in well-known types are inputs. Never
+    # resolve remote modules or plugins from a candidate's configuration.
+    if any(f.parent != snapshot / "tinkle/v1" for f in snapshot.rglob("*.proto")):
+        raise SystemExit("unexpected schema source outside tinkle/v1")
+    env.update(CARGO_NET_OFFLINE="true", BUF_CACHE_DIR=str(output / "buf-cache"))
+    build.extend(["--config", '{"version":"v2"}', "--as-file-descriptor-set"])
+subprocess.run([*build, "-o", str(descriptor)], check=True, env=env)
 if not descriptor.is_file() or descriptor.stat().st_size == 0:
     raise SystemExit("candidate Buf build did not produce a non-empty descriptor")
-subprocess.run(["buf", "generate", str(snapshot), "--template", str(template), "--output", str(crate)], check=True)
+if args.offline_boosts:
+    from offline_boosts import generate
+    generation = generate(ROOT, output, descriptor, crate, package_name, pin, env)
+    env["TINKLE_SCHEMA_CANDIDATE_BOOST_REJECTION"] = "1"
+    env["TINKLE_BOOST_FIXTURE"] = str(output / "boost-fixture")
+else:
+    template.write_text("version: v2\nplugins:\n  - local: protoc-gen-prost\n    out: src\n    strategy: all\n    opt:\n      - bytes=.\n")
+    subprocess.run(["buf", "generate", str(snapshot), "--template", str(template), "--output", str(crate)], check=True, env=env)
+    generation = {"plugin": "local:protoc-gen-prost"}
 if source_hash(schema) != before:
     raise SystemExit("schema sources changed during generation; wait for schema writes to finish")
 generated = crate / "src/tinkle/v1/tinkle.v1.rs"
@@ -101,13 +126,11 @@ evidence = {"schema_descriptor_sha256": hashlib.sha256(descriptor.read_bytes()).
              "schema_source_sha256": before, "schema_snapshot": str(snapshot),
             "wire_identity": WIRE_ID, "media_contract": MEDIA_CONTRACT,
              "async_actions": True, "room_queries": args.room_queries,
-            "plugin": "buf.build/community/neoeinstein-prost:v0.5.0", "revision": 2,
+            **generation,
             "patched_package": package_name, "base_version_only": pin, "workspace": str(workspace)}
-env = dict(os.environ, CARGO_TARGET_DIR=str(output / "target"), CARGO_INCREMENTAL="0")
 env["TINKLE_SCHEMA_CANDIDATE_WIRE_ID"] = WIRE_ID
 env["TINKLE_SCHEMA_CANDIDATE_ASYNC_ACTIONS"] = "1"
 env["TINKLE_SCHEMA_CANDIDATE_MEDIA_CONTRACT"] = MEDIA_CONTRACT
-env.pop("TINKLE_SCHEMA_CANDIDATE_ROOM_QUERIES", None)
 if args.room_queries:
     env["TINKLE_SCHEMA_CANDIDATE_ROOM_QUERIES"] = "1"
 subprocess.run(["cargo", "check", "--workspace", "--all-targets", "--keep-going"], cwd=workspace, env=env, check=True)
@@ -128,6 +151,14 @@ for name in ("syntra-core", "syntra-runtime", "syntra-net"):
 command = args.command
 if command[:1] == ["--"]:
     command = command[1:]
-subprocess.run(command or ["cargo", "test", "--locked", "--workspace", "--all-features"], cwd=workspace, env=env, check=True)
+if args.offline_boosts:
+    subprocess.run(["cargo", "test", "--locked", "-p", "tinkle-sdk", "--lib", "--", "boost_command_tests", "channel_command_tests"],
+                   cwd=workspace, env=env, check=True)
+    subprocess.run(["cargo", "test", "--locked", "-p", "tinkle-sdk", "--test", "service_catalog", "--", "boost"],
+                   cwd=workspace, env=env, check=True)
+if command or not args.offline_boosts:
+    subprocess.run(command or ["cargo", "test", "--locked", "--workspace", "--all-features"], cwd=workspace, env=env, check=True)
+if source_hash(schema) != before or source_hash(snapshot) != before:
+    raise SystemExit("schema sources changed during verification")
 evidence_path.write_text(json.dumps(evidence, indent=2) + "\n")
 print(f"Unpublished schema candidate evidence: {evidence_path}", flush=True)

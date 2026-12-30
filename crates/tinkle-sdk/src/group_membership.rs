@@ -1,17 +1,27 @@
 //! Durable device membership. Only `join` can transmit JoinGroupCall. Media state,
 //! relay credentials and endpoint fences exist only on the originating Returning socket.
-use crate::{liveness::LiveGeneration, sending::Scope, Client, TinkleError};
+use crate::{
+    call_updates::{Scope as CallScope, Watch},
+    liveness::LiveGeneration,
+    sending::Scope,
+    Client, TinkleError,
+};
 pub mod management;
+mod snapshot;
+use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use syntra_core::ErrorCode;
-use tinkle_sdk_schema::proto as p;
+use tinkle_sdk_schema::{methods::callsservice, proto as p};
 pub use tinkle_sdk_storage::group_membership::JoinIntent;
-use tinkle_sdk_storage::group_membership::{Journal, State};
+use tinkle_sdk_storage::group_membership::{Journal, Repair, State};
 
 fn invalid() -> TinkleError {
     TinkleError::Codec("invalid group membership record".into())
@@ -22,12 +32,23 @@ fn stale() -> TinkleError {
 fn end_disabled() -> TinkleError {
     TinkleError::Codec("group calls are Leave-only; End is disabled".into())
 }
-fn no_membership(e: &TinkleError) -> bool {
+fn refused(e: &TinkleError) -> bool {
     matches!(
         e,
-        TinkleError::Syntra(syntra_core::error::SyntraError::Rpc { .. })
+        TinkleError::Syntra(syntra_core::error::SyntraError::Rpc { raw_code: None, .. })
     ) && !e.is_unknown_outcome()
-        && matches!(e.code(), ErrorCode::NotFound | ErrorCode::PermissionDenied)
+        && matches!(
+            e.code(),
+            ErrorCode::PermissionDenied
+                | ErrorCode::Unauthenticated
+                | ErrorCode::NotFound
+                | ErrorCode::FailedPrecondition
+                | ErrorCode::InvalidArgument
+                | ErrorCode::Unimplemented
+        )
+}
+fn no_membership(e: &TinkleError) -> bool {
+    refused(e) && e.code() == ErrorCode::NotFound
 }
 
 #[derive(Clone)]
@@ -73,8 +94,48 @@ impl Client {
 
 pub struct Endpoint {
     c: Coordinator,
+    watch: Watch,
+    active: Watch,
+    retired: AtomicBool,
     session: p::GroupCallSession,
     revision: i64,
+}
+
+/// Preserve the predecessor without retaining an endpoint handle. A winning
+/// generation must still belong to this exact device participation.
+fn repair_marker(s: &p::GroupCallSession, generation: u64) -> Repair {
+    let mut hash = Sha256::new();
+    hash.update(b"group-repair-v1");
+    hash.update(s.group_call_id.to_be_bytes());
+    hash.update(s.participant_id.to_be_bytes());
+    hash.update(generation.to_be_bytes());
+    hash.update(s.session_id.as_bytes());
+    Repair {
+        generation,
+        binding: hash.finalize().into(),
+    }
+}
+
+fn visible(watches: &[Watch]) -> Result<(), TinkleError> {
+    watches.iter().try_for_each(Watch::check)
+}
+
+/// A dropped journal waiter can still commit its reservation. Roll back only
+/// that revision, and only when transport provably never saw the operation.
+struct RepairPermit {
+    revision: i64,
+    sent: Arc<AtomicBool>,
+    rollback: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Drop for RepairPermit {
+    fn drop(&mut self) {
+        if !self.sent.load(Ordering::SeqCst) {
+            if let Some(undo) = self.rollback.take() {
+                undo();
+            }
+        }
+    }
 }
 pub struct Facts {
     pub session: p::GroupCallSession,
@@ -85,14 +146,13 @@ pub struct Facts {
 }
 
 impl Coordinator {
+    fn watch(&self, id: i64) -> Watch {
+        self.generation.call_visibility.watch_group(id)
+    }
     fn check(&self) -> Result<(), TinkleError> {
-        self.client.transfer_application_fence()?;
         self.scope.check().map_err(|_| stale())?;
-        if self.generation.retiring.load(Ordering::Acquire)
-            || !Arc::ptr_eq(&self.generation, &self.client.session_generation()?)
-        {
-            return Err(stale());
-        }
+        // An open socket can already have lost Returning authorization.
+        self.client.check_owner_read(Some(self.owner))?;
         Ok(())
     }
     fn writer(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, TinkleError> {
@@ -109,9 +169,16 @@ impl Coordinator {
         self.check()?;
         let device = self.device.clone();
         let inc = self.scope.cache_incarnation();
+        let client = self.client.clone();
+        let owner = self.owner;
         let r = self
             .scope
-            .store(move |db, p, _| op(db.group_journal(p, &device, inc)))
+            .store(move |db, p, _| {
+                client
+                    .check_owner_read(Some(owner))
+                    .map_err(|_| tinkle_sdk_storage::StorageError::CacheScopeChanged)?;
+                op(db.group_journal(p, &device, inc))
+            })
             .await
             .map_err(|e| TinkleError::Sync(e.to_string()))?;
         self.check()?;
@@ -167,38 +234,42 @@ impl Coordinator {
         Ok(self.row(0).await?.selected)
     }
     async fn live(&self, id: i64) -> Result<(p::GroupCall, i64), TinkleError> {
+        self.check()?;
         let r = self
             .client
             .calls()
             .get_group_call(p::GetGroupCallRequest { group_call_id: id })
             .await?;
-        let call = r.group_call.ok_or_else(invalid)?;
-        if call.group_call_id != id
-            || r.last_participant_id < 0
-            || !matches!(call.media_kind, 1 | 2)
-        {
-            return Err(invalid());
-        }
-        Ok((call, r.last_participant_id))
+        self.check()?;
+        let last = r.last_participant_id;
+        Ok((snapshot::validate(r, id)?, last))
     }
     async fn connection(&self, id: i64) -> Result<p::GroupCallConnection, TinkleError> {
-        self.client
+        self.check()?;
+        let connection = self
+            .client
             .calls()
             .get_group_call_connection(p::GetGroupCallConnectionRequest { group_call_id: id })
             .await?
             .connection
-            .ok_or_else(invalid)
+            .ok_or_else(invalid)?;
+        self.check()?;
+        Ok(connection)
     }
     async fn roster(
         &self,
+        watches: &[Watch],
+        call: &p::GroupCall,
         s: &p::GroupCallSession,
     ) -> Result<Vec<p::GroupCallParticipant>, TinkleError> {
         let mut token = String::new();
         let mut seen = HashSet::new();
-        let mut rev = None;
+        let mut users = HashSet::new();
         let mut last = 0;
         let mut rows = Vec::new();
         loop {
+            self.check()?;
+            visible(watches)?;
             let page = self
                 .client
                 .calls()
@@ -208,10 +279,7 @@ impl Coordinator {
                     page_token: token,
                 })
                 .await?;
-            if page.participants_revision == 0
-                || rev
-                    .replace(page.participants_revision)
-                    .is_some_and(|v| v != page.participants_revision)
+            if page.participants_revision != call.participants_revision
                 || page.participants.len() > 100
                 || rows.len() + page.participants.len() > 1024
             {
@@ -224,8 +292,12 @@ impl Coordinator {
                 if row.group_call_id != s.group_call_id
                     || row.participant_id <= last
                     || row.user_id <= 0
+                    || !users.insert(row.user_id)
                     || row.revision == 0
                     || !(1..=4).contains(&row.role)
+                    || row.role == 4 && row.user_id != call.creator_user_id
+                    || row.restrictions.is_none()
+                    || !snapshot::joined_after_start(call, &row)
                 {
                     return Err(invalid());
                 }
@@ -240,9 +312,10 @@ impl Coordinator {
                 return Err(invalid());
             }
         }
-        if !rows
-            .iter()
-            .any(|r| r.participant_id == s.participant_id && r.user_id == self.owner)
+        if rows.len() > call.participant_count as usize
+            || !rows
+                .iter()
+                .any(|r| r.participant_id == s.participant_id && r.user_id == self.owner)
         {
             return Err(stale());
         }
@@ -250,14 +323,17 @@ impl Coordinator {
     }
     async fn facts(
         &self,
+        watches: &[Watch],
         call: p::GroupCall,
         s: p::GroupCallSession,
     ) -> Result<Facts, TinkleError> {
-        let participants = self.roster(&s).await?;
+        let participants = self.roster(watches, &call, &s).await?;
         // Last private read follows the roster scan and must still name exactly this endpoint.
+        visible(watches)?;
         let mut connection = self.connection(s.group_call_id).await?;
         let mut servers = relays(&connection, &s)?;
         if servers.is_empty() {
+            visible(watches)?;
             connection = self.connection(s.group_call_id).await?;
             servers = relays(&connection, &s)?;
             if servers.is_empty() {
@@ -265,6 +341,7 @@ impl Coordinator {
             }
         }
         self.check()?;
+        visible(watches)?;
         Ok(Facts {
             session: s,
             servers,
@@ -275,19 +352,48 @@ impl Coordinator {
     }
     async fn install(
         &self,
+        watch: Watch,
         rev: i64,
         call: p::GroupCall,
         s: p::GroupCallSession,
     ) -> Result<(Endpoint, Facts), TinkleError> {
         let id = s.group_call_id;
-        let facts = self.facts(call, s.clone()).await?;
-        let revision = self.write(rev, id, Some(id), None).await?;
+        watch.check()?;
+        let visibility = &self.generation.call_visibility;
+        let active = visibility.watch(CallScope::Active(s.clone()));
+        active.check()?;
+        // Join changes the roster. Do not publish the pre-dispatch policy or
+        // combine a successor's participation with the original private reply.
+        let incoming = visibility.watch(CallScope::Snapshot(id, 0, 0));
+        let (current, last) = self.live(id).await?;
+        started(&current)?;
+        if last != s.participant_id || !snapshot::follows(&call, &current) {
+            return Err(stale());
+        }
+        let watches = [
+            watch.clone(),
+            active.clone(),
+            visibility.watch_snapshot(&current),
+        ];
+        incoming.check()?;
+        let facts = self.facts(&watches, current, s.clone()).await?;
+        let fence = watches.clone();
+        let revision = self
+            .journal(move |j| {
+                visible(&fence).map_err(|_| tinkle_sdk_storage::StorageError::IntentConflict)?;
+                j.replace(rev, id, Some(id), None)
+            })
+            .await?;
+        visible(&watches)?;
         self.generation
             .group_endpoint
             .store(revision, Ordering::Release);
         Ok((
             Endpoint {
                 c: self.clone(),
+                watch,
+                active,
+                retired: AtomicBool::new(false),
                 session: s,
                 revision,
             },
@@ -300,31 +406,26 @@ impl Coordinator {
         if id <= 0 {
             return Err(invalid());
         }
+        let watch = self.watch(id);
         let row = self.row(id).await?;
+        watch.check()?;
         if let Some(selected) = row.selected {
             if selected != id {
                 return Err(stale());
             }
-            return self.recover_inner(id, row).await;
+            return self.recover_inner(id, row, watch).await;
         }
         let (call, previous) = self.live(id).await?;
+        watch.check()?;
         started(&call)?;
         let retry = row.pending.is_some();
         let j = match row.pending {
             Some(j) => j,
-            None => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| invalid())?
-                    .as_millis()
-                    .try_into()
-                    .map_err(|_| invalid())?;
-                JoinIntent {
-                    call: id,
-                    previous,
-                    key: crate::direct_calls::new_key(now),
-                }
-            }
+            None => JoinIntent {
+                call: id,
+                previous,
+                key: crate::direct_calls::new_key(crate::direct_calls::millis()?),
+            },
         };
         if !valid_key(&j.key) || j.previous < 0 {
             return Err(invalid());
@@ -334,36 +435,47 @@ impl Coordinator {
         let rev = self
             .write(row.revision, id, Some(id), Some(j.clone()))
             .await?;
-        let result = self
-            .client
-            .calls()
-            .join_group_call(p::JoinGroupCallRequest {
-                group_call_id: id,
-                idempotency_key: j.key,
-                previous_participant_id: j.previous,
-            })
-            .await;
+        watch.check()?;
+        let request = p::JoinGroupCallRequest {
+            group_call_id: id,
+            idempotency_key: j.key.clone(),
+            previous_participant_id: j.previous,
+        };
+        let result = if retry {
+            crate::sending::direct::group_calls::retained::<p::JoinGroupCallResponse>(
+                &self.client,
+                callsservice::JOIN_GROUP_CALL,
+                &request.encode_to_vec(),
+            )
+            .await
+        } else {
+            self.client.calls().join_group_call(request).await
+        };
         let reply = match result {
             Ok(r) => r,
             Err(e) => {
-                if matches!(
-                    e,
-                    TinkleError::Syntra(syntra_core::error::SyntraError::Rpc { .. })
-                ) && !e.is_unknown_outcome()
-                {
-                    self.write(rev, id, None, None).await?;
+                // Refusing a replay cannot disprove a previous commit. Drop
+                // only the lookup hint: explicit retry still needs this key.
+                if refused(&e) && self.check().is_ok() {
+                    self.write(rev, id, None, retry.then_some(j)).await?;
                 }
                 return Err(e);
             }
         };
+        watch.check()?;
         let s = session(reply.session, id)?;
         if s.participant_id == j.previous {
             return Err(invalid());
         }
-        let rev = self.write(rev, id, Some(id), None).await?;
         // An exact replay might recover a previously negotiated peer. Never reset its sequences in place.
-        let s = if retry { self.restart(&s).await? } else { s };
-        self.install(rev, call, s).await
+        let (rev, s) = if retry {
+            self.verify_session(&s).await?;
+            let permit = self.begin_repair(rev, &s).await?;
+            (permit.revision, self.restart(&watch, &s, permit).await?)
+        } else {
+            (rev, s)
+        };
+        self.install(watch, rev, call, s).await
     }
     /// Private lookup only. Restart a verified existing transport before handing it to a new peer.
     pub async fn recover(&self, id: i64) -> Result<(Endpoint, Facts), TinkleError> {
@@ -371,15 +483,22 @@ impl Coordinator {
         if id <= 0 {
             return Err(invalid());
         }
+        let watch = self.watch(id);
         let row = self.row(id).await?;
+        watch.check()?;
         if row.selected.is_some_and(|s| s != id) {
             return Err(stale());
         }
-        self.recover_inner(id, row).await
+        self.recover_inner(id, row, watch).await
     }
-    async fn recover_inner(&self, id: i64, row: State) -> Result<(Endpoint, Facts), TinkleError> {
+    async fn recover_inner(
+        &self,
+        id: i64,
+        row: State,
+        watch: Watch,
+    ) -> Result<(Endpoint, Facts), TinkleError> {
         let lookup = async {
-            let (call, _) = self.live(id).await?;
+            let (call, last) = self.live(id).await?;
             if matches!(
                 call.state,
                 Some(p::group_call::State::EndedAt(_) | p::group_call::State::CancelledAt(_))
@@ -387,39 +506,120 @@ impl Coordinator {
                 return Ok(None);
             }
             started(&call)?;
+            watch.check()?;
             let s = session(self.connection(id).await?.session, id)?;
+            if last != s.participant_id || row.pending.as_ref().is_some_and(|j| j.previous == last)
+            {
+                return Err(stale());
+            }
             Ok(Some((call, s)))
         }
         .await;
         let (call, s) = match lookup {
             Ok(Some(pair)) => pair,
             Ok(None) => {
+                self.generation.group_endpoint.store(0, Ordering::Release);
                 self.write(row.revision, id, None, None).await?;
                 return Err(stale());
             }
             Err(e) => {
-                if no_membership(&e) && row.selected == Some(id) {
+                if no_membership(&e) && row.selected == Some(id) && self.check().is_ok() {
+                    self.generation.group_endpoint.store(0, Ordering::Release);
                     self.write(row.revision, id, None, row.pending).await?;
                 }
                 return Err(e);
             }
         };
+        watch.check()?;
         self.generation.group_endpoint.store(0, Ordering::Release);
-        let rev = self.write(row.revision, id, Some(id), None).await?;
-        let next = self.restart(&s).await?;
-        self.install(rev, call, next).await
+        if let Some(repair) = row.repair {
+            // The previous peer was consumed before dispatch and no winner
+            // has been handed out. Never restart this discovery, even on a tie.
+            if s.generation <= repair.generation || repair_marker(&s, repair.generation) != repair {
+                return Err(stale());
+            }
+            return self.install(watch, row.revision, call, s).await;
+        }
+        let permit = self.begin_repair(row.revision, &s).await?;
+        let rev = permit.revision;
+        let next = self.restart(&watch, &s, permit).await?;
+        self.install(watch, rev, call, next).await
     }
-    async fn restart(&self, old: &p::GroupCallSession) -> Result<p::GroupCallSession, TinkleError> {
-        let r = self
-            .client
-            .calls()
-            .restart_group_call_connection(p::RestartGroupCallConnectionRequest {
-                session: Some(old.clone()),
+    async fn begin_repair(
+        &self,
+        rev: i64,
+        s: &p::GroupCallSession,
+    ) -> Result<RepairPermit, TinkleError> {
+        let id = s.group_call_id;
+        let repair = repair_marker(s, s.generation);
+        let db = self.client.sqlite_storage().ok_or_else(stale)?;
+        let principal = format!("user:{}", self.owner);
+        let device = self.device.clone();
+        let inc = self.scope.cache_incarnation();
+        let runtime = tokio::runtime::Handle::current();
+        self.journal(move |j| {
+            let revision = j.begin_repair(rev, id, repair)?;
+            Ok(RepairPermit {
+                revision,
+                sent: Default::default(),
+                rollback: Some(Box::new(move || {
+                    runtime.spawn_blocking(move || {
+                        let journal = db.group_journal(&principal, &device, inc);
+                        if let Ok(state) = journal.read(id) {
+                            if state.revision == revision && state.repair == Some(repair) {
+                                let _ = journal.replace(
+                                    revision,
+                                    id,
+                                    state.selected,
+                                    state.pending.as_ref(),
+                                );
+                            }
+                        }
+                    });
+                })),
             })
-            .await;
+        })
+        .await
+    }
+    async fn verify_session(&self, s: &p::GroupCallSession) -> Result<(), TinkleError> {
+        if self.connection(s.group_call_id).await?.session.as_ref() != Some(s) {
+            return Err(stale());
+        }
+        Ok(())
+    }
+    async fn restart(
+        &self,
+        watch: &Watch,
+        old: &p::GroupCallSession,
+        permit: RepairPermit,
+    ) -> Result<p::GroupCallSession, TinkleError> {
+        self.check()?;
+        watch.check()?;
+        if old.generation == u64::MAX {
+            return Err(stale());
+        }
+        use crate::sending::direct;
+        let request = p::RestartGroupCallConnectionRequest {
+            session: Some(old.clone()),
+        };
+        let r = Box::pin(direct::call(
+            &self.client,
+            direct::command(callsservice::RESTART_GROUP_CALL_CONNECTION).ok_or_else(invalid)?,
+            direct::Payload::Repair(request.encode_to_vec(), permit.sent.clone()),
+            30_000,
+            &crate::CancelToken::new(),
+            |bytes| p::RestartGroupCallConnectionResponse::decode(bytes).map_err(|_| invalid()),
+        ))
+        .await;
+        if !permit.sent.load(Ordering::SeqCst) {
+            return Err(r.err().unwrap_or_else(stale));
+        }
         let c = match r {
-            Ok(r) => r.connection.ok_or_else(invalid)?,
-            Err(e) if !no_membership(&e) => self.connection(old.group_call_id).await?,
+            Ok((_, r)) => r.connection.ok_or_else(invalid)?,
+            Err(e) if !no_membership(&e) && self.check().is_ok() => {
+                watch.check()?;
+                self.connection(old.group_call_id).await?
+            }
             Err(e) => return Err(e),
         };
         let s = session(c.session, old.group_call_id)?;
@@ -440,10 +640,60 @@ fn started(call: &p::GroupCall) -> Result<(), TinkleError> {
     }
 }
 fn valid_key(key: &str) -> bool {
-    crate::enrollment::uuid(key)
-        && key.bytes().all(|b| !b.is_ascii_uppercase())
-        && key.as_bytes()[14] == b'7'
-        && matches!(key.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
+    // The server applies the first-use window, not the age of an accepted binding.
+    crate::direct_calls::timestamp(key).is_ok_and(|issued| {
+        issued > 0 && crate::direct_calls::millis().is_ok_and(|now| issued <= now)
+    })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dropped_group_repair_before_dispatch_only_releases_its_own_marker() {
+    use crate::session_review_tests::support;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("membership.sqlite");
+    let db = Arc::new(crate::Storage::open(path.to_str().unwrap()).unwrap());
+    let mut enrollment = crate::Enrollment::new([9; 32], [8; 8], 1).unwrap();
+    enrollment.active_user_id = Some(42);
+    let client = Client::new_sqlite(
+        support::config("127.0.0.1:1".parse().unwrap()),
+        crate::TrustSource::Returning {
+            trust: support::trust(),
+            enrollment,
+        },
+        db,
+    );
+    client.set_principal_user_id(42).await;
+    let socket = LiveGeneration::new(true, client.retirement.revision());
+    client.session_state.network(socket, true);
+    client.session_state.authentication(true);
+    let group = client.group_membership(42).await.unwrap();
+    let session = p::GroupCallSession {
+        group_call_id: 17,
+        participant_id: 2,
+        generation: 1,
+        session_id: "fixture".into(),
+    };
+    let first = group.begin_repair(0, &session).await.unwrap();
+    assert!(group.row(17).await.unwrap().repair.is_some());
+    drop(first);
+    let row = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let row = group.row(17).await.unwrap();
+            if row.repair.is_none() {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(row.selected, Some(17));
+    let second = group.begin_repair(row.revision, &session).await.unwrap();
+    second.sent.store(true, Ordering::SeqCst);
+    drop(second);
+    assert!(group.row(17).await.unwrap().repair.is_some());
+    client.close().await;
 }
 fn session(s: Option<p::GroupCallSession>, call: i64) -> Result<p::GroupCallSession, TinkleError> {
     s.filter(|s| {
@@ -467,15 +717,22 @@ fn relays(
         .as_secs();
     let mut servers = Vec::new();
     for ice in &c.ice_servers {
-        let expires = ice.expires_at.ok_or_else(invalid)?.seconds;
-        if expires <= 0 || expires as u64 <= now {
+        let expires = ice.expires_at.ok_or_else(invalid)?;
+        crate::direct_calls::control::timestamp_ms(expires)?;
+        if expires.seconds as u64 <= now {
             continue;
         }
         if !(1..=8).contains(&ice.urls.len())
-            || ice
-                .urls
-                .iter()
-                .any(|u| u.len() > 2048 || !(u.starts_with("turn:") || u.starts_with("turns:")))
+            || ice.urls.iter().any(|u| {
+                u.len() > 2048
+                    || u.strip_prefix("turn:")
+                        .or_else(|| u.strip_prefix("turns:"))
+                        .is_none_or(|addr| {
+                            addr.is_empty()
+                                || addr.contains(char::is_whitespace)
+                                || addr.contains(char::is_control)
+                        })
+            })
             || !(1..=512).contains(&ice.username.len())
             || !(1..=512).contains(&ice.credential.len())
         {
@@ -489,10 +746,17 @@ fn relays(
 impl Endpoint {
     /// Synchronous host fence, including socket loss. Must be checked after media awaits.
     pub fn current(&self) -> bool {
-        self.c.check().is_ok()
+        self.watch.check().is_ok() && self.active.check().is_ok() && self.selected_here()
+    }
+    fn selected_here(&self) -> bool {
+        !self.retired.load(Ordering::Acquire)
+            && self.c.check().is_ok()
             && self.c.generation.group_endpoint.load(Ordering::Acquire) == self.revision
     }
     pub fn retire(&self) {
+        // Consumption already removed the displayed revision during a repair.
+        // A concurrent local retirement must also fence its outstanding result.
+        self.retired.store(true, Ordering::Release);
         let _ = self.c.generation.group_endpoint.compare_exchange(
             self.revision,
             0,
@@ -502,21 +766,41 @@ impl Endpoint {
     }
     async fn selected(&self) -> Result<(), TinkleError> {
         let id = self.session.group_call_id;
-        if !self.current() {
+        if !self.selected_here() {
             return Err(stale());
         }
         let row = self.c.row(id).await?;
-        if row.revision != self.revision || row.selected != Some(id) {
+        if row.revision != self.revision || row.selected != Some(id) || !self.selected_here() {
             return Err(stale());
         }
         Ok(())
     }
-    async fn verified(&self) -> Result<Facts, TinkleError> {
+    async fn live(&self) -> Result<p::GroupCall, TinkleError> {
         self.selected().await?;
-        let id = self.session.group_call_id;
-        let (call, _) = self.c.live(id).await?;
+        let (call, last) = self.c.live(self.session.group_call_id).await?;
         started(&call)?;
-        let facts = self.c.facts(call, self.session.clone()).await?;
+        if last != self.session.participant_id {
+            return Err(stale());
+        }
+        Ok(call)
+    }
+    async fn verified(&self) -> Result<Facts, TinkleError> {
+        self.watch.check()?;
+        self.active.check()?;
+        let incoming = self.c.generation.call_visibility.watch(CallScope::Snapshot(
+            self.session.group_call_id,
+            0,
+            0,
+        ));
+        let call = self.live().await?;
+        let watches = [
+            self.watch.clone(),
+            self.active.clone(),
+            self.c.generation.call_visibility.watch_snapshot(&call),
+        ];
+        incoming.check()?;
+        let facts = self.c.facts(&watches, call, self.session.clone()).await?;
+        visible(&watches)?;
         if !self.current() {
             return Err(stale());
         }
@@ -539,32 +823,54 @@ impl Endpoint {
     /// successor after reconnect is a different operation.
     pub async fn restart(&self) -> Result<(Endpoint, Facts), TinkleError> {
         let _writer = self.c.writer()?;
-        self.selected().await?;
-        let id = self.session.group_call_id;
-        let (call, _) = self.c.live(id).await?;
-        started(&call)?;
+        self.active.check()?;
+        self.watch.check()?;
+        let call = self.departure_or_repair().await?;
+        self.watch.check()?;
+        self.active.check()?;
         self.consume()?;
-        let s = self.c.restart(&self.session).await?;
-        self.c.install(self.revision, call, s).await
+        let permit = self.c.begin_repair(self.revision, &self.session).await?;
+        let rev = permit.revision;
+        self.active.check()?;
+        if self.retired.load(Ordering::Acquire) {
+            return Err(stale());
+        }
+        let s = self.c.restart(&self.watch, &self.session, permit).await?;
+        if self.retired.load(Ordering::Acquire) {
+            return Err(stale());
+        }
+        let (endpoint, facts) = self.c.install(self.watch.clone(), rev, call, s).await?;
+        if self.retired.load(Ordering::Acquire) {
+            endpoint.retire();
+            return Err(stale());
+        }
+        Ok((endpoint, facts))
     }
     /// Legacy selector retained for compatibility; never consumes the endpoint or sends End.
     pub async fn end(&self) -> Result<(), TinkleError> {
         Err(end_disabled())
     }
+    async fn departure_or_repair(&self) -> Result<p::GroupCall, TinkleError> {
+        let result = async {
+            let call = self.live().await?;
+            self.c.verify_session(&self.session).await?;
+            Ok(call)
+        }
+        .await;
+        if result.is_err() {
+            self.retire();
+        }
+        result
+    }
+    /// A visibility hint fences media, not departure. Require a fresh private
+    /// match, not a working peer or an unexpired relay grant.
     pub async fn leave(&self) -> Result<(), TinkleError> {
         let _writer = self.c.writer()?;
-        self.selected().await?;
         let id = self.session.group_call_id;
-        let (call, _) = self.c.live(id).await?;
-        started(&call)?;
-        // Departure does not require a working peer or an unexpired relay grant.
-        if self.c.connection(id).await?.session.as_ref() != Some(&self.session) {
-            self.retire();
-            return Err(stale());
-        }
-        // Consume before dispatch, including when the reply or its foreign waiter is lost.
-        let rev = self.c.write(self.revision, id, Some(id), None).await?;
+        self.departure_or_repair().await?;
+        // Consume before the cancellable journal wait as well as dispatch.
         self.consume()?;
+        let rev = self.c.write(self.revision, id, Some(id), None).await?;
         self.c
             .client
             .calls()

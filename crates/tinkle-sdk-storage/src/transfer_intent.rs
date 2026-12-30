@@ -57,7 +57,7 @@ pub struct TransferIntentCheckpoint {
     incarnation: Vec<u8>,
 }
 
-const SCHEMA: &str = "
+pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS file_transfer_intents_v1(
  principal TEXT NOT NULL, job_id TEXT NOT NULL, proof TEXT NOT NULL,
  incarnation BLOB NOT NULL DEFAULT(randomblob(16)) CHECK(length(incarnation)=16),
@@ -173,7 +173,6 @@ impl Storage {
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(SCHEMA)?;
         let current =
             read(&tx, principal, &expected.job.job_id)?.ok_or(TransferIntentError::Changed)?;
         if current.incarnation != expected.incarnation
@@ -270,7 +269,6 @@ impl Storage {
                 return Err(TransferIntentError::Changed);
             }
         }
-        tx.execute_batch(SCHEMA)?;
         if initial.job_id.starts_with("prepare:") {
             let count:i64=tx.query_row("SELECT count(*) FROM file_transfers WHERE principal=?1 AND job_id LIKE 'prepare:%' AND job_id!=?2",params![principal,initial.job_id],|r|r.get(0))?;
             if count >= 256 {
@@ -305,7 +303,6 @@ impl Storage {
         check_job_id(id)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(SCHEMA)?;
         let result = read(&tx, principal, id)?;
         tx.commit()?;
         Ok(result)

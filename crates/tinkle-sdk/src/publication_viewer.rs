@@ -14,6 +14,43 @@ enum Invalidation {
     All,
 }
 
+// Live hints request a fresh tray; their payloads cannot supply author rows.
+pub(super) fn daily_tray_hint(payload: &[u8]) -> bool {
+    let mut any = prost_types::Any::default();
+    let _ = any.merge(payload);
+    matches!(
+        any.type_url.as_str(),
+        "type.googleapis.com/tinkle.v1.DailyChanged"
+            | "type.googleapis.com/tinkle.v1.DailyRemoved"
+            | "type.googleapis.com/tinkle.v1.DailyAvailabilityChanged"
+            | "type.googleapis.com/tinkle.v1.DailySeenChanged"
+            | "type.googleapis.com/tinkle.v1.ReconciliationRequired"
+    )
+}
+
+impl crate::liveness::LiveGeneration {
+    pub(crate) fn daily_changes(&self, entries: &[p::Update]) {
+        if entries.iter().any(|u| {
+            matches!(
+                u.change,
+                Some(
+                    Change::DailyChanged(_)
+                        | Change::DailyRemoved(_)
+                        | Change::DailySeenChanged(_)
+                        | Change::DailyAvailabilityChanged(_)
+                        | Change::ReconciliationRequired(_)
+                        | Change::ContactsChanged(_)
+                        | Change::PeerBlockChanged(_)
+                        | Change::PrivacyChanged(_)
+                )
+            )
+        }) {
+            self.daily_revision
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 // Push and reply updates produce the same body-free signal. Only a recognized
 // but unusable publication update counts as loss; ignore unrelated siblings.
 fn invalidation(change: &Change) -> Option<Invalidation> {
@@ -130,9 +167,26 @@ impl Pump {
 impl Client {
     /// Forward only the original typed reply on its still-active Returning scope.
     pub(crate) async fn invalidate_publication_viewers(&self, entries: &[p::Update]) {
-        let mut hints = entries
+        if let Some(g) = self
+            .bound_transfer_generation()
+            .filter(|g| self.session_state.active_on(g))
+        {
+            g.daily_changes(entries);
+        }
+        let hints = entries
             .iter()
             .filter_map(|entry| invalidation(entry.change.as_ref()?));
+        self.stop_publication_viewers(hints).await;
+    }
+
+    /// Stop the old viewer before an edit or deletion can reach the server.
+    /// This is not a deletion floor or an assertion that the command committed.
+    pub(crate) async fn stop_publication_viewer(&self, kind: Kind, id: i64) {
+        self.stop_publication_viewers(std::iter::once(Invalidation::Item(kind, id)))
+            .await;
+    }
+
+    async fn stop_publication_viewers(&self, mut hints: impl Iterator<Item = Invalidation>) {
         let Some(first) = hints.next() else { return };
         let Some(generation) = &self.call_generation else {
             return;

@@ -115,6 +115,22 @@ where
     F: Fn(RpcRequest, Arc<Host>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Frame> + Send + 'static,
 {
+    accept_with_metadata(stream, security, move |req, host, _| f(req, host)).await
+}
+
+/// Only the request actually wrapped by InitConnect carries the decoded labels.
+pub async fn accept_with_metadata<F, Fut>(
+    stream: tokio::net::TcpStream,
+    security: ServerConfig,
+    f: F,
+) -> Result<HostHandle, syntra_net::Error>
+where
+    F: Fn(RpcRequest, Arc<Host>, Option<tinkle_sdk_schema::proto::ClientInfo>) -> Fut
+        + Send
+        + Sync
+        + 'static,
+    Fut: Future<Output = Frame> + Send + 'static,
+{
     let (host_tx, host_rx) = tokio::sync::watch::channel::<Option<Weak<Host>>>(None);
     let f = Arc::new(f);
     let connection_initialized = Arc::new(AtomicBool::new(false));
@@ -136,7 +152,7 @@ where
                             "InitConnect required",
                         );
                     }
-                    let (method, payload) = if initialized {
+                    let (method, payload, labels) = if initialized {
                         let init = tinkle_sdk_schema::proto::InitConnectRequest::decode(
                             payload.as_slice(),
                         )
@@ -150,9 +166,9 @@ where
                                 && !info.app_build.is_empty()
                         );
                         connection_initialized.store(true, Ordering::SeqCst);
-                        (init.method, init.payload.to_vec())
+                        (init.method, init.payload.to_vec(), Some(info))
                     } else {
-                        (method, payload)
+                        (method, payload, None)
                     };
                     let result = outcome(
                         f(
@@ -162,6 +178,7 @@ where
                                 timeout_ms: 0,
                             },
                             host,
+                            labels,
                         )
                         .await,
                     );

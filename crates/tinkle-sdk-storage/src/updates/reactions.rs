@@ -137,6 +137,63 @@ pub(super) fn clear(tx: &Transaction<'_>, pos: &Position) -> Result<(), StorageE
     Ok(())
 }
 
+#[test]
+fn first_cut_withdraws_only_its_collection_and_fences_pre_cut_writers() {
+    let db = Storage::open_in_memory().unwrap();
+    let owner = "user:42";
+    let pass = Pass {
+        principal: owner.into(),
+        incarnation: db.principal_cache_incarnation(owner).unwrap(),
+        id: 1,
+    };
+    pass.begin(&db).unwrap();
+    let choices = RecentReactions::new(vec![RecentReaction::Plain {
+        emoticon: "⭐".into(),
+    }])
+    .unwrap();
+    let queue = |deployment: &str| {
+        db.capture_dialog_scope(owner)
+            .unwrap()
+            .queue_engagement(&db, deployment, true, &[])
+            .unwrap();
+        db.next_engagement_refresh(owner, deployment, 0)
+            .unwrap()
+            .unwrap()
+            .serial
+    };
+    for deployment in ["original", "other"] {
+        let proof = db.reaction_scope(owner, deployment).unwrap();
+        db.commit_recent_reactions(
+            owner,
+            deployment,
+            queue(deployment),
+            &proof,
+            &choices,
+            || true,
+        )
+        .unwrap();
+    }
+    let held = db.reaction_scope(owner, "original").unwrap();
+    let serial = queue("original");
+    let pos = pass.position(&db, "original").unwrap();
+    assert!(pos.commit(&db, Transition::Cut(b"cut"), || false).is_err());
+    assert!(db.reaction_scope(owner, "original").unwrap() == held);
+    assert!(db
+        .local_recent_reactions(owner, "original")
+        .unwrap()
+        .is_some());
+    pos.commit(&db, Transition::Cut(b"cut"), || true).unwrap();
+    assert!(db.reaction_scope(owner, "original").unwrap() != held);
+    assert!(db
+        .commit_recent_reactions(owner, "original", serial, &held, &choices, || true)
+        .is_err());
+    assert!(db
+        .local_recent_reactions(owner, "original")
+        .unwrap()
+        .is_none());
+    assert!(db.local_recent_reactions(owner, "other").unwrap().is_some());
+}
+
 /// Fence a live read against reset, wipe and a concurrent collection replacement.
 #[derive(PartialEq, Eq)]
 pub struct ReactionScope {

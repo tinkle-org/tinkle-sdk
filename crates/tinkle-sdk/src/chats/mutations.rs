@@ -16,6 +16,7 @@ mod channel;
 mod content;
 pub(crate) use channel::is_channel;
 pub use channel::ChannelHistoryScope;
+pub(crate) use content::check_edit_patch;
 pub use content::{MessageContentEdit, MessageEntity, MessageEntityKind};
 
 /// None keeps the field. Some("") replaces the caption with an empty caption.
@@ -276,25 +277,9 @@ impl Chat {
             |r| {
                 let body = r.message.take().ok_or_else(invalid)?;
                 let revision = body.body_revision.filter(|&v| v > 0).ok_or_else(invalid)?;
-                content::validate(&body.message, &body.entities)?;
-                if body.target != request.target
-                    || body.message_id != message_id
-                    || body.accept_seq != before.accept_seq
+                if body.accept_seq != before.accept_seq
                     || body.from_id != before.from_id
                     || !visible_for(&self.scope.principal, &body)
-                    || request.message.as_ref().is_some_and(|text| {
-                        text != &body.message
-                            || request.entities.len() != body.entities.len()
-                            || !request.entities.iter().all(|e| body.entities.contains(e))
-                    })
-                    // An absent response flag is unreported, not confirmation of either value.
-                    || request
-                        .suppress_link_preview
-                        .is_some_and(|requested| body.suppress_link_preview != Some(requested))
-                    || request
-                        .media
-                        .as_ref()
-                        .is_some_and(|media| !content::matches_media(media, &body))
                     || before
                         .body_revision
                         .is_some_and(|old| revision < old || revision == old && before != body)
@@ -518,16 +503,26 @@ impl Chat {
         });
         check()?;
         let mut updates = Vec::new();
+        // The transport knows whether a lost socket preceded or followed dispatch.
+        let call = crate::services::call_checked(
+            &caller,
+            method,
+            request,
+            30_000,
+            &mut updates,
+            |reply: &mut R| {
+                check()?;
+                receipt(reply)
+            },
+        );
         let result = tokio::select! { biased;
             _ = token.cancelled() => return Err(cancelled()),
-            _ = generation.closed.cancelled() => return Err(closed()),
-            r = crate::services::call_with_withdrawals(&caller, method, request, 30_000, &mut updates) => r,
+            r = call => r,
         };
         let value = match result {
-            Ok(mut reply) => {
-                let value = check().and_then(|_| receipt(&mut reply));
+            Ok((mut reply, value)) => {
                 updates = std::mem::take(entries(&mut reply));
-                value
+                check().map(|_| value)
             }
             Err(error) if updates.is_empty() => return Err(sanitized(error)),
             Err(error) => Err(sanitized(error)),

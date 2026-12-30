@@ -8,6 +8,8 @@ use p::update::Change;
 
 #[path = "content_tests.rs"]
 mod content;
+#[path = "command_reply_tests.rs"]
+mod replies;
 
 const ID: i64 = 9_007_199_254_740_993;
 

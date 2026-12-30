@@ -118,7 +118,7 @@ pub struct MediaHintEvent<T> {
     pub(crate) source_revision: u64,
 }
 
-/// Per-target reconcile status.
+/// Coverage of the foreground account scan, independent of local revisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CloudSyncStatus {
     /// No verified current scan (including offline, manual or suspended).
@@ -220,11 +220,23 @@ impl Drop for ReconcileClaim {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScanState {
+    pub status: CloudSyncStatus,
+    pub hint: (u64, u64),
+    pub cache: Option<u64>,
+    pub requested: bool,
+}
+
 /// Manages one principal's tracked conversations + reconcile states
 /// (crate-internal; apps observe [`SyncEvent`] via [`crate::Client::next_event`]).
 pub struct SyncManager {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) cloud_status: std::sync::Mutex<(CloudSyncStatus, (u64, u64))>,
+    pub(crate) cloud_status: tokio::sync::watch::Sender<ScanState>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) cloud_admission: std::sync::Mutex<Option<crate::client::cloud::ScanAdmission>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) covered_hints: std::sync::Mutex<Option<(u64, u64)>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) cloud_hints: std::sync::atomic::AtomicU64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -260,6 +272,10 @@ impl SyncManager {
         Arc::new(Self {
             #[cfg(not(target_arch = "wasm32"))]
             cloud_status: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            cloud_admission: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            covered_hints: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             cloud_hints: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]

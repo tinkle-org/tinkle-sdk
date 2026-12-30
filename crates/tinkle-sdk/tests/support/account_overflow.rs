@@ -11,7 +11,7 @@ use std::sync::{
     Arc,
 };
 use syntra_core::{
-    proto::{frame, rpc_result::Outcome, Frame, Notification, RpcResult},
+    proto::{frame, rpc_result::Outcome, Frame, RpcResult},
     secure_channel as sc,
 };
 use tinkle_sdk_schema::{methods as rpc, proto as p};
@@ -134,6 +134,9 @@ impl Peer {
             }
             .encode_to_vec();
         }
+        if let Some(reply) = crate::client::cloud::empty_foreground_reply(method, bytes) {
+            return reply;
+        }
         self.reads.fetch_add(1, Ordering::SeqCst);
         let name = if updated { "Ren" } else { "Ari" };
         match method {
@@ -205,6 +208,10 @@ impl Peer {
                 photos: vec![],
             }
             .encode_to_vec(),
+            rpc::boostsservice::GET_BOOST_CONFIGURATION => p::GetBoostConfigurationResponse {
+                extra_shared_pins: 2,
+            }
+            .encode_to_vec(),
             rpc::helpservice::GET_CONFIG => p::GetConfigResponse {
                 expires: 300,
                 ..Default::default()
@@ -215,9 +222,12 @@ impl Peer {
                 config: Some(Default::default()),
             }
             .encode_to_vec(),
-            contacts::GET_SAVED | contacts::GET_BLOCKED | rpc::messagesservice::GET_DIALOGS => {
-                vec![]
-            }
+            contacts::GET_SAVED
+            | contacts::GET_BLOCKED
+            | rpc::messagesservice::GET_DIALOGS
+            | rpc::messagesservice::GET_RECENT_REACTIONS
+            | rpc::messagesservice::GET_UNREAD_MENTIONS
+            | rpc::channelsservice::GET_CHANNEL_MESSAGES => vec![],
             _ => panic!("unexpected RPC: {method}"),
         }
     }
@@ -536,6 +546,7 @@ async fn disconnect_preserves_taken_and_queued_withdrawals_but_never_crosses_a_w
 
 #[tokio::test(flavor = "current_thread")]
 async fn transport_overflow_withdraws_committed_account_until_authorized_refresh() {
+    use syntra_core::proto::Notification;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cache.sqlite");
     let path = path.to_str().unwrap();

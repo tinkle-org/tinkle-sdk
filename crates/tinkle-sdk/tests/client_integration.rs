@@ -1225,8 +1225,18 @@ async fn initialize_with_held_response(client: &tinkle_sdk::Client, log: &MockLo
     let caller = client.clone();
     let mut calls = tokio::task::JoinSet::new();
     calls.spawn(async move {
+        let request = SendMessageRequest {
+            target: Some(room_target(7)),
+            message: "initialization probe".into(),
+            idempotency_key: 12345,
+            ..Default::default()
+        };
         caller
-            .call_raw("/tinkle.v1.MessagesService/SendMessage", vec![], 2_000)
+            .call_raw(
+                "/tinkle.v1.MessagesService/SendMessage",
+                request.encode_to_vec(),
+                2_000,
+            )
             .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx)

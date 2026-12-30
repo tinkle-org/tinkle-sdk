@@ -845,6 +845,24 @@ async fn replaced_command(method: &str) {
 }
 
 #[tokio::test]
+async fn source_withdrawal_replaces_unread_review_before_socket_teardown() {
+    let (state, client, server, initial) = ready().await;
+    initial.stop();
+    let unread = client.subscribe_session_state().await.unwrap();
+    client.invalidate_retirement_binding().await;
+    assert!(client.is_connected().await);
+    let withdrawn = unread.next().await.unwrap();
+    assert!(withdrawn.sessions.is_none());
+    assert_eq!(withdrawn.reason, None);
+    unread.stop();
+    let late = client.subscribe_session_state().await.unwrap();
+    assert_eq!(late.next().await.unwrap(), withdrawn);
+    assert_eq!(state.reads.load(Ordering::SeqCst), 1);
+    client.stop().await;
+    server.close().await;
+}
+
+#[tokio::test]
 async fn source_withdrawal_fences_reply_even_before_socket_teardown() {
     let (state, client, server, _stream) = ready().await;
     let mgr = client.live_mgr().await.unwrap();

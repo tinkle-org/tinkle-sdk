@@ -47,7 +47,10 @@ fn migrate_revisions(
     dependencies: &[(&str, &str)],
 ) -> Result<(), StorageError> {
     tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS chat_revisions(
+        "CREATE TABLE IF NOT EXISTS display_revisions_v1(
+            principal TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL
+            CHECK(typeof(revision)='integer' AND revision>=0));
+         CREATE TABLE IF NOT EXISTS chat_revisions(
             principal TEXT PRIMARY KEY, revision INTEGER NOT NULL
             CHECK(typeof(revision)='integer' AND revision>=0));",
     )?;
@@ -450,6 +453,23 @@ pub(super) fn revision(conn: &Connection, principal: &str) -> Result<i64, Storag
     )?)
 }
 
+/// Include display-only revisions in delivered snapshots, not history cursors.
+pub(crate) fn observation_revision(
+    conn: &Connection,
+    principal: &str,
+) -> Result<i64, StorageError> {
+    let (boosts, display): (i64, i64) = conn.query_row(
+        "SELECT coalesce((SELECT revision FROM boost_policy_clock_v1 WHERE principal=?1),0),
+                coalesce((SELECT revision FROM display_revisions_v1 WHERE principal=?1),0)",
+        [principal],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    revision(conn, principal)?
+        .checked_add(boosts)
+        .and_then(|v| v.checked_add(display))
+        .ok_or(StorageError::CacheScopeChanged)
+}
+
 /// Protobufs selected from the same transaction that arbitrated the fetched rows.
 #[derive(Default)]
 pub struct Hydrated {
@@ -487,6 +507,9 @@ pub(super) fn winners(
         )?);
     }
     for c in &ops.chats {
+        if updates::rooms::hidden(tx, principal, c.chat_id)? {
+            continue;
+        }
         result.chats.push(tx.query_row(
             "SELECT proto FROM chats WHERE principal=? AND chat_id=?",
             params![principal, c.chat_id],
@@ -583,7 +606,9 @@ impl Storage {
         self.wake.subscribe()
     }
 
-    /// Read only the scoped chat clock, returning `None` if it matches `seen`.
+    /// Read the public observation clock. Display changes must not invalidate
+    /// a pending dialog read, a message hydration proof or a local page token.
+    /// Those use `revision` directly, without the display-only component.
     pub fn chat_revision(
         &self,
         principal: &str,
@@ -591,12 +616,15 @@ impl Storage {
         seen: Option<i64>,
     ) -> Result<Option<i64>, StorageError> {
         check_principal(principal)?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-        if Self::cache_incarnation(&tx, principal)? != incarnation {
-            return Err(StorageError::CacheScopeChanged);
-        }
-        let current = revision(&tx, principal)?;
-        Ok((seen != Some(current)).then_some(current))
+        self.observe_boosts(principal, None, |tx| {
+            if Self::cache_incarnation(tx, principal)? != incarnation {
+                return Err(StorageError::CacheScopeChanged);
+            }
+            call_lists::expire(tx, principal)?;
+            daily_tray::expire(tx, principal)?;
+            billing_summary::expire(tx, principal)?;
+            let current = observation_revision(tx, principal)?;
+            Ok((seen != Some(current)).then_some(current))
+        })
     }
 }

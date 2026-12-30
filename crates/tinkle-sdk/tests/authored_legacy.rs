@@ -496,6 +496,7 @@ async fn schedule_requires_the_matching_pending_result_and_never_rekeys_after_du
         message: Some(p::Message {
             message_id: 11,
             target: Some(peer()),
+            message: reply().message,
             scheduled_state: p::MessageScheduledState::Pending as i32,
             schedule_date: Some(1),
             ..Default::default()

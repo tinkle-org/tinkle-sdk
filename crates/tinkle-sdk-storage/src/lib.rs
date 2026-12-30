@@ -40,13 +40,16 @@ mod account_runtime;
 pub mod attachment_outbox;
 mod authored_outbox;
 pub use authored_outbox::authored_send_lane;
+pub mod billing_summary;
+pub mod call_lists;
 pub mod chat_queries;
 pub mod cloud;
 pub mod cloud_config;
 mod community;
+pub mod daily_tray;
 pub mod participants;
 pub mod unread;
-pub use community::history_deletion;
+pub use community::{boosts, history_deletion};
 mod deletion;
 pub mod direct_intent;
 pub mod directory;
@@ -58,8 +61,13 @@ pub mod thread_messages;
 pub mod transfer_intent;
 pub mod updates;
 
-/// Writers must maintain the message relationships in the same transaction as the body.
-const SCHEMA_VERSION: i64 = 12;
+#[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
+mod transaction_tests;
+
+/// Older readers must not disclose cached bodies without running withdrawal recovery.
+const SCHEMA_VERSION: i64 = 13;
 
 /// Errors surfaced from storage. Messages are safe for FFI; no SQL text.
 #[derive(Debug, Error, Clone)]
@@ -95,7 +103,13 @@ pub enum StorageError {
 
 impl From<rusqlite::Error> for StorageError {
     fn from(e: rusqlite::Error) -> Self {
-        Self::Unavailable(e.to_string())
+        use rusqlite::ErrorCode;
+        match e.sqlite_error_code() {
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
+                Self::Corrupt("invalid SQLite database".into())
+            }
+            _ => Self::Unavailable(e.to_string()),
+        }
     }
 }
 
@@ -577,15 +591,34 @@ pub struct MessageCacheFence {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MessageAdmission {
     Snapshot,
-    Live { boundary: i64, floor: u64 },
+    Live {
+        boundary: i64,
+        floor: u64,
+        entity_epoch: i64,
+    },
     RepairOnly,
 }
+
+/// Only clones of the same delivery can share its committed room withdrawals.
+#[derive(Clone, Debug)]
+struct ReplyRoomEpoch {
+    id: i64,
+    expected: std::sync::Arc<std::sync::atomic::AtomicI64>,
+}
+
+impl PartialEq for ReplyRoomEpoch {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && std::sync::Arc::ptr_eq(&self.expected, &other.expected)
+    }
+}
+impl Eq for ReplyRoomEpoch {}
 
 /// Sealed global-dialog request proof. A principal-local revision covers unknown response targets
 /// without enumerating an unbounded target set; incarnation and database identity fence wipes/ABA.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialogCacheFence {
     message_admission: MessageAdmission,
+    reply_room: Option<ReplyRoomEpoch>,
     snapshot: MessageSearchSnapshot,
     incarnation: u64,
     revision: i64,
@@ -795,6 +828,8 @@ pub struct StreamState {
 /// Shared SQLite storage.
 pub struct Storage {
     inner: Mutex<Connection>,
+    // Access only under the connection guard; no contributor identities or tokens on disk.
+    contributors: Mutex<boosts::ContributorCache>,
     wake: tokio::sync::watch::Sender<()>,
 }
 
@@ -849,9 +884,18 @@ impl Storage {
                 "background_sync_jobs",
                 "outgoing_jobs",
                 "community_intent_v1",
+                "boost_origin_v1",
+                "boost_repair_v1",
+                "boost_evidence_v1",
+                "boost_inventory_v1",
+                "boost_status_v1",
+                "boost_status_epoch_v1",
+                "boost_contributors_v1",
+                "history_deletion_v1",
                 "outgoing_action_evidence_v1",
                 "outgoing_attachment_imports",
                 "outgoing_authored_dismissed",
+                "outgoing_authored_imports",
                 "send_hydration_done",
                 "send_update_state",
                 "direct_intent_v1",
@@ -861,7 +905,11 @@ impl Storage {
                 "publication_slots_v1",
                 "cloud_work",
                 "cloud_scan",
+                "dialog_coverage",
+                "dialog_scan_members",
                 "cloud_config_v1",
+                "boost_policy_v1",
+                "boost_policy_clock_v1",
                 "self_profile_v1",
                 "self_details_v1",
                 "directory_v1",
@@ -869,17 +917,78 @@ impl Storage {
                 "account_runtime_v1",
                 "account_deletion_v1",
                 "recipient_recent_reactions_v1",
+                "recipient_reaction_items_v1",
                 "engagement_refresh_v1",
+                "engagement_dispatch_v1",
                 "recipient_updates_v1",
                 "recipient_targets_v1",
+                "recipient_round_v1",
+                "recipient_discovery_v1",
+                "recipient_history_scans_v1",
+                "recipient_account_scope_v1",
+                "recipient_installations_v1",
+                "recipient_rooms_v1",
+                "recipient_room_reads_v1",
+                "recipient_room_values_v1",
+                "recipient_room_watches_v1",
+                "recipient_room_rebuild_v1",
+                "recipient_room_scratch_v1",
+                "recipient_bot_epochs_v1",
+                "recipient_bot_keys_v1",
+                "recipient_bots_v1",
+                "recipient_benefits_v1",
+                "recipient_benefit_identity_v1",
+                "recipient_refund_links_v1",
+                "recipient_benefit_reads_v1",
+                "recipient_boost_owner_v1",
+                "billing_summary_v1",
+                "billing_identity_v1",
+                "billing_coverage_v1",
+                "billing_sources_v1",
+                "billing_payments_v1",
+                "billing_refunds_v1",
+                "billing_watches_v1",
+                "billing_links_v1",
+                "recipient_calls_v1",
+                "recipient_call_epochs_v1",
+                "recipient_call_rebuild_v1",
+                "recipient_call_chunks_v1",
+                "call_lists_v1",
+                "call_history_v1",
+                "call_active_v1",
+                "call_removed_v1",
+                "call_direct_floors_v1",
+                "daily_tray_v1",
+                "daily_badges_v1",
+                "publication_expired_v1",
+                "publication_fences_v1",
+                "publication_identity_v1",
+                "publication_views_v1",
+                "publication_withheld_v1",
+                "sticker_recheck_v1",
+                "sticker_clocks_v1",
+                "sticker_lists_v1",
+                "sticker_scope_v1",
+                "sticker_media_v1",
+                "sticker_items_v1",
+                "sticker_packs_v1",
+                "recipient_account_work_v1",
                 "message_repairs_v1",
                 "channel_reads_v1",
                 "channel_scans_v1",
                 "message_access_v1",
+                "message_body_access_v1",
                 "message_retry_v1",
+                "message_negative_v1",
                 "recipient_threads_v1",
+                "recipient_thread_unread_v1",
+                "recipient_thread_unread_items_v1",
+                "recipient_thread_work",
+                "recipient_thread_batches",
+                "recipient_thread_scopes",
                 "unread_work",
                 "chat_unread",
+                "chat_unread_items",
                 "participant_pages",
                 "message_facts",
                 "history_pages",
@@ -889,6 +998,7 @@ impl Storage {
                 "conversation_quarantine",
                 "dialog_absences",
                 "chat_revisions",
+                "display_revisions_v1",
                 chat_queries::LEGACY_REVISIONS,
             ] {
                 let exists: bool = conn.query_row(
@@ -912,28 +1022,42 @@ impl Storage {
         Ok(())
     }
 
+    /// Open or create a database. Not evidence that a retained allocation survived.
     pub fn open(path: &str) -> Result<Self, StorageError> {
         if path.is_empty() {
             return Err(StorageError::InvalidInput(
                 "db path must not be empty".into(),
             ));
         }
-        let conn = Connection::open(Path::new(path))?;
-        let s = Self {
-            inner: Mutex::new(conn),
-            wake: tokio::sync::watch::channel(()).0,
-        };
-        s.init()?;
-        Ok(s)
+        Self::from_connection(Connection::open(Path::new(path))?, None)
+    }
+
+    /// Reopen a retained database without creating it. The caller must retain the
+    /// original [`Self::authored_cache_identity`] separately and verify the protected
+    /// file allocation. Matching SQLite metadata alone cannot detect a copied file.
+    pub fn open_existing(path: &str, identity: &str) -> Result<Self, StorageError> {
+        if path.is_empty() || path == ":memory:" || identity.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "missing retained database scope".into(),
+            ));
+        }
+        let conn =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|_| StorageError::Unavailable("cannot reopen retained database".into()))?;
+        Self::from_connection(conn, Some(identity))
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        let conn = Connection::open_in_memory()?;
+        Self::from_connection(Connection::open_in_memory()?, None)
+    }
+
+    fn from_connection(conn: Connection, identity: Option<&str>) -> Result<Self, StorageError> {
         let s = Self {
             inner: Mutex::new(conn),
+            contributors: Mutex::default(),
             wake: tokio::sync::watch::channel(()).0,
         };
-        s.init()?;
+        s.init(identity)?;
         Ok(s)
     }
 
@@ -1030,12 +1154,129 @@ impl Storage {
               CREATE INDEX IF NOT EXISTS idx_sync_jobs_due
                 ON background_sync_jobs(principal, state, next_due);";
 
-    fn init(&self) -> Result<(), StorageError> {
+    // Check before changing journal mode and again under the writer lock, before
+    // any IF NOT EXISTS or migration can turn lost state into an empty store.
+    fn check_database(conn: &Connection, identity: Option<&str>) -> Result<i64, StorageError> {
+        Self::check_media_encoding(conn)?;
+        if !conn.table_exists(None, "meta")? {
+            if identity.is_some() {
+                return Err(StorageError::CacheScopeChanged);
+            }
+            if conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
+                r.get(0)
+            })? {
+                return Err(StorageError::Corrupt("unrecognized database".into()));
+            }
+            return Ok(1);
+        }
+        if let Some(expected) = identity {
+            let matches: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='authored_database_id' AND value=?)
+                 AND EXISTS(SELECT 1 FROM meta WHERE key='media_encoding')",
+                [expected],
+                |r| r.get(0),
+            )?;
+            if !matches {
+                return Err(StorageError::CacheScopeChanged);
+            }
+        }
+        let version: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(version) = version else {
+            if identity.is_some() || conn.table_exists(None, "outgoing_jobs")? {
+                return Err(StorageError::Corrupt("missing schema version".into()));
+            }
+            return Ok(1);
+        };
+        let version = version
+            .parse::<i64>()
+            .map_err(|_| StorageError::Corrupt("invalid schema version".into()))?;
+        if !(1..=SCHEMA_VERSION).contains(&version) || (identity.is_some() && version < 11) {
+            return Err(StorageError::Corrupt("unsupported schema version".into()));
+        }
+        if version >= 11 {
+            // Never synthesize empty intent, receipt, withdrawal or repair tables.
+            // Early v12 stores can still have the old name for the chat clock.
+            let missing: bool = conn.query_row(
+                "WITH tables(name) AS (SELECT name FROM sqlite_master WHERE type='table'),
+                 required(name) AS (VALUES ('outgoing_jobs'),('cache_incarnations'),
+                    ('outgoing_authored_dismissed'),('outgoing_authored_imports'),
+                    ('outgoing_attachment_imports'),('direct_intent_v1'),('publication_slots_v1'),
+                    ('group_membership_v1'),('group_join_v1'),('group_management_v1'),
+                    ('file_transfers'),('background_sync_jobs'),('cloud_work'),('cloud_scan'),
+                    ('entity_read_epochs'),('body_read_epochs'),('dialog_absences'),
+                    ('self_profile_v1'),('directory_v1'),('account_preferences_v1'),
+                    ('recipient_account_scope_v1'),('recipient_account_work_v1'),
+                    ('recipient_recent_reactions_v1'),('recipient_reaction_items_v1'),
+                    ('message_tombstones'),('message_body_floors'),('checkpoints'),('stream_state'),
+                    ('recipient_updates_v1'),('recipient_targets_v1'),('conversation_quarantine'),
+                    ('account_deletion_v1'),('community_intent_v1'),('messages'),('dialogs'),
+                    ('account_runtime_v1'),('projection_generations'),('message_search_revisions'),
+                    ('cloud_config_v1'),('entity_provenance'),('files'),('message_files'),('entity_files'))
+                 SELECT (SELECT count(*) FROM meta WHERE key IN ('search_database_id','authored_database_id')
+                         AND typeof(value)='text' AND length(value)>0)<>2
+                     OR NOT EXISTS(SELECT 1 FROM tables WHERE name IN ('chat_revisions',?1))
+                     OR EXISTS(SELECT name FROM required EXCEPT SELECT name FROM tables)
+                     OR (SELECT count(*) FROM tables WHERE name IN ('channel_reads_v1','channel_scans_v1'))=1
+                     OR (NOT EXISTS(SELECT 1 FROM tables WHERE name='history_deletion_v1')
+                         AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='history_deletion_started'))
+                     OR (SELECT count(*) FROM tables WHERE name IN
+                         ('boost_origin_v1','boost_repair_v1','boost_evidence_v1')) NOT IN (0,3)
+                     OR (EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='boost_inventory_clear_insert')
+                         AND (SELECT count(*) FROM tables WHERE name IN ('boost_inventory_v1','boost_policy_clock_v1'))<>2)
+                     OR (SELECT count(*) FROM tables WHERE name IN ('boost_status_v1','boost_status_epoch_v1'))=1
+                     OR (EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='boost_status_clear_insert')
+                         AND (SELECT count(*) FROM tables WHERE name IN ('boost_status_v1','boost_policy_clock_v1'))<>2)
+                     OR (EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='boost_contributors_reset_insert')
+                         AND (SELECT count(*) FROM tables WHERE name IN ('boost_contributors_v1','boost_policy_clock_v1'))<>2)
+                     OR (SELECT count(*) FROM tables WHERE name IN ('file_transfer_intents_v1','file_upload_negotiations_v1'))=1",
+                [chat_queries::LEGACY_REVISIONS],
+                |r| r.get(0),
+            )?;
+            if missing {
+                return Err(StorageError::Corrupt(
+                    "missing durable storage state".into(),
+                ));
+            }
+        }
+        if version >= 12 {
+            // The two crash logs install together. Neither existed in the original
+            // v12. A surviving sibling or hold trigger is evidence of a damaged upgrade.
+            let missing: bool = conn.query_row(
+                "WITH tables(name) AS (SELECT name FROM sqlite_master WHERE type='table'),
+                 logs(n) AS (SELECT count(*) FROM tables WHERE name IN
+                    ('message_negative_v1','engagement_dispatch_v1')),
+                 required(name) AS (VALUES ('message_access_v1'),('message_body_access_v1'),
+                    ('message_repairs_v1'),('message_retry_v1'),('engagement_refresh_v1'),('unread_work'))
+                 SELECT n=1 OR (n=0 AND (?1>=13 OR EXISTS(SELECT 1 FROM sqlite_master
+                    WHERE type='trigger' AND name='negative_hold')))
+                    OR (?1>=13 AND (SELECT count(*) FROM tables WHERE name IN
+                       ('outgoing_action_evidence_v1','file_transfer_intents_v1','file_upload_negotiations_v1','recipient_round_v1'))<>4)
+                    OR EXISTS(SELECT name FROM required EXCEPT SELECT name FROM tables) FROM logs",
+                [version],
+                |r| r.get(0),
+            )?;
+            if missing {
+                return Err(StorageError::Corrupt("missing recovery state".into()));
+            }
+        }
+        Ok(version)
+    }
+
+    fn init(&self, identity: Option<&str>) -> Result<(), StorageError> {
         let mut conn = self
             .inner
             .lock()
             .map_err(|_| StorageError::Corrupt("storage lock poisoned during init".into()))?;
-        Self::check_media_encoding(&conn)?;
+        // Keep metadata and table inventory on the same snapshot during a racing first open.
+        let preflight = conn.transaction()?;
+        Self::check_database(&preflight, identity)?;
+        preflight.commit()?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;
@@ -1043,7 +1284,7 @@ impl Storage {
         )?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // A writer may have populated or stamped the cache since the first check.
-        Self::check_media_encoding(&tx)?;
+        let previous = Self::check_database(&tx, identity)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS checkpoints(
@@ -1088,72 +1329,29 @@ impl Storage {
             [env!("TINKLE_SCHEMA_WIRE_ID")],
         )?;
         Self::check_media_encoding(&tx)?;
-        let version: Option<String> = tx
-            .query_row(
-                "SELECT value FROM meta WHERE key='schema_version'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let previous = version
-            .as_deref()
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(1);
-        match version {
-            None => {
-                Self::migrate_1_to_2(&tx)?;
-                Self::migrate_2_to_3(&tx)?;
-                Self::migrate_3_to_4(&tx)?;
+        if previous == 1 {
+            Self::migrate_1_to_2(&tx)?;
+        }
+        if previous <= 2 {
+            Self::migrate_2_to_3(&tx)?;
+        }
+        if previous <= 3 {
+            Self::migrate_3_to_4(&tx)?;
+        } else {
+            if !Self::has_column(&tx, "stream_state", "generation")? {
+                tx.execute_batch(
+                    "ALTER TABLE stream_state ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
+                )?;
             }
-            Some(v) => {
-                let parsed: i64 = v
-                    .parse()
-                    .map_err(|_| StorageError::Corrupt("bad schema_version in meta".into()))?;
-                if parsed == 1 {
-                    Self::migrate_1_to_2(&tx)?;
-                    Self::migrate_2_to_3(&tx)?;
-                    Self::migrate_3_to_4(&tx)?;
-                } else if parsed == 2 {
-                    Self::migrate_2_to_3(&tx)?;
-                    Self::migrate_3_to_4(&tx)?;
-                } else if parsed == 3 {
-                    Self::migrate_3_to_4(&tx)?;
-                } else if (4..=SCHEMA_VERSION).contains(&parsed) {
-                    if !Self::has_column(&tx, "stream_state", "generation")? {
-                        tx.execute_batch(
-                            "ALTER TABLE stream_state ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
-                        )?;
-                    }
-                    for (table, col, ddl) in [
-                        (
-                            "messages",
-                            "accept_seq",
-                            "ALTER TABLE messages ADD COLUMN accept_seq INTEGER;",
-                        ),
-                        (
-                            "messages",
-                            "edit_date_secs",
-                            "ALTER TABLE messages ADD COLUMN edit_date_secs INTEGER;",
-                        ),
-                        (
-                            "messages",
-                            "edit_date_nanos",
-                            "ALTER TABLE messages ADD COLUMN edit_date_nanos INTEGER;",
-                        ),
-                    ] {
-                        if !Self::has_column(&tx, table, col)? {
-                            tx.execute_batch(ddl)?;
-                        }
-                    }
-                    // Repair path: a v4 row whose tables were partially
-                    // created still converges (DDL is IF NOT EXISTS).
-                    tx.execute_batch(Self::V4_DDL)?;
-                } else {
-                    return Err(StorageError::Corrupt(format!(
-                        "unsupported schema_version {parsed}, expected {SCHEMA_VERSION}"
-                    )));
+            for column in ["accept_seq", "edit_date_secs", "edit_date_nanos"] {
+                if !Self::has_column(&tx, "messages", column)? {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE messages ADD COLUMN {column} INTEGER;"
+                    ))?;
                 }
             }
+            // Repair partially installed v4 file-cache tables.
+            tx.execute_batch(Self::V4_DDL)?;
         }
         if !Self::has_column(&tx, "messages", "body_revision")? {
             tx.execute_batch("ALTER TABLE messages ADD COLUMN body_revision INTEGER;")?;
@@ -1182,6 +1380,11 @@ impl Storage {
         }
         attachment_outbox::install(&tx)?;
         tx.execute_batch(authored_outbox::SCHEMA)?;
+        authored_outbox::reserve_retained_channels(&tx)?;
+        authored_outbox::reserve_retained_assets(&tx)?;
+        // Previously lazy, so only the new stamp proves these must already exist.
+        tx.execute_batch(ACTION_EVIDENCE_SCHEMA)?;
+        tx.execute_batch(transfer_intent::SCHEMA)?;
         if !Self::has_column(&tx, "outgoing_jobs", "outcome_code")? {
             tx.execute_batch(
                 "ALTER TABLE outgoing_jobs ADD COLUMN outcome_code INTEGER;
@@ -1218,6 +1421,9 @@ impl Storage {
         tx.execute_batch(include_str!("participants.sql"))?;
         cloud::install(&tx)?;
         chat_queries::install(&tx)?;
+        call_lists::install(&tx)?;
+        daily_tray::install(&tx)?;
+        billing_summary::install(&tx)?;
         tx.execute_batch(include_str!("dialog_coverage.sql"))?;
         tx.execute_batch(publications::SCHEMA)?;
         tx.execute_batch(cloud_config::SCHEMA)?;
@@ -1538,6 +1744,24 @@ impl Storage {
         Self::message_scope_tx(&tx, principal, target_key)
     }
 
+    /// A private receipt can survive a room withdrawal. A current photo cannot.
+    pub fn room_photo_visible(&self, before: &MessageCacheFence) -> Result<bool, StorageError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let current = Self::message_scope_tx(&tx, &before.principal, &before.target_key)?;
+        if current.database_id != before.database_id || current.incarnation != before.incarnation {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        Ok(before.valid && current.valid
+            && before.target_key.starts_with("target:room:")
+            && current.generation == before.generation
+            && current.entity_epoch == before.entity_epoch
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversation_quarantine WHERE principal=?1 AND target=?2)",
+                params![before.principal, before.target_key], |row| row.get::<_, bool>(0),
+            )?)
+    }
+
     fn message_scope_tx(
         tx: &Transaction<'_>,
         principal: &str,
@@ -1578,6 +1802,7 @@ impl Storage {
     ) -> Result<DialogCacheFence, StorageError> {
         Ok(DialogCacheFence {
             message_admission: MessageAdmission::Snapshot,
+            reply_room: None,
             revision: chat_queries::revision(tx, principal)?,
             snapshot: Self::search_snapshot(tx, principal)?,
             incarnation: Self::cache_incarnation(tx, principal)?,
@@ -1674,8 +1899,9 @@ impl Storage {
             )?;
         }
         Self::hydrate_entity_snapshot_tx(&tx, principal, entities)?;
+        let floor = Self::generation_floor(&tx, principal)?;
         for d in dialogs {
-            Self::write_dialog_authoritative(&tx, principal, d, true)?;
+            Self::write_dialog_authoritative(&tx, principal, d, true, floor)?;
         }
         if let Some((deployment, counts)) = unread {
             if counts.len() != dialogs.len() || !valid_account_scope_key(deployment) {
@@ -1784,7 +2010,7 @@ impl Storage {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         Self::prepare_scope_validation(&tx, principal, target_key)?;
-        let generation = Self::cache_incarnation(&tx, principal)?;
+        let generation = Self::generation_floor(&tx, principal)?;
         tx.execute(
             "INSERT INTO checkpoints(principal, stream, cursor) VALUES(?1,?2,?3)
              ON CONFLICT(principal, stream) DO UPDATE SET cursor=excluded.cursor",
@@ -1848,6 +2074,7 @@ impl Storage {
     /// `file_transfers`, `background_sync_jobs`). Logout-scoped wipe so a
     /// signed-out principal leaves no searchable offline bodies behind. Non-content
     /// chat and search revisions survive to reject results and cursors from before the wipe.
+    /// Never use for eviction or cache clearing: this also discards unresolved intents.
     pub fn clear_principal(&self, principal: &str) -> Result<(), StorageError> {
         check_principal(principal)?;
         // Remove owned artifacts before forgetting their cleanup namespace. Failure retains rows.
@@ -1864,6 +2091,12 @@ impl Storage {
             }
         }
         Self::bump_search_revision(&tx, principal)?;
+        if tx.table_exists(None, "sticker_lists_v1")? {
+            tx.execute(
+                "DELETE FROM sticker_lists_v1 WHERE principal=?",
+                [principal],
+            )?;
+        }
         tx.execute(
             // A principal wipe allocates above every target watermark being retired.
             // Both sealed read proofs and the generation-only API reject old writers.
@@ -1872,65 +2105,85 @@ impl Storage {
              ON CONFLICT(principal) DO UPDATE SET incarnation=excluded.incarnation",
             [principal],
         )?;
-        for table in [
-            "cloud_config_v1",
-            "self_profile_v1",
-            "self_details_v1",
-            "directory_v1",
-            "account_preferences_v1",
-            "account_runtime_v1",
-            "account_deletion_v1",
-            "recipient_targets_v1",
-            "message_repairs_v1",
-            "channel_reads_v1",
-            "channel_scans_v1",
-            "unread_work",
-            "chat_unread",
-            "participant_pages",
-            "recipient_threads_v1",
-            "message_access_v1",
-            "message_retry_v1",
-            "recipient_recent_reactions_v1",
-            "engagement_refresh_v1",
-            "recipient_updates_v1",
-            "projection_generations",
-            "body_read_epochs",
-            "conversation_quarantine",
-            "entity_read_epochs",
-            "direct_intent_v1",
-            "community_intent_v1",
-            "group_membership_v1",
-            "group_join_v1",
-            "group_management_v1",
-            "publication_slots_v1",
-            "outgoing_attachment_imports",
-            "outgoing_authored_dismissed",
-            "checkpoints",
-            "stream_state",
-            "messages",
-            "dialogs",
-            "users",
-            "chats",
-            "entity_provenance",
-            "files",
-            "file_cache_entries",
-            "message_files",
-            "entity_files",
-            "file_transfers",
-            "background_sync_jobs",
-            "outgoing_jobs",
-            "message_tombstones",
-            "message_body_floors",
-            "cloud_work",
-            "cloud_scan",
-            "dialog_absences",
-        ] {
+        for table in Self::LOGOUT_TABLES {
             let sql = format!("DELETE FROM {table} WHERE principal=?1");
             tx.execute(&sql, params![principal])?;
         }
+        let mut contributors = self
+            .contributors
+            .lock()
+            .map_err(|_| StorageError::CacheScopeChanged)?;
         tx.commit()?;
+        contributors.retain(|(p, _, _), _| p != principal);
         Ok(())
     }
+
+    // Delete pending removals before quarantine, and the entity epoch after its release trigger.
+    const LOGOUT_TABLES: &'static [&'static str] = &[
+        "billing_summary_v1",
+        "daily_tray_v1",
+        "call_lists_v1",
+        "call_direct_floors_v1",
+        "cloud_config_v1",
+        "boost_inventory_v1",
+        "boost_contributors_v1",
+        "boost_status_v1",
+        "boost_status_epoch_v1",
+        "boost_policy_clock_v1",
+        "display_revisions_v1",
+        "self_profile_v1",
+        "self_details_v1",
+        "directory_v1",
+        "account_preferences_v1",
+        "account_runtime_v1",
+        "account_deletion_v1",
+        "recipient_targets_v1",
+        "message_repairs_v1",
+        "channel_reads_v1",
+        "channel_scans_v1",
+        "unread_work",
+        "chat_unread",
+        "participant_pages",
+        "recipient_threads_v1",
+        "message_access_v1",
+        "message_retry_v1",
+        "recipient_recent_reactions_v1",
+        "engagement_refresh_v1",
+        "recipient_updates_v1",
+        "projection_generations",
+        "body_read_epochs",
+        "conversation_quarantine",
+        "entity_read_epochs",
+        "direct_intent_v1",
+        "community_intent_v1",
+        "boost_repair_v1",
+        "boost_evidence_v1",
+        "group_membership_v1",
+        "group_join_v1",
+        "group_management_v1",
+        "publication_slots_v1",
+        "outgoing_attachment_imports",
+        "outgoing_authored_dismissed",
+        "checkpoints",
+        "stream_state",
+        "messages",
+        "dialogs",
+        "users",
+        "chats",
+        "entity_provenance",
+        "files",
+        "file_cache_entries",
+        "message_files",
+        "entity_files",
+        "file_transfers",
+        "background_sync_jobs",
+        "outgoing_jobs",
+        "message_tombstones",
+        "message_body_floors",
+        "cloud_work",
+        "cloud_scan",
+        "dialog_absences",
+    ];
 
     /// Durable principal wipe fence for retained preparation/transfer owners.
     pub fn principal_cache_incarnation(&self, principal: &str) -> Result<u64, StorageError> {
@@ -1963,6 +2216,21 @@ impl Storage {
 
     fn insert_outgoing_inner(
         &self,
+        principal: &str,
+        job: &OutgoingJob,
+        new_text: bool,
+        attachment_lane: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        Self::insert_outgoing_tx(&tx, principal, job, new_text, attachment_lane)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Share immutable intent admission with writers that also reserve a domain selector.
+    fn insert_outgoing_tx(
+        tx: &Transaction<'_>,
         principal: &str,
         job: &OutgoingJob,
         new_text: bool,
@@ -2007,9 +2275,7 @@ impl Storage {
         {
             return Err(StorageError::InvalidInput("invalid outgoing intent".into()));
         }
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-        if Self::cache_incarnation(&tx, principal)? != job.cache_incarnation {
+        if Self::cache_incarnation(tx, principal)? != job.cache_incarnation {
             return Err(StorageError::InvalidInput(
                 "outgoing cache incarnation changed".into(),
             ));
@@ -2033,9 +2299,9 @@ impl Storage {
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing_attachment_imports WHERE principal=?1 AND source=?2 AND job_id=?3)", params![principal, job.source, job.job_id], |r| r.get::<_, bool>(0))? {
                 return Err(StorageError::IntentConflict);
             }
-            authored_outbox::claim(&tx, principal, job)?;
+            authored_outbox::claim(tx, principal, job)?;
             if let Some(lane) = attachment_lane {
-                attachment_outbox::claim(&tx, principal, &job.source, &job.target_key, lane)?;
+                attachment_outbox::claim(tx, principal, &job.source, &job.target_key, lane)?;
             }
             if new_text {
                 // Only canonical text:<nonzero uint64> IDs identify immediate text sends.
@@ -2082,7 +2348,7 @@ impl Storage {
             if count >= 256 {
                 return Err(StorageError::InvalidInput("outgoing queue full".into()));
             }
-            let entity_epoch = Self::entity_read_epoch(&tx, principal)?;
+            let entity_epoch = Self::entity_read_epoch(tx, principal)?;
             tx.execute(
                 "INSERT INTO outgoing_jobs(principal,source,job_id,target_key,method,payload,
                     cache_generation,cache_incarnation,state,attachment_lane,entity_epoch)
@@ -2102,7 +2368,6 @@ impl Storage {
                 ],
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -2116,6 +2381,15 @@ impl Storage {
         check_principal(principal)?;
         check_job_id(job_id)?;
         let conn = self.lock()?;
+        Self::outgoing_row(&conn, principal, source, job_id)
+    }
+
+    fn outgoing_row(
+        conn: &Connection,
+        principal: &str,
+        source: &str,
+        job_id: &str,
+    ) -> Result<Option<OutgoingJob>, StorageError> {
         let row = conn.query_row("SELECT target_key,method,payload,state,response,revision,cache_generation,cache_incarnation FROM outgoing_jobs WHERE principal=?1 AND source=?2 AND job_id=?3",
             params![principal,source,job_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,i64>(3)?,r.get::<_,Vec<u8>>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,i64>(7)?))).optional()?;
         row.map(
@@ -2231,8 +2505,98 @@ impl Storage {
         check_principal(principal)?;
         check_job_id(id)?;
         let conn = self.lock()?;
-        conn.execute_batch(ACTION_EVIDENCE_SCHEMA)?;
+        Self::outgoing_evidence_row(&conn, principal, source, id)
+    }
+
+    fn outgoing_evidence_row(
+        conn: &Connection,
+        principal: &str,
+        source: &str,
+        id: &str,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(conn.query_row("SELECT evidence FROM outgoing_action_evidence_v1 WHERE principal=?1 AND source=?2 AND job_id=?3",params![principal,source,id],|r|r.get(0)).optional()?)
+    }
+
+    /// Settle a reduced Account photo decision only if the exact job and prior private
+    /// evidence still match. `None` revalidates an unchanged decision without writing.
+    /// Both callbacks run under the writer lock and must not reenter this handle.
+    #[doc(hidden)]
+    pub fn settle_profile_photo_action(
+        &self,
+        principal: &str,
+        job: &OutgoingJob,
+        prior: Option<&[u8]>,
+        next: Option<(OutgoingState, &[u8], &[u8])>,
+        conflicts: impl Fn(&[u8]) -> bool,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        if job.method != "/tinkle.v1.AccountService/SetProfilePhoto" {
+            return Err(StorageError::IntentConflict);
+        }
+        self.settle_photo_action(principal, job, prior, next, conflicts, current)
+    }
+
+    /// Compare the original visual intent, exclusive selector and evidence through commit.
+    #[doc(hidden)]
+    pub fn settle_photo_action(
+        &self,
+        principal: &str,
+        job: &OutgoingJob,
+        prior: Option<&[u8]>,
+        next: Option<(OutgoingState, &[u8], &[u8])>,
+        conflicts: impl Fn(&[u8]) -> bool,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        let asset = matches!(
+            job.method.as_str(),
+            tinkle_sdk_schema::methods::stickersservice::CREATE_STICKER_ASSET
+                | tinkle_sdk_schema::methods::stickersservice::UPDATE_STICKER_ASSET
+        );
+        if asset {
+            check_account_principal(principal)?;
+            if job.target_key != format!("target:{principal}") {
+                return Err(StorageError::IntentConflict);
+            }
+        } else {
+            Self::check_photo_owner(principal, job)?;
+        }
+        check_job_id(&job.job_id)?;
+        if let Some((state, response, evidence)) = next {
+            Self::validate_outgoing_transition(job, state, response, true)?;
+            if evidence.len() > 262144 {
+                return Err(StorageError::InvalidInput(
+                    "action identity evidence exceeds budget".into(),
+                ));
+            }
+        }
+        let mut conn = self.lock()?;
+        // Exclude other writers from comparison through commit, even on the no-write path.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::cache_incarnation(&tx, principal)? != job.cache_incarnation {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        if Self::outgoing_row(&tx, principal, &job.source, &job.job_id)?.as_ref() != Some(job)
+            || Self::outgoing_evidence_row(&tx, principal, &job.source, &job.job_id)?.as_deref()
+                != prior
+        {
+            return Err(StorageError::IntentConflict);
+        }
+        // A different job may have claimed the selector while the RPC was in flight.
+        if asset {
+            updates::check_assets(&tx, principal, &job.source, std::iter::once(job))?;
+        } else {
+            authored_outbox::check_profile_competitors(&tx, principal, job, conflicts)?;
+        }
+        if let Some((state, response, evidence)) = next {
+            if !Self::write_outgoing(&tx, principal, job, state, response, None, Some(evidence))? {
+                return Err(StorageError::IntentConflict);
+            }
+        }
+        if !current() {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Commit current disclosure and monotonic remembered accepted IDs in the same intent CAS.
@@ -2299,6 +2663,15 @@ impl Storage {
         let action_transition = action
             && match job.state {
                 OutgoingState::ActionPrepared => next == OutgoingState::ActionDispatching,
+                OutgoingState::ActionDispatching if next == OutgoingState::Rejected => {
+                    matches!(
+                        job.method.as_str(),
+                        tinkle_sdk_schema::methods::messagesservice::EDIT_CHAT_PHOTO
+                            | tinkle_sdk_schema::methods::channelsservice::EDIT_PHOTO
+                            | tinkle_sdk_schema::methods::stickersservice::CREATE_STICKER_ASSET
+                            | tinkle_sdk_schema::methods::stickersservice::UPDATE_STICKER_ASSET
+                    ) && response.is_empty()
+                }
                 OutgoingState::ActionDispatching | OutgoingState::ActionUnconfirmed => matches!(
                     next,
                     OutgoingState::ActionUnconfirmed
@@ -2353,7 +2726,6 @@ impl Storage {
             params![next as i64,response,principal,job.source,job.job_id,job.revision,job.state as i64,job.payload,outcome.map(|o|o.code),outcome.and_then(|o|o.raw_code),outcome.map(|o|o.unknown_outcome),job.target_key,job.method,job.cache_incarnation as i64,job.cache_generation as i64,job.response])? == 1;
         if changed {
             if let Some(evidence) = evidence {
-                tx.execute_batch(ACTION_EVIDENCE_SCHEMA)?;
                 tx.execute("INSERT INTO outgoing_action_evidence_v1(principal,source,job_id,evidence) VALUES(?1,?2,?3,?4) ON CONFLICT(principal,source,job_id) DO UPDATE SET evidence=excluded.evidence",params![principal,job.source,job.job_id,evidence])?;
             }
         }
@@ -2388,7 +2760,8 @@ impl Storage {
         )?)
     }
 
-    /// Invalidate one conversation's cache scope. Canonically owned messages/dialogs
+    /// Clear one conversation's cache and journal, retaining pending intents, deletion
+    /// records and body revision floors. Canonically owned messages/dialogs
     /// and rows carrying this target's origin are deleted, including empty origins.
     /// Users/chats are deleted only when no provenance
     /// reference remains, so rebuilding one conversation never evicts an
@@ -2417,8 +2790,18 @@ impl Storage {
             "INSERT INTO stream_state(principal, stream, valid, replay_floor, generation)
               VALUES(?1,?2,0,0,?3+1)
              ON CONFLICT(principal, stream)
-              DO UPDATE SET valid=0, generation=max(COALESCE(generation,0),?3)+1",
+              DO UPDATE SET valid=0, head=NULL, replay_floor=0, generation=max(COALESCE(generation,0),?3)+1",
             params![principal, stream, floor as i64],
+        )?;
+        // A new generation fences held reads, but fresh reads can still overlap
+        // an older body. Save the winning clock before discarding that body.
+        tx.execute(
+            "INSERT INTO message_body_floors(principal,conversation_key,message_id,minimum_revision)
+             SELECT principal,conversation_key,message_id,body_revision FROM messages
+             WHERE principal=?1 AND (conversation_key=?2 OR origin_stream=?2) AND body_revision>0
+             ON CONFLICT(principal,conversation_key,message_id) DO UPDATE SET
+             minimum_revision=max(minimum_revision,excluded.minimum_revision)",
+            params![principal, stream],
         )?;
         Self::purge_target_content(&tx, principal, stream)?;
         tx.execute(
@@ -2566,7 +2949,7 @@ impl Storage {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         Self::prepare_scope_validation(&tx, principal, stream)?;
-        let generation = Self::cache_incarnation(&tx, principal)?;
+        let generation = Self::generation_floor(&tx, principal)?;
         tx.execute(
             "INSERT INTO stream_state(principal, stream, valid, replay_floor, head,generation)
              VALUES(?1,?2,1,?3,?4,?5)
@@ -3852,6 +4235,9 @@ impl Storage {
             if c.chat_id <= 0 || c.proto.is_empty() || c.proto.len() > 1_000_000 {
                 return Err(StorageError::InvalidInput("bad chat row".into()));
             }
+            if updates::rooms::hidden(tx, principal, c.chat_id)? {
+                continue;
+            }
             if tx.execute(
                 "INSERT OR IGNORE INTO chats(principal,chat_id,proto) VALUES(?1,?2,?3)",
                 params![principal, c.chat_id, c.proto],
@@ -3877,6 +4263,9 @@ impl Storage {
             tx.execute("INSERT OR IGNORE INTO entity_provenance(principal,kind,entity_id,stream) VALUES(?1,'user',?2,?3)", params![principal,u.user_id,stream])?;
         }
         for c in &ops.chats {
+            if updates::rooms::hidden(tx, principal, c.chat_id)? {
+                continue;
+            }
             tx.execute("INSERT OR IGNORE INTO entity_provenance(principal,kind,entity_id,stream) VALUES(?1,'chat',?2,?3)", params![principal,c.chat_id,stream])?;
         }
         Ok(inserted)
@@ -4061,7 +4450,8 @@ impl Storage {
         check_principal(principal)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        Self::write_dialog_authoritative(&tx, principal, row, clear_pending)?;
+        let floor = Self::generation_floor(&tx, principal)?;
+        Self::write_dialog_authoritative(&tx, principal, row, clear_pending, floor)?;
         tx.commit()?;
         Ok(())
     }
@@ -4072,27 +4462,44 @@ impl Storage {
         principal: &str,
         row: &DialogRow,
         clear_pending: bool,
+        floor: u64,
     ) -> Result<(), StorageError> {
         if row.peer_id == 0 || row.proto.len() > 1_000_000 {
             return Err(StorageError::InvalidInput("bad dialog row".into()));
         }
         check_origin(&row.origin_stream)?;
         let target = Self::dialog_target(row)?;
-        let removed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM message_tombstones WHERE principal=?1 AND conversation_key=?2 AND message_id=?3)",params![principal,target,row.top_message],|r|r.get(0))?;
+        let floor = i64::try_from(floor)
+            .map_err(|_| StorageError::Corrupt("invalid generation floor".into()))?;
+        let (removed, generation): (bool, Option<i64>) = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_tombstones
+             WHERE principal=?1 AND conversation_key=?2 AND message_id=?3),
+             (SELECT generation FROM stream_state WHERE principal=?1 AND stream=?2)",
+            params![principal, target, row.top_message],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         if removed {
             return Err(StorageError::CacheScopeChanged);
         }
-        // A dialog page need not include its head body. Establish its cache scope
-        // in the same transaction, without manufacturing a journal checkpoint.
-        if tx.execute(
-            "INSERT INTO stream_state(principal,stream,valid,replay_floor,generation)
-             VALUES(?1,?2,1,0,COALESCE((SELECT incarnation FROM cache_incarnations WHERE principal=?1),0))
-             ON CONFLICT(principal,stream) DO NOTHING",
-            params![principal, target],
-        )? == 1
-        {
+        if generation.is_some_and(|g| g < 0) {
+            return Err(StorageError::Corrupt("invalid target generation".into()));
+        }
+        // A dialog without a head body still belongs to the post-reset
+        // generation. Otherwise its first journal read retires the new list.
+        // Do not invent a cursor, revalidate a retired stream or purge a
+        // current body that arrived independently of this page.
+        if generation.is_none() {
+            tx.execute(
+                "INSERT INTO stream_state(principal,stream,generation) VALUES(?,?,?)",
+                params![principal, target, floor],
+            )?;
             Self::purge_target_content(tx, principal, &target)?;
             Self::bump_search_revision(tx, principal)?;
+        } else if generation.is_some_and(|g| g < floor) {
+            tx.execute(
+                "UPDATE stream_state SET generation=? WHERE principal=? AND stream=? AND valid=1",
+                params![floor, principal, target],
+            )?;
         }
         let pending_new: i64 = if row.read_state_pending {
             1
@@ -5038,9 +5445,10 @@ mod tests {
             .unwrap();
         let db = Storage {
             inner: Mutex::new(conn),
+            contributors: Mutex::default(),
             wake: tokio::sync::watch::channel(()).0,
         };
-        db.init().unwrap();
+        db.init(None).unwrap();
         let conn = db.inner.lock().unwrap();
         assert!(conn.db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE).unwrap());
         let count: i64 = conn

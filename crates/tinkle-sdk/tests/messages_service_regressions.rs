@@ -585,8 +585,73 @@ async fn all_messages_methods_cross_the_encrypted_boundary() {
             async move {
                 assert!(request.method.starts_with("/tinkle.v1.MessagesService/"));
                 remote.lock().unwrap().insert(request.method.clone());
-                #[cfg(tinkle_room_queries)]
+                use tinkle_sdk_schema::methods::messagesservice as messages;
+                let pending = |target, idempotency_key| p::SendStatus {
+                    target,
+                    idempotency_key,
+                    revision: 1,
+                    state: p::SendState::Pending as i32,
+                    ..Default::default()
+                };
                 let outcome = match request.method.as_str() {
+                    messages::EDIT_CHAT_PHOTO => {
+                        let reply = p::EditChatPhotoResponse {
+                            success: true,
+                            ..Default::default()
+                        };
+                        syntra_core::proto::rpc_result::Outcome::Payload(reply.encode_to_vec())
+                    }
+                    messages::GET_CHAT_PHOTO_UPDATE | messages::CANCEL_CHAT_PHOTO_UPDATE => {
+                        let reply = p::GetChatPhotoUpdateResponse {
+                            photo_update: Some(p::ChatPhotoUpdate {
+                                chat_id: 7,
+                                operation_id: 1,
+                                state: 2,
+                                revision: 2,
+                                ..Default::default()
+                            }),
+                            photo: None,
+                        };
+                        syntra_core::proto::rpc_result::Outcome::Payload(reply.encode_to_vec())
+                    }
+                    messages::GET_SEND_STATUS => {
+                        let req =
+                            p::GetSendStatusRequest::decode(request.payload.as_slice()).unwrap();
+                        let reply = p::GetSendStatusResponse {
+                            send_status: Some(pending(req.target, req.idempotency_key)),
+                            ..Default::default()
+                        };
+                        syntra_core::proto::rpc_result::Outcome::Payload(reply.encode_to_vec())
+                    }
+                    messages::CANCEL_SEND => {
+                        let req = p::CancelSendRequest::decode(request.payload.as_slice()).unwrap();
+                        let reply = p::CancelSendResponse {
+                            send_status: Some(p::SendStatus {
+                                revision: 2,
+                                state: p::SendState::Processing as i32,
+                                ..pending(req.target, req.idempotency_key)
+                            }),
+                            ..Default::default()
+                        };
+                        syntra_core::proto::rpc_result::Outcome::Payload(reply.encode_to_vec())
+                    }
+                    messages::SEND_MEDIA => {
+                        let req = p::SendMediaRequest::decode(request.payload.as_slice()).unwrap();
+                        let reply = p::SendMediaResponse {
+                            send_status: Some(pending(req.target, req.idempotency_key)),
+                            ..Default::default()
+                        };
+                        syntra_core::proto::rpc_result::Outcome::Payload(reply.encode_to_vec())
+                    }
+                    messages::SEND_ALBUM => {
+                        let req = p::SendAlbumRequest::decode(request.payload.as_slice()).unwrap();
+                        let reply = p::SendAlbumResponse {
+                            send_status: Some(pending(req.target, req.items[0].idempotency_key)),
+                            ..Default::default()
+                        };
+                        syntra_core::proto::rpc_result::Outcome::Payload(reply.encode_to_vec())
+                    }
+                    #[cfg(tinkle_room_queries)]
                     "/tinkle.v1.MessagesService/GetRoomMembers" => {
                         use p::room_query_target::Room::ChannelId;
                         let req =
@@ -606,6 +671,7 @@ async fn all_messages_methods_cross_the_encrypted_boundary() {
                         };
                         syntra_core::proto::rpc_result::Outcome::Payload(page.encode_to_vec())
                     }
+                    #[cfg(tinkle_room_queries)]
                     "/tinkle.v1.MessagesService/GetRoomOnlineCount" => {
                         use p::room_query_target::Room::ChatId;
                         use syntra_core::proto::rpc_result::Outcome;
@@ -634,8 +700,6 @@ async fn all_messages_methods_cross_the_encrypted_boundary() {
                     }
                     _ => syntra_core::proto::rpc_result::Outcome::Payload(vec![]),
                 };
-                #[cfg(not(tinkle_room_queries))]
-                let outcome = syntra_core::proto::rpc_result::Outcome::Payload(vec![]);
                 syntra_core::proto::Frame {
                     version: 1,
                     request_id: 1,
@@ -667,21 +731,37 @@ async fn all_messages_methods_cross_the_encrypted_boundary() {
         })),
     };
     macro_rules! invoke {($name:ident,$request:ident {$($field:ident $( : $value:expr )?),* $(,)?})=>{c.messages().$name(p::$request {$($field $(: $value)?,)* ..Default::default()}).await.unwrap();};}
+    // Selecting a local principal does not authenticate a room command.
+    // The Returning fixture covers the corresponding successful dispatches.
+    macro_rules! authenticated {
+        ($name:ident,$request:ident {$($field:ident $( : $value:expr )?),* $(,)?}) => {
+            assert!(matches!(c.messages().$name(p::$request {
+                $($field $(: $value)?,)* ..Default::default()
+            }).await, Err(TinkleError::NotConnected(_))));
+        };
+    }
     invoke!(get_dialogs, GetDialogsRequest {});
-    invoke!(
-        get_scheduled_messages,
-        GetScheduledMessagesRequest {
-            target,
-            idempotency_keys: vec![-7]
-        }
-    );
-    invoke!(
-        cancel_scheduled_messages,
-        CancelScheduledMessagesRequest {
-            target,
-            message_ids: vec![1]
-        }
-    );
+    // A cache principal on Bootstrap does not authorize owned jobs. The Returning
+    // fixtures in sending/scheduled_tests.rs cover successful encrypted dispatch.
+    assert!(matches!(
+        c.messages()
+            .get_scheduled_messages(p::GetScheduledMessagesRequest {
+                target,
+                idempotency_keys: vec![-7],
+                ..Default::default()
+            })
+            .await,
+        Err(TinkleError::NotConnected(_))
+    ));
+    assert!(matches!(
+        c.messages()
+            .cancel_scheduled_messages(p::CancelScheduledMessagesRequest {
+                target,
+                message_ids: vec![1],
+            })
+            .await,
+        Err(TinkleError::NotConnected(_))
+    ));
     invoke!(
         close_poll,
         ClosePollRequest {
@@ -716,14 +796,14 @@ async fn all_messages_methods_cross_the_encrypted_boundary() {
             message_ids: vec![1],
         }
     );
-    invoke!(
+    authenticated!(
         create_chat,
         CreateChatRequest {
             title: "Group".into(),
             user_ids: vec![1],
         }
     );
-    invoke!(
+    authenticated!(
         edit_chat_title,
         EditChatTitleRequest {
             chat_id: 7,
@@ -739,7 +819,7 @@ async fn all_messages_methods_cross_the_encrypted_boundary() {
             }),
         }
     );
-    invoke!(
+    authenticated!(
         update_chat_description,
         UpdateChatDescriptionRequest { chat_id: 7 }
     );
@@ -796,35 +876,35 @@ async fn all_messages_methods_cross_the_encrypted_boundary() {
         let denial = members.get_room_online_count(count(9)).await.unwrap_err();
         assert_eq!(denial.code(), syntra_core::ErrorCode::NotFound);
     }
-    invoke!(
+    authenticated!(
         add_chat_participant,
         AddChatParticipantRequest {
             chat_id: 7,
             user_id: 1,
         }
     );
-    invoke!(
+    authenticated!(
         remove_chat_participant,
         RemoveChatParticipantRequest {
             chat_id: 7,
             user_id: 1,
         }
     );
-    invoke!(
+    authenticated!(
         edit_chat_admin,
         EditChatAdminRequest {
             chat_id: 7,
             user_id: 1,
         }
     );
-    invoke!(
+    authenticated!(
         edit_chat_restricted_scopes,
         EditChatRestrictedScopesRequest {
             chat_id: 7,
             user_id: 1,
         }
     );
-    invoke!(set_history_ttl, SetHistoryTtlRequest { target });
+    authenticated!(set_history_ttl, SetHistoryTtlRequest { target });
     invoke!(
         set_message_pin,
         SetMessagePinRequest {
@@ -876,7 +956,7 @@ async fn all_messages_methods_cross_the_encrypted_boundary() {
         }
     );
     invoke!(set_typing, SetTypingRequest { target, action: 1 });
-    invoke!(
+    authenticated!(
         start_bot,
         StartBotRequest {
             target,
@@ -1008,6 +1088,22 @@ async fn all_messages_methods_cross_the_encrypted_boundary() {
         43 + 4 * usize::from(cfg!(tinkle_async_actions))
             + 2 * usize::from(cfg!(tinkle_room_queries))
     );
+    let mut expected = expected;
+    for method in [
+        "GetScheduledMessages",
+        "CancelScheduledMessages",
+        "CreateChat",
+        "EditChatTitle",
+        "UpdateChatDescription",
+        "AddChatParticipant",
+        "RemoveChatParticipant",
+        "EditChatAdmin",
+        "EditChatRestrictedScopes",
+        "SetHistoryTTL",
+        "StartBot",
+    ] {
+        assert!(expected.remove(&format!("/tinkle.v1.MessagesService/{method}")));
+    }
     assert_eq!(*seen.lock().unwrap(), expected);
     c.close().await;
     server.await.unwrap();

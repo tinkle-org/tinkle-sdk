@@ -79,6 +79,38 @@ fn account_digest(deployment: &str, key: &str) -> String {
     format!("{:x}", hash.finalize())
 }
 
+impl Client {
+    /// Read only the installed local binding, including before a socket is started.
+    /// Callers hold their own read-admission and final-delivery fences.
+    pub(crate) fn local_collection_account(
+        &self,
+        owner: i64,
+    ) -> Result<Option<String>, TinkleError> {
+        let Some(binding) = self.retirement.current() else {
+            return Ok(None);
+        };
+        if binding.user_id != owner || !self.retirement.permits_push(&binding) {
+            return Err(retired());
+        }
+        let incarnation = self
+            .authorization
+            .store_incarnation(binding.store.as_ref())
+            .ok_or(TinkleError::SecureStore)?;
+        let key = profile_key(&binding, &incarnation);
+        if binding
+            .profile
+            .get()
+            .is_some_and(|p| p.key != key || p.revoked.is_cancelled())
+        {
+            return Err(retired());
+        }
+        Ok(Some(account_digest(
+            &binding.trust.outbox_namespace(),
+            &key,
+        )))
+    }
+}
+
 impl Scope {
     async fn capture(client: &Client) -> Result<Self, TinkleError> {
         let (epoch, revision) = client.transfer_application_fence()?;
@@ -227,7 +259,7 @@ impl Scope {
         let mut hints = self.binding.profile.get().map(|p| p.state.subscribe());
         loop {
             if let Some(rx) = &mut hints {
-                rx.wait_for(|(requested, cleared)| requested == cleared)
+                rx.wait_for(Invalidation::settled)
                     .await
                     .map_err(|_| retired())?;
             }
@@ -370,28 +402,78 @@ impl SelfProfileSubscription {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Invalidation {
+    requested: u64,
+    cleared: u64,
+    cache: Option<u64>,
+}
+
+impl Invalidation {
+    fn settled(&self) -> bool {
+        self.requested == self.cleared
+    }
+}
+
 /// Invalidation can only remove data. Its writer survives the originating socket.
 pub(crate) struct ProfileDemand {
     pub(crate) owner: i64,
     pub(crate) db: Arc<Storage>,
     pub(crate) withdrawals: crate::account_sync::Withdrawals,
+    gallery_commands: std::sync::atomic::AtomicUsize,
     deployment: String,
     key: String,
     pub(crate) revoked: CancelToken,
     pub(crate) checkpoint: Arc<Mutex<()>>,
     failed: std::sync::atomic::AtomicBool,
-    // Requested and processed invalidation generations, respectively.
-    state: watch::Sender<(u64, u64)>,
+    state: watch::Sender<Invalidation>,
+    refreshed: std::sync::atomic::AtomicU64,
     runtime: std::sync::Mutex<(Option<RuntimeProof>, usize)>,
     #[cfg(test)]
     pub(crate) finalizing: tokio::sync::Notify,
 }
 
+/// Keep the last confirmed selection intact while the outcome is unknown.
+pub(crate) struct GalleryCommand(Arc<ProfileDemand>);
+
+impl Drop for GalleryCommand {
+    fn drop(&mut self) {
+        self.0
+            .gallery_commands
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl ProfileDemand {
+    pub(crate) fn begin_gallery_command(self: &Arc<Self>) -> GalleryCommand {
+        self.gallery_commands
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        GalleryCommand(self.clone())
+    }
+
+    pub(crate) fn gallery_changing(&self) -> bool {
+        self.gallery_commands
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != 0
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.state.borrow().requested
+    }
+
+    /// Clearing a disclosure and committing its replacement are separate steps.
+    pub(crate) fn current(&self, revision: u64) -> bool {
+        let state = self.state.borrow();
+        self.refreshed.load(std::sync::atomic::Ordering::Acquire) == revision
+            && !self.failed.load(std::sync::atomic::Ordering::Acquire)
+            && state.requested == revision
+            && state.settled()
+    }
+
     pub(crate) async fn negative_ready(&self) -> Result<(), TinkleError> {
         let mut state = self.state.subscribe();
         state
-            .wait_for(|(requested, cleared)| requested == cleared)
+            .wait_for(Invalidation::settled)
             .await
             .map_err(|_| retired())?;
         if self.failed.load(std::sync::atomic::Ordering::Acquire) {
@@ -425,10 +507,9 @@ impl ProfileDemand {
                 .runtime
                 .lock()
                 .map_err(|_| tinkle_sdk_storage::StorageError::CacheScopeChanged)?;
-            let (requested, cleared) = *profile.state.borrow();
             if runtime.0.as_ref() != Some(&expected)
                 || runtime.1 != 0
-                || requested != cleared
+                || !profile.state.borrow().settled()
                 || !profile.withdrawals.settled()
                 || profile.failed.load(std::sync::atomic::Ordering::Acquire)
             {
@@ -483,8 +564,71 @@ impl Client {
 }
 
 impl LiveGeneration {
+    pub(crate) fn billing_hint(&self, entries: &[Update]) {
+        if entries.iter().any(|u| {
+            matches!(
+                u.change,
+                Some(
+                    Change::PaymentChanged(_)
+                        | Change::RefundChanged(_)
+                        | Change::MyEntitlementsChanged(_)
+                        | Change::ReconciliationRequired(_)
+                )
+            )
+        }) {
+            self.billing_changes
+                .fetch_add(2, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     pub(crate) fn profile_hint(&self, entries: &[Update]) {
         self.activity.withdraw(entries);
+        if let Some(scope) = self.inventory.get() {
+            scope.hints(entries);
+        }
+        self.billing_hint(entries);
+        // A manager can lose contributor visibility without a change to the
+        // room total. Invalidate overlapping reads, never infer a new grant.
+        if entries.iter().any(|u| {
+            matches!(
+                u.change,
+                Some(
+                    Change::MyBoostsChanged(_)
+                        | Change::BoostStatusChanged(_)
+                        | Change::MyEntitlementsChanged(_)
+                        | Change::ConversationAccessChanged(_)
+                        | Change::DialogRemoved(_)
+                        | Change::ChatRemoved(_)
+                        | Change::ChatMembersChanged(_)
+                        | Change::ChatMemberPermissionsChanged(_)
+                        | Change::ChatSettingsChanged(_)
+                        | Change::PeerBlockChanged(_)
+                        | Change::PrivacyChanged(_)
+                        | Change::ReconciliationRequired(_)
+                )
+            )
+        }) {
+            self.boost_changes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if entries.iter().any(|u| {
+            matches!(
+                u.change,
+                Some(
+                    Change::PeerBlockChanged(_)
+                        | Change::BotCommandsChanged(_)
+                        | Change::BotLaunchTargetChanged(_)
+                        | Change::BotChanged(_)
+                        | Change::BotPermissionsChanged(_)
+                        | Change::ReconciliationRequired(_)
+                )
+            )
+        }) {
+            self.bot_observations
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.bot_settings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let Some(profile) = self.profile.get() else {
             return;
         };
@@ -502,10 +646,18 @@ impl LiveGeneration {
         let Some(profile) = self.profile.get().cloned() else {
             return;
         };
+        let cache = self.account_incarnation.get().copied();
         let mut start = false;
-        profile.state.send_modify(|(requested, cleared)| {
-            start = requested == cleared;
-            *requested = requested.wrapping_add(1);
+        profile.state.send_if_modified(|state| {
+            // Reconnects share this writer. Don't let an older producer replace a
+            // successor's queued fence, or cause a second write under that fence.
+            if matches!((cache, state.cache), (Some(incoming), Some(last)) if incoming < last) {
+                return false;
+            }
+            start = state.settled();
+            state.cache = cache;
+            state.requested = state.requested.wrapping_add(1);
+            true
         });
         if !start {
             return;
@@ -514,22 +666,33 @@ impl LiveGeneration {
             let principal = format!("user:{}", profile.owner);
             loop {
                 let _checkpoint = profile.checkpoint.blocking_lock();
-                let demand = profile.state.borrow().0;
+                let demand = *profile.state.borrow();
                 if profile.revoked.is_cancelled() {
-                    profile.state.send_modify(|state| state.1 = state.0);
+                    profile
+                        .state
+                        .send_modify(|state| state.cleared = state.requested);
                     return;
                 }
-                let cleared =
+                let cleared = profile.db.invalidate_profile_fenced(
+                    &principal,
+                    &profile.deployment,
+                    &profile.key,
+                    demand.cache,
+                );
+                // A wipe already removed this disclosure. Don't change a successor's
+                // failure barrier based on a superseded write.
+                if !matches!(
+                    cleared,
+                    Err(tinkle_sdk_storage::StorageError::CacheScopeChanged)
+                ) {
                     profile
-                        .db
-                        .invalidate_profile(&principal, &profile.deployment, &profile.key);
-                profile
-                    .failed
-                    .store(cleared.is_err(), std::sync::atomic::Ordering::Release);
+                        .failed
+                        .store(cleared.is_err(), std::sync::atomic::Ordering::Release);
+                }
                 let mut done = false;
                 profile.state.send_modify(|state| {
-                    state.1 = demand;
-                    done = state.0 == demand;
+                    state.cleared = demand.requested;
+                    done = state.settled();
                 });
                 if done {
                     return;
@@ -566,6 +729,7 @@ impl Client {
             Arc::new(ProfileDemand {
                 owner: binding.user_id,
                 db,
+                gallery_commands: Default::default(),
                 withdrawals: Default::default(),
                 deployment: binding.trust.outbox_namespace(),
                 key: profile_key(&binding, &incarnation),
@@ -573,6 +737,7 @@ impl Client {
                 checkpoint: self.checkpoint_save.clone(),
                 failed: Default::default(),
                 state: Default::default(),
+                refreshed: Default::default(),
                 runtime: Default::default(),
                 #[cfg(test)]
                 finalizing: Default::default(),
@@ -598,6 +763,7 @@ impl Client {
         })
         .await?;
         crate::account_sync::Withdrawals::retry(profile, cache);
+        generation.account_updates.require_initial_reads();
         let _ = generation.account_incarnation.set(cache);
         let _ = generation.profile.set(profile.clone());
         Ok(())
@@ -616,18 +782,23 @@ impl Client {
         let mut hints = profile.state.subscribe();
         let mut retry = Duration::from_secs(1);
         loop {
-            let (demand, cleared) = *hints.borrow_and_update();
-            if demand != cleared {
+            let state = *hints.borrow_and_update();
+            if !state.settled() {
                 if hints.changed().await.is_err() {
                     return;
                 }
                 continue;
             }
+            let demand = state.requested;
             let result = tokio::select! { biased;
                 _ = hints.changed() => continue,
                 result = self.refresh_profile(owner, generation, demand) => result,
             };
             if result.is_ok() {
+                profile
+                    .refreshed
+                    .store(demand, std::sync::atomic::Ordering::Release);
+                generation.account_updates.profile_refreshed();
                 retry = Duration::from_secs(1);
                 if hints.changed().await.is_err() {
                     return;
@@ -653,25 +824,41 @@ impl Client {
         self.check_owner_read(Some(owner))?;
         let (key, cache) = scope.key(None).await?;
         let slot = scope.slot(&key).await?;
+        // An InitConnect failure cannot be attributed to the wrapped selector.
+        let (_, initialized) = self.live_conn().await?;
+        if !*tokio::time::timeout(Duration::from_secs(30), initialized.lock())
+            .await
+            .map_err(|_| retired())?
+        {
+            return Err(retired());
+        }
         let row = match self.account().fetch_owner().await {
-            Ok((profile, details)) => Some(ProfileRow {
+            Ok(Some((profile, details))) => ProfileRead::Visible(ProfileRow {
                 phone: profile.phone,
                 display_name: profile.display_name,
                 username: details.username,
                 about: details.about,
             }),
-            Err(e) if e.code() == syntra_core::ErrorCode::NotFound && !e.is_unknown_outcome() => {
-                None
-            }
-            // A withheld or malformed projection cannot preserve a previously visible phone.
+            Ok(None) => ProfileRead::Hidden,
+            Err(
+                e @ TinkleError::Syntra(syntra_core::SyntraError::Rpc {
+                    code: syntra_core::ErrorCode::NotFound,
+                    raw_code: None,
+                    ..
+                }),
+            ) if !e.is_unknown_outcome() => ProfileRead::Hidden,
+            // Withdraw stale data but never certify a malformed read.
             Err(e @ TinkleError::Codec(_)) => {
                 if slot.row.is_some() && scope.key(Some(cache)).await?.0 == key {
-                    scope.commit(slot, None, generation, demand).await?;
+                    scope
+                        .commit(slot, ProfileRead::Invalid, generation, demand)
+                        .await?;
                 }
                 return Err(e);
             }
             Err(e) => return Err(e),
         };
+        self.check_owner_read(Some(owner))?;
         if scope.key(Some(cache)).await?.0 != key {
             return Err(retired());
         }
@@ -679,11 +866,17 @@ impl Client {
     }
 }
 
+enum ProfileRead {
+    Visible(ProfileRow),
+    Hidden,
+    Invalid,
+}
+
 impl Scope {
     async fn commit(
         self: &Arc<Self>,
         slot: ProfileSlot,
-        row: Option<ProfileRow>,
+        row: ProfileRead,
         generation: &Arc<LiveGeneration>,
         demand: u64,
     ) -> Result<(), TinkleError> {
@@ -695,13 +888,16 @@ impl Scope {
             let _socket = scope.client.cloud_commit_guard()?;
             scope.check()?;
             let profile = generation.profile.get().ok_or_else(retired)?;
-            if profile.state.borrow().0 != demand {
+            if profile.revision() != demand {
                 return Err(retired());
             }
-            scope
-                .db
-                .commit_profile(slot, row)
-                .map_err(|_| TinkleError::CursorStore("profile commit failed".into()))?;
+            let current = || profile.revision() == demand && scope.check().is_ok();
+            match row {
+                ProfileRead::Visible(row) => scope.db.commit_profile_read(slot, Some(row), current),
+                ProfileRead::Hidden => scope.db.commit_profile_read(slot, None, current),
+                ProfileRead::Invalid => scope.db.commit_profile(slot, None),
+            }
+            .map_err(|_| TinkleError::CursorStore("profile commit failed".into()))?;
             profile
                 .failed
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -709,5 +905,80 @@ impl Scope {
         })
         .await
         .map_err(|_| TinkleError::CursorStore("profile worker failed".into()))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_profile_hint_keeps_its_cache_fence_across_wipe_and_reconnect() {
+        let db = Arc::new(Storage::open_in_memory().unwrap());
+        let profile = Arc::new(ProfileDemand {
+            owner: 42,
+            db: db.clone(),
+            gallery_commands: Default::default(),
+            withdrawals: Default::default(),
+            deployment: "trust".into(),
+            key: "same".into(),
+            revoked: CancelToken::new(),
+            checkpoint: Default::default(),
+            failed: Default::default(),
+            state: Default::default(),
+            refreshed: Default::default(),
+            runtime: Default::default(),
+            finalizing: Default::default(),
+        });
+        let slot = || db.profile_slot("user:42", "trust", "same").unwrap();
+        let generation = |cache: Option<u64>| {
+            let live = LiveGeneration::new(true, 1);
+            if let Some(cache) = cache {
+                live.account_incarnation.set(cache).unwrap();
+            }
+            assert!(live.profile.set(profile.clone()).is_ok());
+            live
+        };
+        let drain = || async {
+            tokio::time::timeout(Duration::from_secs(5), profile.negative_ready())
+                .await
+                .unwrap()
+                .unwrap();
+        };
+        let old = generation(Some(slot().incarnation));
+        let held = profile.checkpoint.lock().await;
+        old.invalidate_profile();
+        assert_eq!(profile.revision(), 1);
+        db.clear_principal("user:42").unwrap();
+        db.commit_profile(
+            slot(),
+            Some(ProfileRow {
+                phone: "+1234567890".into(),
+                display_name: "replacement".into(),
+                username: None,
+                about: None,
+            }),
+        )
+        .unwrap();
+        let replacement = slot();
+        drop(held);
+        drain().await;
+        let saved = slot();
+        assert_eq!(saved.revision, replacement.revision);
+        assert_eq!(saved.row.unwrap().display_name, "replacement");
+
+        let next = generation(Some(replacement.incarnation));
+        let held = profile.checkpoint.lock().await;
+        old.invalidate_profile();
+        next.invalidate_profile();
+        old.invalidate_profile();
+        drop(held);
+        drain().await;
+        assert_eq!(slot().revision, replacement.revision + 1);
+        assert!(slot().row.is_none());
+
+        generation(None).invalidate_profile();
+        drain().await;
+        assert_eq!(slot().revision, replacement.revision + 2);
     }
 }

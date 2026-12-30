@@ -18,6 +18,8 @@ pub struct Room {
     paired: bool,
     lose_end_reply: bool,
     ended: bool,
+    started_at: prost_types::Timestamp,
+    ended_at: Option<prost_types::Timestamp>,
     kind: i32,
     joined: bool,
     last: i64,
@@ -82,6 +84,8 @@ impl Room {
             paired: false,
             lose_end_reply: false,
             ended: false,
+            started_at: now(),
+            ended_at: None,
             kind: match kind {
                 "voice" => 1,
                 "video" => 2,
@@ -108,11 +112,12 @@ impl Room {
             group_call_id: self.id(),
             target: room(),
             media_kind: self.kind,
-            state: Some(if self.ended {
-                group_call::State::EndedAt(now())
-            } else {
-                group_call::State::StartedAt(now())
-            }),
+            settings: Some(GroupCallSettings::default()),
+            created_at: Some(self.started_at),
+            state: Some(self.ended_at.map_or(
+                group_call::State::StartedAt(self.started_at),
+                group_call::State::EndedAt,
+            )),
             revision: 1 + self.last as u64 + self.ended as u64,
             participants_revision: 1 + self.last as u64 + self.ended as u64,
             creator_user_id: 71,
@@ -367,6 +372,8 @@ impl Room {
                                 },
                                 revision: 1,
                                 role: 2,
+                                joined_at: Some(self.started_at),
+                                restrictions: Some(Default::default()),
                                 media: Some(GroupCallMediaState {
                                     microphone_enabled: id == REMOTE,
                                     camera_enabled: id == REMOTE && self.kind == 2,
@@ -375,7 +382,7 @@ impl Room {
                                 ..Default::default()
                             })
                             .to_vec(),
-                        participants_revision: 1,
+                        participants_revision: self.call().participants_revision,
                         ..Default::default()
                     }
                     .encode_to_vec()
@@ -440,6 +447,7 @@ impl Room {
                     (!self.ended && req!(EndGroupCallRequest).group_call_id == self.id())
                         .then_some(())?;
                     self.ended = true;
+                    self.ended_at = Some(now());
                     self.joined = false;
                     self.tracks.clear();
                     EndGroupCallResponse {

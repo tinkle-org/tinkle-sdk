@@ -7,8 +7,9 @@ use syntra_core::{secure_channel::Mode, ErrorCode};
 use syntra_runtime::HandlerOutcome;
 use tinkle_sdk_schema::{
     methods::{
-        accountservice, authservice as auth, callsservice, connectionservice, contactsservice,
-        helpservice, messagesservice as m, usersservice,
+        accountservice, authservice as auth, boostsservice, callsservice, connectionservice,
+        contactsservice, helpservice, messagesservice as m, paymentsservice, socialservice,
+        stickersservice, usersservice,
     },
     proto::*,
 };
@@ -119,6 +120,18 @@ fn read(rev: i64, method: &str, bytes: &[u8], event: &mut Value) -> Option<Vec<u
         m::GET_RECENT_REACTIONS => {
             GetRecentReactionsRequest::decode(bytes).ok()?;
             GetRecentReactionsResponse::default().encode_to_vec()
+        }
+        boostsservice::GET_BOOST_STATUS => {
+            let req = GetBoostStatusRequest::decode(bytes).ok()?;
+            if req.target?.room != Some(room_query_target::Room::ChatId(81)) {
+                return None;
+            }
+            GetBoostStatusResponse {
+                revision: 1,
+                active_boost_count: 0,
+                shared_pin_limit: 2,
+            }
+            .encode_to_vec()
         }
         m::GET_ROOM_ONLINE_COUNT => {
             let req = GetRoomOnlineCountRequest::decode(bytes).ok()?;
@@ -254,6 +267,15 @@ pub fn reply(
         | connectionservice::KEEP_ALIVE
         | usersservice::GET_USER_COMPLETE
         | accountservice::GET_SESSIONS
+        | boostsservice::GET_BOOST_CONFIGURATION
+        | boostsservice::GET_MY_BOOSTS
+        | paymentsservice::GET_MY_ENTITLEMENTS
+        | paymentsservice::LIST_PAYMENTS
+        | socialservice::LIST_DAILY_FEED
+        | stickersservice::GET_INSTALLED_PACKS
+        | stickersservice::GET_RECENT_STICKERS
+        | stickersservice::GET_FAVORITE_STICKERS
+        | callsservice::LIST_CALL_HISTORY
         | callsservice::LIST_ACTIVE_CALLS => authority.reply(mode, method, bytes),
         m::GET_POLL_RESULTS
         | accountservice::GET_PRIVACY

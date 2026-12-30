@@ -12,7 +12,7 @@ use std::{
 use tinkle_sdk_schema::proto::{
     AppConfigData, GetAppConfigRequest, GetAppConfigResponse, GetConfigResponse,
 };
-use tinkle_sdk_storage::cloud_config::{ConfigRow, ConfigSlot};
+use tinkle_sdk_storage::cloud_config::{ConfigProof, ConfigRow, ConfigSlot};
 use tokio::{sync::watch, time::Instant};
 
 pub(crate) fn namespace(source: &TrustSource) -> String {
@@ -34,19 +34,71 @@ pub struct CloudConfigSummary {
 #[derive(Default)]
 pub(crate) struct RefreshState {
     demand: watch::Sender<u64>,
-    confirmed: Mutex<Option<(u64, i64, Instant)>>,
+    recipient: Mutex<Option<(u64, i64)>>,
+    // Only the committed supervisor registers its status channel. Do not keep
+    // the live connection or manager alive through the generation.
+    scan: std::sync::OnceLock<std::sync::Weak<crate::sync::SyncManager>>,
+    // Bounded cold unread discovery belongs to a single supervisor pass.
+    unread: Mutex<Option<(i64, u64, Option<i64>)>>,
+    confirmed: watch::Sender<Option<(u64, Arc<ConfigProof>, Instant)>>,
 }
 impl RefreshState {
+    pub(crate) fn bind_scan(&self, manager: &Arc<crate::sync::SyncManager>) {
+        self.scan.get_or_init(|| Arc::downgrade(manager));
+    }
+
+    pub(crate) fn unread_after(&self, pass: i64, dialogs: u64) -> Option<i64> {
+        match *self.unread.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some((id, revision, next)) if id == pass && revision == dialogs => next,
+            _ => Some(0),
+        }
+    }
+
+    pub(crate) fn record_unread(&self, pass: i64, dialogs: u64, next: Option<i64>) {
+        *self.unread.lock().unwrap_or_else(|e| e.into_inner()) = Some((pass, dialogs, next));
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        *self.demand.borrow()
+    }
+
     pub(crate) fn hint(&self) {
         self.demand.send_modify(|n| *n = n.wrapping_add(1));
+        if let Some(manager) = self.scan.get().and_then(std::sync::Weak::upgrade) {
+            manager.cloud_status.send_if_modified(|state| {
+                if state.status != crate::CloudSyncStatus::CaughtUp || state.requested {
+                    return false;
+                }
+                state.requested = true;
+                true
+            });
+        }
     }
-    fn fresh(&self, revision: i64) -> bool {
+    // Restarting discovery must not invalidate the same pending pair repeatedly.
+    pub(crate) fn repair(&self, revision: (u64, i64)) {
+        let mut last = self.recipient.lock().unwrap_or_else(|e| e.into_inner());
+        if last.replace(revision) != Some(revision) {
+            self.hint();
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn hints(&self) -> watch::Receiver<u64> {
+        self.demand.subscribe()
+    }
+    #[cfg(test)]
+    pub(crate) fn commits(&self) -> watch::Receiver<Option<(u64, Arc<ConfigProof>, Instant)>> {
+        self.confirmed.subscribe()
+    }
+    pub(crate) fn confirmation(&self) -> Option<Arc<ConfigProof>> {
         self.confirmed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|(n, r, until)| {
-                n == *self.demand.borrow() && r == revision && Instant::now() < until
-            })
+            .borrow()
+            .as_ref()
+            .filter(|(n, _, until)| *n == *self.demand.borrow() && Instant::now() < *until)
+            .map(|(_, proof, _)| proof.clone())
+    }
+    pub(crate) fn fresh(&self, revision: i64) -> bool {
+        self.confirmation()
+            .is_some_and(|p| p.revision() == revision)
     }
 }
 
@@ -96,14 +148,31 @@ async fn load(
     db: Arc<Storage>,
     principal: String,
     deployment: String,
+    installation: Option<String>,
 ) -> Result<ConfigSlot, TinkleError> {
-    tokio::task::spawn_blocking(move || db.config_slot(&principal, &deployment))
-        .await
-        .map_err(|_| storage_error())?
-        .map_err(|_| storage_error())
+    tokio::task::spawn_blocking(move || {
+        db.config_read(&principal, &deployment, installation.as_deref())
+    })
+    .await
+    .map_err(|_| storage_error())?
+    .map_err(|_| storage_error())
 }
 
 impl Client {
+    // Hosts without a protected enrollment still use the socket admission.
+    // A retained binding, when present, must remain live through publication.
+    pub(crate) fn config_owner_current(&self) -> bool {
+        let Some(binding) = self.retirement.current() else {
+            return true;
+        };
+        self.trust_source.try_read().is_ok_and(|source| {
+            matches!(&*source, TrustSource::Returning { trust, enrollment }
+                if enrollment.active_user_id == Some(binding.user_id)
+                    && self.retirement.push_enrollment(trust, binding.user_id, enrollment.binding())
+                        .is_some_and(|active| Arc::ptr_eq(&active, &binding)))
+        })
+    }
+
     /// Local-only; requires the installed enrollment owner even to read a stale row.
     pub async fn cloud_config(
         &self,
@@ -118,23 +187,37 @@ impl Client {
             return Err(TinkleError::Configuration("config owner mismatch".into()));
         }
         let db = self.sqlite_storage().ok_or_else(storage_error)?;
-        let slot = load(db, principal.clone(), self.cloud_namespace.clone()).await?;
+        let installation = if self.committed_sync_enabled() {
+            Some(self.recipient_deployment().await?)
+        } else {
+            None
+        };
         let _commit = self.checkpoint_save.lock().await;
+        let slot = load(
+            db,
+            principal.clone(),
+            self.cloud_namespace.clone(),
+            installation,
+        )
+        .await?;
         if self.principal().await != principal || self.transfer_application_fence()? != fence {
             return Err(storage_error());
         }
-        let Some(row) = slot.row else { return Ok(None) };
+        let Some(row) = &slot.row else {
+            return Ok(None);
+        };
         let service = GetConfigResponse::decode(row.service.as_slice()).map_err(|_| invalid())?;
         if !valid_service(&service) {
             return Err(invalid());
         }
-        let body = cached_app(&row)
-            .and_then(|r| r.config)
-            .ok_or_else(invalid)?;
+        let body = cached_app(row).and_then(|r| r.config).ok_or_else(invalid)?;
         let fresh = self.session_state.generation().is_some_and(|g| {
             self.session_state.active_on(&g)
                 && g.source_revision == fence.1
-                && g.cloud.fresh(row.revision)
+                && self.config_owner_current()
+                && g.cloud
+                    .confirmation()
+                    .is_some_and(|proof| proof.covers(&slot))
         });
         Ok(Some(CloudConfigSummary {
             fresh,
@@ -186,9 +269,15 @@ impl Client {
                     tokio::join!(
                         async {
                             caller.wait_foreground_sync().await;
-                            tokio::join!(caller.cloud_loop(db, &generation, format!("user:{owner}")), caller.profile_loop(&generation, owner));
+                            tokio::join!(
+                                caller.cloud_loop(db, &generation, format!("user:{owner}")),
+                                caller.profile_loop(&generation, owner),
+                                caller.inventory_loop(&generation, owner),
+                                caller.boost_status_loop(&generation, owner),
+                            );
                         },
                         crate::account_sync::run(&caller, &generation, owner),
+                        caller.withdraw_room_statuses(&generation),
                     );
                 } => (),
             }
@@ -213,19 +302,44 @@ impl Client {
                 return;
             }
             match self
-                .refresh_cloud(db.clone(), generation, &principal, unconditional)
+                .refresh_cloud(db.clone(), generation, &principal, demand, unconditional)
                 .await
             {
-                Ok((revision, ttl)) => {
-                    let until = Instant::now() + ttl;
-                    *generation
-                        .cloud
-                        .confirmed
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some((demand, revision, until));
+                Ok((proof, until)) => {
+                    // A demand wake is not a commit. Do not publish a held
+                    // result after this socket or demand has been replaced.
+                    let proof = Arc::new(proof);
+                    if self.session_state.active_on(generation)
+                        && self.config_owner_current()
+                        && generation.cloud.revision() == demand
+                        && self.transfer_application_fence().is_ok()
+                        && !self.is_locally_suspended()
+                        && !self.owner_gone().is_cancelled()
+                        && Instant::now() < until
+                    {
+                        generation.cloud.confirmed.send_replace(Some((
+                            demand,
+                            proof.clone(),
+                            until,
+                        )));
+                    }
                     retry = Duration::from_secs(2);
                     unconditional = false;
-                    tokio::select! { _ = tokio::time::sleep_until(until) => (), _ = hints.changed() => tokio::time::sleep(Duration::from_millis(250)).await }
+                    // Policy is optional. Its failure cannot undo Help or delay a
+                    // new configuration demand. A screen never starts this read.
+                    tokio::select! {
+                        _ = hints.changed() => tokio::time::sleep(Duration::from_millis(250)).await,
+                        _ = async {
+                            if generation.cloud.fresh(proof.revision()) {
+                                let deadline = until.min(Instant::now() + Duration::from_secs(5));
+                                let _ = tokio::time::timeout_at(
+                                    deadline,
+                                    self.refresh_boost_policy(generation, proof, deadline),
+                                ).await;
+                            }
+                            tokio::time::sleep_until(until).await;
+                        } => (),
+                    }
                 }
                 Err(_) => {
                     // A bad not-modified reply recovers with a full read; hints cannot skip backoff.
@@ -237,50 +351,107 @@ impl Client {
         }
     }
 
+    async fn refresh_boost_policy(
+        &self,
+        generation: &Arc<LiveGeneration>,
+        proof: Arc<ConfigProof>,
+        deadline: Instant,
+    ) -> Result<(), TinkleError> {
+        let allowance = self
+            .boosts()
+            .get_boost_configuration(Default::default())
+            .await?;
+        let caller = self.background_clone();
+        let g = generation.clone();
+        let (live, _waiter) = tokio::sync::oneshot::channel::<()>();
+        self.cloud_db(move |db| {
+            proof.commit_boost_policy(db, allowance.extra_shared_pins, || {
+                !live.is_closed()
+                    && Instant::now() < deadline
+                    && g.cloud.fresh(proof.revision())
+                    && caller.transfer_application_fence().is_ok()
+                    && caller.session_state.active_on(&g)
+                    && caller.config_owner_current()
+                    && !caller.is_locally_suspended()
+                    && !caller.owner_gone().is_cancelled()
+            })
+        })
+        .await
+    }
+
     async fn refresh_cloud(
         &self,
         db: Arc<Storage>,
         generation: &Arc<LiveGeneration>,
         principal: &str,
+        demand: u64,
         unconditional: bool,
-    ) -> Result<(i64, Duration), TinkleError> {
-        let slot = load(db.clone(), principal.into(), self.cloud_namespace.clone()).await?;
+    ) -> Result<(ConfigProof, Instant), TinkleError> {
+        if !self.config_owner_current() {
+            return Err(storage_error());
+        }
+        let installation = if self.committed_sync_enabled() {
+            Some(self.recipient_deployment().await?)
+        } else {
+            None
+        };
+        let user = principal.to_owned();
+        let deployment = self.cloud_namespace.clone();
+        let slot = tokio::task::spawn_blocking(move || {
+            db.config_read(&user, &deployment, installation.as_deref())
+        })
+        .await
+        .map_err(|_| storage_error())?
+        .map_err(|_| storage_error())?;
         let prior = slot
             .row
             .as_ref()
             .filter(|_| !unconditional)
             .and_then(cached_app);
         let help = self.help();
-        let (service, app) = tokio::try_join!(
-            help.get_config(Default::default()),
+        let ((service, until), app) = tokio::try_join!(
+            async {
+                let service = help.get_config(Default::default()).await?;
+                if !valid_service(&service) {
+                    return Err(invalid());
+                }
+                // Waiting on the app response must not restart the service TTL.
+                let until = Instant::now() + Duration::from_secs(service.expires.min(86400) as u64);
+                Ok((service, until))
+            },
             help.get_app_config(GetAppConfigRequest {
                 hash: prior.as_ref().map(|r| r.hash)
             })
         )?;
-        if !valid_service(&service) {
+        if Instant::now() >= until {
             return Err(invalid());
         }
         let app = full_reply(app, prior)?;
-        let ttl = Duration::from_secs(service.expires.min(86400) as u64);
         let revision = rand::random();
         let row = ConfigRow {
             revision,
             service: service.encode_to_vec(),
             app_response: app.encode_to_vec(),
         };
-        let guard = self.checkpoint_save.clone().lock_owned().await;
-        self.transfer_application_fence()?;
-        if !self.session_state.active_on(generation) || self.principal().await != principal {
+        if self.principal().await != principal {
             return Err(storage_error());
         }
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            db.commit_config(slot, row)
-        })
-        .await
-        .map_err(|_| storage_error())?
-        .map_err(|_| storage_error())?;
-        Ok((revision, ttl))
+        let caller = self.background_clone();
+        let g = generation.clone();
+        let proof = self
+            .cloud_db(move |db| {
+                db.commit_config_fenced(slot, row, || {
+                    *g.cloud.demand.borrow() == demand
+                        && Instant::now() < until
+                        && caller.transfer_application_fence().is_ok()
+                        && caller.session_state.active_on(&g)
+                        && caller.config_owner_current()
+                        && !caller.is_locally_suspended()
+                        && !caller.owner_gone().is_cancelled()
+                })
+            })
+            .await?;
+        Ok((proof, until))
     }
 }
 

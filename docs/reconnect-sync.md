@@ -4,7 +4,7 @@
 
 Every new transport connection requires a new Syntra handshake with
 fresh channel proof under the explicit trust source. The `request_id` space dies with the
-connection; subscriptions, live state, and in-flight RPCs do not
+connection; transport subscriptions, live state, and in-flight RPCs do not
 survive.
 
 On transport loss, an in-flight RPC can report `UNAVAILABLE` with unknown
@@ -50,6 +50,11 @@ fetch. Confirmation results never patch the complete list. Hosts render the
 retained projection and use targeted confirmation/revocation under
 [the session-review contract](device-enrollment.md#session-review-and-state).
 
+Withdrawing the [enrollment source](../crates/tinkle-sdk/src/retirement.rs)
+clears the matching review before socket teardown. Even an unread snapshot
+is replaced with `sessions: None`; late replies cannot restore it. This does
+not itself indicate sign-out.
+
 `crates/tinkle-sdk-schema/src/sync.rs` dispatches runtime notifications by exact typed
 `Any` URL: `SessionChanged` demands review refresh. It is not a durable journal
 event or authorization proof; malformed recognized payloads are discarded.
@@ -66,12 +71,98 @@ and repeat the query on change. Neither operation requests synchronization.
 | --- | --- |
 | `connect()` alone | Establishes a manual connection. Admitted updates can write SQLite and record repair demand, but connecting alone does not start the repair supervisor. |
 | `start(targets)` | Rechecks hinted dialog removals and scans unfiltered `GetDialogs` on dialog invalidation. Runs pending message repairs even for targets outside `targets` and the dialog list. Does not start account-wide history discovery. |
-| `start_foreground_sync()` | Uses the same supervisor for account-wide discovery and the same message repair queue. Also enables the configuration reader and [room sampling](chat-queries.md#live-activity-and-online-counts). |
+| `start_foreground_sync()` | Uses the same supervisor for account-wide discovery and the same message repair queue. Also enables configuration, [boost policy](chat-queries.md#boost-policy) and [room sampling](chat-queries.md#live-activity-and-online-counts). |
 
 Dialog hints can coalesce. Ordinary supervised repair retries failed reads and
 checks for newer demand. During foreground discovery, a changed dialog revision
 restarts discovery without discarding queued target work or history offsets.
 An explicit removal still needs an [authoritative recheck](chat-queries.md#connected-list-invalidation).
+
+After each committed configuration pair, the supervisor makes one bounded
+`GetBoostConfiguration` read. Its result is optional display data, not part
+of the paired configuration proof or a condition for `CaughtUp`. A newer
+configuration demand cancels the read. Only the original account, deployment,
+cache incarnation and configuration can publish the result.
+
+The [private inventory reader](chat-queries.md#owner-boost-inventory) runs
+independently on foreground startup, reconnect and owner invalidation. It
+checks `GetMyEntitlements` and `GetMyBoosts` on the same authenticated
+connection. Only the supported LAB partition and matching coverage deadline
+can publish. An owner or entitlement hint raises its own revision floor.
+A new assignment still requires a separate preflight; an exact retained
+retry uses the original request. No room read follows from the slot alone.
+
+With [recipient admission](../crates/tinkle-sdk/src/updates/benefits.rs),
+the pinned LAB owner must also be rebuilt after the initial cut and each
+reset. Discovery alone cannot release that checkpoint. The supervisor reads
+coverage and the owner's inventory without waiting for a new hint, then
+commits the paired evidence, typed snapshot and build completion together.
+A denial cannot confirm an empty slot. Reopening an interrupted build
+requires fresh reads, not another starting cut. Production recipient
+admission remains disabled.
+
+The [billing history worker](../crates/tinkle-sdk/src/updates/ledger.rs)
+shares the validated LAB coverage observation. It traverses up to ten pages
+of 100 payments, then checks eight exact payment selectors per turn and
+each linked refund. A previously verified but unlisted ID still needs an
+exact check; it cannot acquire a display position from that check. Both
+the recipient worker and display reader check the other writer's revision
+and payment/refund identity before following a link, and again at commit.
+The [local display](chat-queries.md#private-billing-history) is independent
+of purchase processing, store restoration and recipient progress.
+
+The foreground [room status reader](chat-queries.md#room-boost-status)
+selects bounded pages of cached dialogs independently of screen attachment.
+Hints can raise a room's minimum revision or withdraw its display. Pending
+withdrawals and retry delays survive a socket change, but a display grant
+does not. Discovery from cached dialogs does not cover every authorized room.
+
+### Explicit demand and scan status
+
+After private admission, even a resumed position needs a confirmed profile
+reread and completed directory and settings sweeps on the current socket.
+An unchanged terminal response cannot release a pending repair. A later
+account hint can retire a previously published `CaughtUp` without a dialog
+change. Both [status reads and subscriptions](../crates/tinkle-sdk/src/sync_status.rs)
+check those owners again. This does not turn an ordinary foreground scan
+into a recipient pass.
+
+`Client::request_sync(owner: i64).await` asks the running foreground supervisor
+for a new pass. `Ok(())` means it accepted the wake, **not** that reads finished.
+Requests before the next pass coalesce. A request during a read remains pending;
+the earlier pass cannot establish `CaughtUp` for it. Demand belongs to this
+connection. A new connection runs its own foreground scan. The request neither
+starts a client nor retries a mutation or enables recipient recovery.
+
+Use the positive installed user ID. Wrong owner, missing ACTIVE enrollment or
+sign-out fails with `SignedOut`; an offline or suspended owner gets `NotConnected`.
+A connected manual or ordinary supervised client gets `Sync` without foreground
+admission. A changed scope or wiped cache invalidates the request. SQLite errors
+are `CursorStore`. No error schedules a fallback call.
+
+`Client::subscribe_sync_status(owner: i64).await` returns a `SyncStatusSubscription`
+for one installed account and SQLite incarnation. Its first `next().await` returns
+the current `CloudSyncStatus`; later pulls wait for distinct values and can skip
+intermediate states. `Unknown` includes offline and suspended intervals. `Scanning`,
+`CatchingUp`, `Failed` and `CaughtUp` describe only the [foreground scan](#foreground-scan).
+Neither attachment nor polling requests a scan or consumes application events.
+Use chat and account revisions to reread committed data.
+
+Transport loss reports `Unknown` while retirement observation is pending. The
+same subscription resumes on authenticated reconnect with unchanged enrollment
+and cache. An authorization denial ends the subscription even if retirement
+has not been confirmed.
+
+One pull may wait per handle. `stop()` is synchronous, idempotent and wakes only
+that handle. `Ok(None)` is terminal, including after client stop, foreground
+suspension, source invalidation (even for the same user ID), logout, or a detected
+wipe. Attach again after resume. Detach on runtime teardown and
+check the original admission again before delivering queued callbacks.
+
+In a protected recipient pass, a socket must finish its own initial account
+and profile reads. A later directory, preference or profile invalidation
+can change an already delivered `CaughtUp` to `CatchingUp` without a
+dialog change. An unchanged poll cannot complete those reads.
 
 ### Message updates and repair
 
@@ -98,13 +189,67 @@ The supervisor claims outstanding targets for `ListMessageChanges` and
 clears only when both reads finish for that pass. New demand invalidates an
 in-flight claim; interrupted work can be reclaimed after restart.
 
-In contrast, [test-only recipient catch-up](rpc-inventory.md#recipient-catch-up--internal-rust-experiment-only)
+In contrast, [privately admitted recipient catch-up](rpc-inventory.md#recipient-catch-up--internal-rust-experiment-only)
 validates the whole page before committing message changes, requested reads,
 and the next checkpoint together. The [message fixtures](../crates/tinkle-sdk/src/updates/message_tests.rs)
 exercise typed replies, reordered live notifications, and recipient rollback
 separately.
 
 ### Foreground scan
+
+The following entry points can create discovery or repair work. A cache
+admission check named after an RPC is not a network dispatch.
+
+| Cause | Owner and scope |
+| --- | --- |
+| Start on a live session, cold start, foreground resume, reconnect or cache replacement | The [account supervisor](../crates/tinkle-sdk/src/cloud.rs) starts a new pass. A retired socket cannot finish a later pass. |
+| Explicit `request_sync` | Wake the current supervisor. Repeated demand coalesces, but a wake arriving during a read survives that read. |
+| Dialog, draft, placement or removal invalidation | The dialog owner checks named removals and repeats unfiltered discovery when the revision changes. It never infers a removal from an omitted row. |
+| History hints, exact message changes, tracked targets or interrupted work | The [repair queue](../crates/tinkle-sdk/src/updates/messages.rs) and journal owner select the affected conversations. Foreground discovery also schedules journal and history turns for discovered targets. |
+| Protected account startup, catalog invalidation and missing installed members | The [catalog worker](../crates/tinkle-sdk/src/updates/stickers.rs) checks shared pack order, recents and favorites, then selects one missing detail per turn. It never downloads sticker files. |
+| Protected account startup and call changes | The [call reader](../crates/tinkle-sdk/src/updates/calls/lists.rs) checks history and active direct calls independently. It cannot ring, negotiate or join a call. Only confirmed history deletions install durable deletion guards. |
+| Protected account startup, Daily changes and expiry | The [tray reader](../crates/tinkle-sdk/src/updates/daily_tray.rs) walks at most ten pages of 100 authors and rechecks each group in request order. An incomplete traversal never publishes a prefix. Expiry or session loss withdraws the ordering. |
+| Protected account startup, reconnect and ledger invalidation | The [history worker](../crates/tinkle-sdk/src/updates/ledger.rs) needs current authorized coverage evidence before listing or rechecking exact payments. History withdrawal does not imply a refund. |
+| Incomplete page or failed commit | Resume only the last durable range. A withheld history boundary cannot complete coverage. |
+| Local list, history, search, paging, revision or status observation | No discovery or network fallback, including a cache miss. Explicit command readback is a separate path. |
+
+The [isolated recovery tests](../crates/tinkle-sdk/src/updates/incremental_tests.rs)
+also distinguish initial and replacement builds from reuse of a settled local
+view. A reset, admission withdrawal or missing coverage must not silently
+reuse a prior scan. These tests do not grant deployment capability.
+
+A live group-call access change invalidates the in-flight group read and
+any earlier staged reset result before waiting for SQLite. A failed write
+keeps the withdrawal pending, even on a quiet poll. More than 128 distinct
+pending groups withdraw all private group and invitation evidence. The
+[next socket](../crates/tinkle-sdk-storage/src/updates/calls.rs) distrusts
+this evidence even if the previous process could not persist a withdrawal.
+It retains direct-call progress and revision floors. An interrupted build
+requires a fresh group read before releasing that group.
+
+The private [admission check](../crates/tinkle-sdk/src/cloud/admission.rs)
+requires an unexpired local grant matching the account, enrollment, database
+and cache. It distinguishes a new allocation from an existing checkpoint.
+Permission to consume recipient pages does not permit skipping discovery.
+Only a settled list with complete retained journal and history evidence can
+be reused. An eligible history-only round rearms just the named targets;
+quiet or filtered polls do not discharge those repairs. A changed head or
+lost boundary needs fresh discovery. Neither a restored checkpoint nor a
+peer response can supply the grant. No issuer is installed.
+
+For a complete page containing only `DialogChanged`, a previously settled
+view can use one unfiltered replacement list of at most 100 dialogs. Every
+named dialog must be present, all heads and the exact set must match, and
+the original history scans must still be complete. A continuation, changed
+head, missing journal or interruption leaves full discovery pending. Even a
+successful replacement requires another terminal poll. Removing or rewinding
+a journal cursor retires its completion stamp; hydration cannot restore it.
+An empty room still needs an explicit terminal journal and history result.
+Before the list completes, Rust binds even a body-less dialog to the current
+projection generation. This preserves a real zero cursor across a quiet
+restart without creating one on the strength of the list alone.
+These [rechecks](../crates/tinkle-sdk-storage/src/updates/history.rs) do not
+apply to ordinary foreground startup.
 
 With foreground sync enabled, each ACTIVE Returning generation scans
 unfiltered `GetDialogs` with `hash=0`,
@@ -118,9 +263,12 @@ tombstones and revision floors as other snapshots. No attachment download or
 message submission is part of the scan. After interruption, rediscovery resumes
 the unfinished tail, then revisits the head for arrivals during the interruption.
 
-`cloud_sync_status()` reports `CaughtUp` only for
-an exhausted discovery pass whose queued targets all have explicit journal
-and history boundaries on the current connection. It is not a server snapshot
+`cloud_sync_status()` reports `CaughtUp` only after discovery and repair
+admission finish and queued targets reach explicit journal and history
+boundaries on the current connection. A pending wake or newer message or
+dialog hint changes an otherwise current `CaughtUp` to `CatchingUp`.
+The [recipient completion checks](rpc-inventory.md#recipient-completion-test-only)
+do not apply to public foreground sync. `CaughtUp` is not a server snapshot
 or proof that no later changes exist. A missing boundary with no usable next
 offset remains `Unknown`; failed reads/commits retry without discarding other
 targets' work. Offline, suspended, manual and pre-admission clients report
@@ -151,39 +299,47 @@ cursor checkpoints and uncertain mutations must not be carried into fresh state.
    limit}` pages over Syntra unary RPC on the encrypted native TCP connection. The journal
    keeps mutations at acceptance order; `after_accept_seq` is the
    exclusive lower bound (zero requests everything retained).
-4. Validate each page (`validate_changes_page`): changes ascend strictly
-   above `after_accept_seq`; `last_accept_seq` never moves backward (it
-   equals the last change's `accept_seq` on a non-empty page and echoes
-   `after_accept_seq` on an empty one); edited changes carry the current
-   body while deleted/revoked changes carry identity and kind only; an
-   empty page must never claim `more_available`.
-5. `more_available` is authoritative when the wire carries it: `Some(true)`
-   confirms a next page (request it from `last_accept_seq`); `Some(false)`
-   confirms caught up to the retained head. Absence is never read as caught
-   up, yet it is not paged through forever either: the client performs one
-   bounded re-page from `last_accept_seq` and then stops, treating the
-   journal as unreported rather than complete. A short page never implies
-   completion on its own.
+4. [Validate the whole page](../crates/tinkle-sdk-schema/src/sync.rs) before
+   applying it. Mutation positions must ascend strictly above `after_accept_seq`.
+   The processed boundary `last_accept_seq` must cover the request cursor and
+   every returned marker. It can advance past the last visible marker, even
+   when filtering leaves no markers. An empty page that echoes the request
+   cursor cannot report `more_available=true`.
+
+   [SQLite reconciliation](../crates/tinkle-sdk/src/client.rs) commits at most
+   200 markers per transaction. Each intermediate shard commits its effects
+   and last marker position together. Only the final shard commits the page's
+   `last_accept_seq`, including an advancing empty page. After interruption,
+   resume from the last committed position. A replacement connection or cache
+   generation cannot adopt a held shard from the old one. See the
+   [journal fixtures](../crates/tinkle-sdk/tests/journal.rs).
+5. Request the next page from `last_accept_seq` when `more_available` is
+   `Some(true)`. `Some(false)` means no further settled retained positions are
+   currently available. A pending mutation can hold back the boundary; poll
+   again from that cursor. Absence means unknown, regardless of page length.
+   Manual reconciliation allows one extra request for an unreported continuation
+   per run. The foreground scan schedules another turn after an unreported
+   nonempty page and retries an unreported empty page as `Unknown`.
 6. Order distinct messages by conversation-local `accept_seq`, assigned once on
     acceptance and stable across edits. Copies of one body compare `body_revision`
     when both report it, otherwise only `edit_date`: a later date wins and absence
     never beats a dated copy. Acceptance positions never rank body freshness.
     Winning bodies replace their file-reference set atomically; stale bodies cannot
     add references. Dialog touches select acceptance order, not numeric message IDs.
-    Retention windows may drop older journal positions
-   entirely: a page that starts higher than the requested bound does not
-   imply the skipped past was disclosed — full-history repair stays the
-   responsibility of history fetches, not of the journal alone.
+    Filtering, retention and settled positions without mutations can all leave
+    gaps. Neither a gap nor journal exhaustion proves a message absent or
+    establishes [history coverage](chat-queries.md#coverage-and-continuations).
 7. The SDK hydrates bodies with `GetMessages` in batches of up to 100 IDs
    for one target. Omission is not proof of deletion. The SDK applies the
    freshness rules above and uses `ListMessageChanges` for edits and
    removals rather than diffing fetched bodies.
    An explicit `body_invalidated=true` nonterminal marker is different from an
    omitted fetch result: it authorizes identity-only eviction at its positive
-   `message_revision`, with no body or new presentation values. Reconciliation
-   does not fetch that withheld body. SQLite schema v9 atomically advances the
-   cursor, removes old bodies/file references, and retains a nonterminal revision
-   floor. Older or unversioned cache writes cannot restore the evicted body;
+   `message_revision`, with no body or new presentation values. The marker
+   does not trigger a body lookup. In the same transaction as the shard cursor,
+   SQLite removes bodies and file references at or below that revision and
+   retains a nonterminal floor across restart. Older or unversioned cache
+   writes cannot restore the evicted body;
    a later authorized same-or-newer revision may hydrate. This never inserts a
    permanent viewer-deletion tombstone. Explicit Deleted/Revoked markers remain
    terminal and cannot be undone by later snapshots.

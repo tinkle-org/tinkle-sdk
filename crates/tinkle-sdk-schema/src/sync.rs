@@ -25,7 +25,9 @@ pub const MAX_TARGET_CHANGES_LIMIT: i32 = 500;
 use prost::Message as _;
 use thiserror::Error;
 
+mod recipient;
 mod selectors;
+pub use recipient::{recipient_policy, RecipientPolicy};
 
 use crate::proto::{
     target, ListMessageChangesResponse, Message as TinkleMessage, Target, TargetChange,
@@ -83,6 +85,38 @@ pub const CALL_UPDATE_URL: &str = "type.tinkle.org/syntra/call-updates/v2/tinkle
 /// SDK application binding, not a replacement interpretation of the legacy Any URL.
 pub const DIALOG_UPDATE_URL: &str = "type.tinkle.org/syntra/dialog-updates/v2/tinkle.v1.Update";
 
+/// Check a single raw Update before decoding can merge its selectors. A lone
+/// unknown change is opaque; admission and typed validation remain with the caller.
+#[doc(hidden)]
+pub fn validate_update_selectors(bytes: &[u8]) -> Result<(), SyncError> {
+    selectors::check(selectors::Shape::Update, bytes)
+}
+
+/// Check a native query or cancellation selector before decoding can combine
+/// separate keys or targets. Field order is not part of selector identity.
+#[doc(hidden)]
+pub fn validate_action_selector(method: &str, bytes: &[u8]) -> Result<(), SyncError> {
+    let rpc = crate::methods::RPC_INVENTORY
+        .iter()
+        .find(|rpc| rpc.path == method)
+        .ok_or_else(|| SyncError::Malformed("unknown action selector".into()))?;
+    crate::wire::validate_message(rpc.input_type, bytes)?;
+    selectors::check(selectors::Shape::Leaf(rpc.input_type), bytes)
+}
+
+/// Keep the original marker bytes available until optional presentation is isolated.
+fn live_update(bytes: &[u8]) -> Result<crate::proto::Update, SyncError> {
+    if let Some(raw) = selectors::checked_update_marker(bytes)? {
+        return Ok(crate::proto::Update {
+            change: Some(crate::proto::update::Change::MessageChanged(
+                selectors::decode_marker(raw)?,
+            )),
+        });
+    }
+    crate::proto::Update::decode(bytes)
+        .map_err(|_| SyncError::Malformed("invalid live update".into()))
+}
+
 /// Dispatch by exact Any type URL, never by trying unrelated protobuf decoders.
 pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
     let Ok(any) = prost_types::Any::decode(payload) else {
@@ -90,9 +124,11 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
     };
     use selectors::{check, Shape};
     check(Shape::Any, payload)?;
+    let check_leaf = |name| check(Shape::Leaf(name), &any.value);
     #[cfg(tinkle_async_actions)]
     macro_rules! hint {
         ($ty:ident, $valid:expr) => {{
+            check_leaf(concat!(".tinkle.v1.", stringify!($ty)))?;
             let value = crate::proto::$ty::decode(any.value.as_slice())
                 .map_err(|_| SyncError::Malformed("invalid action hint".into()))?;
             if !($valid)(&value) {
@@ -102,8 +138,8 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
         }};
     }
     macro_rules! leaf {
-        ($ty:ident $(, $shape:ident)?) => {{
-            $(check(Shape::$shape, &any.value)?;)?
+        ($ty:ident) => {{
+            check_leaf(concat!(".tinkle.v1.", stringify!($ty)))?;
             crate::proto::$ty::decode(any.value.as_slice())
                 .map(|leaf| {
                     Notification::DialogUpdate(Box::new(crate::proto::Update {
@@ -117,9 +153,7 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
         "type.googleapis.com/tinkle.v1.Update"
         | "type.googleapis.com/tinkle.v1.ConnectivityChanged" => Ok(Notification::UnselectedUpdate),
         DIALOG_UPDATE_URL => {
-            check(Shape::Update, &any.value)?;
-            let update = crate::proto::Update::decode(any.value.as_slice())
-                .map_err(|_| SyncError::Malformed("invalid current dialog update".into()))?;
+            let update = live_update(&any.value)?;
             crate::activity::validate_live(&update, &any.value)?;
             Ok(Notification::DialogUpdate(Box::new(update)))
         }
@@ -143,41 +177,37 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
         "type.googleapis.com/tinkle.v1.ContentSettingsChanged" => leaf!(ContentSettingsChanged),
         "type.googleapis.com/tinkle.v1.ProfilePhotosChanged" => leaf!(ProfilePhotosChanged),
         "type.googleapis.com/tinkle.v1.ReconciliationRequired" => {
-            crate::proto::ReconciliationRequired::decode(any.value.as_slice())
-                .map(|_| Notification::ReconciliationRequired)
-                .map_err(|_| SyncError::Malformed("invalid ReconciliationRequired".into()))
+            check_leaf(".tinkle.v1.ReconciliationRequired")?;
+            Ok(Notification::ReconciliationRequired)
         }
-        "type.googleapis.com/tinkle.v1.DialogRemoved" => leaf!(DialogRemoved, TargetOnly),
+        "type.googleapis.com/tinkle.v1.DialogRemoved" => leaf!(DialogRemoved),
         "type.googleapis.com/tinkle.v1.DraftChanged" => leaf!(DraftChanged),
         "type.googleapis.com/tinkle.v1.ReadStateChanged" => leaf!(ReadStateChanged),
         "type.googleapis.com/tinkle.v1.UnreadMentionsChanged" => leaf!(UnreadMentionsChanged),
         "type.googleapis.com/tinkle.v1.UnreadReactionsChanged" => leaf!(UnreadReactionsChanged),
-        "type.googleapis.com/tinkle.v1.MessageAdded" => leaf!(MessageAdded, Disclosure),
+        "type.googleapis.com/tinkle.v1.MessageAdded" => leaf!(MessageAdded),
         "type.googleapis.com/tinkle.v1.MessageAccepted" => leaf!(MessageAccepted),
         "type.googleapis.com/tinkle.v1.ThreadChanged" => leaf!(ThreadChanged),
-        "type.googleapis.com/tinkle.v1.MessageEdited" => leaf!(MessageEdited, Disclosure),
-        "type.googleapis.com/tinkle.v1.MessagesRemoved" => leaf!(MessagesRemoved, Removals),
+        "type.googleapis.com/tinkle.v1.MessageEdited" => leaf!(MessageEdited),
+        "type.googleapis.com/tinkle.v1.MessagesRemoved" => leaf!(MessagesRemoved),
         "type.googleapis.com/tinkle.v1.HistoryChanged" => leaf!(HistoryChanged),
         "type.googleapis.com/tinkle.v1.ConversationAccessChanged" => {
-            leaf!(ConversationAccessChanged, TargetOnly)
+            leaf!(ConversationAccessChanged)
         }
-        "type.googleapis.com/tinkle.v1.PollChanged" => leaf!(PollChanged, Disclosure),
+        "type.googleapis.com/tinkle.v1.PollChanged" => leaf!(PollChanged),
         "type.googleapis.com/tinkle.v1.MessageReactionsChanged" => {
-            leaf!(MessageReactionsChanged, Disclosure)
+            leaf!(MessageReactionsChanged)
         }
         "type.googleapis.com/tinkle.v1.MessagePinsChanged" => leaf!(MessagePinsChanged),
         "type.googleapis.com/tinkle.v1.ConfigurationChanged" => {
-            crate::proto::ConfigurationChanged::decode(any.value.as_slice())
-                .map(|_| Notification::ConfigurationChanged)
-                .map_err(|_| SyncError::Malformed("invalid ConfigurationChanged".into()))
+            check_leaf(".tinkle.v1.ConfigurationChanged")?;
+            Ok(Notification::ConfigurationChanged)
         }
         CALL_UPDATE_URL => {
             if any.value.len() > 16 * 1024 {
                 return Err(SyncError::Malformed("oversize call update".into()));
             }
-            crate::proto::Update::decode(any.value.as_slice())
-                .map(|update| Notification::CallUpdate(Box::new(update)))
-                .map_err(|_| SyncError::Malformed("invalid call update".into()))
+            Ok(Notification::CallUpdate(Box::new(live_update(&any.value)?)))
         }
         #[cfg(tinkle_async_actions)]
         "type.googleapis.com/tinkle.v1.SendStatusChanged" => {
@@ -244,9 +274,8 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
                 && v.representation_revision > 0
         ),
         "type.googleapis.com/tinkle.v1.MessageChanged" => {
-            check(Shape::Marker, &any.value)?;
-            let mut value = crate::proto::MessageChanged::decode(any.value.as_slice())
-                .map_err(|_| SyncError::Malformed("invalid MessageChanged".into()))?;
+            check_leaf(".tinkle.v1.MessageChanged")?;
+            let value = selectors::decode_marker(&any.value)?;
             let kind = TargetChangeKind::try_from(value.change_kind)
                 .map_err(|_| SyncError::InvalidUpdate("invalid message hint kind".into()))?;
             #[cfg(tinkle_async_actions)]
@@ -265,17 +294,10 @@ pub fn notification(payload: &[u8]) -> Result<Notification, SyncError> {
                     "invalid message hint identity".into(),
                 ));
             }
-            // Bad/unsupported presentation cannot suppress valid reconciliation or create a body.
-            if value.reaction_effect.as_ref().is_some_and(|e| {
-                kind != TargetChangeKind::Reaction
-                    || value.body_invalidated
-                    || !valid_reaction_effect(e)
-            }) {
-                value.reaction_effect = None;
-            }
             Ok(Notification::MessageChanged(value))
         }
         "type.googleapis.com/tinkle.v1.SessionChanged" => {
+            check_leaf(".tinkle.v1.SessionChanged")?;
             let value = crate::proto::SessionChanged::decode(any.value.as_slice())
                 .map_err(|_| SyncError::Malformed("invalid SessionChanged".into()))?;
             if !session_id(&value.session_id) {

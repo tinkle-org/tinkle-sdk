@@ -39,15 +39,12 @@ subscription RPC. A producer must opt in; v1 and unversioned envelopes are ignor
 before payload decoding. Typed mutation replies select `updates` by field and
 require the matching server contract.
 
-Chorus `c01683d4`'s `presentation/client-api/internal/native/delivery.go`
-uses `anypb.New(m)`, which normally emits `type.googleapis.com/<full message name>`.
-Packing `CallChanged` that way carries a **leaf**, while packing `Update` uses
-the ambiguous replay-era name. Neither is this live binding. No call push producer
-was found in that checkout. For interoperation the backend must explicitly set
-the URL above, wrap the leaf in the corresponding current `Update.change`, and
-deliver only to freshly authorized recipient sockets (selected endpoint for private
-signals/connection hints). The Rust direct-call lab does this; it is not evidence
-of deployment support. There is no fallback alias or byte-sniffing decoder.
+Neither a bare `CallChanged` nor a generic `type.googleapis.com/tinkle.v1.Update`
+identifies this live binding. A producer must set the exact URL above, wrap the
+leaf in the corresponding `Update.change`, and deliver only to currently
+authorized sockets (the selected endpoint for private signals or connection
+hints). The Rust direct-call lab exercises this contract, not deployment
+support. There is no fallback alias or byte-sniffing decoder.
 
 Both inputs reduce to one pending reread per connection. Only bounded identity,
 revision/generation and terminal markers survive decoding; no call snapshot, room

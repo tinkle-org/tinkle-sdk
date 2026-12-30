@@ -186,13 +186,13 @@ async fn recent_reaction_replacements_only_invalidate_after_commit() {
     let choice = RecentReaction::Plain {
         emoticon: "⭐".into(),
     };
-    for items in [vec![choice], vec![]] {
+    for (token, items) in [(b"updated".as_slice(), vec![choice]), (b"cleared", vec![])] {
         let applied = Applied {
             recent_reactions: Some(RecentReactions::new(items).unwrap()),
             ..Default::default()
         };
         let page = || Transition::Page {
-            next: b"updated",
+            next: token,
             partial: false,
             applied: &applied,
         };

@@ -35,6 +35,18 @@ fn main() {
     if room_queries {
         println!("cargo:rustc-cfg=tinkle_room_queries");
     }
+    const BOOST_REJECTION: &str = "TINKLE_SCHEMA_CANDIDATE_BOOST_REJECTION";
+    println!("cargo:rerun-if-env-changed={BOOST_REJECTION}");
+    println!("cargo:rustc-check-cfg=cfg(tinkle_boost_rejection)");
+    println!("cargo:rustc-check-cfg=cfg(tinkle_channel_usernames)");
+    match std::env::var(BOOST_REJECTION).as_deref() {
+        Err(std::env::VarError::NotPresent) => (),
+        Ok("1") if candidate && room_queries => {
+            println!("cargo:rustc-cfg=tinkle_boost_rejection");
+            println!("cargo:rustc-cfg=tinkle_channel_usernames");
+        }
+        _ => panic!("invalid boost rejection capability; use the isolated offline generator"),
+    }
     // Historical cfg names: these describe the schema shape, not its registry source.
     for capability in ["tinkle_schema_candidate", "tinkle_async_actions"] {
         println!("cargo:rustc-check-cfg=cfg({capability})");

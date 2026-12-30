@@ -304,14 +304,16 @@ impl ChannelRepair {
         self.rows.iter().map(|row| row.id).collect()
     }
 
-    /// None discards non-channel work. A valid exact response may withhold a
-    /// previously visible revision, but only an explicit removal can tombstone it.
+    /// A valid exact response may withhold a previously visible revision,
+    /// but only an explicit removal can tombstone it. None retains the work.
     pub fn finish(
         self,
         db: &Storage,
-        mut page: Option<CacheOps>,
+        page: Option<CacheOps>,
         current: impl FnOnce() -> bool,
     ) -> Result<(), StorageError> {
+        // Classification alone is never evidence for an exact selector.
+        let mut ops = page.ok_or(StorageError::CacheScopeChanged)?;
         let mut conn = db.lock()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let f = &self.fence;
@@ -324,12 +326,6 @@ impl ChannelRepair {
         {
             return Err(StorageError::CacheScopeChanged);
         }
-        if page.is_none() {
-            tx.execute(
-                "DELETE FROM channel_scans_v1 WHERE principal=? AND deployment=? AND target=?",
-                params![p, self.deployment, key],
-            )?;
-        }
         let mut unversioned = Vec::new();
         for row in &self.rows {
             let id = row.id;
@@ -339,68 +335,66 @@ impl ChannelRepair {
             )? != 1 {
                 return Err(StorageError::CacheScopeChanged);
             }
-            if let Some(ops) = &mut page {
-                if let Some(m) = ops.messages.iter().find(|m| m.message_id == id) {
-                    if row.sender.is_some_and(|s| s != m.from_id)
-                        || row.sequence.is_some() && row.sequence != m.accept_seq
-                    {
-                        return Err(StorageError::CacheScopeChanged);
-                    }
-                } else if !ops.body_invalidations.iter().any(|(_, i, _)| *i == id) {
-                    // An uncached identity may have been hydrated since selection. No
-                    // prior clock means that copy cannot prove it is newer. Otherwise
-                    // keep the original clock so a genuinely newer revision survives.
-                    let revision = match row.revision {
-                        Some(rev) => Some(rev),
-                        None if row.sender.is_none() => tx.query_row(
-                            "SELECT (SELECT body_revision FROM messages WHERE principal=?
+            if let Some(m) = ops.messages.iter().find(|m| m.message_id == id) {
+                if row.sender.is_some_and(|s| s != m.from_id)
+                    || row.sequence.is_some() && row.sequence != m.accept_seq
+                {
+                    return Err(StorageError::CacheScopeChanged);
+                }
+            } else if !ops.body_invalidations.iter().any(|(_, i, _)| *i == id) {
+                // A cached floor cannot date an omission. Fence queued live
+                // bodies even when we have a revision to evict below.
+                unversioned.push(id);
+                // An uncached identity may have been hydrated since selection. No
+                // prior clock means that copy cannot prove it is newer. Otherwise
+                // keep the original clock so a genuinely newer revision survives.
+                let revision = match row.revision {
+                    Some(rev) => Some(rev),
+                    None if row.sender.is_none() => tx.query_row(
+                        "SELECT (SELECT body_revision FROM messages WHERE principal=?
                              AND conversation_key=? AND message_id=?)",
-                            params![p, key, id],
-                            |r| r.get(0),
-                        )?,
-                        None => None,
-                    };
-                    if let Some(rev) = revision {
-                        ops.body_invalidations.push((key.clone(), id, rev));
-                    } else {
-                        // Retire competing reads even when no row exists at commit.
-                        unversioned.push(id);
-                        if tx.execute(
-                            "DELETE FROM messages WHERE principal=? AND conversation_key=?
+                        params![p, key, id],
+                        |r| r.get(0),
+                    )?,
+                    None => None,
+                };
+                if let Some(rev) = revision {
+                    ops.body_invalidations.push((key.clone(), id, rev));
+                } else {
+                    // Retire competing reads even when no row exists at commit.
+                    if tx.execute(
+                        "DELETE FROM messages WHERE principal=? AND conversation_key=?
                              AND message_id=? AND body_revision IS NULL",
+                        params![p, key, id],
+                    )? == 1
+                    {
+                        tx.execute(
+                            "DELETE FROM message_files WHERE principal=? AND conversation_key=? AND message_id=?",
                             params![p, key, id],
-                        )? == 1
-                        {
-                            tx.execute(
-                                "DELETE FROM message_files WHERE principal=? AND conversation_key=? AND message_id=?",
-                                params![p, key, id],
-                            )?;
-                        }
+                        )?;
                     }
                 }
             }
         }
-        if let Some(ops) = page {
-            if !ops.remove_messages.is_empty()
-                || !ops.dialogs.is_empty()
-                || ops
-                    .messages
-                    .iter()
-                    .any(|m| !self.rows.iter().any(|r| r.id == m.message_id))
-                || ops
-                    .body_invalidations
-                    .iter()
-                    .any(|(_, id, _)| !self.rows.iter().any(|r| r.id == *id))
-            {
-                return Err(StorageError::CacheScopeChanged);
+        if !ops.remove_messages.is_empty()
+            || !ops.dialogs.is_empty()
+            || ops
+                .messages
+                .iter()
+                .any(|m| !self.rows.iter().any(|r| r.id == m.message_id))
+            || ops
+                .body_invalidations
+                .iter()
+                .any(|(_, id, _)| !self.rows.iter().any(|r| r.id == *id))
+        {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        Storage::apply_page_tx(&tx, p, key, &ops, f.generation, CacheWrite::Snapshot(f))?;
+        if !unversioned.is_empty() {
+            if ops.body_invalidations.is_empty() {
+                Storage::advance_body_epoch(&tx, p, key)?;
             }
-            Storage::apply_page_tx(&tx, p, key, &ops, f.generation, CacheWrite::Snapshot(f))?;
-            if !unversioned.is_empty() {
-                if ops.body_invalidations.is_empty() {
-                    Storage::advance_body_epoch(&tx, p, key)?;
-                }
-                Storage::record_body_withdrawals(&tx, p, key, unversioned.into_iter(), true)?;
-            }
+            Storage::record_body_withdrawals(&tx, p, key, unversioned.into_iter(), true)?;
         }
         if !current() {
             return Err(StorageError::CacheScopeChanged);

@@ -7,6 +7,12 @@ use crate::{
 use prost::Message;
 use std::collections::HashMap;
 use tinkle_sdk_schema::{methods::messagesservice as rpc, proto as p};
+pub use tinkle_sdk_storage::billing_summary::{
+    LocalBillingSummary, LocalPayment, LocalPremiumCoverage, LocalPremiumSource,
+};
+pub use tinkle_sdk_storage::call_lists::{LocalActiveCall, LocalCallHistoryEntry, LocalCallLists};
+pub use tinkle_sdk_storage::daily_tray::{LocalDailyBadge, LocalDailyTray};
+pub use tinkle_sdk_storage::updates::{LocalSticker, LocalStickerLibrary, LocalStickerPack};
 use tinkle_sdk_storage::{LocalDialogHead, OutgoingState, StorageError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +101,259 @@ pub struct ChatListSnapshot {
     pub outbox: Vec<ChatOutboxSummary>,
 }
 
+/// Last committed display policy. It grants neither a slot nor permission to pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalBoostPolicy {
+    /// Local chat revision, not a command precondition.
+    pub revision: i64,
+    /// Unknown until confirmed. The allowance applies at most once per room.
+    pub extra_shared_pins: Option<u32>,
+}
+
+/// A slot is usable only before its exclusive deadline. Neither an assignment
+/// nor its absence proves what happened to an earlier command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoostInventoryState {
+    Unknown,
+    Ineligible {
+        owner_revision: u64,
+    },
+    Available {
+        owner_revision: u64,
+        expires_at: i64,
+    },
+    Assigned {
+        owner_revision: u64,
+        expires_at: i64,
+        room: BoostRoom,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoostRoom {
+    Group(i64),
+    Channel(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalBoostInventory {
+    /// Principal-local observation clock, never an assignment precondition.
+    pub revision: i64,
+    pub state: BoostInventoryState,
+}
+
+impl Client {
+    /// Private LAB history and coverage, never billing or fulfillment authority.
+    /// A missing owner observation or ledger is unknown, not an empty account.
+    pub async fn local_billing_summary(&self) -> Result<LocalBillingSummary, TinkleError> {
+        use tinkle_sdk_schema::methods::paymentsservice::LIST_PAYMENTS;
+        let owner = self.chat_owner()?;
+        let scope = ChatScope::capture(self, owner, LIST_PAYMENTS)?;
+        let source = scope.check(self)?;
+        let account = self
+            .local_collection_account(owner)?
+            .ok_or(TinkleError::SecureStore)?;
+        let deployment = self.recipient_deployment().await?;
+        let lease = || {
+            let socket = self.session_generation().ok()?;
+            let session = self.session_state.preference_epoch(&socket)?.0;
+            socket
+                .billing_basis(session)
+                .map(|basis| (session, basis.serial))
+        };
+        let current = lease();
+        let expected = account.clone();
+        let summary = self
+            .chat_snapshot(owner, LIST_PAYMENTS, move |cache, revision| {
+                cache.db.local_billing_summary(
+                    cache.principal,
+                    &deployment,
+                    &expected,
+                    current,
+                    revision,
+                )
+            })
+            .await?;
+        if scope.check(self)? != source
+            || current != lease()
+            || self.local_collection_account(owner)?.as_ref() != Some(&account)
+        {
+            return Err(closed());
+        }
+        Ok(summary)
+    }
+
+    /// Current ordered author groups. No Daily body, viewer grant or media
+    /// permission is inferred from an author or from an absent badge.
+    pub async fn local_daily_tray(&self) -> Result<LocalDailyTray, TinkleError> {
+        use tinkle_sdk_schema::methods::socialservice::LIST_DAILY_FEED;
+        let owner = self.chat_owner()?;
+        let scope = ChatScope::capture(self, owner, LIST_DAILY_FEED)?;
+        let source = scope.check(self)?;
+        let account = self
+            .local_collection_account(owner)?
+            .ok_or(TinkleError::SecureStore)?;
+        let deployment = self.recipient_deployment().await?;
+        let lease = || {
+            let g = self.session_generation().ok()?;
+            let session = self.session_state.preference_epoch(&g)?.0;
+            (!g.daily_pending()).then(|| {
+                (
+                    session,
+                    g.daily_revision.load(std::sync::atomic::Ordering::SeqCst),
+                )
+            })
+        };
+        let current = lease();
+        let expected = account.clone();
+        let tray = self
+            .chat_snapshot(owner, LIST_DAILY_FEED, move |cache, revision| {
+                cache.db.local_daily_tray(
+                    cache.principal,
+                    &deployment,
+                    &expected,
+                    current.map(|v| v.0),
+                    revision,
+                )
+            })
+            .await?;
+        if scope.check(self)? != source
+            || current != lease()
+            || self.local_collection_account(owner)?.as_ref() != Some(&account)
+        {
+            return Err(closed());
+        }
+        Ok(tray)
+    }
+
+    /// Terminal history can be read offline. Never reuse the active snapshot
+    /// after losing the socket that supplied it, including same-owner restore.
+    pub async fn local_call_lists(&self) -> Result<LocalCallLists, TinkleError> {
+        use tinkle_sdk_schema::methods::callsservice::LIST_CALL_HISTORY;
+        let owner = self.chat_owner()?;
+        let scope = ChatScope::capture(self, owner, LIST_CALL_HISTORY)?;
+        let source = scope.check(self)?;
+        let account = self
+            .local_collection_account(owner)?
+            .ok_or(TinkleError::SecureStore)?;
+        let lease = || {
+            let socket = self.session_generation().ok()?;
+            self.session_state
+                .preference_epoch(&socket)
+                .map(|(key, _)| (key, socket.call_visibility.list_epoch()))
+        };
+        let before = lease();
+        let deployment = self.recipient_deployment().await?;
+        let expected = account.clone();
+        let snapshot = self
+            .chat_snapshot(owner, LIST_CALL_HISTORY, move |cache, revision| {
+                cache.db.local_call_lists(
+                    cache.principal,
+                    &deployment,
+                    &expected,
+                    before.map(|v| v.0),
+                    revision,
+                )
+            })
+            .await?;
+        if scope.check(self)? != source
+            || before != lease()
+            || self.local_collection_account(owner)?.as_ref() != Some(&account)
+        {
+            return Err(closed());
+        }
+        Ok(snapshot)
+    }
+
+    /// Committed collections for this installation, in display order. Neither
+    /// a cache miss nor a preview-only pack schedules retrieval or media access.
+    pub async fn local_sticker_library(&self) -> Result<LocalStickerLibrary, TinkleError> {
+        use tinkle_sdk_schema::methods::stickersservice::GET_INSTALLED_PACKS;
+        let owner = self.chat_owner()?;
+        let scope = ChatScope::capture(self, owner, GET_INSTALLED_PACKS)?;
+        let source = scope.check(self)?;
+        let account = self.local_collection_account(owner)?;
+        let deployment = self.recipient_deployment().await?;
+        let expected = account.clone();
+        let library = self
+            .chat_snapshot(owner, GET_INSTALLED_PACKS, move |cache, revision| {
+                cache.db.local_sticker_library(
+                    cache.principal,
+                    &deployment,
+                    expected.as_deref(),
+                    revision,
+                )
+            })
+            .await?;
+        if scope.check(self)? != source || account != self.local_collection_account(owner)? {
+            return Err(closed());
+        }
+        Ok(library)
+    }
+
+    /// Read only committed owner data. Missing and expired slots are unknown
+    /// unless a current owner response explicitly confirms no eligibility.
+    pub async fn local_boost_inventory(&self) -> Result<LocalBoostInventory, TinkleError> {
+        use tinkle_sdk_storage::boosts::Room;
+        use BoostInventoryState::*;
+        self.chat_snapshot(
+            self.chat_owner()?,
+            tinkle_sdk_schema::methods::boostsservice::GET_MY_BOOSTS,
+            |cache, revision| {
+                let row = cache
+                    .db
+                    .local_boost_inventory(cache.principal, cache.source)?;
+                let state = match row {
+                    None => Unknown,
+                    Some(row) => {
+                        let owner_revision = row.revision;
+                        match row.slot {
+                            None => Ineligible { owner_revision },
+                            Some(slot) => {
+                                let expires_at = slot.expires_at;
+                                match slot.target {
+                                    None => Available {
+                                        owner_revision,
+                                        expires_at,
+                                    },
+                                    Some(target) => Assigned {
+                                        owner_revision,
+                                        expires_at,
+                                        room: match target {
+                                            Room::Group(id) => BoostRoom::Group(id),
+                                            Room::Channel(id) => BoostRoom::Channel(id),
+                                        },
+                                    },
+                                }
+                            }
+                        }
+                    }
+                };
+                Ok(LocalBoostInventory { revision, state })
+            },
+        )
+        .await
+    }
+
+    /// Read the admitted account's offline policy. Observe changes with
+    /// `subscribe_chat_revisions`; neither operation requests a refresh.
+    pub async fn local_boost_policy(&self) -> Result<LocalBoostPolicy, TinkleError> {
+        self.chat_snapshot(
+            self.chat_owner()?,
+            tinkle_sdk_schema::methods::boostsservice::GET_BOOST_CONFIGURATION,
+            |cache, revision| {
+                Ok(LocalBoostPolicy {
+                    revision,
+                    extra_shared_pins: cache
+                        .db
+                        .local_boost_allowance(cache.principal, cache.source)?,
+                })
+            },
+        )
+        .await
+    }
+}
+
 /// Newest cached messages in ascending acceptance order, possibly incomplete.
 pub struct ChatHistorySnapshot {
     pub revision: i64,
@@ -178,7 +437,7 @@ impl Client {
         let p = scope.principal.clone();
         let admission = scope.admission();
         let pages = self.local_pages.clone();
-        let (proof, source, result) = read_db(move || {
+        let (proof, revision, source, result) = read_db(move || {
             let proof = store.capture_dialog_scope(&p)?;
             let revision = store
                 .chat_revision(&p, proof.incarnation(), None)?
@@ -192,7 +451,7 @@ impl Client {
                 names: HashMap::new(),
             };
             let result = select(&mut cache, revision)?;
-            Ok((proof, source, result))
+            Ok((proof, revision, source, result))
         })
         .await?;
         #[cfg(test)]
@@ -201,7 +460,21 @@ impl Client {
         // and changes even if a concurrent writer restores identical contents.
         let p = scope.principal.clone();
         read_db(move || {
-            if db.capture_dialog_scope(&p)? != proof {
+            if db.capture_dialog_scope(&p)? != proof
+                || (matches!(
+                    method,
+                    tinkle_sdk_schema::methods::boostsservice::GET_BOOST_CONFIGURATION
+                        | tinkle_sdk_schema::methods::boostsservice::GET_MY_BOOSTS
+                        | tinkle_sdk_schema::methods::boostsservice::GET_BOOST_STATUS
+                        | tinkle_sdk_schema::methods::boostsservice::LIST_BOOSTS
+                        | tinkle_sdk_schema::methods::stickersservice::GET_INSTALLED_PACKS
+                        | tinkle_sdk_schema::methods::callsservice::LIST_CALL_HISTORY
+                        | tinkle_sdk_schema::methods::socialservice::LIST_DAILY_FEED
+                        | tinkle_sdk_schema::methods::paymentsservice::LIST_PAYMENTS
+                ) && db
+                    .chat_revision(&p, proof.incarnation(), Some(revision))?
+                    .is_some())
+            {
                 return Err(StorageError::CacheScopeChanged);
             }
             Ok(())

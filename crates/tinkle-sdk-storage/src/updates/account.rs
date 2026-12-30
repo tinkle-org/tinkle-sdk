@@ -8,11 +8,86 @@ CREATE TABLE IF NOT EXISTS recipient_account_scope_v1(
  profile_deployment TEXT NOT NULL, enrollment TEXT NOT NULL,
  PRIMARY KEY(principal,deployment),
  FOREIGN KEY(principal,deployment) REFERENCES recipient_updates_v1 ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS recipient_installations_v1(
+ principal TEXT NOT NULL, deployment TEXT NOT NULL, account TEXT NOT NULL,
+ database_id TEXT NOT NULL, cache INTEGER NOT NULL,
+ PRIMARY KEY(principal,deployment),
+ FOREIGN KEY(principal,deployment) REFERENCES recipient_account_scope_v1 ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS recipient_account_work_v1(
  principal TEXT NOT NULL, deployment TEXT NOT NULL, kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 5),
  selector INTEGER NOT NULL CHECK(selector>=0), revision INTEGER NOT NULL CHECK(revision>=0),
  PRIMARY KEY(principal,deployment,kind,selector),
  FOREIGN KEY(principal,deployment) REFERENCES recipient_account_scope_v1 ON DELETE CASCADE);";
+
+/// A checkpoint may predate protected admission. Never adopt it by writing the
+/// current store identity alongside an old checkpoint on first use.
+pub(crate) struct Installation {
+    pub(crate) account: String,
+    pub(crate) database: String,
+}
+
+impl Installation {
+    pub(crate) fn check(
+        &self,
+        tx: &Transaction<'_>,
+        pass: &Pass,
+        deployment: &str,
+        existing: bool,
+    ) -> Result<(), StorageError> {
+        let p = &pass.principal;
+        check_account_principal(p)?;
+        if !valid_account_scope_key(&self.account)
+            || !valid_account_scope_key(&self.database)
+            || !valid_account_scope_key(deployment)
+            || Storage::authored_database_id(tx)? != self.database
+            || Storage::cache_incarnation(tx, p)? != pass.incarnation
+            || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM recipient_updates_v1 WHERE principal=? AND deployment<>?)",
+                (p, deployment),
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        if existing
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM recipient_installations_v1 i
+             JOIN recipient_account_scope_v1 a USING(principal,deployment)
+             WHERE principal=? AND deployment=? AND i.account=? AND a.scope=i.account
+               AND i.database_id=? AND i.cache=?)",
+                params![
+                    p,
+                    deployment,
+                    self.account,
+                    self.database,
+                    i64::try_from(pass.incarnation).map_err(|_| StorageError::CacheScopeChanged)?
+                ],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind_cut(
+        &self,
+        tx: &Transaction<'_>,
+        pos: &Position,
+    ) -> Result<(), StorageError> {
+        tx.execute(
+            "INSERT INTO recipient_installations_v1 VALUES(?,?,?,?,?)",
+            params![
+                pos.pass.principal,
+                pos.deployment,
+                self.account,
+                self.database,
+                i64::try_from(pos.pass.incarnation).map_err(|_| StorageError::CacheScopeChanged)?
+            ],
+        )?;
+        self.check(tx, &pos.pass, &pos.deployment, true)
+    }
+}
 
 /// The supervisor supplies the protected account binding, not selectors from a page.
 /// These are invalidations only; NULL projections remain unknown until their read owner commits.
@@ -232,8 +307,14 @@ pub(super) fn finish(tx: &Transaction<'_>, pos: &Position) -> Result<(), Storage
             2 => tx.query_row("SELECT EXISTS(SELECT 1 FROM directory_v1 WHERE principal=? AND scope=? AND user_id=? AND revision>? AND basic IS NOT NULL AND extended IS NOT NULL)",params![p,s,id,revision],|r|r.get(0))?,
             3 => !tx.query_row::<bool,_,_>("SELECT EXISTS(SELECT 1 FROM directory_v1 WHERE principal=? AND scope=? AND user_id>0 AND (basic IS NULL OR extended IS NULL))",params![p,s],|r|r.get(0))?,
             4 => tx.query_row("SELECT EXISTS(SELECT 1 FROM account_preferences_v1 WHERE principal=? AND scope=? AND slot=? AND revision>? AND payload IS NOT NULL)",params![p,s,id,revision],|r|r.get(0))?,
-            // NULL is also used for invalidation; it cannot independently prove a completed reread.
-            5 => tx.query_row("SELECT EXISTS(SELECT 1 FROM self_profile_v1 WHERE principal=? AND deployment=? AND enrollment=? AND revision>? AND phone IS NOT NULL AND display_name IS NOT NULL)",params![p,d,e,revision],|r|r.get(0))?,
+            // Only a matching, newer read can distinguish withholding from invalidation.
+            5 if id == 0 => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM self_profile_v1 p
+                 LEFT JOIN self_profile_hidden_v1 h USING(principal,deployment,enrollment,revision)
+                 WHERE p.principal=? AND p.deployment=? AND p.enrollment=? AND p.revision>?
+                   AND ((p.phone IS NOT NULL AND p.display_name IS NOT NULL)
+                     OR (p.phone IS NULL AND p.display_name IS NULL AND h.revision IS NOT NULL)))",
+                params![p,d,e,revision], |r| r.get(0))?,
             _ => return Err(StorageError::CacheScopeChanged),
         };
         if !ready {

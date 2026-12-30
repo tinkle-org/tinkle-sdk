@@ -177,7 +177,7 @@ async fn encrypted_call_push_and_response_share_one_scoped_inbox() {
                 .end_call(p::EndCallRequest { call_id: 17 })
                 .await
                 .unwrap();
-            assert_eq!(response.updates.len(), 3);
+            assert!(response.updates.is_empty());
             assert!(matches!(
                 next().await.unwrap(),
                 Some(tinkle_sdk::SyncEvent::CallsChanged)
@@ -499,6 +499,181 @@ async fn deletion_confirmation_and_ambiguity_do_not_issue_logout_or_replay() {
     }
 }
 macro_rules! request {
+    (GetUserInfoRequest) => { p::GetUserInfoRequest{user:Some(p::UserInput{user_id:7})} };
+    (EditUserInfoRequest) => { p::EditUserInfoRequest{user:request!(GetUserInfoRequest).user,message:"staff fixture".into(),entities:vec![]} };
+    (CreateInvoiceRequest) => { p::CreateInvoiceRequest {
+        request_id: SOCIAL_KEY.into(), purpose: Some(p::create_invoice_request::Purpose::OtherOrderId("order".into()))
+    } };
+    (ClaimStoreCheckoutRequest) => { p::ClaimStoreCheckoutRequest {
+        request_id: SOCIAL_KEY.into(), invoice_id: "reservation".into(), expected_revision: 1
+    } };
+    (VerifyStorePurchaseRequest) => { p::VerifyStorePurchaseRequest {
+        request_id: SOCIAL_KEY.into(), intent_id: None,
+        evidence: Some(p::verify_store_purchase_request::Evidence::AppleSignedTransaction("fixture".into()))
+    } };
+    (CreateRefundRequest) => { p::CreateRefundRequest { request_id: SOCIAL_KEY.into(), payment_id: "payment".into() } };
+    (GetInvoiceRequest) => { p::GetInvoiceRequest { invoice_id: "quote".into() } };
+    (GetPaymentReceiptRequest) => { p::GetPaymentReceiptRequest { payment_id: "payment".into() } };
+    (GetPaymentRequest) => { p::GetPaymentRequest { lookup: Some(p::get_payment_request::Lookup::PaymentId("payment".into())) } };
+    (GetRefundRequest) => { p::GetRefundRequest { lookup: Some(p::get_refund_request::Lookup::RefundId("refund".into())) } };
+    (StartCallRequest) => { p::StartCallRequest { callee_id: 9, requested_media: 1, profile: 1, idempotency_key: call_key() } };
+    (CreateGroupCallRequest) => { p::CreateGroupCallRequest {
+        target: request!(GetBoostStatusRequest).target, idempotency_key: call_key(), ..Default::default()
+    } };
+    (JoinGroupCallRequest) => { p::JoinGroupCallRequest { group_call_id: 17, idempotency_key: call_key(), previous_participant_id: 0 } };
+    (LeaveGroupCallRequest) => { p::LeaveGroupCallRequest { session: group_session(1) } };
+    (StartScheduledGroupCallRequest) => { p::StartScheduledGroupCallRequest { group_call_id: 17 } };
+    (CancelScheduledGroupCallRequest) => { p::CancelScheduledGroupCallRequest { group_call_id: 17 } };
+    (SetGroupCallStartReminderRequest) => { p::SetGroupCallStartReminderRequest { group_call_id: 17, enabled: false } };
+    (InviteGroupCallParticipantsRequest) => { p::InviteGroupCallParticipantsRequest {
+        group_call_id: 17, user_ids: vec![77], idempotency_key: call_key()
+    } };
+    (DeclineGroupCallInvitationRequest) => { p::DeclineGroupCallInvitationRequest { group_call_id: 17, invitation_id: 31 } };
+    (RemoveGroupCallParticipantRequest) => { p::RemoveGroupCallParticipantRequest { session: group_session(1), participant_id: 53 } };
+    (SetGroupCallTitleRequest) => { p::SetGroupCallTitleRequest { group_call_id: 17, title: String::new() } };
+    (UpdateGroupCallSettingsRequest) => { p::UpdateGroupCallSettingsRequest {
+        group_call_id: 17, settings: Some(Default::default()), expected_revision: 2
+    } };
+    (SetGroupCallParticipantRoleRequest) => { p::SetGroupCallParticipantRoleRequest {
+        session: group_session(1), participant_id: 53, role: 1
+    } };
+    (SetGroupCallParticipantRestrictionsRequest) => { p::SetGroupCallParticipantRestrictionsRequest {
+        session: group_session(1), participant_id: 53, restrictions: Some(Default::default())
+    } };
+    (SetGroupCallHandRaisedRequest) => { p::SetGroupCallHandRaisedRequest { session: group_session(1), hand_raised: false } };
+    (RestartGroupCallConnectionRequest) => { p::RestartGroupCallConnectionRequest { session: group_session(1) } };
+    (SetGroupCallMediaStateRequest) => { p::SetGroupCallMediaStateRequest {
+        session: group_session(1), sequence: 1, published_mids: vec![]
+    } };
+    (StartCallPresentationRequest) => { p::StartCallPresentationRequest {
+        presentation_id: call_key(), endpoint: Some(p::CallPresentationEndpoint {
+            endpoint: Some(p::call_presentation_endpoint::Endpoint::Direct(call_session(1)))
+        })
+    } };
+    (StopCallPresentationRequest) => { p::StopCallPresentationRequest {
+        endpoint: request!(StartCallPresentationRequest).endpoint, presentation_id: call_key()
+    } };
+    (DeleteCallHistoryRequest) => { p::DeleteCallHistoryRequest { calls: vec![call_ref()] } };
+    (ListCallPresentationsRequest) => { p::ListCallPresentationsRequest { call: Some(call_ref()) } };
+    (AcceptCallRequest) => { p::AcceptCallRequest { call_id: 17, profile: 1 } };
+    (CancelCallRequest) => { p::CancelCallRequest { call_id: 17 } };
+    (DeclineCallRequest) => { p::DeclineCallRequest { call_id: 17 } };
+    (EndCallRequest) => { p::EndCallRequest { call_id: 17 } };
+    (RestartCallConnectionRequest) => { p::RestartCallConnectionRequest { session: Some(call_session(1)) } };
+    (ReportCallConnectionStateRequest) => { p::ReportCallConnectionStateRequest { session: Some(call_session(1)), sequence: 1, state: 1 } };
+    (SetCallMediaStateRequest) => { p::SetCallMediaStateRequest { session: Some(call_session(1)), sequence: 1, state: Some(Default::default()) } };
+    (ApplyBoostsRequest) => {
+        p::ApplyBoostsRequest {
+            request_id: "44444444-4444-4444-8444-444444444444".into(),
+            expected_revision: 7,
+            assignment: Some(p::apply_boosts_request::Assignment::Release(())),
+        }
+    };
+    (GetBoostStatusRequest) => {
+        p::GetBoostStatusRequest { target: Some(p::RoomQueryTarget {
+            room: Some(p::room_query_target::Room::ChannelId(17))
+        }) }
+    };
+    (ListBoostsRequest) => {
+        p::ListBoostsRequest { target: request!(GetBoostStatusRequest).target, ..Default::default() }
+    };
+    (GetUserBoostsRequest) => {
+        p::GetUserBoostsRequest { target: request!(GetBoostStatusRequest).target, user_id: 53 }
+    };
+    (EditDailyRequest) => {
+        p::EditDailyRequest { request_id: SOCIAL_KEY.into(), daily_id: 7, caption: Some(Default::default()), audience: None }
+    };
+    (DeleteDailyRequest) => { p::DeleteDailyRequest { request_id: SOCIAL_KEY.into(), daily_id: 7 } };
+    (MarkDailySeenRequest) => { p::MarkDailySeenRequest { request_id: SOCIAL_KEY.into(), daily_id: 7 } };
+    (EditPostRequest) => {
+        p::EditPostRequest { request_id: SOCIAL_KEY.into(), post_id: 7, caption: Some(Default::default()), audience: None }
+    };
+    (DeletePostRequest) => { p::DeletePostRequest { request_id: SOCIAL_KEY.into(), post_id: 7 } };
+    (SetPostLikeRequest) => { p::SetPostLikeRequest { request_id: SOCIAL_KEY.into(), post_id: 7, liked: Some(false) } };
+    (SaveDailyAsPostRequest) => { p::SaveDailyAsPostRequest { request_id: SOCIAL_KEY.into(), daily_id: 7, post_audience: None } };
+    (PublishDailyRequest) => {
+        p::PublishDailyRequest {
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            media: Some(publication_media()),
+            audience: Some(p::SocialAudience { mode: 1, user_ids: vec![] }),
+            ..Default::default()
+        }
+    };
+    (PublishPostRequest) => {
+        p::PublishPostRequest {
+            request_id: "22222222-2222-4222-8222-222222222222".into(),
+            media: vec![publication_media()],
+            audience: Some(p::SocialAudience { mode: 1, user_ids: vec![] }),
+            ..Default::default()
+        }
+    };
+    (SetCommandsRequest) => {
+        p::SetCommandsRequest { bot_id: 7, scope: bot_scope(), ..Default::default() }
+    };
+    (ClearCommandsRequest) => {
+        p::ClearCommandsRequest { bot_id: 7, scope: bot_scope(), ..Default::default() }
+    };
+    (GetCommandsRequest) => {
+        p::GetCommandsRequest { bot_id: 7, scope: bot_scope(), ..Default::default() }
+    };
+    (SetLaunchTargetRequest) => {
+        p::SetLaunchTargetRequest { bot_id: 7, launch_target: launch_target(), user_id: 0 }
+    };
+    (GetLaunchTargetRequest) => { p::GetLaunchTargetRequest { bot_id: 7, user_id: 0 } };
+    (SetRequestedGroupScopesRequest) => {
+        p::SetRequestedGroupScopesRequest { bot_id: 7, admin_scopes: Some(Default::default()) }
+    };
+    (SetRequestedBroadcastScopesRequest) => {
+        p::SetRequestedBroadcastScopesRequest { bot_id: 7, admin_scopes: Some(Default::default()) }
+    };
+    (UpdateBotProfileRequest) => {
+        p::UpdateBotProfileRequest { bot_id: 7, display_name: Some(String::new()), ..Default::default() }
+    };
+    (GetBotProfileRequest) => { p::GetBotProfileRequest { bot_id: 7, ..Default::default() } };
+    (SetUsernameActiveRequest) => {
+        p::SetUsernameActiveRequest { bot_id: 7, username: "bot".into(), active: true }
+    };
+    (SetUsernameOrderRequest) => {
+        p::SetUsernameOrderRequest { bot_id: 7, usernames: vec!["bot".into()] }
+    };
+    (AllowMessagesFromRequest) => { p::AllowMessagesFromRequest { bot_id: 7 } };
+    (CanMessageMeRequest) => { p::CanMessageMeRequest { bot_id: 7 } };
+    (CreateChannelRequest) => {
+        p::CreateChannelRequest { title: "fixture".into(), ..Default::default() }
+    };
+    (GetFullChannelRequest) => { p::GetFullChannelRequest{channel_id:5} };
+    (ChannelsServiceUpdateUsernameRequest) => { p::ChannelsServiceUpdateUsernameRequest{channel_id:5,username:"fixture_alias".into()} };
+    (ChannelsServiceToggleUsernameRequest) => { p::ChannelsServiceToggleUsernameRequest{channel_id:5,username:"fixture_alias".into(),active:false} };
+    (EditTitleRequest) => {
+        p::EditTitleRequest { channel_id: 5, title: "new".into() }
+    };
+    (InviteToChannelRequest) => {
+        p::InviteToChannelRequest { channel_id: 5, user_ids: vec![7] }
+    };
+    (EditAdminRequest) => { request!(@peer EditAdminRequest) };
+    (EditBannedRequest) => { request!(@peer EditBannedRequest) };
+    (HideJoinRequestRequest) => { request!(@peer HideJoinRequestRequest) };
+    (DeleteParticipantHistoryRequest) => {
+        p::DeleteParticipantHistoryRequest { channel_id: 5, user_id: 7 }
+    };
+    (@peer $ty:ident) => {
+        p::$ty { channel_id: 5, user_id: 7, ..Default::default() }
+    };
+    (JoinChannelRequest) => { p::JoinChannelRequest { channel_id: 5 } };
+    (LeaveChannelRequest) => { p::LeaveChannelRequest { channel_id: 5 } };
+    (DeleteChannelRequest) => { p::DeleteChannelRequest { channel_id: 5 } };
+    (ToggleParticipantsHiddenRequest) => { request!(@toggle ToggleParticipantsHiddenRequest) };
+    (TogglePreHistoryHiddenRequest) => { request!(@toggle TogglePreHistoryHiddenRequest) };
+    (ToggleSlowModeRequest) => { request!(@toggle ToggleSlowModeRequest) };
+    (ToggleJoinRequestRequest) => { request!(@toggle ToggleJoinRequestRequest) };
+    (HideAllJoinRequestsRequest) => { request!(@toggle HideAllJoinRequestsRequest) };
+    (@toggle $ty:ident) => { p::$ty { channel_id: 5, ..Default::default() } };
+    (DeleteChannelMessagesRequest) => {
+        p::DeleteChannelMessagesRequest {
+            channel_id: 42,
+            message_ids: vec![17],
+        }
+    };
     (SetDraftRequest) => {
         p::SetDraftRequest {
             target: target(),
@@ -524,11 +699,204 @@ macro_rules! request {
     };
 }
 
+const SOCIAL_KEY: &str = "33333333-3333-4333-8333-333333333333";
+
+fn call_key() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    format!("{:08x}-{:04x}-7000-8000-000000000001", ms >> 16, ms & 65535)
+}
+
+fn group_session(generation: u64) -> Option<p::GroupCallSession> {
+    Some(p::GroupCallSession {
+        group_call_id: 17,
+        participant_id: 52,
+        generation,
+        session_id: "fixture".into(),
+    })
+}
+
+fn call_ref() -> p::CallReference {
+    p::CallReference {
+        kind: Some(p::call_reference::Kind::CallId(17)),
+    }
+}
+
+fn control_response(path: &str, request: &[u8]) -> Vec<u8> {
+    use methods::callsservice::*;
+    match path {
+        CREATE_GROUP_CALL => p::CreateGroupCallResponse {
+            group_call_id: 17,
+            updates: vec![],
+        }
+        .encode_to_vec(),
+        JOIN_GROUP_CALL => p::JoinGroupCallResponse {
+            session: group_session(1),
+            updates: vec![],
+        }
+        .encode_to_vec(),
+        INVITE_GROUP_CALL_PARTICIPANTS => p::InviteGroupCallParticipantsResponse {
+            invitation_ids: vec![9],
+            updates: vec![],
+        }
+        .encode_to_vec(),
+        RESTART_GROUP_CALL_CONNECTION => p::RestartGroupCallConnectionResponse {
+            connection: Some(p::GroupCallConnection {
+                session: group_session(2),
+                relay_only: true,
+                ice_servers: vec![p::call_connection::IceServer {
+                    urls: vec!["turn:relay.invalid".into()],
+                    username: "fixture".into(),
+                    credential: "fixture".into(),
+                    expires_at: Some(prost_types::Timestamp {
+                        seconds: 4_102_444_800,
+                        nanos: 0,
+                    }),
+                }],
+            }),
+            updates: vec![],
+        }
+        .encode_to_vec(),
+        START_CALL_PRESENTATION => p::StartCallPresentationResponse {
+            presentation: Some(p::CallPresentation {
+                call: Some(call_ref()),
+                presenter_user_id: 42,
+                participant_id: None,
+                presentation_id: p::StartCallPresentationRequest::decode(request)
+                    .unwrap()
+                    .presentation_id,
+                started_at: Some(prost_types::Timestamp {
+                    seconds: 123,
+                    nanos: 0,
+                }),
+            }),
+            updates: vec![],
+        }
+        .encode_to_vec(),
+        DELETE_CALL_HISTORY => p::DeleteCallHistoryResponse {
+            unavailable: vec![call_ref()],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        LIST_CALL_PRESENTATIONS => p::ListCallPresentationsResponse {
+            revision: 1,
+            presentations: vec![],
+        }
+        .encode_to_vec(),
+        _ => vec![],
+    }
+}
+
+fn call_session(generation: u64) -> p::CallSession {
+    p::CallSession {
+        call_id: 17,
+        session_id: "fixture".into(),
+        generation,
+    }
+}
+
+fn billing_response(path: &str) -> Vec<u8> {
+    use methods::paymentsservice::*;
+    let payment = p::Payment {
+        payment_id: "payment".into(),
+        product_id: "product".into(),
+        invoice_id: Some("quote".into()),
+        origin: 3,
+        environment: 2,
+        revision: 1,
+        state: 2,
+        ..Default::default()
+    };
+    let entitlements = Some(p::MyEntitlements {
+        environment: 2,
+        revision: 1,
+        ..Default::default()
+    });
+    match path {
+        CREATE_INVOICE | GET_INVOICE => p::GetInvoiceResponse {
+            invoice: Some(p::Invoice {
+                invoice_id: "quote".into(),
+                product_id: "product".into(),
+                origin: 3,
+                environment: 2,
+                expires_at: 1,
+                amount: Some(p::PaymentAmount {
+                    currency: "USD".into(),
+                    minor_units: 100,
+                }),
+            }),
+        }
+        .encode_to_vec(),
+        CLAIM_STORE_CHECKOUT => vec![],
+        VERIFY_STORE_PURCHASE => p::VerifyStorePurchaseResponse {
+            result: Some(p::StorePurchaseResult {
+                outcome: Some(p::store_purchase_result::Outcome::Pending(
+                    Default::default(),
+                )),
+            }),
+            entitlements,
+            updates: vec![],
+        }
+        .encode_to_vec(),
+        GET_MY_ENTITLEMENTS => p::GetMyEntitlementsResponse {
+            entitlements,
+            checkout_fence: Default::default(),
+        }
+        .encode_to_vec(),
+        GET_PAYMENT => p::GetPaymentResponse {
+            outcome: Some(p::get_payment_response::Outcome::Payment(payment)),
+            entitlements: None,
+        }
+        .encode_to_vec(),
+        GET_PAYMENT_RECEIPT => p::GetPaymentReceiptResponse {
+            payment: Some(payment),
+            settled_at: 10,
+        }
+        .encode_to_vec(),
+        CREATE_REFUND | GET_REFUND => p::GetRefundResponse {
+            refund: Some(p::Refund {
+                refund_id: "refund".into(),
+                payment_id: payment.payment_id,
+                revision: 1,
+                state: 1,
+            }),
+        }
+        .encode_to_vec(),
+        _ => unreachable!(),
+    }
+}
+
+fn publication_media() -> p::SocialMediaSource {
+    p::SocialMediaSource {
+        media: Some(p::social_media_source::Media::Photo(p::PhotoSource {
+            file_id: 23,
+            ..Default::default()
+        })),
+    }
+}
+
+fn bot_scope() -> Option<p::BotCommandScope> {
+    Some(p::BotCommandScope {
+        scope: Some(p::bot_command_scope::Scope::Fallback(Default::default())),
+    })
+}
+
+fn launch_target() -> Option<p::BotLaunchTarget> {
+    Some(p::BotLaunchTarget {
+        target: Some(p::bot_launch_target::Target::PlatformDefault(
+            Default::default(),
+        )),
+    })
+}
+
 #[tokio::test]
 async fn named_unaries_cross_returning_once_each() {
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = support::config(socket.local_addr().unwrap());
     let client = Client::new(config, returning(), InMemoryCursorStore::new());
+    client.set_principal_user_id(42).await;
     let seen = Arc::new(Mutex::new(BTreeSet::new()));
     let log = seen.clone();
     let server = tokio::spawn(async move {
@@ -557,7 +925,169 @@ async fn named_unaries_cross_returning_once_each() {
                             request!(SetDraftRequest)
                         );
                     }
-                    Vec::new()
+                    if matches!(
+                        path,
+                        methods::channelsservice::CREATE_CHANNEL
+                            | methods::channelsservice::JOIN_CHANNEL
+                    ) {
+                        p::CreateChannelResponse {
+                            chat: Some(p::Chat {
+                                chat_id: 5,
+                                owner_id: 42,
+                                title: "fixture".into(),
+                                chat_type: p::ChatType::Channel as i32,
+                                ..Default::default()
+                            }),
+                            updates: vec![],
+                        }
+                        .encode_to_vec()
+                    } else if matches!(
+                        path,
+                        methods::helpservice::GET_USER_INFO | methods::helpservice::EDIT_USER_INFO
+                    ) {
+                        p::GetUserInfoResponse {
+                            user_info: Some(p::WorkforceUserInfo {
+                                user: Some(p::User {
+                                    user_type: Some(p::user::UserType::Data(p::user::UserData {
+                                        id: 7,
+                                        ..Default::default()
+                                    })),
+                                }),
+                                message: "staff fixture".into(),
+                                ..Default::default()
+                            }),
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::channelsservice::GET_FULL_CHANNEL {
+                        p::GetFullChannelResponse {
+                            full_channel: Some(p::ChannelFull {
+                                chat: Some(p::Chat {
+                                    chat_id: 5,
+                                    owner_id: 42,
+                                    title: "fixture".into(),
+                                    chat_type: p::ChatType::Channel as i32,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        }
+                        .encode_to_vec()
+                    } else if matches!(
+                        path,
+                        methods::socialservice::PUBLISH_DAILY
+                            | methods::socialservice::PUBLISH_POST
+                            | methods::socialservice::SAVE_DAILY_AS_POST
+                    ) {
+                        vec![8, 7]
+                    } else if methods::is_call_control(path) {
+                        control_response(path, &req.payload)
+                    } else if methods::is_billing_operation(path) {
+                        billing_response(path)
+                    } else if path == methods::callsservice::START_CALL {
+                        p::StartCallResponse {
+                            call_id: 17,
+                            updates: vec![],
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::callsservice::ACCEPT_CALL {
+                        p::AcceptCallResponse {
+                            session: Some(call_session(1)),
+                            updates: vec![],
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::callsservice::RESTART_CALL_CONNECTION {
+                        p::RestartCallConnectionResponse {
+                            connection: Some(p::CallConnection {
+                                session: Some(call_session(2)),
+                                relay_only: true,
+                                ice_servers: vec![p::call_connection::IceServer {
+                                    urls: vec!["turn:relay.invalid:3478".into()],
+                                    username: "fixture".into(),
+                                    credential: "fixture".into(),
+                                    expires_at: Some(prost_types::Timestamp {
+                                        seconds: 4_102_444_800,
+                                        nanos: 0,
+                                    }),
+                                }],
+                            }),
+                            updates: vec![],
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::boostsservice::APPLY_BOOSTS {
+                        p::ApplyBoostsResponse {
+                            accepted_revision: 7,
+                            my_boosts: Some(p::MyBoosts {
+                                revision: 8,
+                                slot: None,
+                            }),
+                            updates: vec![],
+                            #[cfg(tinkle_boost_rejection)]
+                            stale_first_execution: None,
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::boostsservice::GET_MY_BOOSTS {
+                        p::GetMyBoostsResponse {
+                            my_boosts: Some(p::MyBoosts {
+                                revision: 8,
+                                slot: None,
+                            }),
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::boostsservice::GET_BOOST_CONFIGURATION {
+                        p::GetBoostConfigurationResponse {
+                            extra_shared_pins: 2,
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::boostsservice::LIST_BOOSTS {
+                        p::ListBoostsResponse {
+                            revision: 1,
+                            ..Default::default()
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::boostsservice::GET_USER_BOOSTS {
+                        p::GetUserBoostsResponse {
+                            revision: 1,
+                            boosting: false,
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::boostsservice::GET_BOOST_STATUS {
+                        p::GetBoostStatusResponse {
+                            revision: 1,
+                            active_boost_count: 0,
+                            shared_pin_limit: 5,
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::botsservice::GET_LAUNCH_TARGET {
+                        p::GetLaunchTargetResponse {
+                            launch_target: launch_target(),
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::channelsservice::INVITE_TO_CHANNEL {
+                        p::InviteToChannelResponse {
+                            invited_users: Some(p::InvitedUsers::default()),
+                            updates: vec![],
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::channelsservice::DELETE_PARTICIPANT_HISTORY {
+                        p::DeleteParticipantHistoryResponse {
+                            affected: Some(p::DeleteHistoryResponse::default()),
+                            updates: vec![],
+                        }
+                        .encode_to_vec()
+                    } else if path == methods::channelsservice::DELETE_CHANNEL_MESSAGES {
+                        assert_eq!(
+                            p::DeleteChannelMessagesRequest::decode(req.payload.as_slice())
+                                .unwrap(),
+                            request!(DeleteChannelMessagesRequest)
+                        );
+                        p::DeleteChannelMessagesResponse {
+                            affected: Some(p::DeleteMessagesResponse::default()),
+                            updates: vec![],
+                        }
+                        .encode_to_vec()
+                    } else {
+                        Vec::new()
+                    }
                 }
             };
             async move {
@@ -580,7 +1110,8 @@ async fn named_unaries_cross_returning_once_each() {
             $( $constant:ident $wire:ident $req:ident $resp:ident $route:ident $(($name:ident $ffi:ident))?; )*
         })*) => { $($($(
             let result = Box::pin(client.$get().$name(request!($req))).await;
-            if methods::$module::$constant == methods::channelsservice::GET_CHANNEL_MESSAGES {
+            if methods::$module::$constant == methods::channelsservice::GET_CHANNEL_MESSAGES ||
+                methods::requires_invoice_provider(methods::$module::$constant) {
                 assert!(matches!(result, Err(tinkle_sdk::TinkleError::Configuration(_))));
             } else {
                 let _: p::$resp = result.unwrap();
@@ -595,6 +1126,9 @@ async fn named_unaries_cross_returning_once_each() {
         .collect::<BTreeSet<_>>();
     assert_eq!(expected.len(), 164);
     assert!(expected.remove(methods::channelsservice::GET_CHANNEL_MESSAGES));
+    assert!(expected.remove(methods::paymentsservice::GET_PAYMENT_FORM));
+    assert!(expected.remove(methods::paymentsservice::VALIDATE_PAYMENT_DETAILS));
+    assert!(expected.remove(methods::paymentsservice::SUBMIT_PAYMENT));
     assert_eq!(*seen.lock().unwrap(), expected);
     client.close().await;
     host.close().await;
@@ -652,6 +1186,9 @@ async fn raw_retired_and_unimplemented_routes_are_rejected_before_transport() {
         methods::authservice::SIGN_IN_BOT,
         methods::callsservice::END_GROUP_CALL,
         methods::channelsservice::GET_CHANNEL_MESSAGES,
+        methods::paymentsservice::GET_PAYMENT_FORM,
+        methods::paymentsservice::VALIDATE_PAYMENT_DETAILS,
+        methods::paymentsservice::SUBMIT_PAYMENT,
         methods::helpservice::ACCEPT_TERMS_OF_SERVICE,
         methods::botsservice::GET_BOT_SESSIONS,
         methods::botsservice::REVOKE_BOT_SESSION,

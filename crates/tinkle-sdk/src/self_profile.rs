@@ -41,10 +41,10 @@ impl Account<'_> {
     /// Fetch the current owner's profile once, accepting at most 64 KiB before decoding.
     /// An unavailable or changed session is an error, not evidence of absent enrollment.
     pub async fn get_self_profile(&self) -> Result<SelfProfile, TinkleError> {
-        Ok(self.fetch_owner().await?.0)
+        disclosed(self.fetch_owner().await?)
     }
 
-    async fn fetch_owner(&self) -> Result<(SelfProfile, OwnerDetails), TinkleError> {
+    async fn fetch_owner(&self) -> Result<Option<(SelfProfile, OwnerDetails)>, TinkleError> {
         let client = self.client;
         let (epoch, revision) = client.transfer_application_fence()?;
         let generation = client.session_generation()?;
@@ -90,7 +90,7 @@ impl Account<'_> {
 impl Client {
     /// Resolve self from ACTIVE enrollment, then recheck the same owner after admission
     /// waits and at delivery. A cache principal alone is never proof of identity.
-    pub(super) fn check_owner_read(&self, expected: Option<i64>) -> Result<i64, TinkleError> {
+    pub(crate) fn check_owner_read(&self, expected: Option<i64>) -> Result<i64, TinkleError> {
         let _install = self
             .enrollment_lock
             .try_read()
@@ -131,28 +131,75 @@ struct OwnerDetails {
 
 #[cfg(test)]
 fn decode_profile(bytes: &[u8], user_id: i64) -> Result<SelfProfile, TinkleError> {
-    Ok(decode_owner(bytes, user_id)?.0)
+    disclosed(decode_owner(bytes, user_id)?)
 }
 
-fn decode_owner(bytes: &[u8], user_id: i64) -> Result<(SelfProfile, OwnerDetails), TinkleError> {
+fn disclosed(row: Option<(SelfProfile, OwnerDetails)>) -> Result<SelfProfile, TinkleError> {
+    row.map(|(profile, _)| profile)
+        .ok_or_else(|| TinkleError::Codec("invalid self profile".into()))
+}
+
+fn decode_owner(
+    bytes: &[u8],
+    user_id: i64,
+) -> Result<Option<(SelfProfile, OwnerDetails)>, TinkleError> {
     let invalid = || TinkleError::Codec("invalid self profile".into());
     if user_id <= 0 || bytes.len() > 64 * 1024 {
         return Err(invalid());
     }
     crate::contact_reads::check_profile(bytes).map_err(|_| invalid())?;
     let user = p::GetUserCompleteResponse::decode(bytes).map_err(|_| invalid())?;
-    let phone = user.phone_number.ok_or_else(invalid)?;
-    let display_name = user.name.unwrap_or_default();
     if user.id != user_id || user.deleted == Some(true) {
         return Err(invalid());
     }
-    Ok((
+    let Some(phone) = user.phone_number else {
+        // The phone is viewer-filtered. Its omission can settle a read, never
+        // disclose the other fields or establish that the account was deleted.
+        crate::service_catalog::mutation_response::exact_fields(
+            ".tinkle.v1.GetUserCompleteResponse",
+            bytes,
+        )
+        .map_err(|_| invalid())?;
+        if user.name.is_some_and(|s| s.chars().count() > 100)
+            || user.username.is_some_and(|s| s.len() > 64)
+            || user.about.is_some_and(|s| s.chars().count() > 500)
+            || user.photo.is_some_and(|photo| {
+                photo.photo_id <= 0
+                    || photo.file_id <= 0
+                    || photo.representation_revision == Some(0)
+                    || tinkle_sdk_schema::representations::validate_thumbnail(
+                        photo.file_id,
+                        photo.thumbnail.as_ref(),
+                    )
+                    .is_err()
+                    || photo.inline_preview.is_some_and(|v| {
+                        crate::media::validate_tiny_preview(&v.jpeg).ok()
+                            != Some((v.width, v.height))
+                    })
+            })
+        {
+            return Err(invalid());
+        }
+        if let Some(p::user_presence::Status::Offline(offline)) =
+            user.presence.and_then(|p| p.status)
+        {
+            if offline
+                .last_seen
+                .is_some_and(|t| !(-62_135_596_800..=253_402_300_799).contains(&t.seconds))
+            {
+                return Err(invalid());
+            }
+        }
+        return Ok(None);
+    };
+    let display_name = user.name.unwrap_or_default();
+    Ok(Some((
         checked_profile(user_id, phone, display_name)?,
         OwnerDetails {
             username: user.username.filter(|s| s.len() <= 64),
             about: user.about.filter(|s| s.chars().count() <= 500),
         },
-    ))
+    )))
 }
 
 fn checked_profile(
@@ -245,6 +292,31 @@ mod tests {
         let mut user = response();
         user.name = Some("a".repeat(101));
         reject(&user.encode_to_vec());
+    }
+
+    #[test]
+    fn only_a_valid_exact_owner_can_withhold_the_phone() {
+        let mut user = p::GetUserCompleteResponse {
+            id: 42,
+            name: Some("Owner".into()),
+            ..Default::default()
+        };
+        let bytes = user.encode_to_vec();
+        assert!(decode_owner(&bytes, 42).unwrap().is_none());
+        assert!(decode_profile(&bytes, 42).is_err());
+        assert!(decode_owner(&bytes, 43).is_err());
+        for suffix in [
+            &[8, 42][..],
+            &[18, 0],
+            &[96, 1],
+            &[96, 2],
+            &[34, 0],
+            &[112, 1],
+        ] {
+            assert!(decode_owner(&[bytes.as_slice(), suffix].concat(), 42).is_err());
+        }
+        user.name = Some("x".repeat(101));
+        assert!(decode_owner(&user.encode_to_vec(), 42).is_err());
     }
 
     #[test]
