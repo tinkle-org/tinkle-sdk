@@ -14,32 +14,9 @@ const OWNER: i64 = 42;
 const PEER: i64 = 77;
 const WAIT: Duration = Duration::from_secs(5);
 
-// Retry only a raced local snapshot, never a failed store, mutation or semantic value.
-async fn stable_snapshot<T, F, Fut>(mut read: F) -> Result<T, TinkleError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, TinkleError>>,
-{
-    timeout(WAIT, async {
-        loop {
-            match read().await {
-                Err(TinkleError::Sync(reason))
-                    if matches!(
-                        reason.as_str(),
-                        "directory scope changed"
-                            | "account preference scope changed"
-                            | "read scope changed"
-                    ) =>
-                {
-                    tokio::task::yield_now().await;
-                }
-                other => return other,
-            }
-        }
-    })
-    .await
-    .expect("final snapshot never stabilized")
-}
+#[path = "snapshot.rs"]
+mod snapshot;
+use snapshot::stable_snapshot;
 
 #[tokio::test]
 async fn snapshot_retry_preserves_non_scope_errors_and_first_successful_value() {

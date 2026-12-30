@@ -5,6 +5,8 @@
 mod push_enrollment;
 #[path = "support/retirement_store.rs"]
 mod retirement_store;
+#[path = "support/snapshot.rs"]
+mod snapshot;
 #[allow(dead_code)]
 mod support;
 
@@ -521,7 +523,10 @@ async fn edit(case: &str, direct: bool) {
         ..Default::default()
     };
     let result = respond(&mut calls, work, rpc::EDIT_MESSAGE, req.clone(), resp).await;
-    let users = c.local_users(42, vec![7]).await.unwrap();
+    // The final directory check can race other SQLite work after the edit returns.
+    let users = snapshot::stable_snapshot(|| c.local_users(42, vec![7]))
+        .await
+        .unwrap();
     c.close().await;
     host.close().await;
     let visible = matches!(users[0], LocalUser::Visible { .. });
