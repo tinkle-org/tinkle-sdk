@@ -191,7 +191,7 @@ async fn current_photo_room(caller: &Client, id: i64) -> Result<p::Chat, crate::
 }
 
 /// Missing results alone are omission evidence; unexpected IDs/kinds or duplicate rows are errors.
-fn select_photo_room(
+pub(crate) fn select_photo_room(
     mut rooms: Vec<p::Chat>,
     id: i64,
     channel: bool,

@@ -6,6 +6,9 @@ use p::{list_updates_response::Result as Page, update::Change};
 use std::{collections::VecDeque, sync::Mutex, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 
+#[path = "worker_denial_tests.rs"]
+mod denial;
+
 const DEADLINE: Duration = Duration::from_secs(15);
 const DOMAINS: [Domain; 4] = [
     Domain::Directory,
@@ -50,10 +53,34 @@ fn domain(req: &syntra_core::proto::RpcRequest) -> Option<Domain> {
 struct Plan {
     hold: Vec<Domain>,
     on_cut: bool,
+    split_discovery: bool,
     pages: VecDeque<Page>,
+    after: Option<Vec<u8>>,
     reads: Vec<String>,
     cuts: usize,
     polls: Vec<Vec<u8>>,
+}
+
+impl Plan {
+    // Sending a reply does not commit it. A rejected page must still be
+    // available at the same position even if another change is now queued.
+    fn poll(&mut self, after: &[u8]) -> Page {
+        let current = self.after.get_or_insert_with(|| after.to_vec());
+        if current.as_slice() != after {
+            let next = match self.pages.pop_front() {
+                Some(Page::Complete(batch) | Page::Partial(batch)) => batch.next_state.unwrap(),
+                Some(Page::CaughtUp(state)) => state,
+                Some(Page::ResetRequired(reset)) => reset.baseline.unwrap(),
+                _ => panic!("unexpected recipient position change"),
+            };
+            assert!(next.checkpoint.as_ref() == after, "skipped recipient page");
+            *current = after.to_vec();
+        }
+        self.pages
+            .front()
+            .cloned()
+            .unwrap_or_else(|| Page::CaughtUp(state(after)))
+    }
 }
 
 struct Held(Domain, oneshot::Sender<Option<Vec<u8>>>);
@@ -97,9 +124,30 @@ impl Gateway {
                 let mut plan = shared.lock().unwrap();
                 plan.reads.push(req.method.clone());
                 let bytes = match req.method.as_str() {
+                    rpc::messagesservice::GET_DIALOGS if plan.split_discovery => {
+                        let query = p::GetDialogsRequest::decode(req.payload.as_slice()).unwrap();
+                        let next_cursor = match query.cursor.as_deref() {
+                            None => Some("tail".into()),
+                            Some("tail") => None,
+                            _ => panic!("unexpected dialog continuation"),
+                        };
+                        Some(
+                            p::GetDialogsResponse {
+                                next_cursor,
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                        )
+                    }
+                    rpc::paymentsservice::GET_MY_ENTITLEMENTS
+                    | rpc::boostsservice::GET_MY_BOOSTS => Some(
+                        crate::client::cloud::empty_inventory_reply(&req.method, &req.payload)
+                            .unwrap(),
+                    ),
                     rpc::updatesservice::GET_UPDATE_STATE => {
                         assert!(p::GetUpdateStateRequest::decode(req.payload.as_slice()).is_ok());
                         plan.cuts += 1;
+                        assert!(plan.after.replace(b"cut".to_vec()).is_none());
                         if plan.on_cut {
                             plan.hold = DOMAINS.to_vec();
                         }
@@ -114,10 +162,7 @@ impl Gateway {
                         let req = p::ListUpdatesRequest::decode(req.payload.as_slice()).unwrap();
                         assert_eq!(req.limit, 32);
                         plan.polls.push(req.after_checkpoint.to_vec());
-                        let result = plan
-                            .pages
-                            .pop_front()
-                            .unwrap_or_else(|| Page::CaughtUp(state(&req.after_checkpoint)));
+                        let result = plan.poll(&req.after_checkpoint);
                         Some(
                             p::ListUpdatesResponse {
                                 result: Some(result),
@@ -155,7 +200,14 @@ impl Gateway {
             let mut pending = expected.to_vec();
             let mut replies = Vec::new();
             while !pending.is_empty() {
-                let held = timeout(Duration::from_secs(4), self.held.recv())
+                // A rejected page can need the supervisor's five-second
+                // retry. Once a read is held, stay inside its RPC budget.
+                let budget = if replies.is_empty() {
+                    DEADLINE
+                } else {
+                    Duration::from_secs(4)
+                };
+                let held = timeout(budget, self.held.recv())
                     .await
                     .unwrap_or_else(|_| {
                         panic!(
@@ -164,6 +216,7 @@ impl Gateway {
                         )
                     })
                     .unwrap();
+                assert!(!held.1.is_closed());
                 if let Some(index) = pending.iter().position(|d| *d == held.0) {
                     pending.remove(index);
                 }
@@ -233,11 +286,12 @@ fn obligations(db: &rusqlite::Connection) -> Vec<(i64, i64, i64)> {
     .unwrap()
 }
 
-// CaughtUp does not exclude contention on the final directory check. Only
+// CaughtUp does not exclude contention on the final delivery check. Only
 // repeat a refused local read while the same session and snapshots remain.
-async fn directory_read<T>(
+async fn local_read<T>(
     client: &Client,
     db: &rusqlite::Connection,
+    refusal: &str,
     read: impl AsyncFn() -> Result<T, crate::TinkleError>,
 ) -> T {
     let account = committed(db);
@@ -246,7 +300,7 @@ async fn directory_read<T>(
     timeout(WAIT, async {
         loop {
             match read().await {
-                Err(crate::TinkleError::Sync(reason)) if reason == "directory scope changed" => {
+                Err(crate::TinkleError::Sync(reason)) if reason == refusal => {
                     assert!(client.session_state.active_on(&generation));
                     assert_eq!(client.cloud_sync_status().await, CloudSyncStatus::CaughtUp);
                     assert_eq!(committed(db), account);
@@ -258,7 +312,7 @@ async fn directory_read<T>(
         }
     })
     .await
-    .expect("directory delivery did not stabilize")
+    .expect("local delivery did not stabilize")
 }
 
 async fn caught_up(client: &Client, db: &rusqlite::Connection, checkpoint: &[u8]) {
@@ -287,18 +341,17 @@ async fn caught_up(client: &Client, db: &rusqlite::Connection, checkpoint: &[u8]
             .display_name,
         "Owner"
     );
-    let peer = directory_read(client, db, async || {
+    let peer = local_read(client, db, "directory scope changed", async || {
         client.local_user_profile(OWNER, PEER).await
     })
     .await;
     assert!(matches!(peer,
         LocalUser::Visible { profile } if profile.name.as_deref() == Some("Ari")));
-    let sessions = client
-        .account()
-        .local_session_summaries(OWNER)
-        .await
-        .unwrap()
-        .unwrap();
+    let sessions = local_read(client, db, "account preference scope changed", async || {
+        client.account().local_session_summaries(OWNER).await
+    })
+    .await
+    .unwrap();
     assert!(sessions.fresh && sessions.value.len() == 1 && sessions.value[0].active_date > 0);
 }
 
@@ -311,11 +364,25 @@ async fn blocked(client: &Client, db: &rusqlite::Connection, checkpoint: &[u8], 
             && client.cloud_sync_status().await == CloudSyncStatus::Failed
     })
     .await;
-    // Observe another real supervisor turn, not just the window before its first scan.
-    for _ in 0..5 {
-        assert_ne!(client.cloud_sync_status().await, CloudSyncStatus::CaughtUp);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // A new pass consumes the request before it can publish Failed again.
+    // Keep the replies held through that pass, not just a timer interval.
+    let durable = progress(db);
+    let work = obligations(db);
+    let mut status = client.live_mgr().await.unwrap().cloud_status.subscribe();
+    client.request_sync(OWNER).await.unwrap();
+    timeout(
+        DEADLINE,
+        status.wait_for(|state| {
+            assert_ne!(state.status, CloudSyncStatus::CaughtUp);
+            !state.requested && state.status == CloudSyncStatus::Failed
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_ne!(client.cloud_sync_status().await, CloudSyncStatus::CaughtUp);
+    assert_eq!(progress(db), durable);
+    assert_eq!(obligations(db), work);
 }
 
 async fn initialized(
@@ -443,7 +510,7 @@ async fn recipient_all_eight_tags_wait_for_real_replies_and_refence_inflight_hin
         }
         caught_up(&client, &db, checkpoint.as_bytes()).await;
         if index == 2 {
-            let blocked = directory_read(&client, &db, async || {
+            let blocked = local_read(&client, &db, "directory scope changed", async || {
                 client.local_is_blocked(OWNER, PEER).await
             })
             .await;

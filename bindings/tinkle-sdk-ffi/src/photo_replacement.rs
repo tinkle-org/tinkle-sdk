@@ -4,6 +4,8 @@ use crate::FfiSendError;
 use std::sync::Arc;
 use tinkle_sdk::photo_replacement::{PhotoTarget, PreparedPhotoReplacement};
 
+mod operation;
+pub use operation::*;
 mod visual;
 pub use visual::*;
 

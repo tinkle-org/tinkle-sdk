@@ -59,7 +59,7 @@ fn profile(expected_revision: u64) -> VisualActionCommand {
         source: ProfilePhotoInput {
             file_id: 9,
             width: 4096,
-            height: 200,
+            height: 3072,
             format: ProfilePhotoFormat::Webp,
             thumbnail: Some(THUMB),
         },
@@ -78,6 +78,91 @@ fn asset() -> StickerAssetInput {
         },
         thumbnail: Some(THUMB),
     }
+}
+
+#[tokio::test]
+async fn profile_write_refuses_bootstrap_and_unbound_returning() {
+    use crate::photo_replacement::{prepare_photo_replacement, FfiPhotoReplacementTarget};
+    let file = p::FileInfo {
+        file_id: 9,
+        size_bytes: 50,
+        sha256: vec![3; 32].into(),
+        mime_type: Some("image/png".into()),
+        ..Default::default()
+    };
+    let media = p::MediaSource {
+        media: Some(p::media_source::Media::Photo(p::PhotoSource {
+            file_id: 9,
+            metadata: Some(p::ImageMetadata {
+                width: 2,
+                height: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    };
+    let prepared = prepare_photo_replacement(
+        FfiPhotoReplacementTarget::Profile,
+        file.encode_to_vec(),
+        media.encode_to_vec(),
+        vec![3; 32],
+    )
+    .unwrap();
+    let bootstrap = client();
+    assert!(matches!(
+        bootstrap
+            .prepare_profile_photo_write(42, prepared.clone(), "1".into())
+            .await,
+        Err(FfiSendError::NoPrincipal)
+    ));
+    let client = enrolled().await;
+    assert!(matches!(
+        client
+            .prepare_profile_photo_write(42, prepared, "1".into())
+            .await,
+        Err(FfiSendError::ScopeChanged)
+    ));
+    assert!(client.sending_jobs().await.unwrap().is_empty());
+    client.core_client().close().await;
+    bootstrap.core_client().close().await;
+}
+
+#[tokio::test]
+async fn profile_intent_is_exact_and_consumed_once_across_native_references() {
+    use crate::photo_replacement::PhotoOperationState;
+    let client = enrolled().await;
+    client
+        .sending_enqueue_visual_action(42, ID.into(), profile(u64::MAX))
+        .await
+        .unwrap();
+    let original = client.sending_get_job(ID.into()).await.unwrap().request;
+    let intent = client
+        .local_profile_photo_intent(42, ID.into(), original.clone())
+        .await
+        .unwrap();
+    assert_eq!(intent.state().unwrap(), PhotoOperationState::Prepared);
+    let second = intent.clone();
+    assert!(matches!(intent.cancel().await, Err(FfiSendError::Conflict)));
+    assert!(matches!(second.retry().await, Err(FfiSendError::Conflict)));
+    assert!(matches!(second.state(), Err(FfiSendError::Conflict)));
+    assert!(matches!(
+        client
+            .local_profile_photo_intent(43, ID.into(), original.clone())
+            .await,
+        Err(FfiSendError::ScopeChanged)
+    ));
+    assert!(client.sending_discard(ID.into()).await.unwrap());
+    client
+        .sending_enqueue_visual_action(42, ID.into(), profile(1))
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .local_profile_photo_intent(42, ID.into(), original)
+            .await,
+        Err(FfiSendError::Conflict)
+    ));
+    client.core_client().close().await;
 }
 
 #[tokio::test]

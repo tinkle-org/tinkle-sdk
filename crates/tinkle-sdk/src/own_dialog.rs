@@ -90,9 +90,16 @@ impl Drop for RepairOnDrop<'_> {
 impl Client {
     pub(crate) async fn own_dialog_scope(&self, owner: i64) -> Result<Self, TinkleError> {
         let (epoch, rev) = self.transfer_application_fence()?;
+        let generation = self.session_generation()?;
+        if self
+            .bound_transfer_generation()
+            .is_some_and(|bound| !std::sync::Arc::ptr_eq(bound, &generation))
+        {
+            return Err(crate::cache_read::closed());
+        }
         let client = self
             .for_application_scope(epoch, rev)
-            .for_session_generation(self.session_generation()?);
+            .for_session_generation(generation);
         client.verify_dialog_owner(owner).await?;
         client.transfer_application_fence()?;
         Ok(client)
@@ -112,7 +119,7 @@ impl Client {
         }
     }
 
-    async fn dialog_incarnation(&self, owner: i64) -> Result<Option<u64>, TinkleError> {
+    pub(crate) async fn dialog_incarnation(&self, owner: i64) -> Result<Option<u64>, TinkleError> {
         let Some(db) = self.sqlite_storage() else {
             return Ok(None);
         };
@@ -308,7 +315,15 @@ impl Client {
             return Err(TinkleError::SignedOut);
         }
         let mut repair = RepairOnDrop(None);
-        let api = client.messages();
+        let writer = if let Some((principal, proof)) = client.message_update_scope().await? {
+            if owner != principal || Some(proof.incarnation()) != incarnation {
+                return Err(crate::cache_read::closed());
+            }
+            client.with_command_cache(owner, proof, None)
+        } else {
+            client.background_clone()
+        };
+        let api = writer.messages();
         let target = Some(target);
         let result = match command {
             Command::Save { .. } | Command::Clear { .. } => {
@@ -402,6 +417,9 @@ impl Client {
             Err(_) => Outcome::Unconfirmed,
         };
         client.transfer_application_fence()?;
+        if client.dialog_incarnation(owner).await? != incarnation {
+            return Err(crate::cache_read::closed());
+        }
         if matches!(outcome, Outcome::Rejected) {
             repair.0 = None;
         }
@@ -412,6 +430,9 @@ impl Client {
             .ok();
         if snapshot.is_some() {
             repair.0 = None;
+        }
+        if client.dialog_incarnation(owner).await? != incarnation {
+            return Err(crate::cache_read::closed());
         }
         client.transfer_application_fence()?;
         if client

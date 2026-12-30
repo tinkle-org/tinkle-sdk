@@ -1,5 +1,5 @@
 //! Durable keyed sends and real native attachment preparation. No background mutation replay.
-use crate::directory::{carriers, UserIngress};
+use crate::directory::{carriers as directory, UserIngress};
 use crate::{Client, TinkleError};
 use prost::Message as _;
 use rand::RngCore as _;
@@ -13,6 +13,13 @@ pub use tinkle_sdk_storage::{OutgoingJob, OutgoingJobSummary, OutgoingState};
 #[cfg(tinkle_async_actions)]
 pub mod attachments;
 mod authored;
+mod carriers;
+pub(crate) mod direct;
+#[cfg(test)]
+mod direct_tests;
+mod receipt;
+#[cfg(test)]
+mod receipt_tests;
 mod retained_edit;
 mod text;
 pub use authored::{AuthoredSendInput, AuthoredSendSnapshot, AuthoredSendState};
@@ -57,13 +64,13 @@ async fn capture_send_ingress(
     caller: &Client,
     budget: &syntra_runtime::elapsed::ElapsedDeadline,
     token: &crate::CancelToken,
-) -> Result<Option<UserIngress>, TinkleError> {
+) -> Result<Option<carriers::Ingress>, TinkleError> {
     let result = tokio::select! { biased;
         _ = budget.expired() => return Err(TinkleError::Syntra(syntra_core::SyntraError::DeadlineExceeded("send preflight budget elapsed".into()))),
         _ = token.cancelled() => return Err(TinkleError::Syntra(syntra_core::SyntraError::Cancelled("send cancelled before dispatch".into()))),
         result = Box::pin(UserIngress::capture(caller)) => result,
     };
-    match result {
+    let users = match result {
         Err(TinkleError::CursorStore(_)) => {
             if let Some(generation) = caller.bound_transfer_generation() {
                 retain_send_withdrawal(generation, &tokio::runtime::Handle::current());
@@ -71,7 +78,8 @@ async fn capture_send_ingress(
             Ok(None)
         }
         result => result,
-    }
+    }?;
+    crate::services::preflight(budget, token, carriers::Ingress::capture(caller, users)).await
 }
 
 fn retain_send_withdrawal(
@@ -89,13 +97,12 @@ fn retain_send_withdrawal(
     );
 }
 
-/// Process the live sidecar before an outbox CAS or hydration can fail or suspend.
-/// A rejected envelope still carries negative demand, never positive disclosure.
+/// Status reads and submissions share directory ingress, never sibling replay.
 async fn finish_send_reply(
     caller: &Client,
     (method, request): (&str, &[u8]),
-    bytes: &[u8],
-    ingress: Option<UserIngress>,
+    reply: &carriers::Reply,
+    ingress: Option<carriers::Ingress>,
     authorized: bool,
     budget: &syntra_runtime::elapsed::ElapsedDeadline,
     token: &crate::CancelToken,
@@ -111,18 +118,33 @@ async fn finish_send_reply(
             }
         }
     }
-    if !authorized {
-        carriers::retain_rejected(method, Some(bytes), ingress.as_ref());
-        // Reply hints are independent of sidecar disclosure.
-        Box::pin(carriers::finish(caller, method, request, bytes, None)).await;
+    let Some(ingress) = ingress else { return };
+    let delivered = reply.withdraw(budget).await;
+    let bytes = &reply.bytes;
+    if !authorized
+        || !delivered
+        || caller.check_read_owner(ingress.owner).is_err()
+        || !reply.disclosed(method, request, ingress.owner)
+    {
+        directory::retain_rejected(method, Some(bytes), ingress.users.as_ref());
         return;
     }
-    let generation = ingress
-        .as_ref()
-        .and_then(|i| i.caller().bound_transfer_generation())
-        .map(Arc::clone);
-    let mut finish = Box::pin(carriers::finish(caller, method, request, bytes, ingress));
-    let mut withdraw = WithdrawOnDrop(generation.as_deref(), tokio::runtime::Handle::current());
+    let Some(users) = ingress.users else { return };
+    if actions::is_send(method, request).unwrap_or(true) {
+        carriers::defer_file_users(users, method, bytes, budget, token);
+        return;
+    }
+    let mut withdraw = WithdrawOnDrop(
+        caller.bound_transfer_generation().map(Arc::as_ref),
+        tokio::runtime::Handle::current(),
+    );
+    let mut finish = Box::pin(directory::finish(
+        caller,
+        method,
+        request,
+        bytes,
+        Some(users),
+    ));
     tokio::select! { biased;
         // Poll once even at the cutoff so reply hints and synchronous negative
         // work are not skipped. A stalled optional write cannot delay settlement.
@@ -698,44 +720,90 @@ impl Scope {
         outcome: Option<tinkle_sdk_storage::OutgoingOutcome>,
         evidence: Option<Vec<u8>>,
     ) -> Result<(), SendError> {
+        self.transition_checked(job, state, response, outcome, evidence, None)
+            .await
+    }
+
+    /// Check the disclosed body under the same lifecycle locks as the outbox CAS.
+    async fn transition_checked(
+        self: &Arc<Self>,
+        job: &mut OutgoingJob,
+        state: OutgoingState,
+        mut response: Vec<u8>,
+        outcome: Option<tinkle_sdk_storage::OutgoingOutcome>,
+        evidence: Option<Vec<u8>>,
+        disclosure: Option<receipt::Disclosure>,
+    ) -> Result<(), SendError> {
         #[cfg(not(tinkle_async_actions))]
         let _ = &evidence;
+        let old_state = job.state;
         let old = job.clone();
-        let retained = response.clone();
         let retained_outcome = outcome.clone();
-        if !self
+        #[cfg(tinkle_async_actions)]
+        let receiver = self.clone();
+        let (changed, response) = self
             .store(move |s, p, _| {
                 #[cfg(tinkle_async_actions)]
-                if old.state as i64 >= 14 {
-                    if let Some(evidence) = &evidence {
-                        return s.transition_outgoing_action_with_evidence(
-                            p, &old, state, &retained, evidence,
-                        );
-                    }
-                    return s.transition_outgoing_action(
-                        p,
-                        &old,
-                        state,
-                        &retained,
-                        retained_outcome.as_ref(),
-                    );
+                if matches!(
+                    state,
+                    OutgoingState::Accepted | OutgoingState::AcceptedPending
+                ) && (receiver.check_action().is_err()
+                    || old.cache_incarnation != receiver.incarnation)
+                {
+                    return Err(tinkle_sdk_storage::StorageError::CacheScopeChanged);
                 }
-                s.transition_outgoing_with_outcome(
+                if old.state as i64 >= 14 {
+                    // Denial may arrive while the worker waits on the lifecycle gates.
+                    // It must not prevent recording uncertainty, only positive delivery.
+                    if !response.is_empty()
+                        && receiver.generation.as_ref().is_some_and(|g| {
+                            g.returning && !receiver.client.session_state.active_on(g)
+                        })
+                    {
+                        return Err(tinkle_sdk_storage::StorageError::CacheScopeChanged);
+                    }
+                    let changed = if let Some(evidence) = &evidence {
+                        s.transition_outgoing_action_with_evidence(
+                            p, &old, state, &response, evidence,
+                        )?
+                    } else {
+                        s.transition_outgoing_action(
+                            p,
+                            &old,
+                            state,
+                            &response,
+                            retained_outcome.as_ref(),
+                        )?
+                    };
+                    return Ok((changed, response));
+                }
+                if let Some(body) = &disclosure {
+                    body.filter(&receiver, &old, &mut response);
+                }
+                let changed = s.transition_outgoing_with_outcome(
                     p,
                     &old,
                     state,
-                    &retained,
+                    &response,
                     retained_outcome.as_ref(),
-                )
+                )?;
+                if let Some(body) = disclosure {
+                    body.filter(&receiver, &old, &mut response);
+                }
+                Ok((changed, response))
             })
-            .await?
-        {
+            .await?;
+        if !changed {
             return Err(SendError::Conflict);
         }
         job.state = state;
         job.response = response;
         job.last_outcome = outcome;
         job.revision += 1;
+        if old_state == OutgoingState::ActionDispatching && state == OutgoingState::ActionSucceeded
+        {
+            Box::pin(carriers::publish_file_users(self, job)).await;
+        }
         Ok(())
     }
 }
@@ -953,10 +1021,7 @@ impl<'a> Sending<'a> {
                 }
             })
             .await?;
-        scope
-            .store(move |s, p, source| s.outgoing(p, source, &job_id))
-            .await?
-            .ok_or(SendError::NotFound)
+        scope.read_job(job_id).await
     }
 
     /// Inspect retained jobs offline. No reconnect or request replay is initiated.
@@ -967,13 +1032,9 @@ impl<'a> Sending<'a> {
             .await
     }
 
-    /// Read one exact retained request/result without transmitting it.
+    /// Read the exact request and currently disclosable result without transmitting it.
     pub async fn get(&self, job_id: String) -> Result<OutgoingJob, SendError> {
-        Scope::capture(self.client)
-            .await?
-            .store(move |s, p, source| s.outgoing(p, source, &job_id))
-            .await?
-            .ok_or(SendError::NotFound)
+        Scope::capture(self.client).await?.read_job(job_id).await
     }
 
     /// Explicitly discard only prepared/settled work, never uncertain dispatches.
@@ -1008,6 +1069,8 @@ impl<'a> Sending<'a> {
     ) -> Result<OutgoingJob, SendError> {
         let _admission = SEND_ATTEMPTS.try_acquire().map_err(|_| SendError::Busy)?;
         let _flight = scope.flight(&job_id)?;
+        #[cfg(tinkle_async_actions)]
+        let socket = self.client.session_state.generation();
         let mut job = scope
             .store(move |s, p, source| s.outgoing(p, source, &job_id))
             .await?
@@ -1022,6 +1085,18 @@ impl<'a> Sending<'a> {
         }
         #[cfg(tinkle_async_actions)]
         if job.state as i64 >= 14 {
+            let scope = match socket {
+                Some(g) if scope.generation.is_none() => scope.with_generation(g),
+                _ => scope,
+            };
+            if job.state == OutgoingState::ActionPrepared
+                && actions::is_send(&job.method, &job.payload)?
+            {
+                receipt::original(&job)?;
+                return carriers::FILE_USERS
+                    .scope(Default::default(), self.resume_action(&scope, job, cancel))
+                    .await;
+            }
             return self.resume_action(&scope, job, cancel).await;
         }
         #[cfg(tinkle_async_actions)]
@@ -1042,10 +1117,10 @@ impl<'a> Sending<'a> {
             return Err(SendError::Conflict);
         }
         if job.state == OutgoingState::Accepted {
-            self.hydrate(&scope, &job).await?;
-            return Ok(job);
+            return self.hydrate(&scope, job).await;
         }
         if job.state == OutgoingState::AcceptedPending {
+            scope.retained_bodies(&job)?;
             return Ok(job);
         }
         if job.state == OutgoingState::Rejected
@@ -1057,29 +1132,27 @@ impl<'a> Sending<'a> {
         if token.is_cancelled() {
             return Ok(job);
         }
-        let generation = self
-            .client
-            .session_state
-            .generation()
+        receipt::original(&job)?;
+        let generation = socket
             .filter(|g| g.open.load(Ordering::SeqCst))
+            .filter(|g| scope.generation.as_ref().is_none_or(|b| Arc::ptr_eq(b, g)))
             .ok_or_else(|| {
                 SendError::Rpc(TinkleError::NotConnected("connect before sending".into()))
             })?;
-        let caller = self
-            .client
-            .for_application_scope(scope.epoch, scope.revision)
-            .for_session_generation(generation);
+        let scope = scope.with_generation(generation);
+        scope.check_action()?;
+        let caller = scope.caller();
         let budget = caller.call_budget(30_000)?;
         let ingress = Box::pin(capture_send_ingress(&caller, &budget, &token)).await?;
         Client::remaining_timeout_ms(&budget)?;
         scope
             .transition(&mut job, OutgoingState::Dispatching, vec![], None)
             .await?;
-        scope.check()?;
+        scope.check_action()?;
         let result = match Client::remaining_timeout_ms(&budget) {
             Ok(ms) => {
                 caller
-                    .call_raw_cancellable(&job.method, job.payload.clone(), ms, &token)
+                    .call_initialized(&job.method, job.payload.clone(), ms, &token)
                     .await
             }
             Err(error) => Err(error),
@@ -1087,20 +1160,19 @@ impl<'a> Sending<'a> {
         match carriers::received(&job.method, result, ingress.as_ref()) {
             Ok(response) => {
                 // Malformed/mismatched responses leave execution uncertain, not safe to replay.
-                let accepted = accepted_messages(&job, &response);
-                Box::pin(finish_send_reply(
-                    &caller,
-                    (&job.method, &job.payload),
-                    &response,
-                    ingress,
-                    accepted.is_ok(),
-                    &budget,
-                    &token,
-                ))
-                .await;
+                let accepted = accepted_messages(&job, &response).and_then(|bodies| {
+                    receipt::check_sender(&scope.principal, &bodies.0)?;
+                    Ok(bodies)
+                });
+                let delivered = response.withdraw(&budget).await;
                 let (messages, _, _) = match accepted {
                     Ok(value) => value,
                     Err(error) => {
+                        directory::retain_rejected(
+                            &job.method,
+                            Some(&response),
+                            ingress.as_ref().and_then(|i| i.users.as_ref()),
+                        );
                         scope
                             .transition(
                                 &mut job,
@@ -1120,21 +1192,54 @@ impl<'a> Sending<'a> {
                     && messages
                         .iter()
                         .all(|m| m.scheduled_state == p::MessageScheduledState::Pending as i32);
-                scope
-                    .transition(
+                let revoked = !delivered || messages.iter().any(|m| response.revoked(m));
+                let disclosure = receipt::Disclosure::new(&job, &messages)?;
+                let bytes = if revoked && !messages.is_empty() {
+                    disclosure
+                        .as_ref()
+                        .ok_or(SendError::ScopeChanged)?
+                        .withheld
+                        .clone()
+                } else {
+                    response.bytes.clone()
+                };
+                scope.check_action()?;
+                let committed = scope
+                    .transition_checked(
                         &mut job,
                         if pending {
                             OutgoingState::AcceptedPending
                         } else {
                             OutgoingState::Accepted
                         },
-                        response,
+                        bytes,
                         None,
+                        None,
+                        disclosure,
                     )
-                    .await?;
-                if !pending {
-                    self.hydrate(&scope, &job).await?;
+                    .await;
+                let authorized = committed.is_ok()
+                    && job.response == response.bytes
+                    && !pending
+                    && !revoked
+                    && !token.is_cancelled();
+                Box::pin(finish_send_reply(
+                    &caller,
+                    (&job.method, &job.payload),
+                    &response,
+                    ingress,
+                    authorized,
+                    &budget,
+                    &token,
+                ))
+                .await;
+                committed?;
+                scope.check_action()?;
+                if pending {
+                    return Ok(job);
                 }
+                let job = self.hydrate(&scope, job).await?;
+                scope.check_action()?;
                 Ok(job)
             }
             Err(error) => {
@@ -1148,26 +1253,16 @@ impl<'a> Sending<'a> {
     }
 
     /// Same-cursor hydration preserves journal progress and existing body freshness ordering.
-    async fn hydrate(&self, scope: &Arc<Scope>, job: &OutgoingJob) -> Result<(), SendError> {
-        scope.check()?;
-        if !matches!(
-            job.method.as_str(),
-            "/tinkle.v1.MessagesService/SendMessage"
-                | "/tinkle.v1.MessagesService/SendMedia"
-                | "/tinkle.v1.MessagesService/SendAlbum"
-        ) {
-            return Ok(());
-        }
-        let (messages, users, chats) = accepted_messages(job, &job.response)?;
+    async fn hydrate(
+        &self,
+        scope: &Arc<Scope>,
+        mut job: OutgoingJob,
+    ) -> Result<OutgoingJob, SendError> {
+        let (messages, users, chats) = scope.retained_bodies(&job)?;
         // Withheld is terminal, not a body to hydrate.
         if messages.is_empty() {
-            return Ok(());
+            return Ok(job);
         }
-        // Pending scheduled acknowledgements have no acceptance position and are not history.
-        let messages: Vec<_> = messages
-            .into_iter()
-            .filter(|m| m.scheduled_state != p::MessageScheduledState::Pending as i32)
-            .collect();
         let mut ops = crate::cache_projector::project_messages_to_ops(
             &job.target_key,
             &messages,
@@ -1180,11 +1275,25 @@ impl<'a> Sending<'a> {
         )
         .map_err(|_| SendError::InvalidRequest)?;
         crate::cache_projector::rebase_file_origins(&mut ops, &job.target_key);
-        let job = job.clone();
+        let disclosure = receipt::Disclosure::new(&job, &messages)?;
+        let reader = scope.clone();
         scope
-            .store(move |s, p, _| s.hydrate_outgoing(p, &job, &ops))
-            .await?;
-        scope.check()
+            .store(move |s, p, _| {
+                if let Some(body) = &disclosure {
+                    if !body.visible(&reader, &job) {
+                        job.response = body.withheld.clone();
+                        return Ok(job);
+                    }
+                }
+                s.hydrate_outgoing(p, &job, &ops)?;
+                if let Some(body) = disclosure {
+                    if !body.visible(&reader, &job) {
+                        job.response = body.withheld;
+                    }
+                }
+                Ok(job)
+            })
+            .await
     }
 
     /// Normal sending path: raw documents, otherwise the installed native encoder. The durable
@@ -2100,151 +2209,87 @@ fn failure_outcome(error: &TinkleError) -> (OutgoingState, tinkle_sdk_storage::O
     )
 }
 
+/// Live replies and recipient settlement share the same exact acceptance evidence.
 fn accepted_messages(job: &OutgoingJob, response: &[u8]) -> Result<AcceptedBodies, SendError> {
+    use tinkle_sdk_schema::methods::messagesservice::{SEND_ALBUM, SEND_MEDIA, SEND_MESSAGE};
+    if job.state == OutgoingState::Accepted && job.last_outcome.is_some() {
+        return Err(SendError::InvalidRequest);
+    }
     let decode = |_| SendError::InvalidRequest;
-    let (messages, users, chats) = match job.method.as_str() {
-        "/tinkle.v1.MessagesService/SendMessage" => {
-            let r = p::SendMessageResponse::decode(response).map_err(decode)?;
-            if r.message.is_none()
-                && ((r.users.is_empty() && r.chats.is_empty())
-                    || tinkle_sdk_storage::authored_send_lane(&job.job_id).is_some())
-            {
-                let req = p::SendMessageRequest::decode(job.payload.as_slice()).map_err(decode)?;
-                if (req.schedule_date.is_none()
-                    && text::operation_key(&job.job_id) == Some(req.idempotency_key))
-                    || tinkle_sdk_storage::authored_send_lane(&job.job_id).is_some()
-                {
-                    text::disclosed_id(&req, &r)?;
-                    return Ok((vec![], vec![], vec![]));
-                }
-            }
-            (r.message.into_iter().collect::<Vec<_>>(), r.users, r.chats)
-        }
-        "/tinkle.v1.MessagesService/SendMedia" => {
-            let r = p::SendMediaResponse::decode(response).map_err(decode)?;
-            if tinkle_sdk_storage::authored_send_lane(&job.job_id) == Some("poll")
-                && r.message.is_none()
-            {
-                let req = p::SendMediaRequest::decode(job.payload.as_slice()).map_err(decode)?;
-                text::disclosed_id(
-                    &p::SendMessageRequest {
-                        target: req.target,
-                        idempotency_key: req.idempotency_key,
-                        ..Default::default()
-                    },
-                    &p::SendMessageResponse {
-                        updates: r.updates,
-                        ..Default::default()
-                    },
-                )?;
-                return Ok((vec![], vec![], vec![]));
-            }
-            (r.message.into_iter().collect(), r.users, r.chats)
-        }
-        "/tinkle.v1.MessagesService/SendAlbum" => {
-            let r = p::SendAlbumResponse::decode(response).map_err(decode)?;
-            (r.messages, r.users, r.chats)
-        }
-        _ => return Err(SendError::InvalidRequest),
-    };
-    let album = if job.method.ends_with("/SendAlbum") {
-        Some(p::SendAlbumRequest::decode(job.payload.as_slice()).map_err(decode)?)
-    } else {
-        None
-    };
-    let expected = album.as_ref().map_or(1, |r| r.items.len());
-    if let Some(request) = &album {
-        let album_id = messages.first().and_then(|m| m.album_id);
-        // Missing identity is invalid too; agreement between items alone is insufficient.
-        if !(2..=10).contains(&expected)
-            || album_id.is_none_or(|id| id <= 0)
-            || messages.iter().any(|m| m.album_id != album_id)
-            || messages.windows(2).any(|pair| {
-                pair[0].scheduled_state != pair[1].scheduled_state
-                    || pair[0].schedule_date != pair[1].schedule_date
-                    || matches!((pair[0].accept_seq,pair[1].accept_seq),(Some(a),Some(b)) if b<=a)
-            })
-            || messages.iter().zip(&request.items).any(|(m, item)| {
-                m.message != item.message
-                    || m.entities != item.entities
-                    || match (
-                        item.media.as_ref().and_then(|m| m.media.as_ref()),
-                        m.media.as_ref().and_then(|m| m.media.as_ref()),
-                    ) {
-                        (
-                            Some(p::media_source::Media::Photo(a)),
-                            Some(p::media::Media::Photo(b)),
-                        ) => a.file_id != b.file_id,
-                        (
-                            Some(p::media_source::Media::Document(a)),
-                            Some(p::media::Media::Document(b)),
-                        ) => a.file_id != b.file_id,
-                        (
-                            Some(p::media_source::Media::Video(a)),
-                            Some(p::media::Media::Document(b)),
-                        ) => {
-                            a.file_id != b.file_id
-                                || !b.attributes.iter().any(|v| {
-                                    matches!(v.kind, Some(p::media_attribute::Kind::Video(_)))
-                                })
-                        }
-                        _ => true,
-                    }
-            })
-        {
-            return Err(SendError::InvalidRequest);
+    let request = receipt::original(job)?;
+    // A filtered SENT receipt is represented by Accepted alone. An empty live
+    // result cannot establish delivery or stand in for a pending job descriptor.
+    if job.state == OutgoingState::Accepted && job.response.is_empty() && response.is_empty() {
+        let schedule = match &request {
+            OutgoingRequest::Text(r) => r.schedule_date,
+            OutgoingRequest::Media(r) => r.schedule_date,
+            OutgoingRequest::Album(r) => r.schedule_date,
+        };
+        if matches!(schedule, Some(1..)) {
+            return Ok(Default::default());
         }
     }
-    let schedule = match job.method.as_str() {
-        "/tinkle.v1.MessagesService/SendMessage" => {
-            p::SendMessageRequest::decode(job.payload.as_slice())
-                .map_err(decode)?
-                .schedule_date
-        }
-        "/tinkle.v1.MessagesService/SendMedia" => {
-            p::SendMediaRequest::decode(job.payload.as_slice())
-                .map_err(decode)?
-                .schedule_date
-        }
-        _ => album.as_ref().and_then(|r| r.schedule_date),
+    let output = match job.method.as_str() {
+        SEND_MESSAGE => ".tinkle.v1.SendMessageResponse",
+        SEND_MEDIA => ".tinkle.v1.SendMediaResponse",
+        SEND_ALBUM => ".tinkle.v1.SendAlbumResponse",
+        _ => return Err(SendError::InvalidRequest),
     };
-    if messages.len() != expected
-        || messages
-            .iter()
-            .map(|m| m.message_id)
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            != expected
-        || messages.iter().any(|m| {
-            m.message_id <= 0
-                || m.accept_seq.is_some_and(|v| v <= 0)
-                || (m.scheduled_state != p::MessageScheduledState::Pending as i32
-                    && m.accept_seq.is_none())
-                || (m.scheduled_state == p::MessageScheduledState::Pending as i32
-                    && (m.accept_seq.is_some() || schedule.is_none()))
-                || (m.scheduled_state == p::MessageScheduledState::Pending as i32
-                    && m.schedule_date != schedule)
-                || (m.scheduled_state == p::MessageScheduledState::NotScheduled as i32
-                    && (schedule.is_some() || m.schedule_date.is_some()))
-                || (m.scheduled_state == p::MessageScheduledState::Sent as i32
-                    && (schedule.is_none() || m.schedule_date != schedule))
-                || (schedule.is_some()
-                    && m.scheduled_state == p::MessageScheduledState::Unspecified as i32)
-                || !matches!(
-                    p::MessageScheduledState::try_from(m.scheduled_state),
-                    Ok(p::MessageScheduledState::Unspecified
-                        | p::MessageScheduledState::NotScheduled
-                        | p::MessageScheduledState::Pending
-                        | p::MessageScheduledState::Sent)
-                )
-                || m.target
-                    .as_ref()
-                    .and_then(|t| t.kind.as_ref())
-                    .map(tinkle_sdk_schema::sync::target_key_for)
-                    .as_deref()
-                    != Some(job.target_key.as_str())
-        })
-    {
+    crate::service_catalog::mutation_response::exact_fields(output, response)
+        .map_err(|_| SendError::InvalidRequest)?;
+    let (messages, users, chats, schedule) = match &request {
+        OutgoingRequest::Text(req) => {
+            let r = p::SendMessageResponse::decode(response).map_err(decode)?;
+            let key = text::operation_key(&job.job_id);
+            let authored = tinkle_sdk_storage::authored_send_lane(&job.job_id).is_some();
+            let id = text::disclosed_id(req, &r)?;
+            if r.message.is_none() {
+                if !authored && key.is_none() {
+                    receipt::check_identity_only(&request, id, response)?;
+                }
+                return receipt::withheld(r.users, r.chats);
+            }
+            (
+                r.message.into_iter().collect::<Vec<_>>(),
+                r.users,
+                r.chats,
+                req.schedule_date,
+            )
+        }
+        OutgoingRequest::Media(req) => {
+            let r = p::SendMediaResponse::decode(response).map_err(decode)?;
+            if r.send_status.is_some() || actions::is_send(&job.method, &job.payload)? {
+                return Err(SendError::InvalidRequest);
+            }
+            let id = receipt::identity(
+                req.target,
+                req.idempotency_key,
+                req.schedule_date,
+                r.message.as_ref(),
+                &r.updates,
+            )?;
+            if r.message.is_none() {
+                if tinkle_sdk_storage::authored_send_lane(&job.job_id) != Some("poll") {
+                    receipt::check_identity_only(&request, id, response)?;
+                }
+                return receipt::withheld(r.users, r.chats);
+            }
+            (
+                r.message.into_iter().collect(),
+                r.users,
+                r.chats,
+                req.schedule_date,
+            )
+        }
+        OutgoingRequest::Album(req) => {
+            let r = p::SendAlbumResponse::decode(response).map_err(decode)?;
+            if r.send_status.is_some() || !r.updates.is_empty() || req.schedule_date.is_none() {
+                return Err(SendError::InvalidRequest);
+            }
+            (r.messages, r.users, r.chats, req.schedule_date)
+        }
+    };
+    if !receipt::bodies(&request, &messages, schedule) {
         return Err(SendError::InvalidRequest);
     }
     Ok((messages, users, chats))
@@ -2436,7 +2481,14 @@ mod completion_tests {
     /// Atomic acknowledgement must carry one positive album identity and exact ordered items.
     #[test]
     fn album_completion_rejects_empty_mismatched_and_reordered_shapes() {
-        let (job, response) = album();
+        let (mut job, mut response) = album();
+        let mut request = p::SendAlbumRequest::decode(&*job.payload).unwrap();
+        request.schedule_date = Some(100);
+        job.payload = request.encode_to_vec();
+        for message in &mut response.messages {
+            message.scheduled_state = p::MessageScheduledState::Sent as i32;
+            message.schedule_date = request.schedule_date;
+        }
         assert!(accepted_messages(&job, &response.encode_to_vec()).is_ok());
         // All items agree, so missing/nonpositive IDs cannot hide behind the mismatch check.
         for album_id in [

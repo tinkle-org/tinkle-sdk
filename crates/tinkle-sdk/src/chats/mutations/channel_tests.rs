@@ -4,6 +4,8 @@ use methods::channelsservice as ch;
 use p::update::Change;
 use tinkle_sdk_storage::ChatRow;
 
+#[path = "channel_receipt_tests.rs"]
+mod receipts;
 #[path = "channel_repair_tests.rs"]
 mod repair;
 
@@ -37,7 +39,8 @@ fn seed(db: &Storage) {
     room(db, p::ChatType::Channel);
     let bodies = [message(ID, 1), message(30, 2), message(9, 3)];
     let ops = history_ops(42, canonical(ROOM).unwrap(), ROOM, &bodies, &[], &[]).unwrap();
-    db.apply_journal_page_fenced(OWNER, ROOM, &ops, 71, 0)
+    let proof = db.capture_message_scope(OWNER, ROOM).unwrap();
+    db.apply_journal_page_with_scope(OWNER, ROOM, &ops, 71, &proof)
         .unwrap();
 }
 
@@ -339,26 +342,32 @@ async fn exact(calls: &mut Calls, ids: &[i64]) -> oneshot::Sender<Outcome> {
                     return tx;
                 }
                 rpc::GET_DIALOGS => reply(tx, p::GetDialogsResponse::default()),
-                rpc::GET_HISTORY => reply(
-                    tx,
-                    p::GetHistoryResponse {
-                        more_available: Some(false),
-                        ..Default::default()
-                    },
-                ),
-                rpc::LIST_MESSAGE_CHANGES => reply(
-                    tx,
-                    p::ListMessageChangesResponse {
-                        more_available: Some(false),
-                        ..Default::default()
-                    },
-                ),
-                method => panic!("unexpected dispatch: {method}"),
+                method => answer_history(method, tx),
             }
         }
     })
     .await
     .unwrap()
+}
+
+fn answer_history(method: &str, tx: oneshot::Sender<Outcome>) {
+    match method {
+        rpc::GET_HISTORY => reply(
+            tx,
+            p::GetHistoryResponse {
+                more_available: Some(false),
+                ..Default::default()
+            },
+        ),
+        rpc::LIST_MESSAGE_CHANGES => reply(
+            tx,
+            p::ListMessageChangesResponse {
+                more_available: Some(false),
+                ..Default::default()
+            },
+        ),
+        _ => panic!("unexpected dispatch: {method}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

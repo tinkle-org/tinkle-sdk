@@ -1,4 +1,5 @@
 //! Foreground keyed community mutations. There is no startup replay or dispatch by method name.
+use crate::sending::direct::rooms;
 use crate::{
     publications::{key, valid_policy, Kind},
     sending::{Flight, Scope},
@@ -6,8 +7,10 @@ use crate::{
 };
 use prost::Message;
 use std::sync::Arc;
+use tinkle_sdk_schema::methods::messagesservice::{CREATE_CHAT, START_BOT};
 use tinkle_sdk_schema::proto as p;
 
+mod boosts;
 pub(crate) mod engagement;
 
 pub(crate) fn valid_operation_key(uuid: &str) -> bool {
@@ -19,6 +22,7 @@ pub(crate) fn valid_operation_key(uuid: &str) -> bool {
 
 struct Attempt {
     caller: Client,
+    owner: i64,
     scope: Arc<Scope>,
     _flight: Flight,
     slot: String,
@@ -40,8 +44,14 @@ impl Attempt {
         let candidate = build(&fresh).encode_to_vec();
         let inc = scope.cache_incarnation();
         let subject = slot.clone();
+        let admission = caller.background_clone();
+        let (live, _waiter) = tokio::sync::oneshot::channel::<()>();
         let (uuid, body) = scope
-            .store(move |db, p, s| db.retain_community(p, s, inc, &subject, &fresh, &candidate))
+            .store(move |db, p, s| {
+                db.retain_community_fenced(p, s, inc, &subject, &fresh, &candidate, || {
+                    !live.is_closed() && admission.check_owner_read(Some(owner)).is_ok()
+                })
+            })
             .await?;
         if !valid_operation_key(&uuid) {
             return Err(E::Storage);
@@ -54,6 +64,7 @@ impl Attempt {
         Ok((
             Self {
                 caller,
+                owner,
                 scope,
                 _flight: flight,
                 slot,
@@ -64,15 +75,22 @@ impl Attempt {
         ))
     }
     async fn finish(self) -> Result<(), E> {
-        self.caller.transfer_application_fence()?;
-        let inc = self.scope.cache_incarnation();
+        crate::chats::engagement::active(&self.caller)?;
+        let scope = self.scope.clone();
+        let caller = self.caller.background_clone();
+        let inc = scope.cache_incarnation();
+        // The SQLite worker can outlive the caller while waiting for a writer.
+        let (live, _waiter) = tokio::sync::oneshot::channel::<()>();
         self.scope
             .store(move |db, p, s| {
-                db.finish_community(p, s, inc, &self.slot, &self.uuid, &self.body)
+                db.finish_community_fenced(p, s, inc, &self.slot, &self.uuid, &self.body, || {
+                    !live.is_closed()
+                        && scope.check().is_ok()
+                        && caller.check_read_owner(self.owner).is_ok()
+                })
             })
             .await?;
-        self.caller.transfer_application_fence()?;
-        Ok(())
+        crate::chats::engagement::active(&self.caller)
     }
 }
 
@@ -100,28 +118,24 @@ impl Client {
         };
         self.chat(id)?.delete_own_history_step(owner).await
     }
+    /// Start a private bot interaction for the admitted owner. An explicit retry
+    /// of a pending interaction uses the same key. Success grants no DM rights.
     pub async fn start_private_bot(&self, owner: i64, bot: i64) -> Result<(), E> {
         positive(bot)?;
+        if bot == owner {
+            return Err(E::InvalidRequest);
+        }
         let target = Some(p::Target {
             kind: Some(p::target::Kind::UserId(bot)),
         });
-        let (a, r) = Attempt::prepare(self, owner, format!("bot/{bot}"), |id| p::StartBotRequest {
+        let (a, _) = Attempt::prepare(self, owner, format!("bot/{bot}"), |id| p::StartBotRequest {
             bot: target,
             target,
             start_param: String::new(),
             idempotency_key: numeric(id),
         })
         .await?;
-        let m = a
-            .caller
-            .messages()
-            .start_bot(r)
-            .await?
-            .message
-            .ok_or(E::Conflict)?;
-        if m.target != target || m.message_id <= 0 {
-            return Err(E::Conflict);
-        }
+        rooms::retained::<p::StartBotResponse>(&a.caller, START_BOT, &a.body).await?;
         a.finish().await
     }
     pub async fn set_message_reaction(
@@ -137,40 +151,47 @@ impl Client {
         {
             return Err(E::InvalidRequest);
         }
-        let slot = format!(
-            "reaction/{}/{message}",
-            crate::client::target_key_of(&target)?
-        );
-        let (a, r) = Attempt::prepare(self, owner, slot, |id| p::SendReactionRequest {
+        let request = p::SendReactionRequest {
             target: Some(target),
             message_id: message,
             reactions: emoji
-                .iter()
-                .map(|e| p::Reaction {
-                    emoticon: e.clone(),
+                .into_iter()
+                .map(|emoticon| p::Reaction {
+                    emoticon,
                     ..Default::default()
                 })
                 .collect(),
             save_to_recents: recent.then_some(true),
-            operation_id: id.into(),
             ..Default::default()
-        })
-        .await?;
-        let m = a
+        };
+        let prepared = engagement::prepare(self, owner, request).await?;
+        let id = match target.kind.ok_or(E::InvalidRequest)? {
+            p::target::Kind::UserId(id) => crate::ChatId::User(id),
+            p::target::Kind::ChatId(id) => crate::ChatId::Room(id),
+        };
+        let chat = prepared.attempt.caller.chat(id)?;
+        // Both writers own the same slot. An exact retry through this entry must
+        // not retire a cached replacement on a target-only acknowledgement.
+        match chat.subject(message, vec![]).await {
+            Ok(subject) => return engagement::replace(&chat, owner, subject, prepared).await,
+            Err(E::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let socket = prepared
+            .attempt
             .caller
-            .messages()
-            .send_reaction(r)
-            .await?
-            .message
-            .ok_or(E::Conflict)?;
-        if m.target != Some(target) || m.message_id != message {
-            return Err(E::Conflict);
-        }
-        if recent {
-            engagement::queue_saved_choices(&a).await?;
-        }
-        a.finish().await
+            .bound_transfer_generation()
+            .ok_or(E::ScopeChanged)?;
+        let _dispatch = tokio::select! { biased;
+            _ = socket.closed.cancelled() => return Err(E::ScopeChanged),
+            guard = socket.engagement_dispatch.clone().read_owned() => guard,
+        };
+        engagement::reserve_uncached(&prepared.attempt, &prepared.frozen).await?;
+        Box::pin(engagement::dispatch(owner, &prepared, None)).await
     }
+    /// Create a group with 1–100 distinct invitees other than the owner.
+    /// Returns the room ID, confirmed title and sorted missing invitee IDs, not a roster.
+    /// A pending creation can only be retried with the same trimmed title and member set.
     pub async fn create_owned_group(
         &self,
         owner: i64,
@@ -178,10 +199,9 @@ impl Client {
         mut members: Vec<i64>,
     ) -> Result<(i64, String, Vec<i64>), E> {
         let name = title.trim();
-        if name.is_empty()
-            || name.len() > 1024
+        if !rooms::title(name)
             || members.is_empty()
-            || members.len() > 1000
+            || members.len() > 100
             || members.iter().any(|n| *n <= 0 || *n == owner)
         {
             return Err(E::InvalidRequest);
@@ -190,47 +210,52 @@ impl Client {
         if members.windows(2).any(|w| w[0] == w[1]) {
             return Err(E::InvalidRequest);
         }
-        let (a, r) = Attempt::prepare(self, owner, "group".into(), |id| p::CreateChatRequest {
+        let (a, _) = Attempt::prepare(self, owner, "group".into(), |id| p::CreateChatRequest {
             title: name.into(),
             user_ids: members.clone(),
             operation_id: numeric(id),
             ttl_period: None,
         })
         .await?;
-        let reply = a.caller.messages().create_chat(r).await?;
+        let reply =
+            rooms::retained::<p::CreateChatResponse>(&a.caller, CREATE_CHAT, &a.body).await?;
         let chat = reply.chat.ok_or(E::Conflict)?;
         let mut missing: Vec<_> = reply.missing.into_iter().map(|m| m.user_id).collect();
         missing.sort_unstable();
-        if chat.chat_id <= 0
-            || chat.owner_id != owner
-            || chat.chat_type != p::ChatType::Group as i32
-            || missing.iter().any(|n| members.binary_search(n).is_err())
-            || missing.windows(2).any(|w| w[0] == w[1])
-        {
-            return Err(E::Conflict);
-        }
         a.finish().await?;
         Ok((chat.chat_id, chat.title, missing))
     }
+    /// Submit one assignment or release using the owner's inventory revision.
+    /// After a lost reply, explicitly retry the same revision and assignment.
+    /// A matching inventory or a generic conflict cannot settle the retained key.
+    ///
+    /// A fresh command checks the selected revision before journaling the
+    /// previous room. An exact retry does not repeat that precondition.
+    /// Success confirms acceptance only. Refresh the owner's inventory and
+    /// reauthorize each displayed room separately, including the prior room on
+    /// a move or release. The slot may already have expired or moved again.
     pub async fn change_boost_assignment(
         &self,
         owner: i64,
         revision: u64,
         assignment: p::apply_boosts_request::Assignment,
     ) -> Result<(), E> {
-        use p::{apply_boosts_request::Assignment, room_query_target::Room};
-        if revision == 0
-            || matches!(&assignment,Assignment::Target(t) if !matches!(t.room,Some(Room::ChatId(1..) | Room::ChannelId(1..))))
-        {
-            return Err(E::InvalidRequest);
-        }
-        let (a, r) = Attempt::prepare(self, owner, "boost".into(), |id| p::ApplyBoostsRequest {
-            request_id: id.into(),
-            expected_revision: revision,
-            assignment: Some(assignment),
-        })
-        .await?;
+        let (a, r) = Attempt::prepare_boost(self, owner, revision, assignment).await?;
         let reply = a.caller.boosts().apply_boosts(r).await?;
+        #[cfg(tinkle_boost_rejection)]
+        if let Some(rejection) = reply.stale_first_execution {
+            if rejection.request_id != a.uuid || rejection.expected_revision != revision {
+                return Err(E::ScopeChanged);
+            }
+            // A rejection changes neither room. Delete only this exact
+            // retained request and its dependent origin, never queue repairs.
+            // A replaced journal is not a settled stale precondition.
+            a.finish().await.map_err(|error| match error {
+                E::Conflict => E::ScopeChanged,
+                other => other,
+            })?;
+            return Err(E::Conflict);
+        }
         if reply.accepted_revision < revision
             || !reply
                 .my_boosts
@@ -238,7 +263,17 @@ impl Client {
         {
             return Err(E::Conflict);
         }
-        a.finish().await
+        let unchanged_expiry = reply
+            .my_boosts
+            .filter(|m| m.revision == revision)
+            .and_then(|m| m.slot)
+            .map(|slot| slot.expires_at);
+        a.accept_boost(
+            assignment,
+            reply.accepted_revision > revision,
+            unchanged_expiry,
+        )
+        .await
     }
     pub async fn set_publication_like(&self, owner: i64, post: i64, liked: bool) -> Result<(), E> {
         positive(post)?;

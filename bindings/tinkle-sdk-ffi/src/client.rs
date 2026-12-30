@@ -68,6 +68,35 @@ pub enum FfiCloudSyncStatus {
     CaughtUp,
 }
 
+impl From<tinkle_sdk::CloudSyncStatus> for FfiCloudSyncStatus {
+    fn from(status: tinkle_sdk::CloudSyncStatus) -> Self {
+        use tinkle_sdk::CloudSyncStatus as S;
+        match status {
+            S::Unknown => Self::Unknown,
+            S::Scanning => Self::Scanning,
+            S::CatchingUp => Self::CatchingUp,
+            S::Failed => Self::Failed,
+            S::CaughtUp => Self::CaughtUp,
+        }
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct SyncStatusSubscription {
+    inner: tinkle_sdk::SyncStatusSubscription,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SyncStatusSubscription {
+    pub async fn next(&self) -> Result<Option<FfiCloudSyncStatus>, FfiError> {
+        Ok(self.inner.next().await?.map(Into::into))
+    }
+
+    pub fn stop(&self) {
+        self.inner.stop();
+    }
+}
+
 impl From<tinkle_sdk::ReconcileStatus> for FfiReconcileStatus {
     fn from(s: tinkle_sdk::ReconcileStatus) -> Self {
         match s {
@@ -485,14 +514,21 @@ impl TinkleClient {
 
     /// Read current account coverage without starting work or advancing any checkpoint.
     pub async fn cloud_sync_status(&self) -> FfiCloudSyncStatus {
-        use tinkle_sdk::CloudSyncStatus as S;
-        match self.inner.cloud_sync_status().await {
-            S::Unknown => FfiCloudSyncStatus::Unknown,
-            S::Scanning => FfiCloudSyncStatus::Scanning,
-            S::CatchingUp => FfiCloudSyncStatus::CatchingUp,
-            S::Failed => FfiCloudSyncStatus::Failed,
-            S::CaughtUp => FfiCloudSyncStatus::CaughtUp,
-        }
+        self.inner.cloud_sync_status().await.into()
+    }
+
+    /// Accept scan demand on the admitted client, without awaiting completion.
+    pub async fn request_sync(&self, owner: i64) -> Result<(), FfiError> {
+        Ok(self.inner.request_sync(owner).await?)
+    }
+
+    pub async fn subscribe_sync_status(
+        &self,
+        owner: i64,
+    ) -> Result<Arc<SyncStatusSubscription>, FfiError> {
+        Ok(Arc::new(SyncStatusSubscription {
+            inner: self.inner.subscribe_sync_status(owner).await?,
+        }))
     }
 
     /// Minimal write path end-to-end: send a text message to a conversation.
@@ -1063,6 +1099,34 @@ mod chat_read_tests {
         };
         client.set_principal_user_id(42).await.unwrap();
         client
+    }
+
+    #[tokio::test]
+    async fn sync_status_offline_handles_are_independent_and_errors_are_typed() {
+        let client = offline_owner().await;
+        assert!(matches!(
+            client.request_sync(42).await,
+            Err(FfiError::NotConnected)
+        ));
+        assert!(matches!(
+            client.request_sync(43).await,
+            Err(FfiError::Auth(_))
+        ));
+        assert!(matches!(
+            client.subscribe_sync_status(0).await,
+            Err(FfiError::Auth(_))
+        ));
+        let a = client.subscribe_sync_status(42).await.unwrap();
+        let b = client.subscribe_sync_status(42).await.unwrap();
+        a.stop();
+        a.stop();
+        assert!(a.next().await.unwrap().is_none());
+        assert!(matches!(
+            b.next().await.unwrap(),
+            Some(FfiCloudSyncStatus::Unknown)
+        ));
+        client.stop().await;
+        assert!(b.next().await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -41,6 +41,19 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
              WHERE principal=NEW.principal AND target=NEW.target AND pass=NEW.pass;
          END;",
     )?;
+    // Snapshot hydration can recreate a zero cursor. Losing the actual
+    // journal position must retire its completion stamp before that happens.
+    tx.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS cloud_journal_lost AFTER DELETE ON checkpoints BEGIN
+             UPDATE cloud_work SET due=max(due,0),work_version=work_version+1
+             WHERE principal=OLD.principal AND target=OLD.stream AND history=0;
+         END;
+         CREATE TRIGGER IF NOT EXISTS cloud_journal_rewound AFTER UPDATE OF cursor ON checkpoints
+         WHEN NEW.cursor<OLD.cursor BEGIN
+             UPDATE cloud_work SET due=max(due,0),work_version=work_version+1
+             WHERE principal=OLD.principal AND target=OLD.stream AND history=0;
+         END;",
+    )?;
     Ok(())
 }
 
@@ -130,6 +143,160 @@ impl Pass {
         tx.execute(
             "DELETE FROM dialog_coverage WHERE principal=?",
             [&self.principal],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Claim a fresh pass without retiring **local** coverage. Requires an opted-in
+    /// supervisor build and a subsequent settled recipient page. This cannot prove
+    /// that live pagination covered moving dialogs, replay covers the cut, or
+    /// that a stored journal position is a current server horizon.
+    ///
+    /// The supervisor must separately authorize incremental discovery and recheck
+    /// that grant, ownership and absence of broad demand in `authorized` (under the
+    /// writer lock, without reentering storage). Losing them later requires a new
+    /// ordinary [`Pass::begin`]. Refusal leaves the old pass and all work intact.
+    pub fn begin_incremental(
+        &self,
+        db: &Storage,
+        deployment: &str,
+        source: &str,
+        authorized: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        self.claim_incremental(db, deployment, source, None, authorized)
+    }
+
+    /// A matching discovery row alone does not identify the protected store or database.
+    pub fn begin_protected_incremental(
+        &self,
+        db: &Storage,
+        deployment: &str,
+        source: &str,
+        account: &str,
+        database: &str,
+        authorized: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        self.claim_incremental(
+            db,
+            deployment,
+            source,
+            Some(updates::Installation {
+                account: account.into(),
+                database: database.into(),
+            }),
+            authorized,
+        )
+    }
+
+    fn claim_incremental(
+        &self,
+        db: &Storage,
+        deployment: &str,
+        source: &str,
+        installation: Option<updates::Installation>,
+        authorized: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        let p = &self.principal;
+        check_account_principal(p)?;
+        if !valid_account_scope_key(deployment) || !valid_account_scope_key(source) {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        let mut conn = db.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Storage::cache_incarnation(&tx, p)? != self.incarnation {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        if let Some(view) = installation {
+            view.check(&tx, self, deployment, true)?;
+        }
+        // The projection is principal-wide. Never combine a checkpoint from
+        // one installation with another installation's scan or pending build.
+        let baseline: i64 = tx
+            .query_row(
+                "SELECT d.exhausted_pass FROM recipient_discovery_v1 d
+                 JOIN recipient_updates_v1 u USING(principal,deployment)
+                 JOIN dialog_coverage c USING(principal,source)
+                 JOIN cloud_scan s USING(principal)
+                 WHERE d.principal=?1 AND d.deployment=?2 AND d.source=?3
+                   AND d.armed_pass IS NULL AND d.exhausted_pass<>?4 AND s.pass<>?4
+                   AND c.active=0 AND c.complete=1
+                   AND typeof(u.checkpoint)='blob' AND length(u.checkpoint) BETWEEN 1 AND 16384
+                   AND u.pending=0 AND u.partial=0 AND u.sessions=0 AND u.config=0 AND u.actions=0
+                   AND NOT EXISTS(SELECT 1 FROM recipient_updates_v1 WHERE principal=?1 AND deployment<>?2)
+                   AND NOT EXISTS(SELECT 1 FROM recipient_account_scope_v1 WHERE principal=?1 AND profile_deployment<>?3)
+                   AND NOT EXISTS(SELECT 1 FROM recipient_round_v1 WHERE principal=?1)
+                   AND NOT EXISTS(SELECT 1 FROM recipient_targets_v1 WHERE principal=?1)
+                   AND NOT EXISTS(SELECT 1 FROM recipient_history_scans_v1 WHERE principal=?1 AND pending<>0)
+                   AND NOT EXISTS(SELECT 1 FROM recipient_account_work_v1 WHERE principal=?1)
+                   AND NOT EXISTS(SELECT 1 FROM recipient_thread_work WHERE principal=?1)
+                   AND NOT EXISTS(SELECT 1 FROM conversation_quarantine WHERE principal=?1)
+                   AND NOT EXISTS(SELECT 1 FROM cloud_work WHERE principal=?1 AND
+                       (pass=?4 OR due<>-1 OR state<>0 OR offset IS NOT NULL OR revisit_head<>0))",
+                params![p, deployment, source, self.id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::CacheScopeChanged)?;
+        cloud_config::check_repairs(&tx, p, deployment, source)?;
+        // Queue exhaustion is not a history boundary. Require the verified head
+        // prefix through the terminal page, including agreement on an empty head.
+        let missing: bool = tx.query_row(
+            "WITH repaired AS (SELECT target,scan FROM recipient_history_scans_v1
+                 WHERE principal=?1 AND deployment=?3 AND baseline=?2 AND pending=0)
+             SELECT EXISTS(SELECT 1 FROM stream_state s WHERE s.principal=?1 AND
+                 (s.valid<>1 OR NOT EXISTS(SELECT 1 FROM checkpoints j
+                     WHERE j.principal=?1 AND j.stream=s.stream AND j.cursor>=0)
+                  OR NOT EXISTS(SELECT 1 FROM history_pages h WHERE h.principal=?1
+                     AND h.conversation_key=s.stream AND h.anchor=0 AND h.complete=1
+                     AND h.scan=coalesce((SELECT scan FROM repaired WHERE target=s.stream),?2))))
+             OR EXISTS(SELECT 1 FROM visible_dialog_heads d WHERE d.principal=?1 AND
+                 (d.read_state_pending<>0 OR (SELECT count(*) FROM cloud_work w
+                     WHERE w.principal=?1 AND w.target=d.target AND w.history IN (0,1)
+                     AND w.pass=coalesce((SELECT scan FROM repaired WHERE target=d.target),?2))<>2
+                  OR NOT EXISTS(
+                     SELECT 1 FROM history_pages h WHERE h.principal=?1 AND h.conversation_key=d.target
+                     AND h.anchor=0 AND ((d.top_message=0 AND h.newest IS NULL) OR EXISTS(
+                         SELECT 1 FROM messages m WHERE m.principal=?1 AND m.conversation_key=d.target
+                         AND m.message_id=d.top_message AND m.accept_seq=h.newest)))))",
+            params![p, baseline, deployment],
+            |r| r.get(0),
+        )?;
+        if missing {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        if tx.execute(
+            "UPDATE cloud_scan SET pass=? WHERE principal=?",
+            params![self.id, p],
+        )? != 1
+        {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        // recipient_new_pass disarms all builds. Carry only the original scan
+        // identity, never an armed claim or an exhaustion for this new pass.
+        if tx.execute(
+            "UPDATE recipient_discovery_v1 SET exhausted_pass=?
+             WHERE principal=? AND deployment=? AND source=? AND armed_pass IS NULL",
+            params![baseline, p, deployment, source],
+        )? != 1
+            || !authorized()
+        {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Retire only this pass's eligibility after the supervisor loses its grant.
+    /// Keep applied progress, pending builds and the last authorized local data.
+    #[doc(hidden)]
+    pub fn retire_incremental(&self, db: &Storage, deployment: &str) -> Result<(), StorageError> {
+        let mut conn = db.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.check(&tx)?;
+        tx.execute(
+            "DELETE FROM recipient_discovery_v1 WHERE principal=? AND deployment=? AND armed_pass IS NULL",
+            params![self.principal, deployment],
         )?;
         tx.commit()?;
         Ok(())
@@ -286,6 +453,27 @@ impl Pass {
         Ok(work)
     }
 
+    // A recipient rescan resets due times for the whole queue. Move attempted
+    // lanes behind their peers on ties, including failed non-recipient repairs.
+    fn rotate_recipient_lane(tx: &Transaction<'_>, work: &Work) -> Result<(), StorageError> {
+        if let Some(scope) = &work.repair_scope {
+            tx.execute(
+                "UPDATE cloud_work SET rowid=(SELECT max(rowid)+1 FROM cloud_work)
+                 WHERE principal=?1 AND target=?2 AND history=?3 AND pass=?4
+                 AND EXISTS(SELECT 1 FROM recipient_targets_v1
+                            WHERE principal=?1 AND deployment=?5)",
+                params![
+                    work.owner.principal,
+                    work.target,
+                    work.history,
+                    work.owner.id,
+                    scope
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Discard one rejected continuation without completing either repair lane. A new
     /// head can have the same offset as an old worker, so compare the queue version too.
     pub fn restart_history(&self, db: &Storage, w: &Work, due: i64) -> Result<(), StorageError> {
@@ -304,6 +492,7 @@ impl Pass {
         if changed != 1 {
             return Err(StorageError::CacheScopeChanged);
         }
+        Self::rotate_recipient_lane(&tx, w)?;
         tx.commit()?;
         Ok(())
     }
@@ -410,6 +599,7 @@ impl Pass {
         if changed != 1 {
             return Err(StorageError::CacheScopeChanged);
         }
+        Self::rotate_recipient_lane(&tx, work)?;
         if let Some(scope) = &work.repair_scope {
             tx.execute(
                 "DELETE FROM message_repairs_v1 WHERE principal=?1 AND target=?2 AND pass=?3 AND deployment=?4
@@ -425,6 +615,8 @@ impl Pass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod incremental;
 
     const OWNER: &str = "user:42";
     const TARGET: &str = "target:room:7";
@@ -515,7 +707,14 @@ mod tests {
         let proof = db.capture_message_scope(OWNER, TARGET).unwrap();
         assert!(!held.history_scope_current(&proof, "one"));
         assert!(page(&db, &q, &held, None).is_err());
+        let journal = selected(&db, &q, "one");
+        assert!(!journal.history);
+        assert!(db.message_repairs_pending(OWNER, "one").unwrap());
+        q.advance(&db, &journal, Progress::Complete, None, 1, None)
+            .unwrap();
+        assert!(db.message_repairs_pending(OWNER, "one").unwrap());
         let fresh = selected(&db, &q, "one");
+        assert!(fresh.history);
         assert_eq!(fresh.offset, None);
         page(&db, &q, &fresh, None).unwrap();
         assert!(!db.message_repairs_pending(OWNER, "one").unwrap());
@@ -531,6 +730,8 @@ mod tests {
             let tx = conn.transaction().unwrap();
             tx.execute_batch(
                 "DROP TRIGGER cloud_reclaim;
+                 DROP TRIGGER cloud_journal_lost;
+                 DROP TRIGGER cloud_journal_rewound;
                  ALTER TABLE cloud_work DROP COLUMN resume_scope;
                  ALTER TABLE cloud_work DROP COLUMN resume_generation;
                  ALTER TABLE cloud_work DROP COLUMN work_version;

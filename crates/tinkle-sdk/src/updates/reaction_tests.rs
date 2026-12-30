@@ -11,6 +11,8 @@ use tokio::sync::{mpsc, oneshot};
 
 const USER: &str = "user:42";
 
+#[path = "community_settlement_tests.rs"]
+mod community_settlement_tests;
 #[path = "engagement_tests.rs"]
 mod engagement_tests;
 
@@ -263,6 +265,102 @@ async fn recent_reactions_changed_coalesces_and_commits_exact_private_order() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn denial_withholds_committed_choices_and_retry_starts_at_the_original_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private.sqlite");
+    let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+    let recent = || p::Update {
+        change: Some(hint()),
+    };
+    let db = open();
+    let (client, mut server) = own_dialog_tests::connected(db.clone()).await;
+    let reader = client.own_dialog_scope(42).await.unwrap();
+    let pass = Pass {
+        principal: USER.into(),
+        incarnation: db.principal_cache_incarnation(USER).unwrap(),
+        id: 81,
+    };
+    pass.begin(&db).unwrap();
+    for action in [Transition::Cut(b"cut"), Transition::Scanned] {
+        reader
+            .position(&pass)
+            .await
+            .unwrap()
+            .commit(&db, action, || true)
+            .unwrap();
+    }
+    let (step, ()) = tokio::join!(reader.update_step(&pass, true), async {
+        server.page(b"cut", b"stored", vec![recent()]).await;
+        server
+            .request(GET_RECENT_REACTIONS, p::GetRecentReactionsRequest {})
+            .await
+            .send(choices())
+            .unwrap();
+    });
+    assert!(matches!(step, Ok(Step::Done)));
+    let old = client.local_recent_reactions().await.unwrap();
+    assert_eq!(old.choices.unwrap().len(), 3);
+    let deployment = reader.recipient_deployment().await.unwrap();
+    let (step, ()) = tokio::join!(reader.update_step(&pass, true), async {
+        server
+            .page(b"stored", b"untrusted", vec![recent(), recent()])
+            .await;
+        own_dialog_tests::deny(
+            server
+                .request(GET_RECENT_REACTIONS, p::GetRecentReactionsRequest {})
+                .await,
+        );
+    });
+    assert!(matches!(step, Err(e) if e.code() == crate::ErrorCode::PermissionDenied));
+    assert!(client.local_recent_reactions().await.is_err());
+    assert_eq!(
+        pass.position(&db, &deployment).unwrap().checkpoint(),
+        Some(&b"stored"[..])
+    );
+    server.close(client).await;
+    drop((reader, db));
+
+    // A different installation of the same account cannot adopt these choices.
+    let db = open();
+    let (other, peer) = own_dialog_tests::connected_as(db.clone(), 9).await;
+    assert!(other
+        .local_recent_reactions()
+        .await
+        .unwrap()
+        .choices
+        .is_none());
+    peer.close(other).await;
+    let (client, mut server) = own_dialog_tests::connected(db.clone()).await;
+    let reader = client.own_dialog_scope(42).await.unwrap();
+    let pass = Pass { id: 82, ..pass };
+    pass.begin(&db).unwrap();
+    let (step, ()) = tokio::join!(reader.update_step(&pass, true), async {
+        server.page(b"stored", b"next", vec![recent()]).await;
+        server
+            .request(GET_RECENT_REACTIONS, p::GetRecentReactionsRequest {})
+            .await
+            .send(Outcome::Payload(vec![]))
+            .unwrap();
+    });
+    assert!(matches!(step, Ok(Step::Done)));
+    assert!(client
+        .local_recent_reactions()
+        .await
+        .unwrap()
+        .choices
+        .unwrap()
+        .is_empty());
+    server.reset(&reader, &pass).await;
+    assert!(client
+        .local_recent_reactions()
+        .await
+        .unwrap()
+        .choices
+        .is_none());
+    server.close(client).await;
 }
 
 #[tokio::test]

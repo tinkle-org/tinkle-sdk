@@ -117,6 +117,15 @@ async fn fixture(
     reply: Vec<p::Update>,
     edits: Arc<AtomicUsize>,
 ) -> (Client, syntra_net::tcp::HostHandle, Arc<AtomicUsize>) {
+    delivery_fixture(db, reply, edits, None).await
+}
+
+async fn delivery_fixture(
+    db: Arc<Storage>,
+    reply: Vec<p::Update>,
+    edits: Arc<AtomicUsize>,
+    pass: Option<&Pass>,
+) -> (Client, syntra_net::tcp::HostHandle, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut cfg = support::config(listener.local_addr().unwrap());
     cfg.connection.notification_capacity = 32;
@@ -170,15 +179,20 @@ async fn fixture(
                         }
                         .encode_to_vec()
                     }
-                    LIST_UPDATES => p::ListUpdatesResponse {
-                        result: Some(p::list_updates_response::Result::Complete(p::UpdateBatch {
-                            updates: mixed(),
+                    LIST_UPDATES => {
+                        let request = p::ListUpdatesRequest::decode(&*r.payload).unwrap();
+                        assert_eq!(request.after_checkpoint.as_ref(), b"cut");
+                        let batch = p::UpdateBatch {
+                            updates: reply,
                             next_state: Some(p::UpdateState {
                                 checkpoint: b"next".as_slice().into(),
                             }),
-                        })),
+                        };
+                        p::ListUpdatesResponse {
+                            result: Some(p::list_updates_response::Result::Complete(batch)),
+                        }
+                        .encode_to_vec()
                     }
-                    .encode_to_vec(),
                     _ => {
                         attempts.fetch_add(1, Ordering::SeqCst);
                         vec![]
@@ -204,15 +218,29 @@ async fn fixture(
             trust: support::trust(),
             enrollment,
         },
-        db,
+        db.clone(),
     );
     c.set_principal_user_id(42).await;
+    // A cut retires the previous projection. Admit the live socket only afterwards.
+    if let Some(pass) = pass {
+        let deployment = c.recipient_deployment().await.unwrap();
+        pass.begin(&db).unwrap();
+        for change in [Transition::Cut(b"cut"), Transition::Scanned] {
+            pass.position(&db, &deployment)
+                .unwrap()
+                .commit(&db, change, || true)
+                .unwrap();
+        }
+    }
     c.connect().await.unwrap();
     (c, server.await.unwrap(), reads)
 }
 
 #[path = "message_access_tests.rs"]
 mod access;
+
+#[path = "message_delivery_tests.rs"]
+mod delivery;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn response_held_across_reauthorization_can_only_request_fresh_bodies() {

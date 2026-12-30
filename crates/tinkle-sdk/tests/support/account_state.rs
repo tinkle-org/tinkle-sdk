@@ -14,32 +14,9 @@ const OWNER: i64 = 42;
 const PEER: i64 = 77;
 const WAIT: Duration = Duration::from_secs(5);
 
-// Retry only a raced local snapshot, never a failed store, mutation or semantic value.
-async fn stable_snapshot<T, F, Fut>(mut read: F) -> Result<T, TinkleError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, TinkleError>>,
-{
-    timeout(WAIT, async {
-        loop {
-            match read().await {
-                Err(TinkleError::Sync(reason))
-                    if matches!(
-                        reason.as_str(),
-                        "directory scope changed"
-                            | "account preference scope changed"
-                            | "read scope changed"
-                    ) =>
-                {
-                    tokio::task::yield_now().await;
-                }
-                other => return other,
-            }
-        }
-    })
-    .await
-    .expect("final snapshot never stabilized")
-}
+#[path = "snapshot.rs"]
+mod snapshot;
+use snapshot::stable_snapshot;
 
 #[tokio::test]
 async fn snapshot_retry_preserves_non_scope_errors_and_first_successful_value() {
@@ -1383,6 +1360,93 @@ async fn privacy_all_notification_scopes_and_content_repair_independently() {
             .unwrap()
             .value,
         SensitiveContentPreference::Disabled
+    );
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn durable_profile_commit_with_unrelated_siblings_repairs_only_by_gallery_read() {
+    let f = Fixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("owner.db");
+    let (client, _) = Box::pin(foreground(&f, &path)).await;
+    let db = rusqlite::Connection::open(path).unwrap();
+    let request = SetProfilePhotoRequest {
+        request_id: "11111111-1111-4111-8111-111111111111".into(),
+        expected_revision: 1,
+        source: Some(ProfilePhotoSource {
+            file_id: 81,
+            metadata: Some(ImageMetadata {
+                width: 2,
+                height: 2,
+                format: 1,
+                validation: Some(MediaValidation {
+                    profile: 1,
+                    version: 1,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    let status = ProfilePhotoUpdate {
+        request_id: request.request_id.clone(),
+        state: 3,
+        revision: 1,
+        gallery_revision: 2,
+        reference_withheld: Some(true),
+        retain_until: Some(prost_types::Timestamp {
+            seconds: 2_000_000_000,
+            nanos: 0,
+        }),
+        ..Default::default()
+    };
+    preference_writers::expect(
+        &f,
+        account::SET_PROFILE_PHOTO,
+        request.clone(),
+        payload(SetProfilePhotoResponse {
+            gallery_revision: 2,
+            photo_update: Some(status.clone()),
+            updates: vec![Update {
+                change: Some(update::Change::ProfilePhotosChanged(ProfilePhotosChanged {
+                    user_id: PEER,
+                })),
+            }],
+            ..Default::default()
+        }),
+    );
+    let sending = client.sending();
+    let id = "profile-change".to_string();
+    let command = || tinkle_sdk::photo_replacement::VisualAction::SetProfilePhoto(request.clone());
+    let job = sending
+        .enqueue_visual_action(OWNER, id.clone(), command())
+        .await
+        .unwrap();
+    f.state.lock().unwrap().account_data.gallery_revision = Some(2);
+    let gate = arm(&f, account::GET_PROFILE_PHOTOS);
+    let result =
+        Box::pin(sending.dispatch_visual_action(OWNER, id.clone(), job.revision, command()))
+            .await
+            .unwrap();
+    assert_eq!(result.state, tinkle_sdk::OutgoingState::ActionSucceeded);
+    timeout(WAIT, gate.entered.notified()).await.unwrap();
+    let account = client.account();
+    assert!(stable_snapshot(|| account.local_owner_photo_gallery(OWNER))
+        .await
+        .unwrap()
+        .is_none());
+    gate.released.notify_one();
+    observer_until(|| coverage(&db) == (1, 12)).await;
+    let gallery = stable_snapshot(|| account.local_owner_photo_gallery(OWNER))
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!((gallery.revision, gallery.selected), (2, 9));
+    assert_eq!(
+        sending.retained_profile_photo_update(id).await.unwrap(),
+        Some(status)
     );
     client.stop().await;
 }

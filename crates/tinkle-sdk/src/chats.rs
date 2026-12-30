@@ -10,6 +10,11 @@ use tokio::sync::watch;
 
 mod activity;
 pub use activity::*;
+mod boost_status;
+pub(crate) use boost_status::{
+    selector as boost_selector, BoostProjection, RoomBacklog, RoomStatuses,
+};
+pub use boost_status::{LocalBoostContributors, LocalBoostStatus};
 mod chat;
 pub(crate) mod engagement;
 pub use engagement::*;
@@ -37,6 +42,8 @@ pub(crate) use remote::{channel_page, history_ops};
 pub use revisions::{ChatRevision, ChatRevisionSubscription};
 pub use snapshots::*;
 pub use threads::*;
+#[cfg(test)]
+pub(crate) use unread::RESERVED;
 pub(crate) use unread::{validate_read_state, visible_unread};
 pub use unread::{LocalReadState, LocalUnreadPage};
 

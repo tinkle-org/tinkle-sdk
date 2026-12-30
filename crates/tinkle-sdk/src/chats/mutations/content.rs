@@ -179,13 +179,62 @@ pub(super) fn validate(text: &str, spans: &[p::Entity]) -> Result<(), TinkleErro
     Ok(())
 }
 
-pub(super) fn matches_media(source: &p::MediaSource, body: &p::Message) -> bool {
+pub(crate) fn check_edit_patch(
+    request: &p::EditMessageRequest,
+    body: &p::Message,
+) -> Result<(), TinkleError> {
+    validate(&body.message, &body.entities)?;
+    if body.target != request.target
+        || body.message_id != request.message_id
+        || body.body_revision.is_some_and(|v| v <= 0)
+        || request.message.as_ref().is_some_and(|text| {
+            text != &body.message
+                || request.entities.len() != body.entities.len()
+                || !body.entities.iter().all(|e| request.entities.contains(e))
+        })
+        || request
+            .suppress_link_preview
+            .is_some_and(|flag| body.suppress_link_preview != Some(flag))
+        || request
+            .schedule_date
+            .is_some_and(|date| body.schedule_date != Some(date))
+        || request
+            .media
+            .as_ref()
+            .is_some_and(|media| !matches_media(media, body))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn matches_media(source: &p::MediaSource, body: &p::Message) -> bool {
     use p::{media::Media, media_attribute::Kind, media_source::Media as Source};
     let Some(media) = body.media.as_ref().and_then(|m| m.media.as_ref()) else {
         return false;
     };
     match (&source.media, media) {
         (Some(Source::Photo(s)), Media::Photo(photo)) => s.file_id == photo.file_id,
+        (Some(Source::Geo(s)), Media::Geo(g)) => s.lat == g.lat && s.long == g.long,
+        (Some(Source::Contact(s)), Media::Contact(c)) => {
+            s.phone_number == c.phone_number
+                && s.first_name == c.first_name
+                && s.last_name == c.last_name
+                && s.user_id == c.user_id
+        }
+        (Some(Source::Poll(s)), Media::Poll(p)) => {
+            s.question == p.question
+                && s.answers == p.answers
+                && s.public_voters == p.public_voters
+                && s.multiple_choice == p.multiple_choice
+                && s.quiz == p.quiz
+        }
+        (Some(Source::Sticker(s)), Media::Document(d)) => {
+            s.file_id == d.file_id
+                && d.attributes
+                    .iter()
+                    .any(|a| matches!(&a.kind, Some(Kind::Sticker(_))))
+        }
         (Some(Source::Document(s)), Media::Document(d)) => s.file_id == d.file_id,
         (Some(Source::Video(s)), Media::Document(d)) => {
             s.file_id == d.file_id

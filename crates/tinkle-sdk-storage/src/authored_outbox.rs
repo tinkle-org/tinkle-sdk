@@ -1,6 +1,9 @@
 //! Authoring lanes and terminal tombstones share outgoing_jobs, not a second dispatch queue.
 use super::*;
 
+mod profile_photo;
+pub(super) use profile_photo::{check_profile_competitors, reserve_retained_channels};
+
 // Save the original database identity before account migration rotates the snapshot fence.
 pub(crate) const SCHEMA: &str = "INSERT OR IGNORE INTO meta(key,value)
       SELECT 'authored_database_id', value FROM meta WHERE key='search_database_id';
@@ -54,10 +57,89 @@ pub(crate) fn claim(tx: &Transaction<'_>, p: &str, job: &OutgoingJob) -> Result<
     if tombstone(tx, p, &job.source, &job.job_id)? {
         return Err(StorageError::IntentConflict);
     }
+    if job.method == tinkle_sdk_schema::methods::channelsservice::EDIT_PHOTO {
+        profile_photo::claim_channel(tx, p, job)?;
+    }
+    use tinkle_sdk_schema::methods::stickersservice as stickers;
+    if matches!(
+        job.method.as_str(),
+        stickers::CREATE_STICKER_ASSET | stickers::UPDATE_STICKER_ASSET
+    ) {
+        let id = tinkle_sdk_schema::wire::asset_change_key(&job.method, &job.payload)
+            .map_err(|_| StorageError::IntentConflict)?;
+        if job.target_key != format!("target:{p}") || !reserve_asset(tx, p, &job.source, &id)? {
+            return Err(StorageError::IntentConflict);
+        }
+    }
     let Some(lane) = authored_send_lane(&job.job_id) else {
         return Ok(());
     };
     check_lane(tx, p, job, lane)
+}
+
+// The UUID belongs to the actor, not the method, asset ID or local job.
+fn reserve_asset(
+    tx: &Transaction<'_>,
+    principal: &str,
+    source: &str,
+    id: &str,
+) -> Result<bool, StorageError> {
+    Ok(tx.execute(
+        "INSERT OR IGNORE INTO outgoing_authored_dismissed(principal,source,job_id)
+         VALUES(?1,?2,?3)",
+        params![principal, source, format!("asset-change:{id}")],
+    )? == 1)
+}
+
+pub(super) fn reserve_retained_assets(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    use tinkle_sdk_schema::methods::stickersservice as s;
+    if tx.execute(
+        "INSERT OR IGNORE INTO meta(key,value) VALUES('asset_change_reservations','1')",
+        [],
+    )? == 0
+    {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare(
+        "SELECT principal,source,method,payload FROM outgoing_jobs
+        WHERE method IN (?1,?2) AND state NOT BETWEEN 7 AND 13",
+    )?;
+    let mut rows = stmt.query(params![s::CREATE_STICKER_ASSET, s::UPDATE_STICKER_ASSET])?;
+    while let Some(row) = rows.next()? {
+        let p: String = row.get(0)?;
+        let source: String = row.get(1)?;
+        let method: String = row.get(2)?;
+        let wire = row
+            .get_ref(3)?
+            .as_blob()
+            .map_err(|_| StorageError::IntentConflict)?;
+        let keys = tinkle_sdk_schema::wire::retained_asset_keys(&method, wire)
+            .map_err(|_| StorageError::IntentConflict)?;
+        for id in &keys {
+            if !reserve_asset(tx, &p, &source, id)? || keys.len() != 1 {
+                tx.execute(
+                    "INSERT OR IGNORE INTO outgoing_authored_dismissed(principal,source,job_id)
+                    VALUES(?1,?2,?3)",
+                    params![p, source, format!("blocked:asset-change:{id}")],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_asset_key(
+    tx: &Transaction<'_>,
+    p: &str,
+    source: &str,
+    id: &str,
+) -> Result<(), StorageError> {
+    if !tombstone(tx, p, source, &format!("asset-change:{id}"))?
+        || tombstone(tx, p, source, &format!("blocked:asset-change:{id}"))?
+    {
+        return Err(StorageError::IntentConflict);
+    }
+    Ok(())
 }
 
 fn tombstone(tx: &Connection, p: &str, source: &str, id: &str) -> Result<bool, StorageError> {
@@ -133,7 +215,7 @@ impl Storage {
         Self::authored_database_id(&conn)
     }
 
-    fn authored_database_id(conn: &Connection) -> Result<String, StorageError> {
+    pub(crate) fn authored_database_id(conn: &Connection) -> Result<String, StorageError> {
         Ok(conn.query_row(
             "SELECT value FROM meta WHERE key='authored_database_id'",
             [],

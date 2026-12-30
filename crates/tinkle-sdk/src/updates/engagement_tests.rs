@@ -5,6 +5,10 @@ use tinkle_sdk_schema::methods::messagesservice as rpc;
 
 const ROOM: &str = "target:room:7";
 
+#[path = "engagement_command_tests.rs"]
+mod commands;
+#[path = "engagement_recipient_tests.rs"]
+mod recipient;
 #[path = "engagement_refresh_tests.rs"]
 mod refresh;
 #[path = "engagement_repair_tests.rs"]
@@ -102,6 +106,157 @@ fn poll_update(m: p::Message) -> Change {
 }
 
 #[tokio::test]
+async fn reset_withdraws_quiz_and_reactions_until_reopened_history_discloses_current_view() {
+    use super::super::{benefits_tests, own_dialog_tests as gateway};
+    use crate::client::cloud::Mode as SyncMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aggregates");
+    let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+    let db = open();
+    let (client, mut server) = gateway::connected(db.clone()).await;
+    let mut reader = client.own_dialog_scope(42).await.unwrap();
+    reader.foreground_sync = tokio::sync::watch::channel(SyncMode::Incremental).0;
+    let mgr = reader.live_mgr().await.unwrap();
+    let observer = client.subscribe_chat_revisions(42).await.unwrap();
+    let before = observer.next().await.unwrap().unwrap();
+    let chat = client.chat(ChatId::Room(7)).unwrap();
+    let changes = [
+        reaction_update(reacted(2)),
+        poll_update(poll_body(2, true, &[0], false)),
+    ]
+    .map(|change| p::Update {
+        change: Some(change),
+    });
+    let (result, ()) = timeout(PAGE_TIME, async {
+        tokio::join!(
+            Box::pin(reader.cloud_pass(&mgr, USER.into(), (0, 0))),
+            async {
+                server
+                    .request(GET_UPDATE_STATE, p::GetUpdateStateRequest {})
+                    .await
+                    .send(Outcome::Payload(
+                        p::GetUpdateStateResponse {
+                            state: Some(p::UpdateState {
+                                checkpoint: b"cut".as_slice().into(),
+                            }),
+                        }
+                        .encode_to_vec(),
+                    ))
+                    .unwrap();
+                server
+                    .dialogs(None)
+                    .await
+                    .send(Outcome::Payload(vec![]))
+                    .unwrap();
+                benefits_tests::empty_inventory(&mut server).await;
+                server.page(b"cut", b"next", changes.into()).await;
+            }
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    let committed = timeout(PAGE_TIME, observer.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(committed.revision > before.revision);
+    let initial = chat.local_poll(2).await.unwrap();
+    assert_eq!(initial.poll.unwrap().options[0].correct, Some(true));
+    assert_eq!(
+        chat.local_reactions(1)
+            .await
+            .unwrap()
+            .results
+            .unwrap()
+            .len(),
+        3
+    );
+    let held = db.capture_message_scope(USER, ROOM).unwrap();
+    let pass = Pass {
+        principal: USER.into(),
+        id: 99,
+        incarnation: db.cache_principal_incarnation(USER).unwrap(),
+    };
+    pass.begin(&db).unwrap();
+    server.reset(&reader, &pass).await;
+    assert!(chat.local_poll(2).await.unwrap().poll.is_none());
+    assert!(chat.local_reactions(1).await.unwrap().results.is_none());
+    let stale = crate::cache_projector::project_message_to_ops(ROOM, &reacted(99)).unwrap();
+    assert!(db.history_hydration(USER, ROOM, &stale, &held).is_err());
+    server.close(client).await;
+    drop((chat, observer, reader, mgr, db));
+
+    let db = open();
+    let (client, mut server) = gateway::connected(db.clone()).await;
+    let mut reader = client.own_dialog_scope(42).await.unwrap();
+    reader.foreground_sync = tokio::sync::watch::channel(SyncMode::Incremental).0;
+    let mgr = reader.live_mgr().await.unwrap();
+    let chat = client.chat(ChatId::Room(7)).unwrap();
+    assert!(chat.local_poll(2).await.unwrap().poll.is_none());
+    let mut status = mgr.cloud_status.subscribe();
+    let head = p::Message {
+        date: Some(prost_types::Timestamp {
+            seconds: 42,
+            nanos: 0,
+        }),
+        reactions: Some(p::MessageReactions {
+            message_id: 1,
+            ..Default::default()
+        }),
+        ..body(1, 3)
+    };
+    let target = head.target;
+    timeout(PAGE_TIME, async {
+        tokio::select! {
+            result = Box::pin(reader.cloud_pass(&mgr, USER.into(), (0, 0))) => panic!("early end: {result:?}"),
+            _ = async {
+                server.dialogs(None).await.send(Outcome::Payload(p::GetDialogsResponse {
+                    dialogs: vec![p::Dialog { target, top_message: 1, ..Default::default() }],
+                    messages: vec![head.clone()],
+                    ..Default::default()
+                }.encode_to_vec())).unwrap();
+                server.request(rpc::LIST_MESSAGE_CHANGES, p::ListMessageChangesRequest {
+                    target, after_accept_seq: 0, limit: tinkle_sdk_schema::sync::MAX_TARGET_CHANGES_LIMIT,
+                }).await.send(Outcome::Payload(p::ListMessageChangesResponse {
+                    last_accept_seq: 101, more_available: Some(false), ..Default::default()
+                }.encode_to_vec())).unwrap();
+                let history = server.request(rpc::GET_HISTORY, p::GetHistoryRequest {
+                    target, limit: 100, ..Default::default()
+                }).await;
+                assert!(chat.local_poll(2).await.unwrap().poll.is_none());
+                history.send(Outcome::Payload(p::GetHistoryResponse {
+                    count: 2, more_available: Some(false), messages: vec![head, poll_body(3, true, &[], false)],
+                    ..Default::default()
+                }.encode_to_vec())).unwrap();
+                benefits_tests::empty_inventory(&mut server).await;
+                server.request(LIST_UPDATES, p::ListUpdatesRequest {
+                    after_checkpoint: b"reset".as_slice().into(), limit: LIMIT,
+                }).await.send(Outcome::Payload(p::ListUpdatesResponse {
+                    result: Some(p::list_updates_response::Result::CaughtUp(p::UpdateState {
+                        checkpoint: b"current".as_slice().into(),
+                    })),
+                }.encode_to_vec())).unwrap();
+                status.wait_for(|s| s.status == Status::CaughtUp).await.unwrap();
+            } => {}
+        }
+    }).await.unwrap();
+    let late = client.subscribe_chat_revisions(42).await.unwrap();
+    let revision = late.next().await.unwrap().unwrap().revision;
+    let summary = chat.local_reactions(1).await.unwrap();
+    let poll = chat.local_poll(2).await.unwrap();
+    assert_eq!((summary.revision, poll.revision), (revision, revision));
+    assert!(summary.results.unwrap().is_empty());
+    let poll = poll.poll.unwrap();
+    assert_eq!(poll.total_voters, Some(0));
+    assert!(poll.options.iter().all(|o| o.correct.is_none()));
+    assert_eq!(db.load_journal(USER, ROOM).unwrap(), Some(101));
+    server.close(client).await;
+}
+
+#[tokio::test]
 async fn engagement_offline_reads_hide_expiring_bodies_and_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cache");
@@ -115,17 +270,7 @@ async fn engagement_offline_reads_hide_expiring_bodies_and_survive_reopen() {
     hidden.ttl_period = 1;
     put(&db, &hidden);
     drop(db);
-    let mut enrollment = crate::Enrollment::new([9; 32], [8; 8], 1).unwrap();
-    enrollment.active_user_id = Some(42);
-    let c = Client::new_sqlite(
-        support::config("127.0.0.1:1".parse().unwrap()),
-        TrustSource::Returning {
-            trust: support::trust(),
-            enrollment,
-        },
-        Arc::new(open()),
-    );
-    c.set_principal_user_id(42).await;
+    let c = offline(Arc::new(open())).await;
     let chat = c.chat(ChatId::Room(7)).unwrap();
     assert!(c.local_recent_reactions().await.unwrap().choices.is_none());
     assert_eq!(
@@ -143,6 +288,22 @@ async fn engagement_offline_reads_hide_expiring_bodies_and_survive_reopen() {
     assert!(chat.local_poll(3).await.unwrap().poll.is_none());
     assert!(chat.local_poll(4).await.unwrap().poll.is_none());
     assert!(!c.is_connected().await && c.tracked_targets().await.is_empty());
+    c.close().await;
+}
+
+async fn offline(db: Arc<Storage>) -> Client {
+    let mut enrollment = crate::Enrollment::new([9; 32], [8; 8], 1).unwrap();
+    enrollment.active_user_id = Some(42);
+    let client = Client::new_sqlite(
+        support::config("127.0.0.1:1".parse().unwrap()),
+        TrustSource::Returning {
+            trust: support::trust(),
+            enrollment,
+        },
+        db,
+    );
+    client.set_principal_user_id(42).await;
+    client
 }
 
 #[tokio::test]

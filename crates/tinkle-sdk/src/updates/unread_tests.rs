@@ -1,96 +1,101 @@
+use super::super::own_dialog_tests::{connected, deny, fail_checkpoint};
 use super::*;
 use crate::{chats::LocalCoverage, ChatId};
 use tinkle_sdk_schema::methods::messagesservice as rpc;
 
+#[path = "unread_command_tests.rs"]
+mod commands;
+#[path = "thread_read_delivery_tests.rs"]
+mod delivery;
+
 #[tokio::test]
 async fn unread_denial_survives_cancelled_supervision_and_offline_reopen() {
-    use syntra_core::{proto::RpcError, ErrorCode};
-    use tinkle_sdk_storage::unread::{Kind, Request};
+    for method in [rpc::GET_UNREAD_MENTIONS, rpc::GET_UNREAD_REACTIONS] {
+        deny_chat_list(method).await;
+    }
+}
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("unread.sqlite");
+fn reactions(root: Option<i64>) -> Change {
+    Change::UnreadReactionsChanged(p::UnreadReactionsChanged {
+        target: target(DM),
+        thread_root_id: root,
+    })
+}
+
+async fn populate_chat_lists(f: &mut Fixture, id: i64) {
+    let serve = async {
+        for method in [rpc::GET_UNREAD_MENTIONS, rpc::GET_UNREAD_REACTIONS] {
+            let member = body(DM, id, 1);
+            lists::unread_page(&mut f.calls, method, None, 0, 1, vec![member.clone()]).await;
+            lists::unread_page(&mut f.calls, method, None, id, 1, vec![]).await;
+            bodies(&mut f.calls, DM, &[id], vec![member]).await;
+        }
+        drained(&f.sql).await;
+    };
+    tokio::select! {
+        _ = f.client.supervise_chat_lists() => panic!("supervisor exited before publication"),
+        result = timeout(PAGE_TIME, serve) => result.unwrap(),
+    }
+}
+
+async fn deny_chat_list(method: &str) {
+    let mut f = Fixture::new().await;
+    let changes = vec![mention(None).change.unwrap(), reactions(None)];
+    assert!(matches!(
+        f.step(changes, async |_| {}).await,
+        Ok(Step::Rescan)
+    ));
+    populate_chat_lists(&mut f, REPLY).await;
+    let pass = f.pass.clone();
+    let dir = f.close().await;
+    let path = dir.path().join("threads.sqlite");
     let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
     let db = open();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = support::config(listener.local_addr().unwrap());
-    let client = Client::new_sqlite(config.clone(), Fixture::returning(), db.clone());
-    client.set_principal_user_id(42).await;
-    let (send, mut calls) = mpsc::channel(1);
-    let server = async {
-        let mut security = support::server_security();
-        security.mode = Mode::Returning;
-        security.store = Some(Arc::new(Keys));
-        support::accept_with_security(listener.accept().await.unwrap().0, security, move |r, _| {
-            let send = send.clone();
-            async move {
-                let outcome = if r.method == GET_SESSIONS {
-                    Outcome::Payload(vec![])
-                } else {
-                    let (reply, rx) = oneshot::channel();
-                    send.send((r, reply)).await.unwrap();
-                    rx.await.unwrap()
-                };
-                Frame {
-                    body: Some(frame::Body::Result(RpcResult {
-                        outcome: Some(outcome),
-                    })),
-                    ..Default::default()
-                }
-            }
-        })
-        .await
-        .unwrap()
-    };
-    let (connected, host) = tokio::join!(client.connect(), server);
-    connected.unwrap();
+    let (client, mut server) = connected(db.clone()).await;
     let deployment = client.recipient_deployment().await.unwrap();
-    let queue = |kind| {
-        let req = Request {
-            kind,
-            root: None,
-            target: DM.into(),
-        };
-        db.capture_dialog_scope(USER)
-            .unwrap()
-            .queue_unread(&db, &deployment, &[req], || true)
-            .unwrap();
-    };
-    for kind in [Kind::Mentions, Kind::Reactions] {
-        queue(kind);
-        let mut ops = crate::cache_projector::project_messages_to_ops(
-            DM,
-            &[body(DM, REPLY, 1)],
-            &HashSet::new(),
-        )
-        .unwrap();
-        ops.dialogs.clear();
-        db.next_unread_repair(USER, &deployment, 0)
-            .unwrap()
-            .unwrap()
-            .commit(&db, &[ops], None, &[REPLY], || true)
-            .unwrap();
-    }
     let chat = client.chat(ChatId::User(7)).unwrap();
     let before = chat.local_unread_mentions(None, 1).await.unwrap();
     assert_eq!(before.messages[0].message_id, REPLY);
-    queue(Kind::Mentions);
-    let mut worker = Box::pin(client.supervise_chat_lists());
-    let (request, reply) = tokio::select! {
-        _ = &mut worker => panic!("supervisor exited before repair"),
-        call = timeout(PAGE_TIME, calls.recv()) => call.unwrap().unwrap(),
+    assert_eq!(
+        chat.local_unread_reactions(None, 1).await.unwrap().messages[0].message_id,
+        REPLY
+    );
+    let denied_mentions = method == rpc::GET_UNREAD_MENTIONS;
+    let update = if denied_mentions {
+        mention(None)
+    } else {
+        p::Update {
+            change: Some(reactions(None)),
+        }
     };
-    assert_eq!(request.method, rpc::GET_UNREAD_MENTIONS);
+    let reader = client.own_dialog_scope(42).await.unwrap();
+    let (step, ()) = tokio::join!(
+        reader.update_step(&pass, false),
+        server.page(b"next", b"last", vec![update.clone(), update])
+    );
+    assert!(matches!(step, Ok(Step::Rescan)));
+    drop(reader);
+    let mut worker = Box::pin(client.supervise_chat_lists());
+    let reply = tokio::select! {
+        _ = &mut worker => panic!("supervisor exited before repair"),
+        held = async {
+            if denied_mentions {
+                server.request(method, p::GetUnreadMentionsRequest {
+                    target: target(DM), limit: 32, ..Default::default()
+                }).await
+            } else {
+                server.request(method, p::GetUnreadReactionsRequest {
+                    target: target(DM), limit: 32, ..Default::default()
+                }).await
+            }
+        } => held,
+    };
     // Keep polling siblings that may already be queued ahead of this lock.
     let held = tokio::select! {
         _ = &mut worker => panic!("supervisor exited before lock"),
         gate = timeout(PAGE_TIME, client.checkpoint_save.lock()) => gate.expect("commit lock"),
     };
-    reply
-        .send(Outcome::Error(RpcError {
-            code: ErrorCode::PermissionDenied as i32,
-            message: "denied".into(),
-        }))
-        .unwrap();
+    deny(reply);
     tokio::select! {
         _ = &mut worker => panic!("supervisor exited before denial"),
         result = timeout(PAGE_TIME, async {
@@ -115,28 +120,35 @@ async fn unread_denial_survives_cancelled_supervision_and_offline_reopen() {
     })
     .await
     .unwrap();
-    assert!(calls.try_recv().is_err());
-    timeout(PAGE_TIME, client.close())
-        .await
-        .expect("client shutdown");
-    timeout(PAGE_TIME, host.close())
+    timeout(PAGE_TIME, server.close(client))
         .await
         .expect("gateway shutdown");
     drop(chat);
-    drop(client);
     drop(db);
 
-    let offline = Client::new_sqlite(config, Fixture::returning(), open());
+    let db = open();
+    let position = pass.position(&db, &deployment).unwrap();
+    assert_eq!(position.checkpoint(), Some(b"last".as_slice()));
+    assert!(position.pending() == Pending::Refresh);
+    assert_eq!(db.load_journal(USER, DM).unwrap(), None);
+    let config = support::config("127.0.0.1:1".parse().unwrap());
+    let offline = Client::new_sqlite(config, Fixture::returning(), db);
     offline.set_principal_user_id(42).await;
     let chat = offline.chat(ChatId::User(7)).unwrap();
-    let after = chat.local_unread_mentions(None, 1).await.unwrap();
+    let mentions = chat.local_unread_mentions(None, 1).await.unwrap();
+    let reactions = chat.local_unread_reactions(None, 1).await.unwrap();
+    let (after, other) = if denied_mentions {
+        (mentions, reactions)
+    } else {
+        (reactions, mentions)
+    };
     assert!(after.revision > before.revision);
     assert_eq!(
         (after.coverage, after.total_count),
         (LocalCoverage::Unknown, None)
     );
     assert!(after.messages.is_empty());
-    let other = chat.local_unread_reactions(None, 1).await.unwrap();
+    assert_eq!(other.total_count, Some(1));
     assert_eq!(other.messages[0].message_id, REPLY);
     timeout(PAGE_TIME, offline.close())
         .await
@@ -150,6 +162,290 @@ fn mention(root: Option<i64>) -> p::Update {
             thread_root_id: root,
         })),
     }
+}
+
+#[tokio::test]
+async fn recipient_denied_thread_reads_leave_no_partial_markers_or_membership() {
+    deny_thread_reads(false).await;
+}
+
+#[tokio::test]
+async fn recipient_denied_populated_thread_reopens_unknown_without_losing_messages() {
+    deny_thread_reads(true).await;
+}
+
+async fn deny_thread_reads(populated: bool) {
+    for method in [
+        LIST_THREAD_MESSAGES,
+        rpc::GET_UNREAD_MENTIONS,
+        rpc::GET_UNREAD_REACTIONS,
+        GET_MESSAGES,
+    ] {
+        let mut f = Fixture::new().await;
+        let cut = if populated {
+            delivery::publish(&mut f, Some(ROOT), b"cut", b"next", REPLY, false).await;
+            b"next".as_slice()
+        } else {
+            f.seed(&[body(DM, ROOT, 1)]);
+            b"cut".as_slice()
+        };
+        let pass = f.pass.clone();
+        let dir = f.close().await;
+        let path = dir.path().join("threads.sqlite");
+        let db = Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+        let (client, mut server) = connected(db.clone()).await;
+        let reader = client.own_dialog_scope(42).await.unwrap();
+        let deployment = reader.recipient_deployment().await.unwrap();
+        let before = delivery::check(&client, Some(ROOT), populated.then_some(REPLY)).await;
+        let update = |change| p::Update {
+            change: Some(change),
+        };
+        let updates = vec![
+            update(read(DM, p::ReadScope::Inbox)),
+            update(read(DM, p::ReadScope::Outbox)),
+            mention(Some(ROOT)),
+            update(reactions(Some(ROOT))),
+        ];
+        let (step, ()) = tokio::join!(reader.update_step(&pass, true), async {
+            server.page(cut, b"denied", updates).await;
+            let request = p::ListThreadMessagesRequest {
+                target: target(DM),
+                message_id: ROOT,
+                limit: 32,
+                ..Default::default()
+            };
+            let reply = server.request(LIST_THREAD_MESSAGES, request).await;
+            if method == LIST_THREAD_MESSAGES {
+                return deny(reply);
+            }
+            let mut page = listed(DM);
+            page.messages.clear();
+            reply.send(Outcome::Payload(page.encode_to_vec())).unwrap();
+            let mentions = p::GetUnreadMentionsRequest {
+                target: target(DM),
+                thread_root_id: Some(ROOT),
+                limit: 32,
+                ..Default::default()
+            };
+            let reply = server.request(rpc::GET_UNREAD_MENTIONS, mentions).await;
+            if method == rpc::GET_UNREAD_MENTIONS {
+                return deny(reply);
+            }
+            reply.send(Outcome::Payload(vec![])).unwrap();
+            let reactions = p::GetUnreadReactionsRequest {
+                target: target(DM),
+                thread_root_id: Some(ROOT),
+                limit: 32,
+                ..Default::default()
+            };
+            let reply = server.request(rpc::GET_UNREAD_REACTIONS, reactions).await;
+            if method == rpc::GET_UNREAD_REACTIONS {
+                return deny(reply);
+            }
+            reply.send(Outcome::Payload(vec![])).unwrap();
+            let exact = p::GetMessagesRequest {
+                target: target(DM),
+                message_ids: vec![ROOT, REPLY],
+            };
+            deny(server.request(GET_MESSAGES, exact).await);
+        });
+        assert!(step.is_err());
+        assert!(client.session_state.denied());
+        let position = pass.position(&db, &deployment).unwrap();
+        assert_eq!(position.checkpoint(), Some(cut));
+        assert!(position.pending() == Pending::None);
+        server.close(client).await;
+        drop((reader, db));
+
+        if populated {
+            let db = Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+            assert_eq!(
+                pass.position(&db, &deployment).unwrap().checkpoint(),
+                Some(cut)
+            );
+            assert_eq!(db.cached_message_ids(USER, DM).unwrap(), [ROOT, REPLY]);
+            assert_eq!(db.load_journal(USER, DM).unwrap(), None);
+            let config = support::config("127.0.0.1:1".parse().unwrap());
+            let offline = Client::new_sqlite(config, Fixture::returning(), db);
+            offline.set_principal_user_id(42).await;
+            assert!(delivery::check(&offline, Some(ROOT), None).await > before);
+            assert!(!offline.is_connected().await && offline.tracked_targets().await.is_empty());
+            offline.close().await;
+            continue;
+        }
+        let f = Fixture::open(dir, 42).await;
+        f.checkpoint(cut).await;
+        let chat = f.client.chat(ChatId::User(7)).unwrap();
+        let thread = chat.thread(ROOT).unwrap();
+        let state = thread.local_read_state().await.unwrap();
+        assert_eq!(
+            (state.read_inbox_max_id, state.read_outbox_max_id),
+            (None, None)
+        );
+        for page in [
+            thread.local_unread_mentions(None, 1).await.unwrap(),
+            thread.local_unread_reactions(None, 1).await.unwrap(),
+        ] {
+            assert_eq!(
+                (page.coverage, page.total_count),
+                (LocalCoverage::Unknown, None)
+            );
+        }
+        assert_eq!(
+            chat.local_messages(1).await.unwrap().messages[0].message_id,
+            ROOT
+        );
+        assert_eq!(f.db.load_journal(USER, DM).unwrap(), Some(71));
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn recipient_chat_and_thread_reads_roll_back_together_then_reopen_separately() {
+    let mut f = Fixture::new().await;
+    let mut changes = vec![
+        read(DM, p::ReadScope::Inbox),
+        read(DM, p::ReadScope::Outbox),
+        mention(None).change.unwrap(),
+        reactions(None),
+    ];
+    for scope in [p::ReadScope::Outbox, p::ReadScope::Inbox] {
+        changes.push(Change::ReadStateChanged(p::ReadStateChanged {
+            target: target(DM),
+            scope: scope as i32,
+            max_message_id: 123,
+            unread_count: Some(99),
+            thread_root_id: None,
+        }));
+    }
+    let repair = async |calls: &mut Calls| {
+        list(calls, DM, listed(DM)).await;
+        bodies(
+            calls,
+            DM,
+            &[ROOT, REPLY],
+            vec![body(DM, ROOT, 1), body(DM, REPLY, 2)],
+        )
+        .await;
+    };
+    fail_checkpoint(&f.sql);
+    assert!(matches!(
+        f.step(changes.clone(), repair).await,
+        Err(TinkleError::CursorStore(_))
+    ));
+    f.checkpoint(b"cut").await;
+    assert!(f.db.cached_message_ids(USER, DM).unwrap().is_empty());
+    assert_eq!(
+        f.sql
+            .query_row("SELECT count(*) FROM unread_work", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    f.sql.execute_batch("DROP TRIGGER fail_cut").unwrap();
+    let mut f = Fixture::open(f.close().await, 42).await;
+    f.checkpoint(b"cut").await;
+    assert!(matches!(f.step(changes, repair).await, Ok(Step::Rescan)));
+    let pass = f.pass.clone();
+    let dir = f.close().await;
+    let path = dir.path().join("threads.sqlite");
+    let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+    let db = open();
+    let (client, mut server) = connected(db.clone()).await;
+    let reader = client.own_dialog_scope(42).await.unwrap();
+    let chat = client.chat(ChatId::User(7)).unwrap();
+    let thread = chat.thread(ROOT).unwrap();
+    let state = thread.local_read_state().await.unwrap();
+    assert_eq!(
+        (state.read_inbox_max_id, state.read_outbox_max_id),
+        (Some(0), Some(REPLY))
+    );
+    assert_eq!(state.read_outbox_accept_seq, Some(5));
+    assert_eq!(state.unread_count, None);
+    let state = chat.local_read_state().await.unwrap();
+    assert_eq!(
+        (state.read_inbox_max_id, state.read_outbox_max_id),
+        (None, None)
+    );
+    assert_eq!(
+        (state.unread_mention_count, state.unread_reaction_count),
+        (None, None)
+    );
+    let g = client.session_generation().unwrap();
+    let (scan, ()) = tokio::join!(reader.repair_dialogs(&g, 42, g.dialogs.revision()), async {
+        deny(server.dialogs(None).await);
+    });
+    assert!(scan.is_err());
+    assert!(client.session_state.denied());
+    assert!(chat.local_read_state().await.is_err());
+    assert!(thread.local_read_state().await.is_err());
+    server.close(client).await;
+    drop((chat, thread, reader, g, db));
+
+    let db = open();
+    let (client, mut server) = connected(db.clone()).await;
+    let reader = client.own_dialog_scope(42).await.unwrap();
+    let position = reader.position(&pass).await.unwrap();
+    assert_eq!(position.checkpoint(), Some(b"next".as_slice()));
+    assert!(position.pending() == Pending::Refresh);
+    let deployment = reader.recipient_deployment().await.unwrap();
+    let pending = || {
+        let mut after = 0;
+        let mut kinds = HashSet::new();
+        while let Some(job) = db.next_unread_repair(USER, &deployment, after).unwrap() {
+            assert_eq!(job.request().target, DM);
+            assert_eq!(job.request().root, None);
+            assert!(kinds.insert(job.request().kind));
+            after = job.id();
+        }
+        kinds
+    };
+    use tinkle_sdk_storage::unread::Kind::{Markers, Mentions, Reactions};
+    assert_eq!(pending(), HashSet::from([Markers, Mentions, Reactions]));
+    let g = client.session_generation().unwrap();
+    let dialog = p::Dialog {
+        target: target(DM),
+        top_message: REPLY,
+        read_inbox_max_id: REPLY,
+        read_outbox_max_id: Some(0),
+        unread_count: 2,
+        ..Default::default()
+    };
+    let (scan, ()) = tokio::join!(
+        reader.repair_dialogs(&g, 42, g.dialogs.revision()),
+        server.readback(&dialog)
+    );
+    scan.unwrap();
+    assert_eq!(pending(), HashSet::from([Mentions, Reactions]));
+    let chat = client.chat(ChatId::User(7)).unwrap();
+    let state = chat.local_read_state().await.unwrap();
+    assert_eq!(
+        (state.read_inbox_max_id, state.read_outbox_max_id),
+        (Some(REPLY), Some(0))
+    );
+    assert_eq!(state.read_inbox_accept_seq, Some(5));
+    assert_eq!(state.unread_count, Some(2));
+    let state = chat.thread(ROOT).unwrap().local_read_state().await.unwrap();
+    assert_eq!(
+        (state.read_inbox_max_id, state.read_outbox_max_id),
+        (Some(0), Some(REPLY))
+    );
+    assert_eq!(state.unread_count, None);
+    assert_eq!(
+        reader.position(&pass).await.unwrap().checkpoint(),
+        Some(b"next".as_slice())
+    );
+    assert_eq!(db.load_journal(USER, DM).unwrap(), None);
+    server.reset(&reader, &pass).await;
+    let cleared = chat.local_read_state().await.unwrap();
+    assert_eq!(cleared.read_inbox_max_id, None);
+    assert_eq!(cleared.unread_count, None);
+    let thread = chat.thread(ROOT).unwrap();
+    assert_eq!(
+        thread.local_read_state().await.unwrap().read_outbox_max_id,
+        None
+    );
+    server.close(client).await;
 }
 
 #[tokio::test]
@@ -259,7 +555,7 @@ async fn reservation_failure_blocks_dispatch_and_finalizer_rearms_only_original_
 
 #[tokio::test]
 async fn cold_foreground_discovers_positive_chat_membership_without_an_observer() {
-    use tinkle_sdk_schema::methods::helpservice;
+    use tinkle_sdk_schema::methods::{boostsservice, helpservice, paymentsservice};
     let mut f = Fixture::new().await;
     f.client.start(vec![]).await.unwrap();
     assert!(timeout(Duration::from_millis(150), f.calls.recv())
@@ -267,13 +563,25 @@ async fn cold_foreground_discovers_positive_chat_membership_without_an_observer(
         .is_err());
     f.client.start_foreground_sync().await.unwrap();
     let mut dialogs = 0;
-    loop {
+    let mut inventory = [
+        paymentsservice::GET_MY_ENTITLEMENTS,
+        boostsservice::GET_MY_BOOSTS,
+    ]
+    .into_iter();
+    let mut first_mentions = None;
+    // The independent slot reader starts with foreground sync, not with the
+    // first unread observer. Drain its exact pair before the next mention page.
+    while first_mentions.is_none() || inventory.len() != 0 {
         let (r, tx) = timeout(Duration::from_secs(5), f.calls.recv())
             .await
             .unwrap()
             .unwrap();
         let bytes = match r.method.as_str() {
             helpservice::GET_CONFIG | helpservice::GET_APP_CONFIG => vec![],
+            paymentsservice::GET_MY_ENTITLEMENTS | boostsservice::GET_MY_BOOSTS => {
+                assert_eq!(inventory.next(), Some(r.method.as_str()));
+                crate::client::cloud::empty_inventory_reply(&r.method, &r.payload).unwrap()
+            }
             rpc::GET_DIALOGS => {
                 dialogs += 1;
                 assert_eq!(dialogs, 1);
@@ -309,21 +617,24 @@ async fn cold_foreground_discovers_positive_chat_membership_without_an_observer(
                         ..Default::default()
                     }
                 );
-                tx.send(
-                    p::GetUnreadMentionsResponse {
-                        count: 1,
-                        messages: vec![body(DM, REPLY, 1)],
-                        ..Default::default()
-                    }
-                    .encode_to_vec(),
-                )
-                .unwrap();
-                break;
+                assert!(first_mentions.replace(tx).is_none());
+                continue;
             }
             other => panic!("unexpected {other}"),
         };
         tx.send(bytes).unwrap();
     }
+    first_mentions
+        .unwrap()
+        .send(
+            p::GetUnreadMentionsResponse {
+                count: 1,
+                messages: vec![body(DM, REPLY, 1)],
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
     mentions(&mut f.calls, None, REPLY, 1, vec![]).await;
     bodies(&mut f.calls, DM, &[REPLY], vec![body(DM, REPLY, 1)]).await;
     drained(&f.sql).await;

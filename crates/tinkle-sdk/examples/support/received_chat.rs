@@ -200,8 +200,8 @@ impl Pair {
             from_id: 71,
             target: user(71),
             message: req.message,
-            accept_seq: self.list.then_some(8),
-            body_revision: self.list.then_some(1),
+            accept_seq: Some(if self.list { 8 } else { 3 }),
+            body_revision: Some(1),
             date: Some(prost_types::Timestamp {
                 seconds: 1700000102,
                 nanos: 0,
@@ -267,6 +267,8 @@ impl Pair {
         let sent = self.received.lock().unwrap().clone();
         let initial = Message {
             message_id: 101,
+            accept_seq: Some(2),
+            body_revision: Some(1),
             from_id: 71,
             target: user(71),
             message: "Only in fixture history".into(),
@@ -278,6 +280,7 @@ impl Pair {
         };
         let older = Message {
             message_id: 100,
+            accept_seq: Some(1),
             message: "Older reference message".into(),
             ..initial.clone()
         };

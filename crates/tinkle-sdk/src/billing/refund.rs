@@ -3,22 +3,18 @@ use super::{uuid, DecisionError as E, LookupFailure, ProtectedStore};
 use prost::Message;
 use tinkle_sdk_schema::proto as p;
 
-fn receipt(bytes: &[u8], payment: &str) -> Result<p::Payment, E> {
+fn receipt(bytes: &[u8], payment: &str) -> Result<(p::Payment, i64), E> {
+    super::exact(".tinkle.v1.GetPaymentReceiptResponse", bytes)?;
     let r = p::GetPaymentReceiptResponse::decode(bytes).map_err(|_| E::Invalid)?;
     r.payment
         .filter(|row| {
-            !payment.is_empty()
-                && payment.len() <= 1024
+            super::validation::payment(row)
                 && r.settled_at > 0
                 && row.payment_id == payment
-                && row.revision > 0
                 && row.state == p::PaymentState::Succeeded as i32
                 && row.origin == p::PaymentOrigin::OtherInvoice as i32
-                && row.environment == p::PaymentEnvironment::Lab as i32
-                && row.invoice_id.as_ref().is_some_and(|v| !v.is_empty())
-                && row.billing_source_id.is_none()
-                && !row.refund_id.as_ref().is_some_and(String::is_empty)
         })
+        .map(|row| (row, r.settled_at))
         .ok_or(E::Invalid)
 }
 
@@ -30,6 +26,7 @@ enum Source {
 
 pub struct Review {
     row: p::Payment,
+    settled_at: i64,
     key: String,
     confirmed: Option<u64>,
     source: Source,
@@ -54,7 +51,7 @@ impl Review {
         bytes: &[u8],
         confirmed: Option<u64>,
     ) -> Result<Self, E> {
-        let row = receipt(bytes, payment)?;
+        let (row, settled_at) = receipt(bytes, payment)?;
         let source = if let Some(id) = &row.refund_id {
             Source::Linked(id.clone())
         } else if let Some(bytes) = host.original(&key)? {
@@ -71,6 +68,7 @@ impl Review {
         };
         Ok(Self {
             row,
+            settled_at,
             key,
             confirmed,
             source,
@@ -92,8 +90,12 @@ impl Review {
     }
     pub fn next(&self, failure: Option<LookupFailure>) -> Result<Next, E> {
         let status = match (&self.source, failure) {
-            (Source::Fresh, None) => Next::Ready,
-            (Source::Original { .. }, Some(LookupFailure::AuthoritativeMiss)) => Next::Retry,
+            (Source::Fresh, None) if self.row.amount.is_some() => Next::Ready,
+            (Source::Original { .. }, Some(LookupFailure::AuthoritativeMiss))
+                if self.row.amount.is_some() =>
+            {
+                Next::Retry
+            }
             _ => return Err(E::Invalid),
         };
         match self.confirmed {
@@ -111,8 +113,10 @@ impl Review {
         fresh: &[u8],
         uuid_candidate: String,
     ) -> Result<Vec<u8>, E> {
+        let (row, settled_at) = receipt(fresh, &self.row.payment_id)?;
         if !matches!(self.next(failure)?, Next::Recheck)
-            || receipt(fresh, &self.row.payment_id)? != self.row
+            || row != self.row
+            || settled_at != self.settled_at
         {
             return Err(E::Invalid);
         }
@@ -135,11 +139,19 @@ impl Review {
             _ => Err(E::Storage),
         }
     }
+    /// CreateRefund and GetRefund have the same shape after sibling extraction.
+    pub fn status_reply(&self, response: &[u8]) -> Result<Status, E> {
+        super::exact(".tinkle.v1.GetRefundResponse", response)?;
+        self.status(
+            p::GetRefundResponse::decode(response)
+                .map_err(|_| E::Invalid)?
+                .refund,
+        )
+    }
     pub fn status(&self, refund: Option<p::Refund>) -> Result<Status, E> {
         let r = refund.ok_or(E::Invalid)?;
-        if r.refund_id.is_empty()
+        if !super::validation::refund(&r)
             || r.payment_id != self.row.payment_id
-            || r.revision == 0
             || matches!(&self.source, Source::Linked(id) if *id != r.refund_id)
         {
             return Err(E::Invalid);

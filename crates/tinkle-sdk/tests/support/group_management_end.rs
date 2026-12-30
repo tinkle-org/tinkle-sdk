@@ -11,7 +11,17 @@ fn call(state: State, revision: u64, room: Room) -> p::GroupCall {
     p::GroupCall {
         group_call_id: 17,
         target: Some(p::RoomQueryTarget { room: Some(room) }),
-        state: Some(state),
+        state: Some(match state {
+            State::StartedAt(_) => State::StartedAt(time(101)),
+            State::EndedAt(_) => State::EndedAt(time(102)),
+            State::ScheduledFor(_) => State::ScheduledFor(time(103)),
+            State::CancelledAt(_) => State::CancelledAt(time(102)),
+        }),
+        created_at: Some(time(100)),
+        creator_user_id: 42,
+        participants_revision: 1,
+        media_kind: 2,
+        settings: Some(Default::default()),
         revision,
         ..Default::default()
     }

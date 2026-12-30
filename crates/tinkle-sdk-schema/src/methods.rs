@@ -73,6 +73,155 @@ macro_rules! inventory {
 }
 crate::tinkle_rpc_catalog!(inventory);
 
+/// Single-attempt channel management requests and their full readback need the original
+/// wire, before any named adapter can merge selectors or normalize defaults.
+pub fn is_channel_command(path: &str) -> bool {
+    use channelsservice::*;
+    matches!(
+        path,
+        CREATE_CHANNEL
+            | GET_FULL_CHANNEL
+            | UPDATE_USERNAME
+            | TOGGLE_USERNAME
+            | DELETE_CHANNEL
+            | EDIT_ADMIN
+            | EDIT_BANNED
+            | DELETE_PARTICIPANT_HISTORY
+            | JOIN_CHANNEL
+            | LEAVE_CHANNEL
+            | INVITE_TO_CHANNEL
+            | TOGGLE_PARTICIPANTS_HIDDEN
+            | TOGGLE_PRE_HISTORY_HIDDEN
+            | EDIT_TITLE
+            | TOGGLE_SLOW_MODE
+            | TOGGLE_JOIN_REQUEST
+            | HIDE_JOIN_REQUEST
+            | HIDE_ALL_JOIN_REQUESTS
+    )
+}
+
+/// Human settings and consent. Runtime session management has a different owner.
+pub fn is_bot_setting(path: &str) -> bool {
+    use botsservice::*;
+    matches!(
+        path,
+        SET_COMMANDS
+            | CLEAR_COMMANDS
+            | GET_COMMANDS
+            | SET_LAUNCH_TARGET
+            | GET_LAUNCH_TARGET
+            | SET_REQUESTED_GROUP_SCOPES
+            | SET_REQUESTED_BROADCAST_SCOPES
+            | UPDATE_BOT_PROFILE
+            | GET_BOT_PROFILE
+            | SET_USERNAME_ACTIVE
+            | SET_USERNAME_ORDER
+            | LIST_OWNED_BOTS
+            | ALLOW_MESSAGES_FROM
+            | CAN_MESSAGE_ME
+    )
+}
+
+/// Edits to existing publications use a different journal from first publication.
+pub fn is_social_edit(path: &str) -> bool {
+    use socialservice::*;
+    matches!(
+        path,
+        EDIT_DAILY
+            | DELETE_DAILY
+            | MARK_DAILY_SEEN
+            | EDIT_POST
+            | DELETE_POST
+            | SET_POST_LIKE
+            | SAVE_DAILY_AS_POST
+    )
+}
+
+/// The assignment receipt and independently authorized policy, inventory and room reads.
+pub fn is_boost_snapshot(path: &str) -> bool {
+    use boostsservice::*;
+    matches!(
+        path,
+        APPLY_BOOSTS
+            | GET_MY_BOOSTS
+            | GET_BOOST_STATUS
+            | GET_BOOST_CONFIGURATION
+            | LIST_BOOSTS
+            | GET_USER_BOOSTS
+    )
+}
+
+/// An existing invoice or opaque handle does not admit a provider operation.
+/// This does not restrict keyed recovery or native store verification.
+pub fn requires_invoice_provider(path: &str) -> bool {
+    use paymentsservice::*;
+    matches!(
+        path,
+        GET_PAYMENT_FORM | VALIDATE_PAYMENT_DETAILS | SUBMIT_PAYMENT
+    )
+}
+
+/// Private ledger operations and their readbacks. Provider submission is separate.
+pub fn is_billing_operation(path: &str) -> bool {
+    use paymentsservice::*;
+    matches!(
+        path,
+        CREATE_INVOICE
+            | CLAIM_STORE_CHECKOUT
+            | CREATE_REFUND
+            | VERIFY_STORE_PURCHASE
+            | GET_MY_ENTITLEMENTS
+            | GET_INVOICE
+            | GET_PAYMENT_RECEIPT
+            | GET_PAYMENT
+            | GET_REFUND
+    )
+}
+
+pub fn is_direct_call_command(path: &str) -> bool {
+    use callsservice::*;
+    matches!(
+        path,
+        START_CALL
+            | ACCEPT_CALL
+            | DECLINE_CALL
+            | CANCEL_CALL
+            | END_CALL
+            | RESTART_CALL_CONNECTION
+            | REPORT_CALL_CONNECTION_STATE
+            | SET_CALL_MEDIA_STATE
+    )
+}
+
+/// Call controls and their presentation and history readbacks. EndGroupCall is desktop-only.
+pub fn is_call_control(path: &str) -> bool {
+    use callsservice::*;
+    matches!(
+        path,
+        CREATE_GROUP_CALL
+            | JOIN_GROUP_CALL
+            | LEAVE_GROUP_CALL
+            | START_SCHEDULED_GROUP_CALL
+            | CANCEL_SCHEDULED_GROUP_CALL
+            | SET_GROUP_CALL_START_REMINDER
+            | INVITE_GROUP_CALL_PARTICIPANTS
+            | DECLINE_GROUP_CALL_INVITATION
+            | REMOVE_GROUP_CALL_PARTICIPANT
+            | SET_GROUP_CALL_TITLE
+            | UPDATE_GROUP_CALL_SETTINGS
+            | SET_GROUP_CALL_PARTICIPANT_ROLE
+            | SET_GROUP_CALL_PARTICIPANT_RESTRICTIONS
+            | SET_GROUP_CALL_HAND_RAISED
+            | RESTART_GROUP_CALL_CONNECTION
+            | SET_GROUP_CALL_MEDIA_STATE
+            | START_CALL_PRESENTATION
+            | STOP_CALL_PRESENTATION
+            | DELETE_CALL_HISTORY
+            | LIST_CALL_HISTORY
+            | LIST_CALL_PRESENTATIONS
+    )
+}
+
 /// Removed application paths must not pass through the raw SDK escape hatch.
 pub fn is_retired(path: &str) -> bool {
     path.starts_with("/tinkle.v1.BotApiService/")

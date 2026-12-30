@@ -7,7 +7,10 @@ use syntra_core::{
 };
 use syntra_runtime::HandlerOutcome;
 use tinkle_sdk_schema::{
-    methods::{accountservice, authservice, connectionservice, messagesservice, usersservice},
+    methods::{
+        accountservice, authservice, boostsservice, callsservice, connectionservice,
+        messagesservice, paymentsservice, socialservice, stickersservice, usersservice,
+    },
     proto::*,
 };
 
@@ -251,6 +254,52 @@ mod tests {
         let (req, e) = stage(&fixture);
         activate(&fixture, &activation(&req, &e)).unwrap();
         fixture
+    }
+
+    #[test]
+    fn foreground_display_fixtures_require_active_owner_and_bounded_first_read() {
+        let active = active_fixture();
+        let inactive = Authority::default();
+        for (method, request) in [
+            (boostsservice::GET_MY_BOOSTS, vec![]),
+            (boostsservice::GET_BOOST_CONFIGURATION, vec![]),
+            (paymentsservice::GET_MY_ENTITLEMENTS, vec![]),
+            (
+                paymentsservice::LIST_PAYMENTS,
+                ListPaymentsRequest {
+                    limit: 100,
+                    cursor: Default::default(),
+                }
+                .encode_to_vec(),
+            ),
+            (
+                socialservice::LIST_DAILY_FEED,
+                ListDailyFeedRequest {
+                    page_size: Some(100),
+                    page_token: None,
+                }
+                .encode_to_vec(),
+            ),
+            (
+                callsservice::LIST_CALL_HISTORY,
+                ListCallHistoryRequest {
+                    page_size: Some(100),
+                    page_token: None,
+                }
+                .encode_to_vec(),
+            ),
+            (callsservice::LIST_ACTIVE_CALLS, vec![]),
+            (stickersservice::GET_INSTALLED_PACKS, vec![]),
+            (stickersservice::GET_RECENT_STICKERS, vec![]),
+            (stickersservice::GET_FAVORITE_STICKERS, vec![]),
+        ] {
+            assert!(inactive
+                .dispatch(Mode::Returning, method, &request)
+                .is_none());
+            assert!(active.dispatch(Mode::Bootstrap, method, &request).is_none());
+            assert!(active.dispatch(Mode::Returning, method, &[255]).is_none());
+            assert!(active.dispatch(Mode::Returning, method, &request).is_some());
+        }
     }
 
     #[test]
@@ -1016,8 +1065,64 @@ impl Authority {
                 }
                 .encode_to_vec()
             }
-            tinkle_sdk_schema::methods::callsservice::LIST_ACTIVE_CALLS if returning => {
+            callsservice::LIST_ACTIVE_CALLS if returning && bytes.is_empty() => {
                 ListActiveCallsResponse::default().encode_to_vec()
+            }
+            // Foreground display owners run independently of chat discovery.
+            // Model an empty LAB account, not a denied or retired session.
+            boostsservice::GET_BOOST_CONFIGURATION if returning && bytes.is_empty() => {
+                GetBoostConfigurationResponse {
+                    extra_shared_pins: 3,
+                }
+                .encode_to_vec()
+            }
+            paymentsservice::GET_MY_ENTITLEMENTS if returning && bytes.is_empty() => {
+                GetMyEntitlementsResponse {
+                    entitlements: Some(MyEntitlements {
+                        environment: PaymentEnvironment::Lab as i32,
+                        revision: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            }
+            boostsservice::GET_MY_BOOSTS if returning && bytes.is_empty() => GetMyBoostsResponse {
+                my_boosts: Some(MyBoosts {
+                    revision: 1,
+                    slot: None,
+                }),
+            }
+            .encode_to_vec(),
+            paymentsservice::LIST_PAYMENTS if returning => {
+                let req = ListPaymentsRequest::decode(bytes).ok()?;
+                if req.limit != 100 || !req.cursor.is_empty() {
+                    return None;
+                }
+                ListPaymentsResponse::default().encode_to_vec()
+            }
+            callsservice::LIST_CALL_HISTORY if returning => {
+                let req = ListCallHistoryRequest::decode(bytes).ok()?;
+                if req.page_size != Some(100) || req.page_token.is_some() {
+                    return None;
+                }
+                ListCallHistoryResponse::default().encode_to_vec()
+            }
+            socialservice::LIST_DAILY_FEED if returning => {
+                let req = ListDailyFeedRequest::decode(bytes).ok()?;
+                if req.page_size != Some(100) || req.page_token.is_some() {
+                    return None;
+                }
+                ListDailyFeedResponse::default().encode_to_vec()
+            }
+            stickersservice::GET_INSTALLED_PACKS if returning && bytes.is_empty() => {
+                GetInstalledPacksResponse::default().encode_to_vec()
+            }
+            stickersservice::GET_RECENT_STICKERS if returning && bytes.is_empty() => {
+                GetRecentStickersResponse::default().encode_to_vec()
+            }
+            stickersservice::GET_FAVORITE_STICKERS if returning && bytes.is_empty() => {
+                GetFavoriteStickersResponse::default().encode_to_vec()
             }
             tinkle_sdk_schema::methods::helpservice::GET_CONFIG if returning => {
                 GetConfigRequest::decode(bytes).ok()?;

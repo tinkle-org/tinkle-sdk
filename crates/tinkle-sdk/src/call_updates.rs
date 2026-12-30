@@ -1,8 +1,365 @@
 //! Connection-local freshness only. Never retain credential, signaling or disclosure bodies.
 use crate::{liveness::LiveGeneration, session::SessionCoordinator};
+use p::call_presentation_endpoint::Endpoint;
+use p::call_reference::Kind;
 use std::collections::VecDeque;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Weak,
+};
 use std::sync::{Arc, Mutex};
 use tinkle_sdk_schema::proto::{self as p, update::Change};
+
+/// History ordering is independent of live call, roster and message revisions.
+pub(crate) fn history_entries(
+    entries: &[p::CallHistoryEntry],
+    owner: i64,
+) -> Result<(), crate::TinkleError> {
+    use p::target::Kind::{ChatId, UserId};
+    let invalid = || crate::TinkleError::Codec("invalid call history".into());
+    let time = |value: Option<prost_types::Timestamp>| {
+        let t = value.ok_or_else(invalid)?;
+        crate::direct_calls::control::timestamp_ms(t)?;
+        Ok::<_, crate::TinkleError>((t.seconds, t.nanos))
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut prior = None;
+    for row in entries {
+        let reference = row.call.and_then(|r| r.kind).ok_or_else(invalid)?;
+        let target = row.target.and_then(|t| t.kind).ok_or_else(invalid)?;
+        let (direct, id) = match (reference, target, row.direction) {
+            (Kind::CallId(n), UserId(peer @ 1..), 0..=2) if peer != owner => (true, n),
+            (Kind::GroupCallId(n), ChatId(1..), 0 | 3) => (false, n),
+            _ => return Err(invalid()),
+        };
+        let end = time(row.ended.and_then(|v| v.ended_at))?;
+        let order = (end, direct, id);
+        if id <= 0
+            || !seen.insert(reference)
+            || !matches!(row.media_kind, 1 | 2)
+            || end < time(row.created_at)?
+            || prior.is_some_and(|p| p <= order)
+        {
+            return Err(invalid());
+        }
+        prior = Some(order);
+    }
+    Ok(())
+}
+
+/// A negative invalidates the original waiter, not a future authorized read.
+/// The registry holds only weak references to live operations.
+#[derive(Default)]
+pub(crate) struct Visibility {
+    pub(crate) access: Arc<tinkle_sdk_storage::updates::calls::LiveAccess>,
+    watchers: Mutex<Vec<Weak<Interest>>>,
+    lists: AtomicU64,
+    published: AtomicU64,
+    history_unavailable: AtomicBool,
+    active_unavailable: AtomicBool,
+}
+
+struct Interest {
+    scope: Scope,
+    revoked: AtomicBool,
+}
+
+pub(crate) enum Scope {
+    Participation(Kind),
+    Review(i64),
+    Joining(i64),
+    Snapshot(i64, u64, u64),
+    Active(p::GroupCallSession),
+    Retiring(p::GroupCallSession),
+    PresentationBarrier(Kind),
+    Share(Endpoint, String),
+    Shares(Kind),
+    Stop(Endpoint, String),
+    History,
+    DeleteHistory,
+}
+
+impl Scope {
+    fn superseded_by(&self, retired: &p::GroupCallSession) -> bool {
+        self.active().is_some_and(|s| {
+            s.group_call_id == retired.group_call_id
+                && s.participant_id == retired.participant_id
+                && s.session_id == retired.session_id
+                && s.generation <= retired.generation
+        })
+    }
+
+    fn call(&self) -> Option<Kind> {
+        match self {
+            Self::Participation(k) | Self::Shares(k) | Self::PresentationBarrier(k) => Some(*k),
+            Self::Review(id) | Self::Joining(id) | Self::Snapshot(id, ..) => {
+                Some(Kind::GroupCallId(*id))
+            }
+            Self::Active(s)
+            | Self::Retiring(s)
+            | Self::Share(Endpoint::Group(s), _)
+            | Self::Stop(Endpoint::Group(s), _) => Some(Kind::GroupCallId(s.group_call_id)),
+            Self::Share(Endpoint::Direct(s), _) | Self::Stop(Endpoint::Direct(s), _) => {
+                Some(Kind::CallId(s.call_id))
+            }
+            Self::History | Self::DeleteHistory => None,
+        }
+    }
+
+    fn active(&self) -> Option<&p::GroupCallSession> {
+        match self {
+            Self::Active(s)
+            | Self::Share(Endpoint::Group(s), _)
+            | Self::Stop(Endpoint::Group(s), _) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Watch(Arc<Interest>);
+
+impl Watch {
+    pub(crate) fn check(&self) -> Result<(), crate::TinkleError> {
+        if self.0.revoked.load(Ordering::Acquire) {
+            return Err(crate::TinkleError::Sync("call visibility changed".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Visibility {
+    // An unsupported optional reader is not probed again on this socket.
+    pub(crate) fn list_available(&self, history: bool) -> bool {
+        let flag = if history {
+            &self.history_unavailable
+        } else {
+            &self.active_unavailable
+        };
+        !flag.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn unavailable(&self, history: bool) {
+        let flag = if history {
+            &self.history_unavailable
+        } else {
+            &self.active_unavailable
+        };
+        flag.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn refresh_lists(&self) {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn list_epoch(&self) -> u64 {
+        self.lists.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn lists_pending(&self) -> bool {
+        self.list_epoch() != self.published.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn confirm_lists(&self, epoch: u64) {
+        self.published.store(epoch, Ordering::SeqCst);
+    }
+
+    pub(crate) fn watch_snapshot(&self, call: &p::GroupCall) -> Watch {
+        self.watch(Scope::Snapshot(
+            call.group_call_id,
+            call.revision,
+            call.participants_revision,
+        ))
+    }
+
+    pub(crate) fn watch_group(&self, call: i64) -> Watch {
+        self.watch(Scope::Participation(Kind::GroupCallId(call)))
+    }
+
+    pub(crate) fn watch(&self, scope: Scope) -> Watch {
+        use Scope::*;
+        let mut active = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut blocked = false;
+        active.retain(|weak| {
+            let Some(w) = weak.upgrade() else {
+                return false;
+            };
+            match (&scope, &w.scope) {
+                (PresentationBarrier(id), Share(..) | Shares(_)) if w.scope.call() == Some(*id) => {
+                    w.revoked.store(true, Ordering::Release)
+                }
+                (Share(..) | Shares(_), PresentationBarrier(id)) if scope.call() == Some(*id) => {
+                    blocked = true
+                }
+                (Retiring(a), Retiring(b))
+                    if a.group_call_id == b.group_call_id
+                        && a.participant_id == b.participant_id
+                        && a.session_id == b.session_id =>
+                {
+                    if a.generation > b.generation {
+                        w.revoked.store(true, Ordering::Release);
+                    } else {
+                        blocked = true;
+                    }
+                }
+                // A pending Join has no participant ID yet. A concurrent
+                // transition requires private readback, never speculative use.
+                (Retiring(a), Joining(id) | Shares(Kind::GroupCallId(id)))
+                    if a.group_call_id == *id =>
+                {
+                    w.revoked.store(true, Ordering::Release)
+                }
+                (Joining(id) | Shares(Kind::GroupCallId(id)), Retiring(a))
+                    if a.group_call_id == *id =>
+                {
+                    blocked = true
+                }
+                (Retiring(a), other) if other.superseded_by(a) => {
+                    w.revoked.store(true, Ordering::Release)
+                }
+                (other, Retiring(a)) if other.superseded_by(a) => blocked = true,
+                (History, DeleteHistory) => blocked = true,
+                (Share(_, x), Stop(_, y)) if scope.call() == w.scope.call() && x == y => {
+                    blocked = true
+                }
+                (Shares(a), Stop(..) | Share(..)) if Some(*a) == w.scope.call() => blocked = true,
+                (DeleteHistory, History) => w.revoked.store(true, Ordering::Release),
+                (Stop(_, x), Share(_, y)) if scope.call() == w.scope.call() && x == y => {
+                    w.revoked.store(true, Ordering::Release)
+                }
+                (Stop(..) | Share(..), Shares(b)) if scope.call() == Some(*b) => {
+                    w.revoked.store(true, Ordering::Release)
+                }
+                _ => {}
+            }
+            !w.revoked.load(Ordering::Acquire)
+        });
+        let full = blocked || active.len() >= 1024;
+        let guard = Arc::new(Interest {
+            scope,
+            revoked: AtomicBool::new(full),
+        });
+        if !full {
+            active.push(Arc::downgrade(&guard));
+        }
+        Watch(guard)
+    }
+
+    pub(crate) fn revoke(&self, call: Kind) {
+        self.invalidate(|w| w.scope.call() == Some(call));
+    }
+
+    fn invalidate(&self, matches: impl Fn(&Interest) -> bool) {
+        self.watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|weak| {
+                let Some(w) = weak.upgrade() else {
+                    return false;
+                };
+                if matches(&w) {
+                    w.revoked.store(true, Ordering::Release);
+                    return false;
+                }
+                true
+            });
+    }
+
+    pub(crate) fn reset(&self) {
+        self.refresh_lists();
+        self.invalidate(|_| true);
+    }
+
+    pub(crate) fn revoke_shares(&self, call: Kind) {
+        self.invalidate(|w| {
+            w.scope.call() == Some(call) && matches!(w.scope, Scope::Share(..) | Scope::Shares(_))
+        });
+    }
+
+    /// A collection change received independently of this admission can
+    /// supersede it. A receipt's own refresh hint is not a second decision.
+    pub(crate) fn share_changes(&self, entries: &[p::Update]) {
+        for u in entries {
+            if let Some(Change::CallPresentationChanged(v)) = &u.change {
+                if let Some(k) = v.call.and_then(|c| c.kind).filter(|_| v.revision > 0) {
+                    self.revoke_shares(k);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn observe(&self, entries: &[p::Update]) {
+        for u in entries {
+            match &u.change {
+                Some(Change::GroupCallAccessChanged(v)) if v.group_call_id > 0 => {
+                    self.revoke(Kind::GroupCallId(v.group_call_id))
+                }
+                Some(Change::GroupCallChanged(v)) => {
+                    if let Some(c) = &v.group_call {
+                        self.invalidate(|w| matches!(w.scope, Scope::Snapshot(id, rev, roster)
+                            if id == c.group_call_id && (rev < c.revision || roster < c.participants_revision)));
+                        if c.revision > 0
+                            && matches!(
+                                c.state,
+                                Some(
+                                    p::group_call::State::EndedAt(_)
+                                        | p::group_call::State::CancelledAt(_)
+                                )
+                            )
+                        {
+                            self.invalidate(|w| {
+                                w.scope.call() == Some(Kind::GroupCallId(c.group_call_id))
+                                    && !matches!(w.scope, Scope::Review(_))
+                            });
+                        } else if c.revision > 0
+                            && (c.media_kind == 1
+                                || c.settings.is_some_and(|s| !s.allow_presentation))
+                        {
+                            self.revoke_shares(Kind::GroupCallId(c.group_call_id));
+                        }
+                    }
+                }
+                Some(Change::GroupCallParticipantsChanged(v)) => {
+                    self.invalidate(|w| {
+                        matches!(w.scope, Scope::Snapshot(id, _, roster)
+                        if id == v.group_call_id && roster < v.participants_revision)
+                    });
+                }
+                Some(Change::CallChanged(v)) => {
+                    if let Some(c) = &v.call {
+                        if c.call_id > 0 && c.revision > 0 {
+                            self.refresh_lists();
+                        }
+                        if c.revision > 0
+                            && (c.requested_media == 1
+                                || matches!(c.state, Some(p::call::State::Ended(_))))
+                        {
+                            self.revoke_shares(Kind::CallId(c.call_id));
+                        }
+                    }
+                }
+                Some(Change::CallConnectionRefreshRequired(v)) => {
+                    self.invalidate(|w| {
+                        matches!(&w.scope, Scope::Share(Endpoint::Direct(s), _)
+                        if v.call_id == s.call_id && v.generation > s.generation)
+                    });
+                }
+                Some(Change::CallHistoryChanged(_)) => {
+                    self.refresh_lists();
+                    self.invalidate(|w| matches!(w.scope, Scope::History))
+                }
+                Some(Change::CallPresentationChanged(v)) if v.revision > 0 => {
+                    if matches!(v.call.and_then(|c| c.kind), Some(Kind::CallId(1..))) {
+                        self.refresh_lists();
+                    }
+                    self.invalidate(|w| matches!(w.scope, Scope::Shares(k) if Some(k) == v.call.and_then(|c| c.kind)));
+                }
+                Some(Change::ReconciliationRequired(_)) => self.reset(),
+                _ => {}
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Domain {
@@ -22,6 +379,7 @@ struct Floors(VecDeque<(Domain, i64, u64, bool)>);
 
 pub(crate) struct CallInbox {
     owner: i64,
+    has_cache: bool,
     generation: Arc<LiveGeneration>,
     session: Arc<SessionCoordinator>,
     epoch: u64,
@@ -32,12 +390,14 @@ pub(crate) struct CallInbox {
 impl CallInbox {
     pub(crate) fn new(
         owner: i64,
+        has_cache: bool,
         epoch: u64,
         generation: Arc<LiveGeneration>,
         session: Arc<SessionCoordinator>,
     ) -> Self {
         Self {
             owner,
+            has_cache,
             epoch,
             generation,
             session,
@@ -63,6 +423,19 @@ impl CallInbox {
         if !self.current(epoch, revision) {
             return;
         }
+        // Recipient pages use observe directly and own their own transaction.
+        // A live negative must also fence reads whose watches already dropped.
+        if self.has_cache {
+            for entry in entries {
+                if let Some(Change::GroupCallAccessChanged(v)) = &entry.change {
+                    self.generation
+                        .call_visibility
+                        .access
+                        .revoke(v.group_call_id);
+                }
+            }
+        }
+        self.generation.call_visibility.observe(entries);
         let mut floors = self.floors.lock().unwrap_or_else(|e| e.into_inner());
         let mut dirty = false;
         for entry in entries {

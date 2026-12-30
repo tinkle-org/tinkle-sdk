@@ -54,7 +54,7 @@ use crate::sync::{ReconcileStatus, RecoverySignal, SyncEvent, SyncManager, UNKNO
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "cloud.rs"]
-mod cloud;
+pub(super) mod cloud;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "content_settings.rs"]
 pub(super) mod content_settings;
@@ -63,6 +63,9 @@ mod media_lane;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "owner_photos.rs"]
 pub(super) mod owner_photos;
+#[cfg(tinkle_async_actions)]
+#[path = "profile_command.rs"]
+mod profile_command;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "publication_viewer.rs"]
 mod publication_viewer;
@@ -125,10 +128,21 @@ impl Drop for InitializationAttempt<'_> {
 #[derive(Default)]
 struct CallProgress {
     dispatched: AtomicBool,
+    /// Unlike the drain flag, this remains set after a successful handoff.
+    handoff: Option<Arc<AtomicBool>>,
     deferred: AtomicBool,
     /// Owner-bound reads must recheck admission after initialization waits.
     #[cfg(not(target_arch = "wasm32"))]
     expected_owner: Option<i64>,
+}
+
+impl CallProgress {
+    fn dispatch(&self) {
+        if let Some(sent) = &self.handoff {
+            sent.store(true, Ordering::SeqCst);
+        }
+        self.dispatched.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Initialization {
@@ -291,6 +305,7 @@ pub(crate) struct IngestBatch<'a> {
 pub(crate) struct MessageReadScope {
     pub(crate) caller: Client,
     method: &'static str,
+    channel_progress: CallProgress,
     authority: crate::authorization::EnrollmentEpoch,
     principal: String,
     generation: Arc<LiveGeneration>,
@@ -298,11 +313,16 @@ pub(crate) struct MessageReadScope {
 }
 
 impl MessageReadScope {
+    pub(crate) fn track_handoff(&mut self, sent: Arc<AtomicBool>) {
+        self.channel_progress.handoff = Some(sent);
+    }
+
     fn check(&self, require_active: bool) -> Result<(), TinkleError> {
         self.authority.check(&self.caller)?;
         self.caller.check_call_admission(self.method)?;
         let generation = &self.generation;
-        if generation.retiring.load(Ordering::SeqCst)
+        let draining = !require_active && self.channel_progress.dispatched.load(Ordering::SeqCst);
+        if (!draining && generation.retiring.load(Ordering::SeqCst))
             || self.close.has_changed().unwrap_or(true)
             || self.caller.is_locally_suspended()
             || (require_active
@@ -327,13 +347,46 @@ impl MessageReadScope {
         let result = std::future::poll_fn(|cx| {
             // A peer can close immediately after a terminal RPC denial. Poll the
             // original call for that error, but never deliver a success after loss.
-            self.check(self.generation.open.load(Ordering::SeqCst))?;
+            self.check(
+                !self.channel_progress.dispatched.load(Ordering::SeqCst)
+                    && self.generation.open.load(Ordering::SeqCst),
+            )?;
             call.as_mut().poll(cx)
         })
         .await;
         // Preserve a current RPC denial even though it withdraws authorization.
-        self.check(result.is_ok())?;
+        // Unlike a denial, a keyed billing miss can allow a subsequent retry.
+        let billing_miss = tinkle_sdk_schema::methods::is_billing_operation(self.method)
+            && result
+                .as_ref()
+                .is_err_and(|e| e.code() == crate::ErrorCode::NotFound);
+        self.check(result.is_ok() || billing_miss)?;
         result
+    }
+
+    /// Once handed to Syntra, drain the original attempt's error even if the
+    /// socket retires first. No positive reply may cross that retirement.
+    pub(crate) async fn channel_attempt(
+        &self,
+        payload: Vec<u8>,
+        timeout_ms: u32,
+        token: &CancelToken,
+    ) -> Result<Vec<u8>, TinkleError> {
+        let bytes = self
+            .caller
+            .call_initialized_tracked(
+                self.method,
+                payload,
+                timeout_ms,
+                token,
+                Some(&self.channel_progress),
+            )
+            .await?;
+        self.channel_progress
+            .dispatched
+            .store(false, Ordering::SeqCst);
+        self.check(true)?;
+        Ok(bytes)
     }
 }
 
@@ -380,6 +433,36 @@ tokio::task_local! {
 #[cfg(test)]
 tokio::task_local! {
     static OBSERVED_CALLS: std::cell::Cell<usize>;
+}
+
+#[cfg(test)]
+impl Client {
+    /// Run the invalidation only once the original request is queued for InitConnect.
+    pub(crate) async fn during_initialization_wait<T>(
+        &self,
+        request: impl std::future::Future<Output = T>,
+        invalidate: impl FnOnce(),
+    ) -> T {
+        let (_, initialized) = self.live_conn().await.unwrap();
+        let lock = initialized.lock().await;
+        let mut request = std::pin::pin!(request);
+        OBSERVED_CALLS
+            .scope(std::cell::Cell::new(0), async {
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(request.as_mut(), cx).is_pending());
+                    if OBSERVED_CALLS.with(|calls| calls.get() != 0) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+            })
+            .await;
+        invalidate();
+        drop(lock);
+        request.await
+    }
 }
 
 /// A deadline cancels future pages, but SQLite may already be committing this one.
@@ -566,7 +649,14 @@ impl CacheWritePause {
 pub struct Client {
     #[cfg(not(target_arch = "wasm32"))]
     foreground_sync: tokio::sync::watch::Sender<cloud::Mode>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pass_admission: Option<tokio::sync::watch::Receiver<cloud::Mode>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pass_database: Option<Arc<str>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    discovery_owner: Arc<tokio::sync::Mutex<Option<cloud::DiscoveryOwner>>>,
     pub(crate) cloud_namespace: String,
+    pub(crate) inventory_scope: Arc<std::sync::Mutex<Option<Arc<crate::boost_inventory::Scope>>>>,
     /// Bounded expiring backend-pinned Search continuations, shared only by this Client's clones.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) search_continuations: Arc<std::sync::Mutex<crate::cache_search::Continuations>>,
@@ -595,6 +685,10 @@ pub struct Client {
     lifetime: CancelToken,
     /// Heartbeats and reconnect restoration address only their captured generation.
     call_generation: Option<Arc<LiveGeneration>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) command_cache: Option<Arc<crate::service_catalog::CommandCache>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) boost_projection: Option<Arc<crate::chats::BoostProjection>>,
     media_pin: Option<media_lane::TransferPin>,
     /// Optional application-operation fence; reconnect cannot move a prepared send to a new source.
     #[cfg(not(target_arch = "wasm32"))]
@@ -626,6 +720,11 @@ pub struct Client {
     /// Single-flight job admission across clones; durable CAS additionally fences other processes.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) outgoing_active: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Shared across reconnects. A blocked store must not consume another client's capacity.
+    #[cfg(tinkle_async_actions)]
+    pub(crate) photo_deliveries: Arc<tokio::sync::Semaphore>,
+    #[cfg(tinkle_async_actions)]
+    pub(crate) pending_message_withdrawals: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) group_writer: Arc<tokio::sync::Mutex<()>>,
     live: Arc<RwLock<Option<Live>>>,
@@ -1168,6 +1267,7 @@ impl Client {
             search_continuations: Default::default(),
             local_pages: Default::default(),
             cloud_namespace: crate::cloud_config::namespace(&trust_source),
+            inventory_scope: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             read_scope_closed: tokio::sync::watch::channel(()).0,
             session_state: session_state.clone(),
@@ -1182,6 +1282,10 @@ impl Client {
             owner,
             lifetime,
             call_generation: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            command_cache: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            boost_projection: None,
             media_pin: None,
             #[cfg(not(target_arch = "wasm32"))]
             application_fence: None,
@@ -1201,6 +1305,10 @@ impl Client {
             downloads: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(not(target_arch = "wasm32"))]
             outgoing_active: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            #[cfg(tinkle_async_actions)]
+            photo_deliveries: Arc::new(tokio::sync::Semaphore::new(8)),
+            #[cfg(tinkle_async_actions)]
+            pending_message_withdrawals: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             group_writer: Default::default(),
             live: Arc::new(RwLock::new(None)),
@@ -1226,6 +1334,12 @@ impl Client {
             catchup_pending: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             #[cfg(not(target_arch = "wasm32"))]
             foreground_sync: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pass_admission: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pass_database: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            discovery_owner: Default::default(),
         }
     }
 
@@ -1250,6 +1364,7 @@ impl Client {
             search_continuations: Default::default(),
             local_pages: Default::default(),
             cloud_namespace: crate::cloud_config::namespace(&trust_source),
+            inventory_scope: Default::default(),
             read_scope_closed: tokio::sync::watch::channel(()).0,
             session_state: session_state.clone(),
             authorization,
@@ -1261,6 +1376,8 @@ impl Client {
             owner,
             lifetime,
             call_generation: None,
+            command_cache: None,
+            boost_projection: None,
             media_pin: None,
             application_fence: None,
             push_enrollment: None,
@@ -1274,6 +1391,10 @@ impl Client {
             sqlite: Some(storage),
             downloads: Arc::new(std::sync::Mutex::new(None)),
             outgoing_active: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            #[cfg(tinkle_async_actions)]
+            photo_deliveries: Arc::new(tokio::sync::Semaphore::new(8)),
+            #[cfg(tinkle_async_actions)]
+            pending_message_withdrawals: Default::default(),
             group_writer: Default::default(),
             live: Arc::new(RwLock::new(None)),
             retiring: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -1296,6 +1417,9 @@ impl Client {
             reconcile_epoch: Arc::new(AtomicU64::new(0)),
             catchup_pending: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             foreground_sync: Default::default(),
+            pass_admission: None,
+            pass_database: None,
+            discovery_owner: Default::default(),
         }
     }
 
@@ -1752,12 +1876,28 @@ impl Client {
                 generation
                     .activity
                     .bind(*id, self.reconcile_epoch(), proof.incarnation());
+                if let Some(db) = self.sqlite_storage() {
+                    let inventory =
+                        self.bind_inventory(db.clone(), &principal, proof.incarnation());
+                    let _ = generation
+                        .activity
+                        .boost_status
+                        .set(crate::chats::RoomStatuses::new(
+                            db,
+                            principal.clone(),
+                            self.cloud_namespace.clone(),
+                            proof.incarnation(),
+                            inventory.rooms.clone(),
+                        ));
+                    let _ = generation.inventory.set(inventory);
+                }
             }
         }
         self.bind_profile_demand(&generation, active_owner).await?;
         let calls = active_owner.map(|id| {
             crate::call_updates::CallInbox::new(
                 id,
+                self.sqlite.is_some(),
                 self.reconcile_epoch(),
                 generation.clone(),
                 self.session_state.clone(),
@@ -1857,6 +1997,7 @@ impl Client {
                             continue;
                         }
                         pump_generation.profile_hint(std::slice::from_ref(&update));
+                        pump_generation.daily_changes(std::slice::from_ref(&update));
                         if pump_mgr.calls.as_ref().is_some_and(|c| {
                             c.current(
                                 current_epoch.load(Ordering::SeqCst),
@@ -1892,11 +2033,16 @@ impl Client {
                     }
                     Ok(tinkle_sdk_schema::sync::Notification::CallUpdate(update)) => {
                         if let Some(calls) = &pump_mgr.calls {
+                            pump_generation
+                                .call_visibility
+                                .share_changes(std::slice::from_ref(&update));
                             calls.apply(
                                 std::slice::from_ref(&update),
                                 current_epoch.load(Ordering::SeqCst),
                                 effect_retirement.revision(),
                             );
+                            // A failed write remains pending for the recipient reader.
+                            let _ = message_reader.flush_call_access().await;
                         }
                     }
                     #[cfg(tinkle_async_actions)]
@@ -2018,10 +2164,32 @@ impl Client {
                             Ok(tinkle_sdk_schema::sync::Notification::ReconciliationRequired)
                         ) {
                             pump_generation.activity.clear();
+                            pump_generation.call_visibility.reset();
+                            pump_generation
+                                .bot_observations
+                                .fetch_add(1, Ordering::SeqCst);
+                            pump_generation.bot_settings.fetch_add(1, Ordering::SeqCst);
+                            pump_generation.boost_changes.fetch_add(1, Ordering::SeqCst);
+                            if let Some(scope) = pump_generation.inventory.get() {
+                                scope.invalidate(0, 0);
+                            }
+                            pump_generation
+                                .billing_changes
+                                .fetch_add(2, Ordering::SeqCst);
                             pump_generation.invalidate_profile();
                             pump_generation.account_updates.all();
                         }
                         // Only exact publication/gap bindings can stop viewers on decode failure.
+                        if pump_generation.profile.get().is_some()
+                            && current_epoch.load(Ordering::SeqCst) == effect_epoch
+                            && effect_retirement.revision() == pump_generation.source_revision
+                            && pump_state.active_on(&pump_generation)
+                            && publication_viewer::daily_tray_hint(&payload)
+                        {
+                            pump_generation
+                                .daily_revision
+                                .fetch_add(1, Ordering::SeqCst);
+                        }
                         if viewer_pump.watched()
                             && current_epoch.load(Ordering::SeqCst) == effect_epoch
                             && effect_retirement.revision() == pump_generation.source_revision
@@ -2193,18 +2361,20 @@ impl Client {
             .ok_or_else(|| TinkleError::NotConnected("call connect() first".into()))
     }
 
-    /// Send opaque application bytes once, including first-call initialization in the caller budget.
+    /// Send application bytes once, including first-call initialization in the caller budget.
+    /// Known owner commands may validate the wire and route independently checked updates.
     pub async fn call_raw(
         &self,
         method: &str,
         payload: Vec<u8>,
         timeout_ms: u32,
     ) -> Result<Vec<u8>, TinkleError> {
-        self.call_initialized(method, payload, timeout_ms, &CancelToken::new())
+        self.call_raw_cancellable(method, payload, timeout_ms, &CancelToken::new())
             .await
     }
 
     /// Apply cooperative cancellation to one raw call without replaying an uncertain remote effect.
+    /// Sends, schedule selectors and group/profile photo commands preserve original request bytes.
     pub async fn call_raw_cancellable(
         &self,
         method: &str,
@@ -2212,19 +2382,122 @@ impl Client {
         timeout_ms: u32,
         token: &CancelToken,
     ) -> Result<Vec<u8>, TinkleError> {
+        if let Some(command) = crate::sending::direct::command(method) {
+            let (bytes, ()) = Box::pin(crate::sending::direct::call(
+                self,
+                command,
+                crate::sending::direct::Payload::Raw(payload),
+                timeout_ms,
+                token,
+                |_| Ok(()),
+            ))
+            .await?;
+            return Ok(bytes);
+        }
+        #[cfg(tinkle_async_actions)]
+        {
+            use tinkle_sdk_schema::methods::stickersservice as stickers;
+            if matches!(
+                method,
+                stickers::CREATE_STICKER_ASSET
+                    | stickers::UPDATE_STICKER_ASSET
+                    | stickers::GET_ASSET_CHANGE
+                    | stickers::CANCEL_ASSET_CHANGE
+            ) {
+                return Box::pin(crate::action_api::asset_call(
+                    self, method, payload, timeout_ms, token,
+                ))
+                .await;
+            }
+            use tinkle_sdk_schema::methods::channelsservice as channel;
+            if matches!(
+                method,
+                channel::EDIT_PHOTO | channel::GET_PHOTO_UPDATE | channel::CANCEL_PHOTO_UPDATE
+            ) {
+                return Box::pin(crate::action_api::channel_photo_call(
+                    self, method, payload, timeout_ms, token,
+                ))
+                .await;
+            }
+            use tinkle_sdk_schema::methods::messagesservice as rpc;
+            if matches!(
+                method,
+                rpc::EDIT_CHAT_PHOTO | rpc::GET_CHAT_PHOTO_UPDATE | rpc::CANCEL_CHAT_PHOTO_UPDATE
+            ) {
+                return Box::pin(crate::action_api::chat_photo_call(
+                    self, method, payload, timeout_ms, token,
+                ))
+                .await;
+            }
+            use tinkle_sdk_schema::methods::messagesservice::{CANCEL_SEND, GET_SEND_STATUS};
+            if matches!(method, CANCEL_SEND | GET_SEND_STATUS) {
+                return Box::pin(crate::action_api::send_selector(
+                    self, method, payload, timeout_ms, token,
+                ))
+                .await;
+            }
+        }
+        #[cfg(tinkle_async_actions)]
+        if method == tinkle_sdk_schema::methods::accountservice::SET_PROFILE_PHOTO {
+            return Box::pin(self.call_set_profile_photo(payload, timeout_ms, token))
+                .await
+                .map(|response| response.encode_to_vec());
+        }
+        #[cfg(tinkle_async_actions)]
+        if method == tinkle_sdk_schema::methods::accountservice::CANCEL_PROFILE_PHOTO_UPDATE {
+            return Box::pin(self.call_cancel_profile_photo_update(payload, timeout_ms, token))
+                .await
+                .map(|response| response.encode_to_vec());
+        }
         self.call_initialized(method, payload, timeout_ms, token)
             .await
     }
 
-    /// Serialize only first-call initialization; ordinary ready calls remain concurrent.
-    async fn call_initialized(
+    /// Transport entry for callers that own their application reply, including retained dispatch.
+    pub(crate) async fn call_initialized(
         &self,
         method: &str,
         payload: Vec<u8>,
         timeout_ms: u32,
         token: &CancelToken,
     ) -> Result<Vec<u8>, TinkleError> {
+        #[cfg(all(tinkle_async_actions, not(target_arch = "wasm32")))]
+        {
+            use tinkle_sdk_schema::methods::stickersservice as s;
+            if matches!(
+                method,
+                s::CREATE_STICKER_ASSET
+                    | s::UPDATE_STICKER_ASSET
+                    | s::GET_ASSET_CHANGE
+                    | s::CANCEL_ASSET_CHANGE
+            ) {
+                let progress = CallProgress {
+                    expected_owner: Some(self.check_owner_read(None)?),
+                    ..Default::default()
+                };
+                return self
+                    .call_initialized_tracked(method, payload, timeout_ms, token, Some(&progress))
+                    .await;
+            }
+        }
+        self.call_initialized_tracked(method, payload, timeout_ms, token, None)
+            .await
+    }
+
+    async fn call_initialized_tracked(
+        &self,
+        method: &str,
+        payload: Vec<u8>,
+        timeout_ms: u32,
+        token: &CancelToken,
+        progress: Option<&CallProgress>,
+    ) -> Result<Vec<u8>, TinkleError> {
         let payload = Zeroizing::new(payload);
+        if tinkle_sdk_schema::methods::requires_invoice_provider(method) {
+            return Err(TinkleError::Configuration(
+                "external invoice provider unavailable".into(),
+            ));
+        }
         self.check_call_admission(method)?;
         if matches!(
             method,
@@ -2267,13 +2540,38 @@ impl Client {
         if caller.call_generation.is_none() {
             caller.call_generation = self.session_state.generation();
         }
+        // Both the named contact workflow and compatibility callers cross
+        // here. A block changes effective DM access even without a bot hint.
+        let _consent = caller
+            .call_generation
+            .as_deref()
+            .filter(|_| {
+                use tinkle_sdk_schema::methods::contactsservice::{BLOCK, UNBLOCK};
+                matches!(method, BLOCK | UNBLOCK)
+            })
+            .map(crate::sending::direct::bots::Fence::writer);
         let _membership = tokio::select! { biased;
             _ = budget.expired() => return Err(Self::call_budget_elapsed()),
             _ = token.cancelled() => return Err(TinkleError::Syntra(syntra_core::SyntraError::Cancelled("call cancelled".into()))),
             result = Box::pin(crate::directory::carriers::before_membership(&caller,method,&payload)) => result?,
         };
-        Box::pin(caller.call_initialized_with_budget(method, payload, &budget, token, None, None))
-            .await
+        // The managed sticker send has no catalog result to return. A recents
+        // invalidation during a read must still veto that old list, not replay it.
+        let recents = caller
+            .call_generation
+            .as_ref()
+            .filter(|_| method == tinkle_sdk_schema::methods::stickersservice::GET_RECENT_STICKERS)
+            .map(|g| (&g.sticker_recents, g.sticker_recents.load(Ordering::SeqCst)));
+        let bytes = Box::pin(
+            caller.call_initialized_with_budget(method, payload, &budget, token, progress, None),
+        )
+        .await?;
+        if recents.is_some_and(|(revision, before)| revision.load(Ordering::SeqCst) != before) {
+            return Err(TinkleError::Sync(
+                "sticker recents changed during read".into(),
+            ));
+        }
+        Ok(bytes)
     }
 
     /// Resolve default/requested and deployment limits once, before any local wait.
@@ -2411,6 +2709,26 @@ impl Client {
         principal: &str,
     ) -> Result<(), TinkleError> {
         self.check_call_admission(method)?;
+        if method == tinkle_sdk_schema::methods::boostsservice::GET_MY_BOOSTS
+            && self
+                .inventory_scope
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|scope| scope.pending_for(principal))
+        {
+            return Err(TinkleError::CursorStore("boost withdrawal pending".into()));
+        }
+        #[cfg(tinkle_async_actions)]
+        if self.pending_message_withdrawals.load(Ordering::SeqCst) != 0
+            && (method.starts_with("/tinkle.v1.MessagesService/")
+                || tinkle_sdk_schema::methods::is_channel_command(method)
+                || method == tinkle_sdk_schema::methods::channelsservice::GET_CHANNEL_MESSAGES)
+        {
+            return Err(TinkleError::CursorStore(
+                "message withdrawal pending".into(),
+            ));
+        }
         self.config.validate()?;
         let current = self
             .principal
@@ -2434,6 +2752,25 @@ impl Client {
         progress: Option<&CallProgress>,
     ) -> Result<(), TinkleError> {
         self.check_provisioning_context()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(
+            method,
+            tinkle_sdk_schema::methods::updatesservice::GET_UPDATE_STATE
+                | tinkle_sdk_schema::methods::updatesservice::LIST_UPDATES
+        ) && !self.recipient_call_admitted()
+        {
+            return Err(TinkleError::Configuration(
+                "recipient call requires an admitted foreground pass".into(),
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .pass_admission
+            .as_ref()
+            .is_some_and(cloud::admission_changed)
+        {
+            return Err(TinkleError::Sync("foreground admission changed".into()));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.application_fence.is_some_and(|(epoch, revision)| {
             epoch != self.reconcile_epoch() || revision != self.retirement.revision()
@@ -2531,7 +2868,7 @@ impl Client {
             let encoded = payload.to_vec();
             let timeout_ms = Self::remaining_timeout_ms(budget)?;
             if let Some(progress) = progress {
-                progress.dispatched.store(true, Ordering::SeqCst);
+                progress.dispatch();
             }
             return conn
                 .call_cancellable(method, encoded, timeout_ms, token)
@@ -2561,6 +2898,10 @@ impl Client {
         };
         self.check_call_admission_progress(method, progress)?;
         #[cfg(not(target_arch = "wasm32"))]
+        if let Some(projection) = &self.boost_projection {
+            projection.before_dispatch(self)?;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if bot_sessions::owns(method) {
             self.check_bot_session_scope()?;
         }
@@ -2569,7 +2910,7 @@ impl Client {
             let encoded = payload.to_vec();
             let timeout_ms = Self::remaining_timeout_ms(budget)?;
             if let Some(progress) = progress {
-                progress.dispatched.store(true, Ordering::SeqCst);
+                progress.dispatch();
             }
             return conn
                 .call_cancellable(method, encoded, timeout_ms, token)
@@ -2595,7 +2936,7 @@ impl Client {
         initialized.first_dispatch.notify_one();
         initialized.changed.notify_one();
         if let Some(progress) = progress {
-            progress.dispatched.store(true, Ordering::SeqCst);
+            progress.dispatch();
         }
         let response = Zeroizing::new(
             conn.call_cancellable(
@@ -2870,9 +3211,26 @@ impl Client {
         caller.call_generation = Some(generation.clone());
         let close = caller.read_scope_closed.subscribe();
         let principal = self.principal().await;
+        let mut channel_progress = CallProgress::default();
+        if tinkle_sdk_schema::methods::is_bot_setting(method)
+            || matches!(
+                method,
+                tinkle_sdk_schema::methods::helpservice::GET_USER_INFO
+                    | tinkle_sdk_schema::methods::helpservice::EDIT_USER_INFO
+            )
+            || tinkle_sdk_schema::methods::is_boost_snapshot(method)
+            || tinkle_sdk_schema::methods::is_billing_operation(method)
+            || tinkle_sdk_schema::methods::is_direct_call_command(method)
+            || tinkle_sdk_schema::methods::is_call_control(method)
+            || crate::publications::owns(method)
+            || tinkle_sdk_schema::methods::is_social_edit(method)
+        {
+            channel_progress.expected_owner = Some(caller.check_owner_read(None)?);
+        }
         let scope = MessageReadScope {
             caller,
             method,
+            channel_progress,
             authority,
             principal,
             generation,
@@ -5064,6 +5422,8 @@ impl Client {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
+        let _ = self.retire_withdrawn_discovery().await;
+        #[cfg(not(target_arch = "wasm32"))]
         let _commits = self.checkpoint_save.lock().await;
     }
 
@@ -5363,6 +5723,7 @@ impl Client {
                         _ = owner_gone.cancelled() => { task_client.teardown_connection().await; },
                         _ = task_client.clone().supervise(sig_rx, shutdown_rx) => {},
                     }
+                    let _ = task_client.retire_withdrawn_discovery().await;
                 });
                 sup.handle = Some(handle);
                 sup.shutdown = Some(shutdown_tx);
@@ -6106,7 +6467,8 @@ impl Client {
                     pinned: d.pinned,
                     proto: d.encode_to_vec(),
                     origin_stream: String::new(),
-                    read_state_pending: d.read_outbox_max_id.is_none(),
+                    // Rooms never disclose a counterparty DM watermark.
+                    read_state_pending: peer_kind == "user" && d.read_outbox_max_id.is_none(),
                 });
             }
             let bodies = resp
@@ -6316,7 +6678,7 @@ impl Client {
             // Derive origin from target for scoping; dialogs list itself is
             // global, so pin globally (clears pending on write).
             let origin = String::new();
-            let _ = peer_kind.clone();
+            let read_state_pending = peer_kind == "user" && d.read_outbox_max_id.is_none();
             rows.push(tinkle_sdk_storage::DialogRow {
                 peer_kind,
                 peer_id,
@@ -6327,7 +6689,7 @@ impl Client {
                 pinned: d.pinned,
                 proto,
                 origin_stream: origin,
-                read_state_pending: d.read_outbox_max_id.is_none(),
+                read_state_pending,
             });
         }
         if rows.is_empty() {

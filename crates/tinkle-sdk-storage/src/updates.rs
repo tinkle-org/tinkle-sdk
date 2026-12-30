@@ -2,19 +2,41 @@
 use super::*;
 use crate::cloud::Pass;
 
+mod benefits;
+#[doc(hidden)]
+pub mod bots;
+#[doc(hidden)]
+pub mod calls;
 mod channel;
 pub use channel::{ChannelReads, ChannelRepair};
 mod engagement;
+mod history;
 pub use engagement::{EngagementRead, EngagementRefresh, ReactionIntent};
+#[doc(hidden)]
+pub use history::DialogRefresh;
 mod messages;
+#[doc(hidden)]
+pub mod publications;
 mod reactions;
 pub use reactions::{ReactionScope, RecentReaction, RecentReactions};
+mod representations;
+pub use representations::Representation;
+#[doc(hidden)]
+pub mod rooms;
 mod settlement;
 pub use settlement::Acceptances;
+mod stickers;
+pub use stickers::{
+    LocalSticker, LocalStickerLibrary, LocalStickerPack, StickerDiscovery, StickerRefresh,
+};
 mod threads;
 pub use threads::{ThreadAdvance, ThreadCipher, ThreadRefresh, ThreadWork};
 mod account;
 pub use account::AccountWithdrawal;
+pub(crate) use account::Installation;
+mod visual_jobs;
+pub(crate) use visual_jobs::check_assets;
+pub use visual_jobs::VisualJobs;
 
 pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
     tx.execute_batch("
@@ -32,14 +54,27 @@ CREATE TABLE IF NOT EXISTS recipient_updates_v1(
     pending INTEGER NOT NULL CHECK(pending IN (0,1,2)), partial INTEGER NOT NULL CHECK(partial IN (0,1)),
     sessions INTEGER NOT NULL, config INTEGER NOT NULL, actions INTEGER NOT NULL,
     PRIMARY KEY(principal,deployment));
+CREATE TABLE IF NOT EXISTS recipient_round_v1(
+    principal TEXT NOT NULL, deployment TEXT NOT NULL,
+    checkpoint BLOB NOT NULL CHECK(length(checkpoint) BETWEEN 1 AND 16384),
+    PRIMARY KEY(principal,deployment,checkpoint),
+    FOREIGN KEY(principal,deployment) REFERENCES recipient_updates_v1 ON DELETE CASCADE) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS recipient_targets_v1(
     principal TEXT NOT NULL, deployment TEXT NOT NULL, target TEXT NOT NULL,
-    PRIMARY KEY(principal,deployment,target));")?;
+    PRIMARY KEY(principal,deployment,target));
+CREATE TABLE IF NOT EXISTS recipient_discovery_v1(
+    principal TEXT NOT NULL, deployment TEXT NOT NULL, source TEXT NOT NULL,
+    armed_pass INTEGER, exhausted_pass INTEGER,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()), updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY(principal,deployment),
+    FOREIGN KEY(principal,deployment) REFERENCES recipient_updates_v1 ON DELETE CASCADE) WITHOUT ROWID;")?;
     engagement::install(tx)?;
     tx.execute_batch(messages::SCHEMA)?;
     tx.execute_batch(channel::SCHEMA)?;
     tx.execute_batch(threads::SCHEMA)?;
     tx.execute_batch(account::SCHEMA)?;
+    tx.execute_batch(history::SCHEMA)?;
+    stickers::migrate_clocks(tx)?;
     // Cover legacy upserts, including chat aliases and snapshot revalidation.
     for (table, target) in [
         ("stream_state", "NEW.stream"),
@@ -70,6 +105,17 @@ fn invalidate_projection(tx: &Transaction<'_>, p: &str) -> Result<(), StorageErr
         ON CONFLICT(principal) DO UPDATE SET generation=excluded.generation",
         params![p, floor as i64],
     )?;
+    // Retire any retained baseline, but keep unfinished supervisor builds bound.
+    tx.execute(
+        "DELETE FROM recipient_discovery_v1 WHERE principal=? AND deployment IN
+         (SELECT deployment FROM recipient_updates_v1 WHERE principal=? AND pending<>1)",
+        [p, p],
+    )?;
+    tx.execute(
+        "UPDATE recipient_discovery_v1 SET armed_pass=NULL,exhausted_pass=NULL,updated_at=unixepoch()
+         WHERE principal=?",
+        [p],
+    )?;
     // Do not let stale overlap win merely because the previous body was evicted.
     tx.execute(
         "INSERT INTO message_body_floors(principal,conversation_key,message_id,minimum_revision)
@@ -80,6 +126,8 @@ fn invalidate_projection(tx: &Transaction<'_>, p: &str) -> Result<(), StorageErr
         [p],
     )?;
     for table in [
+        // Even an empty projection can have a completed scan, or a held continuation.
+        "dialog_coverage",
         "history_pages",
         "engagement_refresh_v1",
         "chat_unread",
@@ -112,7 +160,22 @@ pub enum Pending {
 
 /// Sealed request proof. Do not format or log the opaque recipient token.
 pub struct Position {
+    history_repair: Option<i64>,
+    dialog_refresh: Option<Box<DialogRefresh>>,
+    installation: Option<Installation>,
+    sticker_serial: i64,
+    withdrawn: std::collections::HashSet<String>,
+    discovery_source: Option<String>,
+    retain_discovery: bool,
+    owners: Option<ReadOwners>,
+    rebuild_config: bool,
+    inventory_source: Option<String>,
     thread_stage: Option<threads::Stage>,
+    benefits: Option<Box<benefits::Reads>>,
+    bots: Option<Box<bots::Batch>>,
+    calls: Option<Box<calls::Batch>>,
+    publications: Option<Box<publications::Batch>>,
+    rooms: Option<Box<rooms::Batch>>,
     pass: Pass,
     deployment: String,
     proof: DialogCacheFence,
@@ -121,6 +184,12 @@ pub struct Position {
     pending: Pending,
     partial: bool,
     demand: Demand,
+}
+
+struct ReadOwners {
+    config: std::sync::Arc<cloud_config::ConfigProof>,
+    account: String,
+    session: String,
 }
 
 /// Coalesced rereads, never command outcomes. Their owners also read on every fresh generation.
@@ -138,8 +207,16 @@ pub struct Applied {
     pub account: Option<AccountWithdrawal>,
     /// Fresh history heads read after quarantine, never replayed page bodies.
     pub restored: Vec<(String, CacheOps)>,
+    /// Conclusive history reads that disclosed no body. Never authorize hydration.
+    pub hidden: Vec<String>,
     /// Sender identities only; independent of any body projection on the page.
     pub accepted: Option<Acceptances>,
+    /// Original visual action receipts, never the optional current bodies.
+    pub visual: Option<VisualJobs>,
+    /// Current entity representation rechecks, never file access capabilities.
+    pub representations: Vec<Representation>,
+    /// Authorized catalog reads bound to this recipient position.
+    pub stickers: Option<Box<StickerRefresh>>,
     /// None leaves this installation's collection alone. Some replaces it, even if empty.
     pub recent_reactions: Option<RecentReactions>,
     pub threads: Vec<ThreadRefresh>,
@@ -160,6 +237,8 @@ impl Applied {
             || self.account.is_some()
             || !self.restored.is_empty()
             || !self.targets.is_empty()
+            || !self.unread.is_empty()
+            || !self.exact.is_empty()
             || self.demand.sessions
             || self.demand.config
             || self.demand.actions
@@ -180,6 +259,13 @@ pub enum Transition<'a> {
         account: &'a AccountWithdrawal,
     },
     Scanned,
+    /// Scan completion with the Help worker's proof and current session stamp.
+    ConfigScanned {
+        proof: &'a cloud_config::ConfigProof,
+        session: Option<&'a str>,
+    },
+    /// A caught-up reply repeating the applied position carries no changes.
+    Unchanged,
     Page {
         next: &'a [u8],
         partial: bool,
@@ -190,6 +276,33 @@ pub enum Transition<'a> {
 impl Pass {
     /// Capture the current position and the global pre-request projection fence together.
     pub fn position(&self, db: &Storage, deployment: &str) -> Result<Position, StorageError> {
+        self.capture_position(db, deployment, None)
+    }
+
+    /// Only the trusted supervisor supplies these two independently held identities.
+    pub fn protected_position(
+        &self,
+        db: &Storage,
+        deployment: &str,
+        account: &str,
+        database: &str,
+    ) -> Result<Position, StorageError> {
+        self.capture_position(
+            db,
+            deployment,
+            Some(Installation {
+                account: account.into(),
+                database: database.into(),
+            }),
+        )
+    }
+
+    fn capture_position(
+        &self,
+        db: &Storage,
+        deployment: &str,
+        installation: Option<Installation>,
+    ) -> Result<Position, StorageError> {
         let mut conn = db.lock()?;
         let tx = conn.transaction()?;
         self.check(&tx)?;
@@ -218,6 +331,9 @@ impl Pass {
                 },
             )
             .optional()?;
+        if let Some(view) = &installation {
+            view.check(&tx, self, deployment, row.is_some())?;
+        }
         let (revision, checkpoint, pending, partial, demand) = row.unwrap_or_default();
         let pending = match pending {
             0 => Pending::None,
@@ -226,7 +342,22 @@ impl Pass {
             _ => return Err(StorageError::Corrupt("invalid recipient work".into())),
         };
         Ok(Position {
+            history_repair: None,
+            dialog_refresh: None,
+            installation,
+            sticker_serial: stickers::catalog_clock(&tx, p, deployment)?,
+            withdrawn: Default::default(),
+            discovery_source: None,
+            retain_discovery: false,
+            owners: None,
+            rebuild_config: false,
+            inventory_source: None,
             thread_stage: None,
+            benefits: None,
+            bots: None,
+            calls: None,
+            publications: None,
+            rooms: None,
             pass: self.clone(),
             deployment: deployment.into(),
             proof,
@@ -240,6 +371,200 @@ impl Pass {
 }
 
 impl Position {
+    /// Bind supervisor builds to the provisioned dialog source, distinct from
+    /// the installation key. Reapply on resume for cuts predating this binding.
+    pub fn require_discovery(mut self, source: String) -> Self {
+        self.discovery_source = Some(source);
+        self
+    }
+
+    /// Opt in alongside [`Self::require_discovery`] at build completion. Keep
+    /// the source-bound scan for [`Pass::begin_incremental`] only after a
+    /// settled page from that source. This is not proof of remote coverage.
+    pub fn retain_discovery_for_incremental(mut self) -> Self {
+        self.retain_discovery = true;
+        self
+    }
+
+    /// Attach the current socket's persisted read identities to a supervisor commit.
+    pub fn with_read_owners(
+        mut self,
+        config: std::sync::Arc<cloud_config::ConfigProof>,
+        account: String,
+        session: String,
+    ) -> Self {
+        self.owners = Some(ReadOwners {
+            config,
+            account,
+            session,
+        });
+        self
+    }
+
+    // Check under the same write lock that retires work or accepts a terminal
+    // page. Queue selection, including an empty bounded batch, is not evidence.
+    fn check_read_owners(&self, tx: &Transaction<'_>) -> Result<(), StorageError> {
+        let Some(source) = &self.discovery_source else {
+            return Ok(());
+        };
+        let p = &self.pass.principal;
+        cloud_config::check_repairs(tx, p, &self.deployment, source)?;
+        if let Some(owners) = &self.owners {
+            owners.config.check_row(tx, p, source)?;
+            let current: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM account_preferences_v1 WHERE principal=?1 AND scope=?2
+                 AND slot=12 AND generation=?3 AND payload IS NOT NULL)
+                 AND NOT EXISTS(SELECT 1 FROM recipient_account_scope_v1 WHERE principal=?1
+                 AND deployment=?4 AND (scope<>?2 OR profile_deployment<>?5))",
+                params![p, owners.account, owners.session, self.deployment, source],
+                |r| r.get(0),
+            )?;
+            if !current {
+                return Err(StorageError::CacheScopeChanged);
+            }
+        } else if self.demand.sessions || tx.query_row::<bool, _, _>(
+            "SELECT EXISTS(SELECT 1 FROM recipient_account_scope_v1 WHERE principal=? AND deployment=?)",
+            params![p, self.deployment], |r| r.get(0),
+        )? {
+            // An enrolled installation cannot fall back to a conversation-only scan.
+            return Err(StorageError::CacheScopeChanged);
+        }
+        Ok(())
+    }
+
+    // Install when the supervisor binds a build: cloud tables are installed after
+    // the recipient schema. A journal write may invalidate local coverage without
+    // undoing the fact that this pass exhausted the unfiltered remote list.
+    fn bind_discovery(&self, tx: &Transaction<'_>, source: &str) -> Result<(), StorageError> {
+        if !valid_account_scope_key(source) {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        tx.execute(
+            "DELETE FROM recipient_history_scans_v1 WHERE principal=? AND deployment=?",
+            params![self.pass.principal, self.deployment],
+        )?;
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS recipient_new_pass AFTER UPDATE OF pass ON cloud_scan BEGIN
+               UPDATE recipient_discovery_v1 SET armed_pass=NULL,exhausted_pass=NULL,updated_at=unixepoch()
+               WHERE principal=NEW.principal; END;
+             CREATE TRIGGER IF NOT EXISTS recipient_new_list AFTER INSERT ON dialog_coverage BEGIN
+               UPDATE recipient_discovery_v1 SET exhausted_pass=NULL,updated_at=unixepoch()
+               WHERE principal=NEW.principal; END;
+             CREATE TRIGGER IF NOT EXISTS recipient_list_end AFTER UPDATE OF active ON dialog_coverage
+             WHEN OLD.active=1 AND NEW.active=0 BEGIN
+               UPDATE recipient_discovery_v1 SET updated_at=unixepoch(),exhausted_pass=armed_pass
+               WHERE principal=NEW.principal AND source=NEW.source
+                 AND armed_pass=(SELECT pass FROM cloud_scan WHERE principal=NEW.principal); END;",
+        )?;
+        if tx.execute(
+            "INSERT INTO recipient_discovery_v1(principal,deployment,source,armed_pass) VALUES(?,?,?,?)
+             ON CONFLICT(principal,deployment) DO UPDATE SET armed_pass=excluded.armed_pass,
+             exhausted_pass=NULL,updated_at=unixepoch() WHERE source=excluded.source",
+            params![self.pass.principal, self.deployment, source, self.pass.id],
+        )? != 1 {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        Ok(())
+    }
+
+    /// Arm a new unfiltered list after a previous invalidation. This creates
+    /// no recipient position and awards no credit for already completed work.
+    #[doc(hidden)]
+    pub fn begin_rediscovery(
+        &self,
+        db: &Storage,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        let source = self
+            .discovery_source
+            .as_deref()
+            .ok_or(StorageError::CacheScopeChanged)?;
+        if !self.retain_discovery || self.checkpoint().is_none() {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        let mut conn = db.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.check_owner(&tx)?;
+        self.bind_discovery(&tx, source)?;
+        if !current() {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Arm a pre-existing build before discovery, including after a version upgrade.
+    pub fn resume_discovery(&self, db: &Storage) -> Result<(), StorageError> {
+        let source = self
+            .discovery_source
+            .as_deref()
+            .ok_or(StorageError::CacheScopeChanged)?;
+        let mut conn = db.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.check_owner(&tx)?;
+        if self.pending != Pending::Build {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        self.bind_discovery(&tx, source)?;
+        if let Some(source) = &self.inventory_source {
+            self.bind_inventory_build(&tx, source)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn check_discovery(&self, tx: &Transaction<'_>) -> Result<(), StorageError> {
+        let exhausted: Option<bool> = tx
+            .query_row(
+                "SELECT armed_pass IS ?3 AND exhausted_pass IS ?3 AND (?4 IS NULL OR source=?4)
+                 FROM recipient_discovery_v1 WHERE principal=?1 AND deployment=?2",
+                params![
+                    self.pass.principal,
+                    self.deployment,
+                    self.pass.id,
+                    self.discovery_source
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        // Only standalone storage transitions have neither a binding nor a supervisor.
+        if !exhausted.unwrap_or(self.discovery_source.is_none()) {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        Ok(())
+    }
+
+    /// Finishing local work is not the terminal poll for a replacement list.
+    /// An exact history repair retains its earlier settled list instead.
+    #[doc(hidden)]
+    pub fn awaiting_discovery_poll(&self, db: &Storage) -> Result<bool, StorageError> {
+        let mut conn = db.lock()?;
+        let tx = conn.transaction()?;
+        self.check_owner(&tx)?;
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM recipient_discovery_v1
+             WHERE principal=?1 AND deployment=?2 AND source=?3 AND armed_pass=?4)",
+            params![
+                self.pass.principal,
+                self.deployment,
+                self.discovery_source,
+                self.pass.id
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Include the paired Help read in an enrolled account cut or reset.
+    pub fn rebuild_config(mut self, required: bool) -> Self {
+        self.rebuild_config = required;
+        self
+    }
+
+    /// Local demand identity; not a remote checkpoint or a configuration version.
+    pub fn config_revision(&self) -> (u64, i64) {
+        (self.pass.incarnation, self.revision)
+    }
+
     /// A missing position or a pending build cannot be used for polling.
     pub fn checkpoint(&self) -> Option<&[u8]> {
         (self.revision != 0 && self.pending != Pending::Build).then_some(&self.checkpoint)
@@ -248,6 +573,11 @@ impl Position {
     /// Outstanding work. Only a build prevents polling from this position.
     pub fn pending(&self) -> Pending {
         self.pending
+    }
+    /// The original local scan owner, for independently fenced read workers.
+    #[doc(hidden)]
+    pub fn scan_pass(&self) -> &Pass {
+        &self.pass
     }
     /// Whether an interrupted refresh must continue the same bounded round.
     pub fn partial(&self) -> bool {
@@ -259,18 +589,45 @@ impl Position {
         self.demand
     }
 
-    /// Even a target missing from the new dialog list can have history repair due.
+    /// Inspect the first batch of pending targets, including unlisted conversations.
     pub fn targets(&self, db: &Storage) -> Result<Vec<String>, StorageError> {
-        let conn = db.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT target FROM recipient_targets_v1 WHERE principal=? AND deployment=? LIMIT 133",
+        let mut conn = db.lock()?;
+        let tx = conn.transaction()?;
+        self.target_batch(&tx, "")
+    }
+
+    fn target_batch(&self, tx: &Transaction<'_>, after: &str) -> Result<Vec<String>, StorageError> {
+        self.check_owner(tx)?;
+        let mut stmt = tx.prepare(
+            "SELECT target FROM recipient_targets_v1 WHERE principal=? AND deployment=? AND target>?
+             ORDER BY target LIMIT 100",
         )?;
-        let rows = stmt.query_map(params![self.pass.principal, self.deployment], |r| r.get(0))?;
+        let rows = stmt.query_map(params![self.pass.principal, self.deployment, after], |r| {
+            r.get(0)
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Queue one key range. The continuation belongs to this pass only; after
+    /// interruption start over from the durable obligations, not the last key.
+    pub fn admit_targets(&self, db: &Storage, after: &str) -> Result<Option<String>, StorageError> {
+        let mut conn = db.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut targets = self.target_batch(&tx, after)?;
+        self.pass.enqueue(&tx, targets.iter(), 0)?;
+        tx.commit()?;
+        Ok(if targets.len() == 100 {
+            targets.pop()
+        } else {
+            None
+        })
     }
 
     fn check_owner(&self, tx: &Transaction<'_>) -> Result<(), StorageError> {
         self.pass.check(tx)?;
+        if let Some(view) = &self.installation {
+            view.check(tx, &self.pass, &self.deployment, self.revision != 0)?;
+        }
         let p = &self.pass.principal;
         let current_revision: Option<i64> = tx
             .query_row(
@@ -317,8 +674,12 @@ impl Position {
         }
         let unchanged = Storage::dialog_scope_tx(&tx, p)? == self.proof;
         let mut replay = unchanged;
+        self.withdrawn.clear();
         for target in targets {
             check_target_key(target)?;
+            if !self.withdrawn.insert(target.clone()) {
+                continue;
+            }
             // Another withdrawal while already hidden must invalidate a pending read too.
             replay &= tx.execute(
                 "INSERT OR IGNORE INTO conversation_quarantine VALUES(?,?)",
@@ -449,6 +810,7 @@ impl Position {
             return Err(StorageError::CacheScopeChanged);
         }
         let mut demand = Demand::default();
+        let mut scoped = false;
         let rebuild_account = match &change {
             Transition::AccountCut { account, .. } | Transition::AccountReset { account, .. } => {
                 Some(*account)
@@ -462,9 +824,61 @@ impl Position {
                 "incomplete recipient account rebuild".into(),
             ));
         }
+        // Only a partial page continues a round. A scan can span a restart and
+        // must not discard the evidence needed to reject a repeated token.
+        match &change {
+            Transition::Page { next, partial, .. } => {
+                let repeated: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM recipient_round_v1
+                     WHERE principal=? AND deployment=? AND checkpoint=?)",
+                    params![p, self.deployment, next],
+                    |r| r.get(0),
+                )?;
+                if repeated || *next == self.checkpoint {
+                    return Err(StorageError::CacheScopeChanged);
+                }
+                if *partial {
+                    // Bound a peer that keeps supplying distinct continuation tokens.
+                    let full: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM recipient_round_v1
+                         WHERE principal=? AND deployment=? LIMIT 1 OFFSET 2047)",
+                        params![p, self.deployment],
+                        |r| r.get(0),
+                    )?;
+                    if full {
+                        return Err(StorageError::InvalidInput(
+                            "recipient round too long".into(),
+                        ));
+                    }
+                    tx.execute(
+                        "INSERT INTO recipient_round_v1 VALUES(?,?,?)",
+                        params![p, self.deployment, self.checkpoint],
+                    )?;
+                }
+            }
+            Transition::Reset(next) | Transition::AccountReset { next, .. }
+                if *next == self.checkpoint =>
+            {
+                return Err(StorageError::CacheScopeChanged);
+            }
+            _ => {}
+        }
+        if matches!(
+            change,
+            Transition::Page { partial: false, .. }
+                | Transition::Unchanged
+                | Transition::Reset(_)
+                | Transition::AccountReset { .. }
+        ) {
+            tx.execute(
+                "DELETE FROM recipient_round_v1 WHERE principal=? AND deployment=?",
+                params![p, self.deployment],
+            )?;
+        }
         let (next, pending, partial) = match change {
             Transition::Cut(next) | Transition::AccountCut { next, .. } if self.revision == 0 => {
                 invalidate_projection(&tx, p)?;
+                reactions::clear(&tx, self)?;
                 (next, Pending::Build, false)
             }
             Transition::Reset(next) | Transition::AccountReset { next, .. }
@@ -482,7 +896,52 @@ impl Position {
                 )?;
                 (next, Pending::Build, false)
             }
-            Transition::Scanned if self.pending != Pending::None => {
+            Transition::Scanned | Transition::ConfigScanned { .. }
+                if self.pending != Pending::None =>
+            {
+                if self.pending == Pending::Refresh {
+                    if let Some(renewal) = &self.dialog_refresh {
+                        self.publish_dialog_refresh(&tx, renewal)?;
+                    }
+                    scoped = self.finish_history_repair(&tx)?;
+                    if !scoped && self.retain_discovery && self.discovery_source.is_some() {
+                        // Preserve only a *new* exhausted list. A later
+                        // terminal poll must still settle its recipient cut.
+                        scoped = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM recipient_discovery_v1
+                             WHERE principal=?1 AND deployment=?2 AND source=?3
+                             AND armed_pass=?4 AND exhausted_pass=?4)",
+                            params![p, self.deployment, self.discovery_source, self.pass.id],
+                            |r| r.get(0),
+                        )?;
+                    }
+                }
+                if self.pending == Pending::Build {
+                    self.check_discovery(&tx)?;
+                    self.finish_inventory_build(&tx)?;
+                    self.finish_call_build(&tx)?;
+                    self.finish_room_build(&tx)?;
+                    self.finish_bot_build(&tx)?;
+                }
+                self.check_read_owners(&tx)?;
+                // A legacy action wake lost the original selector. A scan alone
+                // cannot prove that the corresponding status was ever read.
+                if self.demand.actions && !self.demand.config {
+                    return Err(StorageError::CacheScopeChanged);
+                }
+                if self.demand.config {
+                    let Transition::ConfigScanned { proof, session } = change else {
+                        return Err(StorageError::CacheScopeChanged);
+                    };
+                    proof.verify(
+                        &tx,
+                        p,
+                        &self.deployment,
+                        self.revision,
+                        self.demand,
+                        session,
+                    )?;
+                }
                 account::finish(&tx, self)?;
                 let unfinished: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM cloud_work WHERE principal=?1 AND pass=?2 AND due>=0)
@@ -498,16 +957,32 @@ impl Position {
                 )?;
                 (self.checkpoint.as_slice(), Pending::None, self.partial)
             }
+            Transition::Unchanged if self.checkpoint().is_some() && self.withdrawn.is_empty() => {
+                if self.pending == Pending::None {
+                    self.check_read_owners(&tx)?;
+                }
+                // A quote may expire without a new server position. Publish
+                // only the freshly fenced observation, never retire pending work.
+                if let Some(reads) = &self.benefits {
+                    reads.commit(&tx, self)?;
+                }
+                demand = self.demand;
+                (self.checkpoint.as_slice(), self.pending, false)
+            }
             Transition::Page {
                 next,
                 partial,
                 applied,
             } if self.checkpoint().is_some() => {
-                if partial && next == self.checkpoint {
-                    return Err(StorageError::CacheScopeChanged);
+                if let Some(basis) = self.history_repair {
+                    if partial {
+                        return Err(StorageError::CacheScopeChanged);
+                    }
+                    self.enqueue_history_repair(&tx, applied, basis)?;
+                    scoped = true;
                 }
                 if applied.messages.len() > 100
-                    || applied.restored.len() > 100
+                    || applied.restored.len() + applied.hidden.len() > 100
                     || applied.targets.len() > 100
                     || applied.absent.len() > 100
                 {
@@ -516,14 +991,27 @@ impl Position {
                 if let Some(account) = &applied.account {
                     account.apply(&tx, self)?;
                 }
+                // A new position at the same checkpoint must not adopt a held head.
+                let mut seen = std::collections::HashSet::new();
+                if applied.hidden.len() + applied.restored.len() != self.withdrawn.len()
+                    || applied
+                        .hidden
+                        .iter()
+                        .chain(applied.restored.iter().map(|(key, _)| key))
+                        .any(|t| !self.withdrawn.contains(t) || !seen.insert(t))
+                {
+                    return Err(StorageError::CacheScopeChanged);
+                }
                 for (target, ops) in &applied.restored {
                     Self::restore_head(&tx, p, target, ops)?;
                 }
                 for (target, ops) in &applied.messages {
-                    if !ops.messages.is_empty()
-                        && applied.restored.iter().any(|(key, _)| key == target)
-                    {
+                    if !ops.messages.is_empty() && self.withdrawn.contains(target) {
                         return Err(StorageError::CacheScopeChanged);
+                    }
+                    if applied.hidden.contains(target) {
+                        messages::hidden_removals(&tx, p, target, ops)?;
+                        continue;
                     }
                     let scope = Storage::message_scope_tx(&tx, p, target)?;
                     Storage::apply_page_tx(
@@ -538,16 +1026,44 @@ impl Position {
                 if let Some(accepted) = &applied.accepted {
                     accepted.settle(&tx, &self.pass)?;
                 }
+                if let Some(visual) = &applied.visual {
+                    visual.settle(&tx, self)?;
+                }
+                if let Some(reads) = &self.benefits {
+                    reads.commit(&tx, self)?;
+                }
+                if let Some(batch) = &self.bots {
+                    batch.commit(&tx, self)?;
+                }
+                if let Some(batch) = &self.calls {
+                    batch.commit(&tx, self)?;
+                }
+                if let Some(stickers) = &applied.stickers {
+                    stickers.commit(&tx, self)?;
+                }
+                if let Some(batch) = &self.publications {
+                    batch.commit(&tx, self)?;
+                }
                 threads::commit(&tx, self, &applied.threads)?;
                 channel::enqueue(&tx, p, &self.deployment, &applied.exact)?;
                 unread::enqueue(&tx, &self.pass.principal, &self.deployment, &applied.unread)?;
+                // Retire sibling requests too: unread workers cannot claim quarantined targets.
+                for target in &applied.hidden {
+                    self.pass
+                        .finish_hidden_target(&tx, &self.deployment, target)?;
+                }
                 if let Some(reactions) = &applied.recent_reactions {
                     reactions.replace(&tx, self)?;
                 }
                 Storage::hide_dialogs(&tx, p, &applied.absent)?;
+                representations::commit(&tx, self, &applied.representations)?;
+                if let Some(batch) = &self.rooms {
+                    batch.commit(&tx, self)?;
+                }
                 for target in applied
                     .targets
                     .iter()
+                    .filter(|t| !applied.hidden.contains(t))
                     .chain(applied.restored.iter().map(|(key, _)| key))
                 {
                     check_target_key(target)?;
@@ -562,30 +1078,22 @@ impl Position {
                     demand.actions |= self.demand.actions;
                     demand.config |= self.demand.config;
                 }
-                // Leave one full recipient page in reserve. Otherwise an access
-                // withdrawal can block the very discovery needed to drain the queue.
-                let capacity = if applied.restored.is_empty() {
-                    100
-                } else {
-                    132
-                };
-                if tx.query_row(
-                    "SELECT count(*) FROM recipient_targets_v1 WHERE principal=? AND deployment=?",
-                    params![p, self.deployment],
-                    |r| r.get::<_, i64>(0),
-                )? > capacity
-                {
-                    return Err(StorageError::InvalidInput("recipient work full".into()));
-                }
                 let pending = if self.pending == Pending::Refresh || applied.needs_refresh() {
                     Pending::Refresh
                 } else {
+                    if !partial {
+                        self.check_read_owners(&tx)?;
+                    }
                     Pending::None
                 };
                 (next, pending, partial)
             }
             _ => return Err(StorageError::CacheScopeChanged),
         };
+        if self.rebuild_config && pending == Pending::Build {
+            demand.config = true;
+            demand.sessions |= rebuild_account.is_some();
+        }
         let revision = self
             .revision
             .checked_add(1)
@@ -610,7 +1118,70 @@ impl Position {
         if let Some(account) = rebuild_account {
             account.apply(&tx, self)?;
         }
-        if !current() {
+        if let Some(view) = &self.installation {
+            if self.revision == 0 {
+                view.bind_cut(&tx, self)?;
+            }
+        }
+        if pending == Pending::Build {
+            if let Some(source) = &self.inventory_source {
+                self.bind_inventory_build(&tx, source)?;
+            }
+            if let Some(source) = &self.discovery_source {
+                self.bind_discovery(&tx, source)?;
+            }
+        } else if scoped
+            || (pending == Pending::Refresh
+                && self.retain_discovery
+                && (matches!(change, Transition::Unchanged)
+                    || matches!(change, Transition::Page { applied, .. } if !applied.needs_refresh()))
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM recipient_discovery_v1
+                     WHERE principal=?1 AND deployment=?2 AND armed_pass=?3 AND source=?4)
+                     OR EXISTS(SELECT 1 FROM recipient_history_scans_v1
+                     WHERE principal=?1 AND deployment=?2 AND pending=1 AND scan=?3)",
+                    params![p, self.deployment, self.pass.id, self.discovery_source],
+                    |r| r.get::<_, bool>(0),
+                )?)
+        {
+            // An intervening quiet poll cannot release or erase the in-flight
+            // replacement list or a scoped obligation on the original list.
+        } else if (self.pending == Pending::Build && !self.retain_discovery)
+            || self.discovery_source.is_none()
+            || self.pending == Pending::Refresh
+            || pending == Pending::Refresh
+        {
+            // A refresh can finish without a new discovery. Never let it
+            // resurrect the old proof merely by draining the repair queue.
+            tx.execute(
+                "DELETE FROM recipient_discovery_v1 WHERE principal=? AND deployment=?",
+                params![p, self.deployment],
+            )?;
+        } else {
+            // A standalone or differently bound transition cannot carry the
+            // baseline forward. Only a terminal page can disarm the original
+            // build; never credit a later pass with having scanned the list.
+            tx.execute(
+                "DELETE FROM recipient_discovery_v1 WHERE principal=? AND deployment=? AND source IS NOT ?",
+                params![p, self.deployment, self.discovery_source],
+            )?;
+            if pending == Pending::None
+                && !partial
+                && matches!(change, Transition::Page { .. } | Transition::Unchanged)
+            {
+                tx.execute(
+                    "UPDATE recipient_discovery_v1 SET armed_pass=NULL,updated_at=unixepoch()
+                     WHERE principal=? AND deployment=? AND armed_pass=? AND exhausted_pass=armed_pass",
+                    params![p, self.deployment, self.pass.id],
+                )?;
+            }
+        }
+        if !current()
+            || self
+                .calls
+                .as_ref()
+                .is_some_and(|batch| !batch.live_current())
+        {
             return Err(StorageError::CacheScopeChanged);
         }
         tx.commit()?;
@@ -749,6 +1320,188 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn supervisor_checks_scoped_repairs_for_build_refresh_and_filtered_progress() {
+        let db = Storage::open_in_memory().unwrap();
+        let pass = start(&db, 1);
+        let read = || {
+            pass.position(&db, "installation")
+                .unwrap()
+                .require_discovery("trust".into())
+        };
+        read()
+            .commit(&db, Transition::Cut(b"cut"), || true)
+            .unwrap();
+        pass.discover_dialogs(&db, "trust", &[], true, false, 0)
+            .unwrap();
+        let finish = || read().commit(&db, Transition::Scanned, || true);
+        let enqueue = |owner, scope| {
+            db.lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO channel_scans_v1(principal,deployment,target,through_seq)
+                     VALUES(?,?,?,1)",
+                    params![owner, scope, ROOM],
+                )
+                .unwrap();
+        };
+        enqueue("user:2", "installation");
+        enqueue(USER, "other");
+        enqueue(USER, "installation");
+        assert!(finish().is_err());
+        assert!(read().checkpoint().is_none());
+        // An empty acceptance prefix is exhausted by the real selector owner.
+        assert!(db
+            .next_channel_repair(USER, "installation", 0)
+            .unwrap()
+            .is_none());
+        finish().unwrap();
+        let page = |next, refresh| {
+            read().commit(
+                &db,
+                Transition::Page {
+                    next,
+                    partial: false,
+                    applied: &Applied {
+                        refresh,
+                        ..Default::default()
+                    },
+                },
+                || true,
+            )
+        };
+        enqueue(USER, "installation");
+        assert!(page(b"filtered", false).is_err());
+        assert_eq!(read().checkpoint(), Some(b"cut".as_slice()));
+        page(b"refresh", true).unwrap();
+        assert!(finish().is_err());
+        assert!(read().pending() == Pending::Refresh);
+        assert!(db
+            .next_channel_repair(USER, "installation", 0)
+            .unwrap()
+            .is_none());
+        finish().unwrap();
+        page(b"filtered", false).unwrap();
+        let others: i64 = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM channel_scans_v1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(others, 2);
+    }
+
+    #[test]
+    fn supervisor_build_requires_post_cut_discovery_and_both_target_reads() {
+        use crate::cloud::Progress;
+        let db = Storage::open_in_memory().unwrap();
+        let pass = start(&db, 1);
+        let read = || pass.position(&db, "installation").unwrap();
+        let finish = || read().commit(&db, Transition::Scanned, || true);
+        let list = |source, first, more| pass.discover_dialogs(&db, source, &[], first, more, 0);
+        list("trust", true, false).unwrap();
+        read()
+            .require_discovery("trust".into())
+            .commit(&db, Transition::Cut(b"cut"), || true)
+            .unwrap();
+        assert!(finish().is_err());
+        pass.discover(&db, &[], 0).unwrap();
+        assert!(finish().is_err());
+        list("other", true, false).unwrap();
+        assert!(finish().is_err());
+        list("trust", true, true).unwrap();
+        assert!(finish().is_err());
+        let held = read();
+        pass.discover_dialogs(&db, "trust", &[(ROOM.into(), 0)], false, false, 0)
+            .unwrap();
+        let journal = pass.next(&db, 0).unwrap().unwrap();
+        assert!(!journal.history && finish().is_err());
+        pass.advance(&db, &journal, Progress::Complete, None, 0, None)
+            .unwrap();
+        let history = pass.next(&db, 0).unwrap().unwrap();
+        assert!(history.history && finish().is_err());
+        assert!(read().checkpoint().is_none());
+        let proof = db.capture_message_scope(USER, ROOM).unwrap();
+        pass.advance(
+            &db,
+            &history,
+            Progress::Complete,
+            None,
+            0,
+            Some((&CacheOps::default(), &proof)),
+        )
+        .unwrap();
+        assert!(held.commit(&db, Transition::Scanned, || true).is_err());
+        // The page disclosed a peer not in the local projection. Exhausting
+        // discovery must not upgrade the resulting incomplete membership proof.
+        let coverage = || {
+            db.local_dialog_page(USER, "trust", DialogFilter::Space(None), None, None, 1)
+                .unwrap()
+                .complete
+        };
+        assert_eq!(coverage(), Some(false));
+        assert!(read().commit(&db, Transition::Scanned, || false).is_err());
+        finish().unwrap();
+        assert_eq!(coverage(), Some(false));
+        assert_eq!(read().checkpoint(), Some(b"cut".as_slice()));
+    }
+
+    #[test]
+    fn interrupted_supervisor_reset_retires_list_and_projection_across_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let open = || Storage::open(path.to_str().unwrap()).unwrap();
+        let db = open();
+        let pass = start(&db, 1);
+        let read = || pass.position(&db, "installation").unwrap();
+        read()
+            .require_discovery("trust".into())
+            .commit(&db, Transition::Cut(b"cut"), || true)
+            .unwrap();
+        pass.discover_dialogs(&db, "trust", &[], true, false, 0)
+            .unwrap();
+        let target = "target:room:7";
+        let ops = projection();
+        let held = db.capture_message_scope(USER, target).unwrap();
+        db.apply_journal_page_with_scope(USER, target, &ops, 19, &held)
+            .unwrap();
+        // A target write retired local coverage, not the completed discovery.
+        read().commit(&db, Transition::Scanned, || true).unwrap();
+        pass.discover_dialogs(&db, "trust", &[], true, true, 0)
+            .unwrap();
+        read()
+            .require_discovery("trust".into())
+            .commit(&db, Transition::Reset(b"replacement"), || true)
+            .unwrap();
+        assert!(pass
+            .discover_dialogs(&db, "trust", &[], false, false, 0)
+            .is_err());
+        assert!(read().commit(&db, Transition::Scanned, || true).is_err());
+        pass.discover_dialogs(&db, "trust", &[], true, false, 0)
+            .unwrap();
+        let late = read();
+        drop(db);
+        let db = open();
+        let next = start(&db, 2);
+        let read = || next.position(&db, "installation").unwrap();
+        assert!(late.commit(&db, Transition::Scanned, || true).is_err());
+        assert!(read().commit(&db, Transition::Scanned, || true).is_err());
+        read()
+            .require_discovery("trust".into())
+            .resume_discovery(&db)
+            .unwrap();
+        assert!(read().pending() == Pending::Build && read().checkpoint().is_none());
+        assert!(read().commit(&db, Transition::Scanned, || true).is_err());
+        assert!(db.history_hydration(USER, target, &ops, &held).is_err());
+        assert!(db.cached_message_ids(USER, target).unwrap().is_empty());
+        assert!(db.local_dialog_heads(USER, 1).unwrap().is_empty());
+        assert!(db.list_message_files(USER, target, 1).unwrap().is_empty());
+        assert_eq!(db.load_journal(USER, target).unwrap(), Some(19));
+        next.discover_dialogs(&db, "trust", &[], true, false, 0)
+            .unwrap();
+        read().commit(&db, Transition::Scanned, || true).unwrap();
+        assert_eq!(read().checkpoint(), Some(b"replacement".as_slice()));
     }
 
     #[test]
@@ -953,6 +1706,208 @@ mod tests {
             db.capture_message_scope(USER, target).unwrap().generation() > withdrawn.generation()
         );
         assert!(db.history_hydration(USER, target, &head, &held).is_err());
+    }
+
+    #[test]
+    fn unchanged_round_preserves_all_pending_demand_and_rolls_back_on_owner_loss() {
+        let db = Storage::open_in_memory().unwrap();
+        let pass = start(&db, 1);
+        let read = || pass.position(&db, "a").unwrap();
+        let work = Applied {
+            targets: vec![ROOM.into()],
+            demand: Demand {
+                config: true,
+                sessions: true,
+                actions: true,
+            },
+            ..Default::default()
+        };
+        for change in [
+            Transition::Cut(b"cut"),
+            Transition::Scanned,
+            Transition::Page {
+                next: b"partial",
+                partial: true,
+                applied: &work,
+            },
+        ] {
+            read().commit(&db, change, || true).unwrap();
+        }
+        let held = read();
+        assert!(held.commit(&db, Transition::Unchanged, || false).is_err());
+        assert_eq!(held.config_revision(), read().config_revision());
+        assert!(read().partial());
+        held.commit(&db, Transition::Unchanged, || true).unwrap();
+        let pos = read();
+        assert!(pos.pending() == Pending::Refresh && !pos.partial());
+        assert_eq!(pos.checkpoint(), Some(b"partial".as_slice()));
+        let demand = pos.demand();
+        assert!(demand.config && demand.sessions && demand.actions);
+        assert_eq!(pos.targets(&db).unwrap(), [ROOM]);
+        assert!(pos.commit(&db, Transition::Scanned, || true).is_err());
+    }
+
+    #[test]
+    fn partial_cycles_are_rejected_across_scans_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let db = Storage::open(path.to_str().unwrap()).unwrap();
+        let pass = start(&db, 1);
+        let read = || pass.position(&db, "a").unwrap();
+        let applied = Applied {
+            refresh: true,
+            ..Default::default()
+        };
+        let page = |next, partial| Transition::Page {
+            next,
+            partial,
+            applied: &applied,
+        };
+        for change in [
+            Transition::Cut(b"a"),
+            Transition::Scanned,
+            page(b"b", true),
+            Transition::Scanned,
+        ] {
+            read().commit(&db, change, || true).unwrap();
+        }
+        assert!(read().commit(&db, page(b"c", true), || false).is_err());
+        read().commit(&db, page(b"c", true), || true).unwrap();
+        drop(db);
+        let db = Storage::open(path.to_str().unwrap()).unwrap();
+        let pass = start(&db, 2);
+        let read = || pass.position(&db, "a").unwrap();
+        for change in [
+            page(b"a", true),
+            page(b"b", false),
+            page(b"c", true),
+            page(b"c", false),
+            Transition::Reset(b"c"),
+        ] {
+            assert!(read().commit(&db, change, || true).is_err());
+            assert_eq!(read().checkpoint(), Some(b"c".as_slice()));
+        }
+        read().commit(&db, page(b"d", false), || true).unwrap();
+        read().commit(&db, page(b"a", true), || true).unwrap();
+        read()
+            .commit(&db, Transition::Reset(b"e"), || true)
+            .unwrap();
+        read().commit(&db, Transition::Scanned, || true).unwrap();
+        read().commit(&db, page(b"d", true), || true).unwrap();
+    }
+
+    #[test]
+    fn recipient_repairs_survive_repeated_withdrawals_beyond_one_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let open = || Storage::open(path.to_str().unwrap()).unwrap();
+        let db = open();
+        let pass = start(&db, 1);
+        let read = || pass.position(&db, "a").unwrap();
+        for change in [Transition::Cut(b"cut"), Transition::Scanned] {
+            read().commit(&db, change, || true).unwrap();
+        }
+        let keys: Vec<_> = (1000..1205).map(|id| format!("target:room:{id}")).collect();
+        for batch in keys[..100].chunks(32) {
+            let applied = Applied {
+                targets: batch.to_vec(),
+                ..Default::default()
+            };
+            read()
+                .commit(
+                    &db,
+                    Transition::Page {
+                        next: batch.last().unwrap().as_bytes(),
+                        partial: true,
+                        applied: &applied,
+                    },
+                    || true,
+                )
+                .unwrap();
+        }
+        pass.discover(&db, &keys[..1], 0).unwrap();
+        let held = pass.next(&db, 0).unwrap().unwrap();
+        for batch in keys[100..].chunks(32) {
+            let pos = read().quarantine(&db, batch, || true).unwrap().unwrap();
+            let applied = Applied {
+                restored: batch
+                    .iter()
+                    .map(|target| {
+                        let mut head = crate::tests::msg(1);
+                        head.conversation_key.clone_from(target);
+                        head.origin_stream.clone_from(target);
+                        head.accept_seq = Some(11);
+                        let ops = CacheOps {
+                            messages: vec![head],
+                            message_body_revisions: vec![(1, 4)],
+                            ..Default::default()
+                        };
+                        (target.clone(), ops)
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let page = || Transition::Page {
+                next: batch.last().unwrap().as_bytes(),
+                partial: true,
+                applied: &applied,
+            };
+            assert!(pos.commit(&db, page(), || false).is_err());
+            assert_eq!(read().checkpoint(), pos.checkpoint());
+            assert!(!db.stream_state(USER, &batch[0]).unwrap().valid);
+            pos.commit(&db, page(), || true).unwrap();
+        }
+        assert_eq!(held.target, keys[0]);
+        assert!(read().commit(&db, Transition::Scanned, || true).is_err());
+        let interrupted = read();
+        let after = interrupted.admit_targets(&db, "").unwrap().unwrap();
+        assert_eq!(after, keys[99]);
+        drop(db);
+        let db = open();
+        let pass = start(&db, 2);
+        assert!(interrupted.admit_targets(&db, &after).is_err());
+        let pos = pass.position(&db, "a").unwrap();
+        assert_eq!(pos.checkpoint(), Some(keys[204].as_bytes()));
+        assert!(pos.partial() && pos.pending() == Pending::Refresh);
+        assert_eq!(db.cached_message_ids(USER, &keys[204]).unwrap(), [1]);
+        assert_eq!(pos.targets(&db).unwrap(), keys[..100]);
+        let mut after = String::new();
+        for batch in keys.chunks(100) {
+            assert!(pass.next(&db, 0).unwrap().is_none());
+            assert!(pass
+                .position(&db, "a")
+                .unwrap()
+                .commit(&db, Transition::Scanned, || true)
+                .is_err());
+            let next = pos.admit_targets(&db, &after).unwrap();
+            assert_eq!(next.as_ref(), batch.get(99));
+            after = next.unwrap_or_default();
+            for target in batch {
+                for history in [false, true] {
+                    let work = pass.next(&db, 0).unwrap().unwrap();
+                    assert_eq!((&work.target, work.history), (target, history));
+                    let fence = db.capture_message_scope(USER, target).unwrap();
+                    let ops = CacheOps::default();
+                    pass.advance(
+                        &db,
+                        &work,
+                        crate::cloud::Progress::Complete,
+                        None,
+                        0,
+                        history.then_some((&ops, &fence)),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        assert!(pass.next(&db, 0).unwrap().is_none());
+        pass.position(&db, "a")
+            .unwrap()
+            .commit(&db, Transition::Scanned, || true)
+            .unwrap();
+        let done = pass.position(&db, "a").unwrap();
+        assert!(done.pending() == Pending::None && done.partial());
+        assert!(done.targets(&db).unwrap().is_empty());
     }
 
     #[test]

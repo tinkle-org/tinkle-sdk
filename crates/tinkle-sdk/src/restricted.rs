@@ -3,14 +3,26 @@
 //! Never persist or retry a confirmation, including after cancellation.
 
 use super::{CallProgress, Client};
-use crate::{group_membership::management::LegacyCheck, CancelToken, ErrorCode, TinkleError};
+use crate::{
+    cache_read::{closed, read_db},
+    call_updates::Watch,
+    direct_calls::control::timestamp_ms,
+    group_membership::management::LegacyCheck,
+    service_catalog::{mutation_response, route_domain_hints},
+    services::preflight,
+    CancelToken, ErrorCode, TinkleError,
+};
 use prost::Message;
 use std::sync::{atomic::Ordering, Arc};
 use syntra_core::SyntraError;
 use tinkle_sdk_schema::{
-    methods::{callsservice::END_GROUP_CALL, helpservice::ACCEPT_TERMS_OF_SERVICE},
-    proto::{self as p, group_call::State, room_query_target::Room as WireRoom},
+    methods::{
+        callsservice::END_GROUP_CALL, channelsservice::GET_PARTICIPANT,
+        helpservice::ACCEPT_TERMS_OF_SERVICE, messagesservice::GET_CHATS, RPC_INVENTORY,
+    },
+    proto::{self as p, group_call::State, room_query_target::Room as WireRoom, update::Change},
 };
+use tinkle_sdk_storage::DialogCacheFence;
 use zeroize::Zeroizing;
 
 /// A single attempt. `Err` from a confirmation means the mutation was not sent.
@@ -51,8 +63,17 @@ pub struct LiveCall<'a> {
     host: &'a RestrictedHost,
     room: Room,
     id: i64,
-    revision: u64,
-    title: String,
+    snapshot: p::GroupCall,
+    proof: Option<DialogCacheFence>,
+    watch: Watch,
+}
+
+impl Room {
+    fn id(self) -> i64 {
+        match self {
+            Self::Group(id) | Self::Channel(id) => id,
+        }
+    }
 }
 
 impl RestrictedHost {
@@ -118,24 +139,41 @@ impl RestrictedHost {
             return Err(TinkleError::Configuration("invalid room or call ID".into()));
         }
         self.check()?;
+        let watch = self
+            .client
+            .bound_transfer_generation()
+            .ok_or_else(closed)?
+            .call_visibility
+            .watch_group(id);
+        watch.check()?;
+        let budget = self.client.call_budget(30_000)?;
+        let mut proof = preflight(
+            &budget,
+            &CancelToken::new(),
+            self.client.capture_profile_reply_scope(self.owner),
+        )
+        .await?
+        .map(|(_, proof)| proof);
+        if let Some(proof) = &mut proof {
+            proof.track_reply_room(room.id());
+        }
         let allowed = match room {
             Room::Group(id) => {
-                let reply = self
-                    .client
-                    .messages()
-                    .get_chats(p::GetChatsRequest { chat_ids: vec![id] })
+                let reply: p::GetChatsResponse = self
+                    .read_exact(GET_CHATS, p::GetChatsRequest { chat_ids: vec![id] })
                     .await?;
                 matches!(reply.chats.as_slice(), [chat] if chat.chat_id == id
                     && chat.chat_type() == p::ChatType::Group && chat.owner_id == self.owner)
             }
             Room::Channel(channel_id) => {
-                let reply = self
-                    .client
-                    .channels()
-                    .get_participant(p::GetParticipantRequest {
-                        channel_id,
-                        user_id: self.owner,
-                    })
+                let reply: p::GetParticipantResponse = self
+                    .read_exact(
+                        GET_PARTICIPANT,
+                        p::GetParticipantRequest {
+                            channel_id,
+                            user_id: self.owner,
+                        },
+                    )
                     .await?;
                 reply.participant.is_some_and(|member| {
                     use p::ChannelParticipantRole::{Admin, Owner};
@@ -153,17 +191,52 @@ impl RestrictedHost {
         if !allowed {
             return Err(TinkleError::Configuration("not a room call manager".into()));
         }
+        watch.check()?;
         let call = self.lookup(room, id).await?;
         if !matches!(call.state, Some(State::StartedAt(_))) {
             return Err(TinkleError::Sync("group call is not live".into()));
         }
-        Ok(LiveCall {
+        let review = LiveCall {
             host: self,
             room,
             id,
-            revision: call.revision,
-            title: call.title,
-        })
+            snapshot: call,
+            proof,
+            watch,
+        };
+        review.check_room().await?;
+        review.watch.check()?;
+        Ok(review)
+    }
+
+    // Inspect the original room response before a decoder can merge two grants.
+    async fn read_exact<T: Message + Default>(
+        &self,
+        method: &'static str,
+        request: impl Message,
+    ) -> Result<T, TinkleError> {
+        let progress = CallProgress {
+            expected_owner: Some(self.owner),
+            ..Default::default()
+        };
+        let bytes = self
+            .client
+            .call_initialized_with_budget(
+                method,
+                Zeroizing::new(request.encode_to_vec()),
+                &self.client.call_budget(30_000)?,
+                &CancelToken::new(),
+                Some(&progress),
+                None,
+            )
+            .await?;
+        self.check()?;
+        let rpc = RPC_INVENTORY
+            .iter()
+            .find(|rpc| rpc.path == method)
+            .ok_or_else(closed)?;
+        mutation_response::exact_fields(rpc.output_type, &bytes)?;
+        T::decode(bytes.as_slice()).map_err(|_| TinkleError::Codec("invalid call review".into()))
     }
 
     async fn lookup(&self, room: Room, id: i64) -> Result<p::GroupCall, TinkleError> {
@@ -181,10 +254,11 @@ impl RestrictedHost {
         reply
             .group_call
             .filter(|c| {
-                c.group_call_id == id
+                !reply.start_reminder_enabled
+                    && reply.last_participant_id >= 0
+                    && c.group_call_id == id
                     && c.target.and_then(|t| t.room) == Some(target)
-                    && c.revision > 0
-                    && c.title.len() <= 128
+                    && valid_snapshot(c)
             })
             .ok_or_else(|| TinkleError::Codec("invalid group call snapshot".into()))
     }
@@ -280,6 +354,33 @@ impl PendingTerms<'_> {
     }
 }
 
+fn valid_snapshot(call: &p::GroupCall) -> bool {
+    let Some(created) = call.created_at else {
+        return false;
+    };
+    let at = match call.state {
+        Some(State::StartedAt(t)) => t,
+        Some(State::EndedAt(t)) if call.participant_count == 0 => t,
+        _ => return false,
+    };
+    call.revision > 0
+        && call.creator_user_id > 0
+        && call.participants_revision > 0
+        && call.title.len() <= 128
+        && call.settings.is_some()
+        && matches!(call.media_kind, 1 | 2)
+        && timestamp_ms(created).is_ok()
+        && timestamp_ms(at).is_ok()
+        && (at.seconds, at.nanos) >= (created.seconds, created.nanos)
+}
+
+// A cancelled confirmation may leave a withdrawal worker, never an End worker.
+struct Delivery {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _producer: Option<super::self_profile::AccountProducer>,
+    budget: syntra_runtime::elapsed::ElapsedDeadline,
+}
+
 impl LiveCall<'_> {
     pub fn room(&self) -> Room {
         self.room
@@ -290,18 +391,42 @@ impl LiveCall<'_> {
     }
 
     pub fn title(&self) -> &str {
-        &self.title
+        &self.snapshot.title
     }
 
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.snapshot.revision
+    }
+
+    async fn check_room(&self) -> Result<(), TinkleError> {
+        let client = &self.host.client;
+        if let Some(proof) = &self.proof {
+            let generation = client.bound_transfer_generation().ok_or_else(closed)?;
+            if generation
+                .account_incarnation
+                .get()
+                .is_some_and(|&n| n != proof.incarnation())
+            {
+                return Err(closed());
+            }
+            if generation.profile.get().is_some() {
+                super::self_profile::account_scope(client, self.host.owner).await?;
+            }
+            let proof = proof.clone();
+            let room = self.room.id();
+            let db = client.sqlite_storage().ok_or_else(closed)?;
+            read_db(move || proof.check_reply_room(&db, room)).await?;
+            client.cache_read_admission(GET_CHATS, &format!("user:{}", self.host.owner))?;
+        }
+        self.host.check()
     }
 
     /// End for everyone, not Leave. Only invoke after explicit confirmation.
     /// No join, endpoint, or retained request is used to authorize this attempt.
     pub async fn confirm_end_group_call(self) -> Result<Outcome, TinkleError> {
         let client = &self.host.client;
-        self.host.check()?;
+        self.watch.check()?;
+        self.check_room().await?;
         let _writer = client
             .group_writer
             .try_lock()
@@ -321,43 +446,161 @@ impl LiveCall<'_> {
             }
         }
         let current = self.host.review_end_group_call(self.room, self.id).await?;
-        if current.revision != self.revision || current.title != self.title {
+        if current.snapshot != self.snapshot {
             return Err(TinkleError::Sync("group call changed".into()));
         }
+        self.check_room().await?;
+        self.watch.check()?;
+        let delivery = Delivery {
+            _permit: client
+                .photo_deliveries
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| TinkleError::Sync("call delivery busy".into()))?,
+            _producer: client.account_producer()?,
+            budget: client.call_budget(30_000)?,
+        };
+        // A lost reply or dropped waiter cannot keep a second old prompt
+        // (or a previously admitted private endpoint) usable.
+        client
+            .bound_transfer_generation()
+            .ok_or_else(closed)?
+            .call_visibility
+            .revoke(p::call_reference::Kind::GroupCallId(self.id));
         self.host
             .submit(
                 END_GROUP_CALL,
                 p::EndGroupCallRequest {
                     group_call_id: self.id,
                 },
-                async |bytes| self.verify_end(&bytes).await,
+                async |bytes| self.verify_end(&bytes, delivery).await,
             )
             .await
     }
 
-    async fn verify_end(&self, bytes: &[u8]) -> Outcome {
-        let Ok(reply) = p::EndGroupCallResponse::decode(bytes) else {
+    async fn verify_end(&self, bytes: &[u8], delivery: Delivery) -> Outcome {
+        let mut entries = Vec::new();
+        let receipt = mutation_response::action_receipt(END_GROUP_CALL, bytes, &mut entries);
+        entries.retain(|u| {
+            crate::response_updates::valid_action_sibling(self.host.owner, u)
+                && !matches!(u.change, Some(Change::MessageAccepted(_)))
+        });
+        let Some(generation) = self.host.client.bound_transfer_generation() else {
             return Outcome::Uncertain;
         };
-        // Updates are read hints, not proof of termination.
-        let client = &self.host.client;
-        if let Ok(mgr) = client.live_mgr().await {
-            if let (Some(calls), Ok((epoch, source))) =
-                (&mgr.calls, client.transfer_application_fence())
-            {
-                calls.apply(&reply.updates, epoch, source);
-            }
+        generation.call_visibility.observe(&entries);
+        // Never use prost's merged list as authority. The response has no
+        // receipt fields, and a scalar in place of updates is not an empty ack.
+        let valid = receipt.is_ok_and(|wire| wire.is_empty())
+            && p::EndGroupCallResponse::decode(bytes).is_ok();
+        let hints = entries
+            .iter()
+            .filter_map(|u| match &u.change {
+                Some(Change::GroupCallChanged(v)) => {
+                    v.group_call.as_ref().filter(|c| c.group_call_id == self.id)
+                }
+                _ => None,
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let roster = entries
+            .iter()
+            .filter_map(|u| match &u.change {
+                Some(Change::GroupCallParticipantsChanged(v)) if v.group_call_id == self.id => {
+                    Some(v.participants_revision)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        if self.withdraw(entries, delivery).await.is_err()
+            || !valid
+            || self.check_room().await.is_err()
+        {
+            return Outcome::Uncertain;
         }
+        // An End hint itself retires prior watches. This independent read must
+        // not survive a subsequent access withdrawal.
+        let read = generation.call_visibility.watch_group(self.id);
         let Ok(call) = self.host.lookup(self.room, self.id).await else {
             return Outcome::Uncertain;
         };
-        if call.revision > self.revision
+        if call.revision > self.revision()
             && matches!(call.state, Some(State::EndedAt(_)))
             && call.participant_count == 0
+            && self.matches_end(&call)
+            && call.participants_revision >= roster
+            && hints
+                .iter()
+                .all(|hint| hint == &call || hint == &self.snapshot)
+            && self.check_room().await.is_ok()
+            && read.check().is_ok()
         {
+            generation
+                .call_visibility
+                .revoke(p::call_reference::Kind::GroupCallId(self.id));
             Outcome::Confirmed
         } else {
             Outcome::Uncertain
         }
+    }
+
+    fn matches_end(&self, call: &p::GroupCall) -> bool {
+        let (Some(State::StartedAt(start)), Some(State::EndedAt(end))) =
+            (self.snapshot.state, call.state)
+        else {
+            return false;
+        };
+        call.creator_user_id == self.snapshot.creator_user_id
+            && call.media_kind == self.snapshot.media_kind
+            && call.created_at == self.snapshot.created_at
+            && (end.seconds, end.nanos) >= (start.seconds, start.nanos)
+            && call.participants_revision >= self.snapshot.participants_revision
+            && (self.snapshot.participant_count == 0
+                || call.participants_revision > self.snapshot.participants_revision)
+    }
+
+    async fn withdraw(
+        &self,
+        mut entries: Vec<p::Update>,
+        delivery: Delivery,
+    ) -> Result<(), TinkleError> {
+        let client = &self.host.client;
+        let generation = client.bound_transfer_generation().ok_or_else(closed)?;
+        let Some(proof) = &self.proof else {
+            return route_domain_hints(client, generation, &entries).await;
+        };
+        let proof = (self.host.owner, proof.clone());
+        let negatives = client.retain_profile_reply_withdrawals(proof.0, &mut entries)?;
+        if negatives.is_empty() {
+            return Ok(());
+        }
+        let rooms = crate::response_updates::PhotoRooms {
+            removed: negatives
+                .iter()
+                .filter(|u| matches!(u.change, Some(Change::ChatRemoved(_))))
+                .cloned()
+                .collect(),
+            ..Default::default()
+        };
+        let barrier = client.guard_room_withdrawals(&negatives, Some(&rooms));
+        let worker = client.background_clone();
+        let budget = delivery.budget.clone();
+        let task = tokio::spawn(async move {
+            let keep = delivery;
+            if rooms.removed.is_empty() {
+                worker
+                    .deliver_profile_reply_withdrawals(proof, &negatives, barrier)
+                    .await
+            } else {
+                worker
+                    .deliver_photo_room_reply(proof, &negatives, barrier, rooms, &keep.budget)
+                    .await
+            }
+        });
+        preflight(&budget, &generation.closed, async {
+            task.await.map_err(|_| closed())?
+        })
+        .await
     }
 }

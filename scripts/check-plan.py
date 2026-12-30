@@ -84,6 +84,26 @@ def service_counts(text, rpcs):
             'expected service counts:\n' + '\n'.join(expected))
 
 
+def host_counts(text):
+    # Human signoff is independent of fixture or route presence.
+    replies, qualified = [], []
+    for name, _, _, _, _, reply, verified, *_ in table(text, 'methods'):
+        if reply == '—':
+            require(verified == '—', f'unexpected response signoff: {name}')
+            continue
+        require(verified in ('[x]', '[ ]'), f'invalid response signoff: {name}')
+        replies.append(verified)
+    for _, name, _, fixture, mark in table(text, 'updates'):
+        require(mark == '[ ]' or mark == fixture == '[x]', f'invalid recipient signoff: {name}')
+        qualified.append(mark)
+    metrics = text.split('<!-- counts:start -->')[1].split('<!-- counts:end -->')[0].splitlines()
+    for label, marks in [('Reviewed command dispositions (Rust host)', replies),
+                         ('Qualified recipient policies (Rust host)', qualified)]:
+        expected = f'| {label} | {len(marks)} | {marks.count("[x]")} | {marks.count("[ ]")} |'
+        require([row for row in metrics if row.startswith(f'| {label} |')] == [expected],
+                f'expected host count: {expected}')
+
+
 def check(text, mobile, proto):
     ledger = native['SDK']['check']()
     joined = native['mobile_rows'](ledger['rpcs'], mobile)
@@ -119,6 +139,7 @@ def check(text, mobile, proto):
         require(policy == row['recipient'] and fixture == ('[x]' if row['evidence'] == 'test-only' else '[ ]'),
                 f'update evidence drift: {variant}')
     require(seen == updates.keys(), f'missing update tags: {updates.keys() - seen}')
+    host_counts(text)
     return counts, checklist(text)
 
 

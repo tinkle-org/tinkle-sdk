@@ -3133,6 +3133,11 @@ async fn secure_persistence_precedes_bootstrap_activation_and_fresh_returning() 
         .await
         .unwrap();
     assert_eq!(response.verification_id, "verification");
+    assert_eq!(client.principal().await, "unknown");
+    assert!(matches!(
+        fixture.state.lock().unwrap().initializations.as_slice(),
+        [(Mode::Bootstrap, method, _)] if method == "/tinkle.v1.AuthService/SendCode"
+    ));
     let operation = client
         .prepare_enrollment(fixture.store.clone())
         .await
@@ -3182,7 +3187,6 @@ async fn secure_persistence_precedes_bootstrap_activation_and_fresh_returning() 
         ]
     );
     let initializations = fixture.state.lock().unwrap().initializations.clone();
-    assert_eq!(initializations[0].1, "/tinkle.v1.AuthService/SendCode");
     assert_eq!(initializations.last().unwrap().0, Mode::Returning);
     client.close().await;
 }

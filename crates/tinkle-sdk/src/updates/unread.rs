@@ -4,7 +4,7 @@ use p::update::Change;
 use tinkle_sdk_schema::methods::messagesservice as rpc;
 use tinkle_sdk_storage::{
     unread::{Kind, Repair, Request, Summary},
-    DialogCacheFence,
+    DialogCacheFence, Storage,
 };
 
 pub(super) fn markers(target: String) -> Request {
@@ -70,17 +70,7 @@ impl Client {
     pub(in crate::client) fn unread_hint(update: &p::Update) -> Option<Request> {
         let (target, root, kind) = match update.change.as_ref()? {
             Change::ThreadChanged(x) => (x.target, Some(x.thread_root_id), Kind::Markers),
-            Change::ReadStateChanged(x)
-                if matches!(x.scope, 1 | 2)
-                    && x.max_message_id >= 0
-                    && Some(x.max_message_id) != x.thread_root_id
-                    && x.unread_count.is_none_or(|v| v >= 0)
-                    && (x.scope == 1
-                        || matches!(
-                            x.target.and_then(|t| t.kind),
-                            Some(p::target::Kind::UserId(_))
-                        )) =>
-            {
+            Change::ReadStateChanged(x) if valid_read(x) => {
                 (x.target, x.thread_root_id, Kind::Markers)
             }
             Change::UnreadMentionsChanged(x) => (x.target, x.thread_root_id, Kind::Mentions),
@@ -182,7 +172,11 @@ impl Client {
             Err(TinkleError::Syntra(syntra_core::SyntraError::Rpc {
                 code: syntra_core::ErrorCode::PermissionDenied,
                 ..
-            })) => return self.withdraw_denied_unread(owner, job).await,
+            })) => {
+                return self
+                    .withdraw_denied_read(owner, move |db, current| job.denied(db, current))
+                    .await
+            }
             result => result?,
         };
         let caller = self.background_clone();
@@ -195,8 +189,12 @@ impl Client {
     }
 
     /// The RPC reducer has already withdrawn ACTIVE. Hand off the negative before
-    /// waiting for the commit gate: another list worker can end this supervisor turn.
-    async fn withdraw_denied_unread(&self, owner: i64, job: Repair) -> Result<(), TinkleError> {
+    /// waiting for the commit gate: another worker can end this supervisor turn.
+    pub(super) async fn withdraw_denied_read(
+        &self,
+        owner: i64,
+        withdraw: impl FnOnce(&Storage, &dyn Fn() -> bool) -> Result<(), StorageError> + Send + 'static,
+    ) -> Result<(), TinkleError> {
         let db = self.sqlite_storage().ok_or_else(invalid)?;
         let caller = self.background_clone();
         let socket = self
@@ -209,7 +207,7 @@ impl Client {
             let gate = caller.checkpoint_save.clone().lock_owned().await;
             crate::cache_read::read_db(move || {
                 let _gate = gate;
-                job.denied(&db, || {
+                withdraw(&db, &|| {
                     authority.check(&caller).is_ok()
                         && caller.transfer_application_fence().is_ok()
                         && caller.principal.try_read().is_ok_and(|p| *p == principal)

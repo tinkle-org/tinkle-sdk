@@ -46,12 +46,13 @@ async fn paired_room_encrypted_end_and_lost_reply_notify_the_original_participan
                 anyhow::ensure!(control(address, json!({"op":op,"id":fixture["id"],"text":"Reference negative"})).await["error"].is_string());
             }
             enroll_as(&b, b_dir.path(), "+12025550147").await?;
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
             let joined = b
                 .calls()
                 .join_group_call(JoinGroupCallRequest {
                     group_call_id: 802,
                     previous_participant_id: 0,
-                    idempotency_key: "019fffff-ffff-7fff-8fff-ffffffffffff".into(),
+                    idempotency_key: format!("{:08x}-{:04x}-7fff-8fff-ffffffffffff", ms >> 16, ms & 65535),
                 })
                 .await?;
             anyhow::ensure!(joined.session.is_some());

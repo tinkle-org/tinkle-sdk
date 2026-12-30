@@ -17,9 +17,191 @@ fn invalid() -> TinkleError {
     TinkleError::Codec("invalid mutation response fields".into())
 }
 
+/// Sender identities are evidence, not optional hints. A mixed oneof must
+/// not turn a malformed acceptance into an apparently withheld success.
+pub(crate) fn send_receipt(
+    method: &str,
+    wire: &[u8],
+    entries: &mut Vec<p::Update>,
+) -> Result<Vec<u8>, TinkleError> {
+    let receipt = action_receipt(method, wire, entries)?;
+    for frame in ordinary_updates(method, wire, false)? {
+        let mut rest = frame;
+        while !rest.is_empty() {
+            let Ok((tag, kind)) = decode_key(&mut rest) else {
+                break;
+            };
+            if tag == 5 {
+                exact_fields(".tinkle.v1.Update", frame)?;
+                tinkle_sdk_schema::sync::validate_update_selectors(frame).map_err(|_| invalid())?;
+                break;
+            }
+            if skip_field(kind, tag, &mut rest, Default::default()).is_err() {
+                break;
+            }
+        }
+    }
+    Ok(receipt)
+}
+
+/// Separate complete siblings before decoding the owning receipt. Never let a
+/// malformed change discard a status, or merged singular fields prove success.
+#[cfg(tinkle_async_actions)]
+pub(crate) fn action_receipt(
+    method: &str,
+    mut wire: &[u8],
+    entries: &mut Vec<p::Update>,
+) -> Result<Vec<u8>, TinkleError> {
+    if wire.len() > 4 * 1024 * 1024 {
+        return Err(invalid());
+    }
+    let output = tinkle_sdk_schema::methods::RPC_INVENTORY
+        .iter()
+        .find(|rpc| rpc.path == method)
+        .ok_or_else(invalid)?
+        .output_type;
+    let updates = descriptor(output)?
+        .field
+        .iter()
+        .find(|f| {
+            f.name() == "updates" && f.type_name() == ".tinkle.v1.Update" && f.label == Some(3)
+        })
+        .ok_or_else(invalid)?
+        .number() as u32;
+    let mut receipt = Vec::new();
+    let mut seen = HashSet::new();
+    let mut count = 0;
+    let mut wrong_envelope = false;
+    while !wire.is_empty() {
+        let start = wire;
+        let (tag, kind) = decode_key(&mut wire).map_err(|_| invalid())?;
+        if tag != updates || kind != WireType::LengthDelimited {
+            skip_field(kind, tag, &mut wire, Default::default()).map_err(|_| invalid())?;
+            if tag != updates {
+                receipt.extend_from_slice(&start[..start.len() - wire.len()]);
+            } else if tinkle_sdk_schema::methods::is_social_edit(method)
+                || tinkle_sdk_schema::methods::is_billing_operation(method)
+                || tinkle_sdk_schema::methods::is_direct_call_command(method)
+                || tinkle_sdk_schema::methods::is_call_control(method)
+            {
+                // These results can consist solely of updates. A scalar in
+                // their place is not an empty success. Still drain siblings.
+                wrong_envelope = true;
+            }
+            continue;
+        }
+        count += 1;
+        if count > 4096 {
+            return Err(invalid());
+        }
+        let frame = body(&mut wire)?;
+        if tinkle_sdk_schema::sync::validate_update_selectors(frame).is_err() {
+            continue;
+        }
+        if exact_fields(".tinkle.v1.Update", frame).is_err() {
+            continue;
+        }
+        if let Ok(entry) = p::Update::decode(frame) {
+            if entry.change.is_some() && seen.insert(entry.encode_to_vec()) {
+                entries.push(entry);
+            }
+        }
+    }
+    if wrong_envelope {
+        return Err(invalid());
+    }
+    if method == ch::DELETE_PARTICIPANT_HISTORY {
+        // Affected is itself a DeleteHistoryResponse with updates at field 6.
+        // Never merge two affected envelopes or decode their siblings as proof.
+        let mut rest = receipt.as_slice();
+        if decode_key(&mut rest).map_err(|_| invalid())? != (1, WireType::LengthDelimited) {
+            return Err(invalid());
+        }
+        let nested = body(&mut rest)?;
+        if !rest.is_empty() {
+            return Err(invalid());
+        }
+        let mut inner = Vec::new();
+        let result = action_receipt(m::DELETE_HISTORY, nested, &mut inner);
+        for entry in inner {
+            // Presence is determined on the wire, even if every outer sibling
+            // was unknown. Only independent withdrawals survive precedence.
+            if count != 0 && !nested_withdrawal(&entry) {
+                continue;
+            }
+            if seen.insert(entry.encode_to_vec()) {
+                if entries.len() >= 4096 {
+                    return Err(invalid());
+                }
+                entries.push(entry);
+            }
+        }
+        let affected = p::DeleteHistoryResponse::decode(&*result?).map_err(|_| invalid())?;
+        return Ok(p::DeleteParticipantHistoryResponse {
+            affected: Some(affected),
+            updates: vec![],
+        }
+        .encode_to_vec());
+    }
+    exact_fields(output, &receipt)?;
+    Ok(receipt)
+}
+
+#[cfg(tinkle_async_actions)]
+fn nested_withdrawal(entry: &p::Update) -> bool {
+    use p::update::Change::*;
+    matches!(
+        entry.change,
+        Some(
+            MessagesRemoved(_)
+                | ConversationAccessChanged(_)
+                | DialogRemoved(_)
+                | ChatRemoved(_)
+                | ChatMembersChanged(_)
+                | ChatMemberPermissionsChanged(_)
+                | UserChanged(_)
+                | ContactsChanged(_)
+                | PeerBlockChanged(_)
+                | PrivacyChanged(_)
+                | NotificationSettingsChanged(_)
+                | ContentSettingsChanged(_)
+                | ProfilePhotosChanged(_)
+                | SessionChanged(_)
+        )
+    )
+}
+
+/// Status reads have no update list. Validate the one original snapshot without
+/// imposing the smaller receipt budget on independently disclosed bodies.
+#[cfg(tinkle_async_actions)]
+pub(crate) fn check_status(method: &str, mut wire: &[u8]) -> Result<(), TinkleError> {
+    if method == m::GET_CHAT_PHOTO_UPDATE {
+        exact_fields(".tinkle.v1.GetChatPhotoUpdateResponse", wire)?;
+    }
+    let output = tinkle_sdk_schema::methods::RPC_INVENTORY
+        .iter()
+        .find(|rpc| rpc.path == method)
+        .ok_or_else(invalid)?
+        .output_type;
+    let mut found = false;
+    while !wire.is_empty() {
+        let start = wire;
+        let (tag, kind) = decode_key(&mut wire).map_err(|_| invalid())?;
+        skip_field(kind, tag, &mut wire, Default::default()).map_err(|_| invalid())?;
+        if tag == 1 {
+            if found {
+                return Err(invalid());
+            }
+            exact_fields(output, &start[..start.len() - wire.len()])?;
+            found = true;
+        }
+    }
+    found.then_some(()).ok_or_else(invalid)
+}
+
 // Ordinary replies can carry the same Update on many routes. Use the pinned output
 // type, not an assumed tag (DeleteMessages: 2, EditMessage: 4, DeleteHistory: 6).
-fn ordinary_updates<'a>(
+pub(crate) fn ordinary_updates<'a>(
     method: &str,
     mut wire: &'a [u8],
     validate_receipt: bool,
@@ -37,12 +219,10 @@ fn ordinary_updates<'a>(
     }) else {
         return Ok(frames);
     };
-    // These receipts can write a message independently of the updates list.
-    let check_message = validate_receipt
-        && matches!(
-            method,
-            m::EDIT_MESSAGE | m::SEND_REACTION | m::SEND_VOTE | m::CLOSE_POLL
-        );
+    // These routes check the disclosed message only. EditMessage uses full
+    // receipt validation below, including the sidecars.
+    let check_message =
+        validate_receipt && matches!(method, m::SEND_REACTION | m::SEND_VOTE | m::CLOSE_POLL);
     let mut seen_message = false;
     while !wire.is_empty() {
         let (tag, kind) = decode_key(&mut wire).map_err(|_| invalid())?;
@@ -94,6 +274,7 @@ pub(crate) fn channel_negatives(method: &str, bytes: &[u8]) -> Vec<p::Update> {
         .filter_map(|frame| {
             // The descriptor walk rejects unknown, repeated singular and conflicting
             // oneof fields. Decode the same frame independently for wire types.
+            tinkle_sdk_schema::sync::validate_update_selectors(frame).ok()?;
             exact(".tinkle.v1.Update", frame, 0, false).ok()?;
             let update = p::Update::decode(frame).ok()?;
             use p::update::Change::*;
@@ -149,24 +330,49 @@ fn split_updates<'a>(
 /// Check conversation evidence on ordinary replies. Only the explicit routes
 /// below additionally opt in to full receipt validation.
 pub(crate) fn validate(method: &str, bytes: &[u8]) -> Result<(), TinkleError> {
+    use tinkle_sdk_schema::methods::callsservice as calls;
+    match method {
+        calls::GET_GROUP_CALL
+        | calls::GET_GROUP_CALL_CONNECTION
+        | calls::GET_GROUP_CALL_PARTICIPANTS
+        | calls::LIST_GROUP_CALL_PARTICIPANTS
+        | calls::LIST_GROUP_CALL_INVITATIONS
+        | calls::LIST_GROUP_CALLS => {
+            let rpc = tinkle_sdk_schema::methods::RPC_INVENTORY
+                .iter()
+                .find(|r| r.path == method)
+                .ok_or_else(invalid)?;
+            return exact_fields(rpc.output_type, bytes);
+        }
+        calls::GET_CALL => return exact_fields(".tinkle.v1.GetCallResponse", bytes),
+        calls::GET_CALL_CONNECTION => {
+            return exact_fields(".tinkle.v1.GetCallConnectionResponse", bytes)
+        }
+        calls::LIST_ACTIVE_CALLS => {
+            return exact_fields(".tinkle.v1.ListActiveCallsResponse", bytes)
+        }
+        _ => {}
+    }
     // Check the original selectors before prost can merge singular fields. Other
     // domains and future single change cases retain their existing hint semantics.
     for frame in ordinary_updates(method, bytes, true)? {
         if frame.is_empty() {
             continue;
         }
+        tinkle_sdk_schema::sync::validate_update_selectors(frame).map_err(|_| invalid())?;
         let mut wire = frame;
-        let (tag, kind) = decode_key(&mut wire).map_err(|_| invalid())?;
-        skip_field(kind, tag, &mut wire, Default::default()).map_err(|_| invalid())?;
-        if !wire.is_empty() {
-            return Err(invalid());
-        }
+        let (tag, _) = decode_key(&mut wire).map_err(|_| invalid())?;
         if matches!(tag, 1..=3 | 7 | 8 | 12 | 15 | 27) {
             exact(".tinkle.v1.Update", frame, 0, false)?;
         }
     }
     let updates = match method {
         ch::READ_CHANNEL_HISTORY | ch::DELETE_CHANNEL_HISTORY | ch::DELETE_CHANNEL_MESSAGES => 2,
+        m::MARK_HISTORY_READ | m::READ_THREAD | m::READ_MENTIONS | m::READ_REACTIONS => 2,
+        m::SET_DRAFT | m::SET_DIALOG_PIN | m::MOVE_DIALOG_TO_SPACE => 1,
+        m::DELETE_MESSAGES | m::SET_MESSAGE_PIN | m::UNPIN_ALL_MESSAGES => 2,
+        m::EDIT_MESSAGE => 4,
+        m::DELETE_HISTORY => 6,
         a::UPDATE_NOTIFICATION_SETTING
         | a::RESET_NOTIFICATION_SETTINGS
         | a::SET_PRIVACY
@@ -264,6 +470,15 @@ fn body<'a>(wire: &mut &'a [u8]) -> Result<&'a [u8], TinkleError> {
     Ok(value)
 }
 
+/// Check the original envelope, including updates that would be filtered
+/// during extraction and explicitly encoded scalar defaults.
+#[cfg(tinkle_boost_rejection)]
+pub(crate) fn sole_message(mut wire: &[u8], tag: u32) -> bool {
+    matches!(decode_key(&mut wire), Ok((n, WireType::LengthDelimited)) if n == tag)
+        && body(&mut wire).is_ok()
+        && wire.is_empty()
+}
+
 fn descriptors() -> Result<&'static FileDescriptorSet, TinkleError> {
     static DESCRIPTORS: OnceLock<Result<FileDescriptorSet, prost::DecodeError>> = OnceLock::new();
     DESCRIPTORS
@@ -327,6 +542,9 @@ fn exact(name: &str, mut wire: &[u8], depth: usize, receipt: bool) -> Result<(),
     if depth > 32 {
         return Err(invalid());
     }
+    if name == ".google.protobuf.Empty" {
+        return wire.is_empty().then_some(()).ok_or_else(invalid);
+    }
     // Imported Timestamp descriptors may be absent from the pinned descriptor set.
     if name == ".google.protobuf.Timestamp" {
         let mut seen = HashSet::new();
@@ -374,7 +592,9 @@ fn exact(name: &str, mut wire: &[u8], depth: usize, receipt: bool) -> Result<(),
                         depth + 1,
                         receipt,
                     )?;
-                } else if matches!(field.r#type, Some(8 | 14)) {
+                } else if matches!(field.r#type, Some(8 | 14))
+                    || (matches!(field.r#type, Some(5 | 13 | 17)) && field.label == Some(3))
+                {
                     while !value.is_empty() {
                         scalar(
                             field,
@@ -398,10 +618,12 @@ fn scalar(
     if field.r#type == Some(8) && value > 1 {
         return Err(invalid());
     }
-    // A future enum is opaque; a wide integer must not truncate into a known value.
-    if (field.r#type == Some(14) || field.name.as_deref() == Some("deleted_count"))
-        && value != value as i32 as i64 as u64
-    {
+    // Width applies to hints too. int32 and enums sign extend; uint32 and
+    // zigzag sint32 use 32 unsigned bits. Never narrow uint64 progress.
+    if matches!(field.r#type, Some(5 | 14)) && value != value as i32 as i64 as u64 {
+        return Err(invalid());
+    }
+    if matches!(field.r#type, Some(13 | 17)) && value > u64::from(u32::MAX) {
         return Err(invalid());
     }
     // Unusable hint enums request conservative repair in their domain owner.

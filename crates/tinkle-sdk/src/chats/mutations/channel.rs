@@ -12,6 +12,8 @@ pub enum ChannelHistoryScope {
 }
 
 pub(crate) fn is_channel(row: &ChatRow) -> Option<bool> {
+    // A merged room kind must neither authorize a command nor retire a pending read.
+    crate::service_catalog::mutation_response::exact_fields(".tinkle.v1.Chat", &row.proto).ok()?;
     let room = p::Chat::decode(row.proto.as_slice()).ok()?;
     if room.chat_id != row.chat_id {
         return None;
@@ -73,11 +75,15 @@ impl Chat {
             let proof = cache.db.capture_dialog_scope(cache.principal)?;
             Ok(Some((proof, through_seq)))
         };
-        let (proof, through_seq) = self
+        let snapshot = self
             .client
-            .chat_snapshot(self.scope.owner, super::rpc::GET_HISTORY, select)
-            .await?
-            .ok_or_else(invalid)?;
+            .chat_snapshot(self.scope.owner, super::rpc::GET_HISTORY, select);
+        let token = cancel.cloned().unwrap_or_default();
+        let (proof, through_seq) = tokio::select! { biased;
+            _ = token.cancelled() => return Err(cancelled()),
+            _ = generation.closed.cancelled() => return Err(super::closed()),
+            result = snapshot => result?.ok_or_else(invalid)?,
+        };
         Ok((
             id,
             Selection {

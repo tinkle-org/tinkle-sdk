@@ -77,18 +77,18 @@ class NativeCoverageTests(unittest.TestCase):
         ledger = audit['SDK']['check']()
         result = audit['source_audit'](ledger)
         paths = result['candidates']
-        self.assertEqual((result['mobile'], result['managed'], result['local'], result['compatibility_only']), (228, 41, 1, 137))
+        self.assertEqual((result['mobile'], result['managed'], result['local'], result['compatibility_only']), (217, 52, 1, 124))
         self.assertEqual(result['local_query'], 'Messages/Search')
         self.assertFalse(result['ledger_joined'])
-        self.assertEqual(result['compatibility_execution'], {'dispatch-only': 90, 'open': 34, 'focused': 13})
+        self.assertEqual(result['compatibility_execution'], {'dispatch-only': 30, 'open': 6, 'focused': 88})
         self.assertEqual((result['typed'], result['encoded_alternatives'], result['typed_with_encoded'], result['mixed_only']),
-                         (90, 14, 13, 1))
+                         (92, 14, 13, 1))
         self.assertEqual(result['encoded_reads'], {'Messages/GetDialogs': 'loadDialogs', 'Messages/GetHistory': 'loadHistory',
                                                   'Messages/GetMessages': 'getMessages'})
         self.assertNotIn('checksums', result)
         self.assertNotIn('graph', result)
         base = {f'{s}/{m}': path for s, group in audit['BASE_CANDIDATES'].items() for m, path in group.items()}
-        self.assertEqual((len(base), len(paths), len(audit['MIXED'])), (81, 90, 15))
+        self.assertEqual((len(base), len(paths), len(audit['MIXED'])), (81, 92, 15))
         self.assertTrue(audit['MIXED'].keys() <= base.keys())
         self.assertEqual(base.pop('Messages/GetDialogs'), 'loadChats')
         self.assertEqual(base.pop('Messages/GetHistory'), 'Chat.loadMessages')
@@ -97,6 +97,8 @@ class NativeCoverageTests(unittest.TestCase):
         self.assertEqual(paths['Messages/SendAlbum'], 'sendAlbum')
         self.assertEqual(paths['Calls/CreateGroupCall'], 'GroupManagement.confirm:Create')
         self.assertEqual(paths, {**base,
+            'Boosts/ListBoosts': 'Chat.requestBoostContributors',
+            'Boosts/GetUserBoosts': 'Chat.requestBoostLookup',
             'Messages/GetDialogs': 'openPush',
             'Messages/SetDialogPin': 'ownDialog:Pin', 'Messages/MoveDialogToSpace': 'ownDialog:MoveToSpace',
             'Messages/EditMessage': 'Chat.editMessage', 'Messages/DeleteMessages': 'Chat.deleteMessages',
@@ -114,9 +116,21 @@ class NativeCoverageTests(unittest.TestCase):
             'delivery_test': 'src/chats/activity.rs::activity_delivery_checks_accept_owned_snapshots_synchronously',
             'delivery_checks': ['ChatActivitySubscription.isCurrent', 'ChatOnlineCountSubscription.isCurrent'],
             'local_search': 'searchLocalMessages', 'local_thread': 'MessageThread.localMessages', 'recents': 'localRecentReactions',
+            'boost_policy': 'localBoostPolicy',
+            'sticker_library': 'localStickerLibrary',
+            'call_lists': 'localCallLists',
+            'daily_tray': 'localDailyTray',
+            'billing_summary': 'localBillingSummary',
+            'boost_inventory': 'localBoostInventory',
+            'boost_status': 'Chat.localBoostStatus',
+            'boost_contributors': 'Chat.localBoostContributors',
         })
         self.assertNotIn('Channels/GetChannelMessages', paths)
         self.assertNotIn('Messages/GetRoomOnlineCount', paths)
+        self.assertNotIn('Messages/ListMessageChanges', paths)
+        with patch.dict(ledger['rpcs']['/tinkle.v1.MessagesService/ListMessageChanges'], application='open'):
+            with self.assertRaisesRegex(ValueError, 'managed journal trigger'):
+                audit['source_audit'](ledger)
         self.assertEqual(audit['MIXED'].keys() - paths.keys(), {'Messages/GetHistory', 'Messages/GetMessages'})
         for key in paths:
             self.assertIn('/tinkle.v1.' + key.replace('/', 'Service/'), ledger['rpcs'])
@@ -129,6 +143,7 @@ class NativeCoverageTests(unittest.TestCase):
                           ('mobile_push', '.mobile_open(owner, &hint.0, &Platform(platform))'),
                           ('client', '.load_dialogs_network_only(req)'), ('client', '.load_history(req)'),
                           ('client', '.get_messages(target, message_ids)'),
+                          ('client', 'self.inner.reconcile_now()'),
                           ('own_dialog', 'OwnDialogAction::Pin { pinned }'),
                           ('chats/mutations', 'pub async fn edit_message('),
                           ('chats/mutations', '.clear_shared_pins(token(control)?)'),
@@ -142,6 +157,20 @@ class NativeCoverageTests(unittest.TestCase):
                           ('chats/local', '.search_local_messages(query, cursor, limit)'),
                           ('chats/local', 'self.inner.local_messages(cursor, limit)'),
                           ('chats/engagement', 'self.core_client().local_recent_reactions()'),
+                          ('chats/engagement', 'self.core_client().local_sticker_library()'),
+                          ('chats/engagement', 'self.core_client().local_call_lists()'),
+                          ('chats/engagement', 'self.core_client().local_daily_tray()'),
+                          ('chats/engagement', 'authors: Option<Vec<LocalDailyBadge>>'),
+                          ('chats/engagement', 'self.core_client().local_billing_summary()'),
+                          ('chats/engagement', 'payments: Option<Vec<LocalPayment>>'),
+                          ('chats/engagement', 'can_request_checkout: bool'),
+                          ('chats/engagement', 'minor_units: Option<i64>'),
+                          ('chats/engagement', 'refund_revision: Option<u64>'),
+                          ('chats/engagement', 'active: Option<Vec<LocalActiveCall>>'),
+                          ('chats/engagement', 'history: Option<Vec<LocalCallHistoryEntry>>'),
+                          ('chats/engagement', 'relay_supported: bool'),
+                          ('chats/engagement', 'favorites: Option<Vec<LocalSticker>>'),
+                          ('chats/engagement', 'stickers: Option<Vec<LocalSticker>>'),
                           ('chats/activity', 'self.0.is_current(&snapshot)'),
                           ('chats/activity', 'snapshot: ChatOnlineCountSnapshot) -> bool'),
                           ('chats/activity', 'assert_eq!(lifted, row)'),
@@ -207,9 +236,13 @@ class NativeCoverageTests(unittest.TestCase):
     def test_trigger_join_preserves_distinct_current_and_archived_scopes(self):
         ledger = audit['SDK']['check']()
         rpcs = ledger['rpcs']
-        workers = {'Channels/GetChannelMessages'} | {'Messages/' + method for method in (
+        workers = {'Boosts/GetBoostConfiguration', 'Boosts/GetMyBoosts', 'Boosts/GetBoostStatus', 'Channels/GetChannelMessages'} | {'Messages/' + method for method in (
             'GetHistory', 'GetRoomOnlineCount', 'GetRecentReactions', 'ListThreadMessages', 'GetPollVotes', 'GetPollResults',
             'BatchGetMessageReactions', 'ListMessageReactions', 'GetUnreadMentions', 'GetUnreadReactions')}
+        workers.update({'Stickers/GetInstalledPacks', 'Stickers/GetRecentStickers', 'Stickers/GetFavoriteStickers'})
+        workers.add('Calls/ListCallHistory')
+        workers.update({'Social/ListDailyFeed', 'Social/BatchGetDailyAvailability'})
+        workers.update({'Payments/GetMyEntitlements', 'Payments/ListPayments'})
         self.assertEqual(set(audit['WORKERS']), workers)
         self.assertEqual(set(audit['MANAGED']) - set(audit['ARCHIVED_MANAGED']), workers)
         self.assertEqual(set(audit['ARCHIVED_MANAGED']) - set(audit['MANAGED']), {'Channels/GetChannels'})
@@ -312,7 +345,9 @@ class NativeCoverageTests(unittest.TestCase):
 
     def test_refusal_is_not_a_missing_export(self):
         refused = audit['refused']()
-        self.assertEqual(len(refused), 19)
+        self.assertEqual(len(refused), 27)
+        self.assertTrue({'channelsupdateusername', 'channelstoggleusername', 'helpedituserinfo',
+                         'paymentsvalidatepaymentdetails', 'paymentssubmitpayment'} <= refused)
         self.assertTrue({'messagesstartbot', 'socialsetpostlike', 'callsjoingroupcall', 'boostsapplyboosts'} <= refused)
 
     def test_managed_trigger_inventory_cannot_swap_two_scopes(self):

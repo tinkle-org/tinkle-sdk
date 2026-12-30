@@ -1,6 +1,6 @@
-//! Original publications have no server status or cancellation method. Inspection is local;
-//! only Submit and explicit Retry may dispatch the exact durable command.
-use crate::{sending::Scope, Client, SendError as E, TinkleError};
+//! Direct publications are single attempts. Only Submit and explicit Retry may dispatch
+//! the durable command. Neither path has a server status or cancellation method.
+use crate::{sending::Scope, service_catalog, Client, SendError as E, TinkleError};
 use prost::Message;
 use rand::RngCore;
 use std::{collections::HashSet, future::Future};
@@ -9,12 +9,22 @@ use tinkle_sdk_schema::{
     proto as p,
 };
 
+mod direct;
+pub(crate) use direct::{owns, Direct};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Daily = 1,
     Post = 2,
 }
 impl Kind {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Daily => socialservice::PUBLISH_DAILY,
+            Self::Post => socialservice::PUBLISH_POST,
+        }
+    }
+
     fn limit(self) -> usize {
         if self == Self::Daily {
             1
@@ -22,6 +32,19 @@ impl Kind {
             10
         }
     }
+}
+
+fn video(source: &p::SocialMediaSource) -> Result<bool, E> {
+    use p::social_media_source::Media;
+    let (video, main, thumbnail) = match &source.media {
+        Some(Media::Photo(p)) => (false, p.file_id, p.thumbnail.as_ref()),
+        Some(Media::Video(v)) => (true, v.file_id, v.thumbnail.as_ref()),
+        None => return Err(E::InvalidRequest),
+    };
+    if main <= 0 || crate::services::thumbnail(main, thumbnail, 320).is_err() {
+        return Err(E::InvalidRequest);
+    }
+    Ok(video)
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -51,11 +74,7 @@ impl Item {
         if self.handle.is_empty() || self.handle.len() > 128 {
             return Err(E::InvalidRequest);
         }
-        match self.source.as_ref().and_then(|s| s.media.as_ref()) {
-            Some(p::social_media_source::Media::Photo(p)) if p.file_id > 0 => Ok(false),
-            Some(p::social_media_source::Media::Video(v)) if v.file_id > 0 => Ok(true),
-            _ => Err(E::InvalidRequest),
-        }
+        video(self.source.as_ref().ok_or(E::InvalidRequest)?)
     }
 }
 #[derive(Clone, PartialEq, Message)]
@@ -128,6 +147,25 @@ pub(crate) fn key() -> Result<String, E> {
     ))
 }
 impl Slot {
+    /// Only the local envelope is canonical. Its opaque original may be legacy wire.
+    fn load(kind: Kind, bytes: &[u8]) -> Result<Self, E> {
+        let slot = Self::decode(bytes).map_err(|_| E::Storage)?;
+        let mut handles = HashSet::new();
+        if slot.items.len() > kind.limit()
+            || slot
+                .items
+                .iter()
+                .any(|item| !handles.insert(&item.handle) || item.video().is_err())
+            || slot.receipt.as_ref().is_some_and(|r| {
+                slot.original.is_some() || !slot.items.is_empty() || !r.valid(kind)
+            })
+            || slot.encode_to_vec() != bytes
+        {
+            return Err(E::Storage);
+        }
+        Ok(slot)
+    }
+
     // The old Swift encoder emitted a header followed by media. Permit that exact form
     // and canonical protobuf, not unknown fields or duplicate/ambiguous oneof selectors.
     fn verify_legacy_wire(kind: Kind, bytes: &[u8]) -> Result<(), E> {
@@ -289,8 +327,7 @@ impl Slot {
                 (r.request_id, r.media, r.audience, false, r.caption)
             }
         };
-        if !crate::enrollment::uuid(&key)
-            || key != key.to_ascii_lowercase()
+        if !tinkle_sdk_schema::sync::session_id(&key)
             || !policy.as_ref().is_some_and(|a| valid_policy(owner, a))
             || media.is_empty()
             || media.len() > kind.limit()
@@ -327,6 +364,28 @@ impl Slot {
         dual: bool,
         bytes: &[u8],
     ) -> Result<(), E> {
+        let receipt = Receipt::from_wire(kind, request_id, dual, bytes)?;
+        self.original = None;
+        self.items.clear();
+        self.receipt = Some(receipt);
+        Ok(())
+    }
+}
+
+impl Receipt {
+    fn valid(&self, kind: Kind) -> bool {
+        tinkle_sdk_schema::sync::session_id(&self.request_id)
+            && self.daily_id.is_some() == (kind == Kind::Daily)
+            && (kind == Kind::Daily || self.post_id.is_some())
+            && self
+                .daily_id
+                .into_iter()
+                .chain(self.post_id)
+                .all(|id| id > 0)
+    }
+
+    /// Both callers pass only the exact, sibling-free receipt from `action_receipt`.
+    fn from_wire(kind: Kind, request_id: String, dual: bool, bytes: &[u8]) -> Result<Self, E> {
         let (daily_id, post_id) = match kind {
             Kind::Daily => {
                 let r = p::PublishDailyResponse::decode(bytes).map_err(|_| E::InvalidRequest)?;
@@ -344,17 +403,15 @@ impl Slot {
                 ),
             ),
         };
-        if daily_id.into_iter().chain(post_id).any(|id| id <= 0) {
-            return Err(E::InvalidRequest);
-        }
-        self.original = None;
-        self.items.clear();
-        self.receipt = Some(Receipt {
+        let receipt = Self {
             request_id,
             daily_id,
             post_id,
-        });
-        Ok(())
+        };
+        receipt
+            .valid(kind)
+            .then_some(receipt)
+            .ok_or(E::InvalidRequest)
     }
 }
 
@@ -382,6 +439,103 @@ fn publication_active(client: &Client) -> bool {
         && !client.retirement.has_pending_loss()
 }
 
+// A dropped waiter must not release admission for a still-running delivery.
+static DELIVERIES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
+/// Capture unknown sibling targets on the same cache incarnation as the slot.
+async fn reply_scope(
+    client: &Client,
+    owner: i64,
+    incarnation: u64,
+) -> Result<(i64, tinkle_sdk_storage::DialogCacheFence), TinkleError> {
+    let generation = client
+        .bound_transfer_generation()
+        .ok_or(TinkleError::SignedOut)?;
+    if generation
+        .account_incarnation
+        .get()
+        .is_some_and(|&cache| cache != incarnation)
+    {
+        return Err(TinkleError::Sync("publication cache changed".into()));
+    }
+    if generation.profile.get().is_some() {
+        crate::client::self_profile::account_scope(client, owner).await?;
+    }
+    client
+        .capture_profile_reply_scope(owner)
+        .await?
+        .filter(|(id, proof)| *id == owner && proof.incarnation() == incarnation)
+        .ok_or_else(|| TinkleError::Sync("publication scope changed".into()))
+}
+
+/// The bounded worker owns only live sibling delivery, never the RPC or a retry.
+async fn finish_reply(
+    caller: &Client,
+    proof: (i64, tinkle_sdk_storage::DialogCacheFence),
+    mut entries: Vec<p::Update>,
+    permit: tokio::sync::SemaphorePermit<'static>,
+    producer: Option<crate::client::self_profile::AccountProducer>,
+    budget: &syntra_runtime::elapsed::ElapsedDeadline,
+    settle: impl Future<Output = Result<(), E>>,
+) -> Result<(), E> {
+    entries.retain(|entry| {
+        crate::response_updates::valid_action_sibling(proof.0, entry)
+            && !matches!(entry.change, Some(p::update::Change::MessageAccepted(_)))
+    });
+    if entries.is_empty() {
+        return settle.await;
+    }
+    // Protect independent withdrawals before even polling the CAS. They belong
+    // to the original enrollment, not the lifetime of this socket or waiter.
+    let rooms = crate::response_updates::photo_rooms(&mut entries).and_then(|mut rooms| {
+        rooms.reads.clear();
+        (!rooms.removed.is_empty()).then_some(rooms)
+    });
+    let negatives = caller.retain_profile_reply_withdrawals(proof.0, &mut entries)?;
+    let barrier = caller.guard_room_withdrawals(&negatives, rooms.as_ref());
+    let (committed, decision) = tokio::sync::oneshot::channel();
+    let worker = caller.background_clone();
+    let cutoff = budget.clone();
+    let delivery = tokio::spawn(async move {
+        let _keep = (permit, producer);
+        if let Some(rooms) = rooms {
+            Box::pin(worker.deliver_photo_room_reply(
+                proof.clone(),
+                &negatives,
+                barrier,
+                rooms,
+                &cutoff,
+            ))
+            .await?;
+        } else if !negatives.is_empty() {
+            Box::pin(worker.deliver_profile_reply_withdrawals(proof.clone(), &negatives, barrier))
+                .await?;
+        }
+        if entries.is_empty() || decision.await.is_err() {
+            return Ok(());
+        }
+        if !publication_active(&worker) || worker.owner_gone().is_cancelled() {
+            return Err(E::ScopeChanged);
+        }
+        Box::pin(service_catalog::route_action_reply(
+            &worker, proof, entries, true,
+        ))
+        .await?;
+        Ok::<_, E>(())
+    });
+    let result = settle.await;
+    if result.is_ok() {
+        let _ = committed.send(());
+    } else {
+        drop(committed);
+    }
+    crate::services::preflight(budget, &crate::CancelToken::new(), async {
+        delivery.await.map_err(|_| crate::cache_read::closed())
+    })
+    .await??;
+    result
+}
+
 impl Slot {
     // Resolve both handle-based and prepared selections within one scope and CAS revision.
     async fn publication(
@@ -391,8 +545,17 @@ impl Slot {
         require_active: bool,
         resolve: impl FnOnce(&Slot) -> Result<Command, E>,
     ) -> Result<Snapshot, E> {
+        let inherited = client.bound_transfer_generation();
         let client = client.own_dialog_scope(owner).await?;
+        if inherited.is_some_and(|original| {
+            client
+                .bound_transfer_generation()
+                .is_none_or(|g| !std::sync::Arc::ptr_eq(original, g))
+        }) {
+            return Err(E::ScopeChanged);
+        }
         let active = || {
+            client.transfer_application_fence()?;
             if require_active && !publication_active(&client) {
                 return Err(E::ScopeChanged);
             }
@@ -400,45 +563,62 @@ impl Slot {
         };
         active()?;
         let scope = Scope::capture(&client).await?;
-        // Capture may have suspended across an account switch. The durable slot must
-        // have the same authority as the fenced client that will dispatch the RPC.
-        client.transfer_application_fence()?;
         active()?;
-        let row = scope
+        let mut row = scope
             .store(move |db, p, s| db.publication_slot(p, s, kind as i32))
             .await?;
         active()?;
-        let (mut rev, mut slot) = match row {
-            Some((v, b)) => (v, Slot::decode(&*b).map_err(|_| E::Storage)?),
-            None => (0, Slot::default()),
+        let mut slot = match &row {
+            Some((v, b)) if *v > 0 => Slot::load(kind, b)?,
+            Some(_) => return Err(E::Storage),
+            None => Slot::default(),
         };
-        let save = |rev, slot: &Slot, admission: bool| {
+        let save = |previous: Option<(i64, Vec<u8>)>, slot: &Slot, admission: bool| {
             let bytes = slot.encode_to_vec();
             let caller = client.background_clone();
+            let inc = scope.cache_incarnation();
+            let original = scope.clone();
             scope.store(move |db, p, s| {
-                // A queued write may acquire the store gates after a denial. Settlement
-                // of an already dispatched request still belongs to this scoped slot.
-                if admission && require_active && !publication_active(&caller) {
-                    return Err(tinkle_sdk_storage::StorageError::CacheScopeChanged);
-                }
-                db.write_publication_slot(p, s, kind as i32, rev, &bytes)
+                use tinkle_sdk_storage::StorageError;
+                let rev = previous.as_ref().map_or(0, |(v, _)| *v);
+                let next = rev.checked_add(1).ok_or(StorageError::IntentConflict)?;
+                // Only a definitive refusal can settle after withdrawing Active.
+                db.replace_publication_slot(
+                    p,
+                    s,
+                    kind as i32,
+                    previous.as_ref(),
+                    &bytes,
+                    inc,
+                    || {
+                        original.check().is_ok()
+                            && (!admission
+                                || !require_active
+                                || caller.check_owner_read(Some(owner)).is_ok())
+                    },
+                )?;
+                Ok((next, bytes))
             })
         };
         let command = resolve(&slot)?;
         let first = matches!(command, Command::Submit { .. });
         let dispatch = matches!(command, Command::Retry | Command::Submit { .. });
         match command {
-            Command::Inspect => (),
+            Command::Inspect => {
+                if slot.original.is_some() {
+                    slot.binding(owner, kind)?;
+                }
+            }
             Command::Stage(items) => {
                 slot.stage(kind, items)?;
-                save(rev, &slot, true).await?
+                save(row.take(), &slot, true).await?;
             }
             Command::Remove(handle) => {
                 if slot.original.is_some() {
                     return Err(E::Conflict);
                 }
                 slot.items.retain(|i| i.handle != handle);
-                save(rev, &slot, true).await?
+                save(row.take(), &slot, true).await?;
             }
             Command::Import { items, original } => {
                 let mut imported = Slot::default();
@@ -449,8 +629,8 @@ impl Slot {
                 if imported.original.is_some() {
                     imported.binding(owner, kind)?;
                 }
-                if rev == 0 {
-                    save(rev, &imported, true).await?;
+                if row.is_none() {
+                    save(None, &imported, true).await?;
                     slot = imported
                 } else if slot != imported {
                     return Err(E::Conflict);
@@ -466,47 +646,76 @@ impl Slot {
         }
         if dispatch && slot.receipt.is_none() {
             let (id, dual) = slot.binding(owner, kind)?;
-            save(rev, &slot, true).await?;
-            rev += 1;
-            let method = match kind {
-                Kind::Daily => socialservice::PUBLISH_DAILY,
-                Kind::Post => socialservice::PUBLISH_POST,
-            };
-            // Guard every poll, including a wake after waiting for InitConnect. A
-            // denial produced by this call itself must retain its sanitized code.
-            let response = {
-                let mut call = std::pin::pin!(client.call_raw(
-                    method,
+            if row
+                .as_ref()
+                .is_some_and(|(rev, _)| rev.checked_add(2).is_none())
+            {
+                return Err(E::Storage);
+            }
+            let _flight = scope.flight(match kind {
+                Kind::Daily => "publication/daily",
+                Kind::Post => "publication/post",
+            })?;
+            let permit = DELIVERIES.try_acquire().map_err(|_| E::Busy)?;
+            let producer = client.account_producer()?;
+            let budget = client.call_budget(30_000)?;
+            let token = crate::CancelToken::new();
+            let method = kind.method();
+            let (proof, attempt) = Box::pin(crate::services::preflight(&budget, &token, async {
+                let proof = reply_scope(&client, owner, scope.cache_incarnation()).await?;
+                Ok((proof, client.message_read_scope(method).await?))
+            }))
+            .await?;
+            Client::remaining_timeout_ms(&budget)?;
+            let frozen = save(row, &slot, true).await?;
+            active()?;
+            // Bypass direct receipt processing. Track the handoff so a socket loss
+            // can drain its original unknown outcome, never a replacement attempt.
+            let response = attempt
+                .read(Box::pin(attempt.channel_attempt(
                     slot.original.clone().ok_or(E::NotFound)?,
-                    30_000,
-                ));
-                std::future::poll_fn(|cx| {
-                    active()?;
-                    call.as_mut().poll(cx).map(Ok::<_, E>)
-                })
-                .await?
-            };
+                    Client::remaining_timeout_ms(&budget)?,
+                    &token,
+                )))
+                .await;
             match response {
                 Ok(bytes) => {
                     active()?;
-                    slot.confirm(kind, id, dual, &bytes)?;
+                    let mut entries = Vec::new();
+                    let receipt = service_catalog::mutation_response::action_receipt(
+                        method,
+                        &bytes,
+                        &mut entries,
+                    )
+                    .map_err(|_| E::InvalidRequest)
+                    .and_then(|wire| slot.confirm(kind, id, dual, &wire));
+                    let settle = async {
+                        receipt?;
+                        save(Some(frozen), &slot, true).await?;
+                        Ok(())
+                    };
+                    Box::pin(finish_reply(
+                        &client, proof, entries, permit, producer, &budget, settle,
+                    ))
+                    .await?;
                 }
                 Err(mut e) => {
                     if let TinkleError::Syntra(syntra_core::SyntraError::Rpc { message, .. }) =
                         &mut e
                     {
                         *message = "publication request failed".into();
+                    } else if !e.is_unknown_outcome() {
+                        active()?;
                     }
                     if first
                         && matches!(&e, TinkleError::Syntra(rpc) if !rpc.is_unknown_outcome() && matches!(rpc.code(), syntra_core::ErrorCode::InvalidArgument | syntra_core::ErrorCode::PermissionDenied))
                     {
                         slot.original = None;
-                        save(rev, &slot, false).await?;
+                        save(Some(frozen), &slot, false).await?;
                     }
                     return Err(e.into());
                 }
             }
-            save(rev, &slot, false).await?;
         }
         scope.check()?;
         active()?;
@@ -603,8 +812,20 @@ impl Client {
 }
 
 #[cfg(test)]
+#[path = "publication_reply_tests.rs"]
+mod reply_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use syntra_core::secure_channel as sc;
+
+    pub(super) struct Keys;
+    impl sc::KeyStore for Keys {
+        fn lookup(&self, _: &sc::Context) -> Result<sc::Secret32, sc::Error> {
+            Ok(sc::Secret32::new([9; 32]))
+        }
+    }
 
     #[test]
     fn repeated_staging_bounds_the_combined_media_without_double_counting_replays() {
@@ -708,11 +929,13 @@ mod tests {
         }
     }
 
-    async fn fixture(listener: &tokio::net::TcpListener) -> (Client, tempfile::TempDir) {
+    pub(super) async fn open(
+        listener: &tokio::net::TcpListener,
+        dir: &tempfile::TempDir,
+    ) -> Client {
         use crate::session_review_tests::support;
         use std::sync::Arc;
 
-        let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(crate::Storage::open(dir.path().join("db").to_str().unwrap()).unwrap());
         let mut enrollment = crate::Enrollment::new([9; 32], [8; 8], 1).unwrap();
         enrollment.active_user_id = Some(42);
@@ -725,10 +948,15 @@ mod tests {
             db,
         );
         client.set_principal_user_id(42).await;
-        (client, dir)
+        client
     }
 
-    async fn connected() -> (Client, syntra_net::tcp::HostHandle, tempfile::TempDir) {
+    pub(super) async fn fixture(listener: &tokio::net::TcpListener) -> (Client, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        (open(listener, &dir).await, dir)
+    }
+
+    pub(super) async fn connected() -> (Client, syntra_net::tcp::HostHandle, tempfile::TempDir) {
         use crate::session_review_tests::accept_returning;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (client, dir) = fixture(&listener).await;
@@ -737,7 +965,7 @@ mod tests {
         (client, host, dir)
     }
 
-    fn uploads() -> Vec<p::MediaSource> {
+    pub(super) fn uploads() -> Vec<p::MediaSource> {
         vec![p::MediaSource {
             media: Some(p::media_source::Media::Photo(p::PhotoSource {
                 file_id: 17,
@@ -824,19 +1052,9 @@ mod tests {
         use std::{sync::Arc, time::Duration};
         use syntra_core::{
             proto::{frame, rpc_result::Outcome, Frame, RpcError, RpcResult},
-            secure_channel::{self, Mode, Secret32},
+            secure_channel::Mode,
         };
         use tokio::{sync::Notify, time::timeout};
-
-        struct Keys;
-        impl secure_channel::KeyStore for Keys {
-            fn lookup(
-                &self,
-                _: &secure_channel::Context,
-            ) -> Result<Secret32, secure_channel::Error> {
-                Ok(Secret32::new([9; 32]))
-            }
-        }
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (client, _dir) = fixture(&listener).await;

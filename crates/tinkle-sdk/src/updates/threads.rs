@@ -122,45 +122,10 @@ impl Client {
         if pass.principal != format!("user:{owner}") {
             return Err(invalid());
         }
-        // Commit the repair obligation with the checkpoint even for empty
-        // selectors. A bounded exact read can also refresh small named sets.
-        // Never compete with a resumable thread scan for its per-turn budget.
         let chats = std::mem::take(&mut page.threads.chats);
-        let exact = page.threads.is_empty() && chats.len() == 1;
-        for (target, ids) in chats {
-            let t = parse_target_key(&target)?;
-            if t.kind == Some(p::target::Kind::UserId(owner)) {
-                return Err(invalid());
-            }
-            if exact
-                && !ids.is_empty()
-                && ids.len() + page.applied.messages.len() <= 100
-                && !page.access.contains(&target)
-            {
-                let request = p::GetMessagesRequest {
-                    target: Some(t),
-                    message_ids: ids.iter().copied().collect(),
-                };
-                let bytes = self
-                    .update_rpc(
-                        tinkle_sdk_schema::methods::messagesservice::GET_MESSAGES,
-                        &request,
-                    )
-                    .await?;
-                let result = p::GetMessagesResponse::decode(&*bytes).map_err(|_| invalid())?;
-                let mut remaining = ids;
-                for m in result.messages {
-                    if m.target != Some(t)
-                        || !remaining.remove(&m.message_id)
-                        || matches!(t.kind, Some(p::target::Kind::UserId(peer)) if m.from_id != owner && m.from_id != peer)
-                    {
-                        return Err(invalid());
-                    }
-                    page.disclosure(Some(m))?;
-                }
-            }
-            page.repair(target);
-        }
+        let pos = self
+            .refresh_message_selectors(page, pos, owner, chats)
+            .await?;
         if page.threads.is_empty() {
             return Ok(Some(pos));
         }
@@ -274,6 +239,22 @@ impl Client {
                 self.check_owner_read(Some(owner))?;
                 calls -= 1;
                 let bytes = scan.fetch(self, &pass.principal, t, *root).await;
+                if required.inbox || required.outbox || required.mentions || required.reactions {
+                    if let Err(
+                        error @ TinkleError::Syntra(syntra_core::SyntraError::Rpc {
+                            code: syntra_core::ErrorCode::PermissionDenied,
+                            ..
+                        }),
+                    ) = bytes
+                    {
+                        let key = target.clone();
+                        self.withdraw_denied_read(owner, move |db, current| {
+                            pos.deny_thread_read(db, &key, id, current)
+                        })
+                        .await?;
+                        return Err(error);
+                    }
+                }
                 self.check_owner_read(Some(owner))?;
                 delta = ThreadAdvance::default();
                 let outcome = match bytes {

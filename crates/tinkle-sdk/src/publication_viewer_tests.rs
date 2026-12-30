@@ -134,18 +134,18 @@ async fn encrypted_mutation_replies_stop_matching_viewers_without_replay() {
     let reply = social
         .delete_daily(p::DeleteDailyRequest {
             daily_id: ID,
-            request_id: "daily".into(),
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
         })
         .await
         .unwrap();
-    assert_eq!(reply.updates.len(), 2);
+    assert!(reply.updates.is_empty());
     assert!(poll!(Box::pin(daily)).is_ready());
     assert!(poll!(&mut post).is_pending());
     let mut fresh = Box::pin(watch(Kind::Daily, ID));
     social
         .delete_post(p::DeletePostRequest {
             post_id: ID,
-            request_id: "post".into(),
+            request_id: "22222222-2222-4222-8222-222222222222".into(),
         })
         .await
         .unwrap();

@@ -130,6 +130,32 @@ impl State {
 }
 
 impl LiveActivity {
+    /// Direct reads can run without SQLite. A later response must still
+    /// respect a newer revision already seen on the same room and socket.
+    pub(crate) fn check_boost_revision(
+        &self,
+        room: tinkle_sdk_storage::boosts::Room,
+        revision: u64,
+        record: bool,
+    ) -> Result<(), TinkleError> {
+        let mut seen = self.boost_revisions.lock().map_err(|_| closed())?;
+        if seen.get(&room).is_some_and(|&n| revision < n) {
+            return Err(closed());
+        }
+        if record {
+            if seen.len() >= LIMIT && !seen.contains_key(&room) {
+                return Err(closed());
+            }
+            seen.insert(room, revision);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fence_management(&self) {
+        self.management_changes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     // Withholding and cancellation remain effective even during a late bind.
     pub(crate) fn discloses(update: &p::Update) -> bool {
         match &update.change {
@@ -140,6 +166,10 @@ impl LiveActivity {
     }
 
     pub(crate) fn clear(&self) {
+        self.fence_management();
+        if let Some(rooms) = self.boost_status.get() {
+            rooms.invalidate_all();
+        }
         self.state.send_modify(|state| {
             state.prune();
             state.actors.clear();
@@ -171,8 +201,35 @@ impl LiveActivity {
 
     // A fresh socket must supply a fresh disclosure after an access withdrawal.
     pub(crate) fn withdraw(&self, entries: &[p::Update]) {
+        if entries.iter().any(|u| {
+            matches!(
+                &u.change,
+                Some(
+                    Change::ChatMemberPermissionsChanged(_)
+                        | Change::ChatMembersChanged(_)
+                        | Change::ChatSettingsChanged(_)
+                        | Change::ChatChanged(_)
+                        | Change::ChatRemoved(_)
+                        | Change::ConversationAccessChanged(_)
+                        | Change::DialogRemoved(_)
+                        | Change::BoostStatusChanged(_)
+                )
+            )
+        }) {
+            self.fence_management();
+        }
+        if let Some(rooms) = self.boost_status.get() {
+            rooms.hints(entries);
+        }
         for entry in entries {
             match &entry.change {
+                Some(Change::BoostStatusChanged(v)) => {
+                    if let Some(room) =
+                        crate::chats::boost_selector(v.target).filter(|_| v.revision > 0)
+                    {
+                        let _ = self.check_boost_revision(room, v.revision, true);
+                    }
+                }
                 Some(Change::ConversationAccessChanged(v)) => {
                     if let Some(t) = v.target.and_then(|t| t.kind) {
                         self.deny(&tinkle_sdk_schema::target_key_for(&t));

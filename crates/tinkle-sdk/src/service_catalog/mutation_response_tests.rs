@@ -3,6 +3,116 @@ use crate::session_review_tests::mutation_response as wire;
 use wire::{joined, message, scalar};
 
 #[test]
+fn read_acknowledgments_accept_only_a_single_boolean_or_omitted_false() {
+    let access = message(27, message(1, scalar(2, 7)));
+    let withdrawal = p::Update::decode(access.as_slice()).unwrap();
+    let siblings = joined([message(2, message(999, [])), message(2, access)]);
+    for method in [
+        m::MARK_HISTORY_READ,
+        m::READ_THREAD,
+        m::READ_MENTIONS,
+        m::READ_REACTIONS,
+    ] {
+        for ok in [vec![], scalar(1, 0), scalar(1, 1)] {
+            validate(method, &joined([ok, siblings.clone()])).unwrap();
+        }
+        for bad in [
+            joined([scalar(1, 0), scalar(1, 1)]),
+            joined([scalar(1, 1), scalar(1, 0)]),
+            joined([scalar(1, 1), scalar(1, 1)]),
+            joined([scalar(1, 0), scalar(1, 0)]),
+            scalar(1, 2),
+            message(1, [1]),
+            scalar(999, 1),
+        ] {
+            assert!(matches!(validate(method, &bad), Err(TinkleError::Codec(_))));
+            let bytes = joined([bad, siblings.clone()]);
+            assert!(matches!(
+                validate(method, &bytes),
+                Err(TinkleError::Codec(_))
+            ));
+            assert_eq!(
+                channel_negatives(method, &bytes),
+                std::slice::from_ref(&withdrawal),
+                "{method}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chat_receipts_reject_invalid_fields_but_recover_independent_withdrawals() {
+    let access = message(27, message(1, scalar(2, 7)));
+    let item = message(2, joined([scalar(1, 9), scalar(2, 1)]));
+    let removal = message(3, joined([message(1, scalar(1, 7)), item]));
+    let expected = [&access, &removal].map(|v| p::Update::decode(v.as_slice()).unwrap());
+    let wide = (1_u64 << 32) + 1;
+    let history = p::DeleteHistoryResponse {
+        success: true,
+        offset: 1,
+        operation_id: "11111111-1111-4111-8111-111111111111".into(),
+        completed: Some(false),
+        processed_count: u64::MAX,
+        updates: vec![],
+    }
+    .encode_to_vec();
+    let edit = message(1, joined([scalar(1, 9), scalar(18, 3)]));
+    for (method, tag, good) in [
+        (m::DELETE_HISTORY, 6, history),
+        (m::DELETE_MESSAGES, 2, scalar(1, 1)),
+        (m::SET_MESSAGE_PIN, 2, scalar(1, 1)),
+        (m::UNPIN_ALL_MESSAGES, 2, scalar(1, 1)),
+        (m::SET_DRAFT, 1, vec![]),
+        (m::SET_DIALOG_PIN, 1, vec![]),
+        (m::MOVE_DIALOG_TO_SPACE, 1, vec![]),
+        (m::EDIT_MESSAGE, 4, edit),
+    ] {
+        let name = format!(".tinkle.v1.{}Response", method.rsplit('/').next().unwrap());
+        let updates = descriptor(&name)
+            .unwrap()
+            .field
+            .iter()
+            .find(|f| f.name() == "updates")
+            .unwrap();
+        assert_eq!(updates.number() as u32, tag, "{method}");
+        let with_siblings = |receipt| {
+            joined([
+                message(tag, &access),
+                receipt,
+                message(tag, message(999, [])),
+                message(tag, &removal),
+            ])
+        };
+        validate(method, &good).unwrap();
+        validate(method, &with_siblings(good.clone())).unwrap();
+        let mut invalid = duplicates(&name, &good);
+        invalid.push(joined([good, scalar(999, 1)]));
+        match method {
+            m::DELETE_HISTORY => invalid.extend([scalar(1, 2), scalar(2, wide), scalar(4, 2)]),
+            m::DELETE_MESSAGES | m::UNPIN_ALL_MESSAGES => invalid.push(scalar(1, wide)),
+            m::SET_MESSAGE_PIN => invalid.push(scalar(1, 2)),
+            m::EDIT_MESSAGE => invalid.extend([
+                message(1, scalar(13, wide)),
+                message(1, scalar(16, 999)),
+                message(1, scalar(19, 2)),
+                message(1, message(7, scalar(2, wide))),
+                message(3, joined([scalar(1, 7), scalar(1, 8)])),
+            ]),
+            // Dialog receipts have no success scalar: field one is repeated Update.
+            _ => invalid.extend([scalar(1, 1), scalar(2, 1)]),
+        }
+        for (i, bad) in invalid.into_iter().enumerate() {
+            let bytes = with_siblings(bad);
+            assert!(
+                matches!(validate(method, &bytes), Err(TinkleError::Codec(_))),
+                "{method} case {i}"
+            );
+            assert_eq!(channel_negatives(method, &bytes), expected, "{method}");
+        }
+    }
+}
+
+#[test]
 fn ordinary_selectors_preserve_only_independent_negatives() {
     let dm = message(1, scalar(1, 7));
     let room = message(1, scalar(2, 8));

@@ -31,6 +31,14 @@ for arguments, ordering, and limits.
 | `TinkleClient` | `local_chat_page`, `search_local_chats` | `LocalChatPage` |
 | `TinkleClient` | `search_local_messages` with `LocalMessageSearch` | `LocalMessagePage` |
 | `TinkleClient` | [`local_recent_reactions`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalRecentReactions` |
+| `TinkleClient` | [`local_billing_summary`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalBillingSummary` |
+| `TinkleClient` | [`local_daily_tray`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalDailyTray` |
+| `TinkleClient` | [`local_call_lists`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalCallLists` |
+| `TinkleClient` | [`local_sticker_library`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalStickerLibrary` |
+| `TinkleClient` | [`local_boost_policy`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalBoostPolicy` |
+| `TinkleClient` | [`local_boost_inventory`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalBoostInventory` |
+| `Chat` | [`local_boost_status`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalBoostStatus` |
+| `Chat` | [`local_boost_contributors`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalBoostContributors` |
 | `Chat` | `local_summary` | `LocalChatPage` |
 | `Chat` | `local_messages` | `ChatHistorySnapshot` |
 | `Chat` | `local_message_page` | `LocalMessagePage` |
@@ -46,6 +54,62 @@ An admission or storage error is not an empty result.
 including duplicates. Do not compact the list or infer deletion from an absent
 slot. After a [channel command](native-workflows.md#channel-history-and-live-activity),
 reread `Chat.localReadState` for markers and repeat the lookup for visibility.
+
+`TinkleClient.localBoostPolicy()` returns an optional allowance and the
+revision to compare with `subscribeChatRevisions`. Show an unknown allowance
+as unavailable, not zero. Never use it to enable an assignment or a pin.
+
+`TinkleClient.localBoostInventory()` uses that same observation revision.
+Preserve its separate unsigned 64-bit `ownerRevision`. If absent the inventory
+is unknown. A known revision without `expiresAt` confirms no slot. Otherwise
+the slot is available if both room IDs are absent, or assigned to exactly one
+of `groupId` and `channelId`. Never infer permission from the assigned room.
+
+`Chat.localBoostStatus(channel:)` selects a group (`false`) or a channel
+(`true`). Compare the local `revision` with the chat observation. Preserve
+`roomRevision` and `activeBoostCount` as unsigned 64-bit values. When the
+room status is unknown both are absent, as is `sharedPinLimit`. A known
+count of zero does not imply permission to change pins.
+
+`Chat.localBoostContributors(channel:)` reads a [management window](chat-queries.md#boost-contributors).
+Pass `nil` to `requestBoostContributors(channel:after:)` to start or the displayed
+`pageBasis` to advance. `requestBoostLookup(channel:userId:)` checks one account
+without requesting a page. Both requests return without identities. On a chat
+revision, replace the display from the local read, including absent fields.
+
+`TinkleClient.localBillingSummary()` returns independently optional
+[coverage and history](chat-queries.md#private-billing-history). On a new
+revision replace both, including `nil`. Keep original settlement, linked
+refund and current coverage separate. A historical store payment does
+not grant Premium. No list, receipt, checkout or restoration RPC originates
+from this read.
+
+`TinkleClient.localDailyTray()` reads the current viewer's ordered Daily rings.
+`authors == nil` means unknown, not an empty feed. Discard the entire ordering
+when the first `expiresAtMillis` is reached or the session ends. A fresh
+`subscribeChatRevisions` delivery can supply another local observation. Neither
+a badge nor the absence of a badge authorizes a Daily, Post or file read.
+
+`TinkleClient.localCallLists()` reads the owner's terminal history and the
+current Returning session's active direct calls. Either list can be unknown.
+History distinguishes direct and group IDs even at the same numeric value.
+Active rows are display data only. Recheck participation, endpoint and lifetime
+in the explicit command workflow. Neither attachment nor local paging starts
+discovery, signaling, ringing or capture.
+
+`TinkleClient.localStickerLibrary()` returns the ordered `installed` packs,
+sticker-only `recent` items and `favorites`. Each list is independently optional. An absent
+list is unknown or withheld; a present empty list is confirmed empty. A pack
+without `stickers` is a preview only. Keep both pack kinds in the returned
+order for reordering. Preserve unsigned `packRevision` and `version` exactly.
+Use `subscribeChatRevisions` to reread committed changes. File identifiers are
+not download permissions and the query never starts a preview request.
+When the last disclosure disappears, Rust deletes the renderable media.
+It retains a scoped [comparison digest](../crates/tinkle-sdk-storage/src/updates/stickers/clocks.rs)
+of the authored preview and metadata. A later thumbnail revision cannot
+change those fields. An upgrade can backfill from still-visible media,
+not recover bytes withdrawn by an older build. Existing identity and
+revision floors continue to apply in either case.
 
 `TinkleClient.searchLocalMessages`, `MessageThread.localMessages`, and
 `TinkleClient.localRecentReactions` work offline. A miss does not request

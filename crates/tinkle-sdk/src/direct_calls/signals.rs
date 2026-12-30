@@ -1,9 +1,12 @@
 //! Per-peer (not per-account) receive and send positions. A host completion can
 //! consume only the one outstanding effect from this particular lane.
-use super::{invalid, Commands};
+use super::{conflict, invalid, Commands, EndpointState};
 use crate::TinkleError;
 use prost::Message;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc,
+};
 use tinkle_sdk_schema::proto as p;
 use tokio::sync::Mutex;
 
@@ -15,6 +18,7 @@ pub struct Lane {
     session: p::CallSession,
     caller_id: i64,
     callee_id: i64,
+    video: bool,
     limit: usize,
     closed: AtomicBool,
     cursor: Mutex<Cursor>,
@@ -36,6 +40,45 @@ pub enum Effect {
     },
 }
 
+/// A release, reselection or competing publication invalidates the original
+/// preparation. Never recapture the current selection after a network wait.
+struct Preparation<'a> {
+    commands: &'a Commands,
+    call: i64,
+    revision: i64,
+    peer: &'a AtomicU64,
+    incarnation: u64,
+}
+
+impl Preparation<'_> {
+    fn current(&self) -> Result<(), TinkleError> {
+        self.commands.check_active()?;
+        if self.peer.load(Ordering::Acquire) != self.incarnation {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
+    async fn check(&self) -> Result<(), TinkleError> {
+        self.current()?;
+        let selection = self.commands.row().await?;
+        if selection.revision != self.revision || selection.selected != Some(self.call) {
+            return Err(conflict());
+        }
+        self.current()
+    }
+
+    fn advance(&mut self) -> Result<(), TinkleError> {
+        self.current()?;
+        let next = self.incarnation.checked_add(1).ok_or_else(conflict)?;
+        self.peer
+            .compare_exchange(self.incarnation, next, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| conflict())?;
+        self.incarnation = next;
+        Ok(())
+    }
+}
+
 impl Commands {
     /// A socket-local admission is consumed once. Restoring a selected ID cannot authorize
     /// resuming an engine with unknown cursors, even on the same account and device.
@@ -45,9 +88,21 @@ impl Commands {
         previous: Option<p::CallSession>,
         repair: bool,
     ) -> Result<Option<Lane>, TinkleError> {
-        if self.selected().await? != Some(call) || call <= 0 {
+        self.check_active()?;
+        let socket = self.client.bound_send_generation().ok_or_else(conflict)?;
+        let incarnation = socket.direct_peer.load(Ordering::Acquire);
+        let selection = self.row().await?;
+        if selection.selected != Some(call) || call <= 0 {
             return Err(invalid());
         }
+        let mut preparation = Preparation {
+            commands: &self,
+            call,
+            revision: selection.revision,
+            peer: &socket.direct_peer,
+            incarnation,
+        };
+        preparation.current()?;
         let api = self.client.calls();
         let row = api
             .get_call(p::GetCallRequest {
@@ -56,72 +111,134 @@ impl Commands {
             .await?
             .call
             .ok_or_else(invalid)?;
-        if row.call_id != call
-            || ![row.caller_id, row.callee_id].contains(&self.owner)
-            || row.profile != 1
-            || !matches!(
-                row.state,
-                Some(p::call::State::Connecting(_) | p::call::State::Active(_))
-            )
-        {
+        preparation.check().await?;
+        if row.call_id != call || !super::valid_call_identity(&row, self.owner) {
             return Err(invalid());
         }
+        super::control::check_endpoint_lifetime(&row)?;
         let read = || api.get_call_connection(p::GetCallConnectionRequest { call_id: call });
         let mut connection = read().await?.connection.ok_or_else(invalid)?;
+        preparation.check().await?;
         let current = connection.session.clone().ok_or_else(invalid)?;
         if current.call_id != call || current.generation == 0 || current.session_id.is_empty() {
             return Err(invalid());
         }
         if let Some(old) = &previous {
             if old.call_id != call
+                || old.generation == 0
+                || old.session_id.is_empty()
                 || current.generation < old.generation
                 || current.generation == old.generation && current != *old
             {
                 return Err(invalid());
             }
-            if old == &current && !repair {
-                return Ok(None);
-            }
         }
-        let fresh = self
-            .client
-            .bound_send_generation()
-            .ok_or_else(invalid)?
-            .fresh_direct_call
-            .compare_exchange(call, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
-        if previous.as_ref() == Some(&current) || previous.is_none() && !fresh {
-            // A lost CAS response or competing restart is resolved by reading, never by a second CAS.
-            let _ = api
+        let restart = {
+            let slot = socket.fresh_direct_call.lock().map_err(|_| conflict())?;
+            preparation.current()?;
+            if let Some((id, revision, state)) = slot
+                .as_ref()
+                .filter(|(_, rev, _)| *rev >= selection.revision)
+            {
+                if *id != call || *revision != selection.revision {
+                    return Err(conflict());
+                }
+                match state {
+                    EndpointState::Dial { peer, media }
+                        if row.caller_id == self.owner
+                            && row.callee_id == *peer
+                            && row.requested_media == *media =>
+                    {
+                        false
+                    }
+                    EndpointState::Answer(before, accepted)
+                        if super::follows(before, &row) && accepted == &current =>
+                    {
+                        false
+                    }
+                    EndpointState::Installed(before, issued)
+                        if super::follows(before, &row)
+                            && (current.generation > issued.generation
+                                || &current == issued
+                                    && previous.as_ref().is_none_or(|s| s == issued)) =>
+                    {
+                        if previous.as_ref() == Some(&current) && !repair {
+                            return Ok(None);
+                        }
+                        current.generation == issued.generation
+                    }
+                    _ => return Err(conflict()),
+                }
+            } else {
+                // A caller-supplied older session is not continuity. A restored
+                // selection has no trusted receive or report cursors.
+                true
+            }
+        };
+        if restart || previous.as_ref() == Some(&current) && repair {
+            super::control::check_endpoint_lifetime(&row)?;
+            // Even cancellation after dispatch could leave the old generation
+            // replaced. Retire it before the CAS, never restore or repeat it.
+            preparation.advance()?;
+            let restart = api
                 .restart_call_connection(p::RestartCallConnectionRequest {
                     session: Some(current.clone()),
                 })
                 .await;
+            preparation.check().await?;
+            let issued = match restart {
+                Ok(reply) => Some(
+                    reply
+                        .connection
+                        .and_then(|c| c.session)
+                        .ok_or_else(invalid)?,
+                ),
+                // A competing CAS or an ambiguous reply permits a current
+                // private read, never a second restart or overriding a denial.
+                Err(e)
+                    if e.is_unknown_outcome()
+                        || e.code() == syntra_core::ErrorCode::Aborted
+                        || matches!(e, TinkleError::Codec(_)) =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            };
             connection = read().await?.connection.ok_or_else(invalid)?;
+            preparation.check().await?;
             if !connection.session.as_ref().is_some_and(|s| {
-                s.call_id == call && s.generation > current.generation && !s.session_id.is_empty()
+                s.call_id == call
+                    && s.generation > current.generation
+                    && !s.session_id.is_empty()
+                    && issued.as_ref().is_none_or(|expected| expected == s)
             }) {
                 return Err(invalid());
             }
         }
         let session = connection.session.clone().ok_or_else(invalid)?;
         let cfg = api.get_call_configuration(Default::default()).await?;
+        preparation.check().await?;
         let limit = cfg.max_signal_bytes.min(1_048_576) as usize;
-        if !connection.relay_only || limit == 0 {
+        super::control::check_endpoint_lifetime(&row)?;
+        super::check_relays(&connection)?;
+        if limit == 0 {
             return Err(invalid());
         }
-        let incarnation = self
-            .client
-            .bound_send_generation()
-            .ok_or_else(invalid)?
-            .direct_peer
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
+        {
+            let mut slot = socket.fresh_direct_call.lock().map_err(|_| conflict())?;
+            preparation.advance()?;
+            *slot = Some((
+                call,
+                selection.revision,
+                EndpointState::Installed(row, session.clone()),
+            ));
+        }
         Ok(Some(Lane {
-            incarnation,
+            incarnation: preparation.incarnation,
             media: Default::default(),
             caller_id: row.caller_id,
             callee_id: row.callee_id,
+            video: row.requested_media == 2,
             commands: self,
             connection,
             session,
@@ -140,14 +257,21 @@ impl Lane {
         cam: bool,
     ) -> Result<Option<Report>, TinkleError> {
         self.check()?;
+        if cam && !self.video {
+            return Err(invalid());
+        }
         self.media
             .lock()
             .map_err(|_| invalid())?
             .plan(change, mic, cam)
     }
     pub async fn deliver(&self, report: &Report) -> Result<(), TinkleError> {
+        self.check()?;
+        // Consume before the first await: losing the waiter is not permission
+        // to resubmit an observation, even if no reply was received.
+        self.media.lock().map_err(|_| invalid())?.claim(report)?;
         let result = self
-            .report_media(report.sequence, report.mic, report.cam)
+            .send_media(report.sequence, report.mic, report.cam)
             .await;
         self.media
             .lock()
@@ -159,15 +283,7 @@ impl Lane {
         self.media.lock().map_or(true, |m| m.stop_required(report))
     }
     pub async fn observe_connection(&self, state: i32) -> Result<(), TinkleError> {
-        if !(1..=4).contains(&state) {
-            return Err(invalid());
-        }
-        let seq = {
-            let mut ledger = self.media.lock().map_err(|_| invalid())?;
-            ledger.connection = ledger.connection.checked_add(1).ok_or_else(invalid)?;
-            ledger.connection
-        };
-        self.report_connection(seq, state).await
+        self.send_connection(None, state).await
     }
     pub fn on_socket(&self, commands: &Commands) -> bool {
         self.check().is_ok()
@@ -192,6 +308,22 @@ impl Lane {
         camera: bool,
     ) -> Result<(), TinkleError> {
         self.check()?;
+        if camera && !self.video {
+            return Err(invalid());
+        }
+        self.media
+            .lock()
+            .map_err(|_| invalid())?
+            .explicit(sequence)?;
+        self.send_media(sequence, microphone, camera).await
+    }
+    async fn send_media(
+        &self,
+        sequence: u64,
+        microphone: bool,
+        camera: bool,
+    ) -> Result<(), TinkleError> {
+        self.check()?;
         self.commands
             .client
             .calls()
@@ -204,10 +336,29 @@ impl Lane {
                 }),
             })
             .await?;
+        if self.media.lock().map_err(|_| invalid())?.sequence != sequence {
+            return Err(conflict());
+        }
         self.check()
     }
     pub async fn report_connection(&self, sequence: u64, state: i32) -> Result<(), TinkleError> {
+        self.send_connection(Some(sequence), state).await
+    }
+    async fn send_connection(&self, sequence: Option<u64>, state: i32) -> Result<(), TinkleError> {
         self.check()?;
+        if !(1..=4).contains(&state) {
+            return Err(invalid());
+        }
+        let sequence = {
+            let mut ledger = self.media.lock().map_err(|_| invalid())?;
+            let next = match sequence {
+                Some(n) if n > ledger.connection => n,
+                Some(_) => return Err(invalid()),
+                None => ledger.connection.checked_add(1).ok_or_else(invalid)?,
+            };
+            ledger.connection = next;
+            next
+        };
         self.commands
             .client
             .calls()
@@ -217,16 +368,33 @@ impl Lane {
                 state,
             })
             .await?;
+        if self.media.lock().map_err(|_| invalid())?.connection != sequence {
+            return Err(conflict());
+        }
         self.check()
     }
     pub fn previous(&self, owner: i64, call: i64) -> Result<p::CallSession, TinkleError> {
+        self.check()?;
         if self.commands.owner != owner || self.session.call_id != call {
             return Err(invalid());
         }
         Ok(self.session.clone())
     }
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release)
+        self.closed.store(true, Ordering::Release);
+        // Close also fences a preparation still waiting on this lane. Closing
+        // an older handle must not advance the newer lane's incarnation.
+        if let (Some(socket), Some(next)) = (
+            self.commands.client.bound_send_generation(),
+            self.incarnation.checked_add(1),
+        ) {
+            let _ = socket.direct_peer.compare_exchange(
+                self.incarnation,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
     pub fn check(&self) -> Result<(), TinkleError> {
         if self.closed.load(Ordering::Acquire)
@@ -240,13 +408,14 @@ impl Lane {
         {
             return Err(invalid());
         }
-        self.commands.store.check().map_err(|_| super::conflict())
+        self.commands.check_active()
     }
     pub fn caller(&self) -> bool {
         self.caller_id == self.commands.owner
     }
     pub fn connection(&self) -> Result<Vec<u8>, TinkleError> {
         self.check()?;
+        super::check_relays(&self.connection)?;
         Ok(self.connection.encode_to_vec())
     }
     pub async fn send(&self, bytes: Vec<u8>) -> Result<(), TinkleError> {
@@ -376,7 +545,7 @@ impl Lane {
         c.accept(position)?;
         // Retain applied before attempting ACK. On uncertainty next() re-lists and only re-ACKs.
         match self.ack(position).await {
-            Err(e) if transient(&e) || matches!(e, TinkleError::Codec(_)) => Ok(()),
+            Err(e) if transient(&e) || matches!(e, TinkleError::Codec(_)) => self.check(),
             r => r,
         }
     }
@@ -389,6 +558,7 @@ pub enum MediaChange {
     Reconcile,
 }
 pub struct Report {
+    lane: Arc<()>,
     sequence: u64,
     source: Option<usize>,
     mic: bool,
@@ -396,12 +566,35 @@ pub struct Report {
 }
 #[derive(Default)]
 struct MediaLedger {
+    // Identity is local to this exact lane, not an account, socket or sequence.
+    lane: Arc<()>,
     connection: u64,
     sequence: u64,
+    pending: Option<u64>,
     sources: [u64; 2],
     dirty: bool,
 }
 impl MediaLedger {
+    fn claim(&mut self, report: &Report) -> Result<(), TinkleError> {
+        if !Arc::ptr_eq(&self.lane, &report.lane) || self.pending != Some(report.sequence) {
+            return Err(invalid());
+        }
+        self.pending = None;
+        Ok(())
+    }
+
+    /// Explicit full-state observations share the managed media high-water mark.
+    fn explicit(&mut self, sequence: u64) -> Result<(), TinkleError> {
+        if sequence <= self.sequence {
+            return Err(invalid());
+        }
+        self.sequence = sequence;
+        self.sources = [sequence; 2];
+        self.pending = None;
+        self.dirty = false;
+        Ok(())
+    }
+
     fn plan(
         &mut self,
         change: MediaChange,
@@ -416,6 +609,7 @@ impl MediaLedger {
             MediaChange::Reconcile => None,
         };
         self.sequence = self.sequence.checked_add(1).ok_or_else(invalid)?;
+        self.pending = Some(self.sequence);
         if let Some(s) = source {
             self.sources[s] = self.sequence
         } else if matches!(change, MediaChange::Stopped) {
@@ -428,6 +622,7 @@ impl MediaLedger {
         }
         self.dirty = false;
         Ok(Some(Report {
+            lane: self.lane.clone(),
             sequence: self.sequence,
             source,
             mic,
@@ -442,8 +637,9 @@ impl MediaLedger {
         }
     }
     fn stop_required(&self, r: &Report) -> bool {
-        r.source
-            .is_some_and(|s| self.sources[s] == r.sequence && [r.mic, r.cam][s])
+        Arc::ptr_eq(&self.lane, &r.lane)
+            && r.source
+                .is_some_and(|s| self.sources[s] == r.sequence && [r.mic, r.cam][s])
     }
 }
 impl Cursor {

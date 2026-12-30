@@ -116,7 +116,8 @@ impl Sending<'_> {
         else {
             tinkle_sdk_schema::wire::validate_request(A::METHOD, &payload)
                 .map_err(|_| SendError::InvalidRequest)?;
-            let job = Self::persist_action_scoped(scope, job_id, &request, payload.clone()).await?;
+            let job =
+                Self::persist_action_scoped(scope, job_id, &request, payload.clone(), None).await?;
             // A concurrent discard/reinsert between insert and read must not change the result.
             check(&job)?;
             return Ok(job);
@@ -149,21 +150,21 @@ impl Sending<'_> {
             .run_action::<A>(&bound, job, false, false, Some(token))
             .await;
         cancel.0 = None;
-        result.map_err(|mut error| {
-            // The peer may echo private source metadata in its diagnostic.
-            if let SendError::Rpc(TinkleError::Syntra(syntra_core::SyntraError::Rpc {
-                message,
-                ..
-            })) = &mut error
-            {
-                *message = "visual action failed".into();
-            }
-            error
-        })
+        result.map_err(redact_error)
     }
 }
 
-fn check_owner(scope: &Scope, owner: i64) -> Result<(), SendError> {
+pub(super) fn redact_error(mut error: SendError) -> SendError {
+    // The peer may echo private source metadata in its diagnostic.
+    if let SendError::Rpc(TinkleError::Syntra(syntra_core::SyntraError::Rpc { message, .. })) =
+        &mut error
+    {
+        *message = "visual action failed".into();
+    }
+    error
+}
+
+pub(super) fn check_owner(scope: &Scope, owner: i64) -> Result<(), SendError> {
     let client = &scope.client;
     client.transfer_application_fence()?;
     let _install = client

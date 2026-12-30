@@ -3,10 +3,14 @@
 //! The host must drain v1 writers and check the original protected slots. A present item
 //! has no deployment provenance: keep it intact and use `LegacyCheck::Unknown`, including
 //! on read errors. Never reconstruct a retry from caller arguments or a room list.
-use super::{valid_key, Coordinator};
-use crate::TinkleError;
+use super::{refused, snapshot, valid_key, CallScope, Coordinator, Watch};
+use crate::{sending::direct::group_calls::retained, TinkleError};
 use prost::Message;
+use std::future::{poll_fn, Future};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tinkle_sdk_schema::methods::{
+    callsservice, channelsservice::GET_PARTICIPANT, messagesservice::GET_CHATS,
+};
 use tinkle_sdk_schema::proto::{self as p, room_query_target::Room};
 
 const YEAR_MS: i64 = 365 * 86_400_000;
@@ -82,17 +86,21 @@ struct Evidence {
 }
 
 impl Evidence {
+    fn call(&self) -> Option<i64> {
+        match self.request.as_ref()? {
+            Request::Create(_) => self.created_call,
+            Request::Start(r) => Some(r.group_call_id),
+            Request::Cancel(r) => Some(r.group_call_id),
+            Request::Invite(r) => Some(r.group_call_id),
+            Request::End(r) => Some(r.group_call_id),
+        }
+    }
     fn validate(&self, room: Room, owner: i64) -> Result<(), TinkleError> {
         if !(1..1 << 48).contains(&self.created_ms) {
             return Err(invalid());
         }
         let key_matches = |k: &str| {
-            valid_key(k)
-                && k.starts_with(&format!(
-                    "{:08x}-{:04x}-",
-                    self.created_ms >> 16,
-                    self.created_ms & 0xffff
-                ))
+            crate::direct_calls::timestamp(k).ok() == Some(self.created_ms as u64) && valid_key(k)
         };
         let valid = match self.request.as_ref().ok_or_else(invalid)? {
             Request::Create(r) => {
@@ -148,6 +156,21 @@ fn invalid() -> TinkleError {
 }
 fn changed() -> TinkleError {
     TinkleError::Sync("room call management changed".into())
+}
+fn state(call: &p::GroupCall) -> Result<Outcome, TinkleError> {
+    use p::group_call::State::*;
+    Ok(match call.state.ok_or_else(invalid)? {
+        ScheduledFor(_) => Outcome::Scheduled,
+        StartedAt(_) => Outcome::Live,
+        CancelledAt(_) => Outcome::Cancelled,
+        EndedAt(_) => Outcome::Ended,
+    })
+}
+fn visible(watch: &Option<Watch>) -> Result<(), TinkleError> {
+    if let Some(watch) = watch {
+        watch.check()?;
+    }
+    Ok(())
 }
 fn now_ms() -> Result<i64, TinkleError> {
     let n = SystemTime::now()
@@ -209,16 +232,52 @@ impl Management {
             room: Some(self.room),
         })
     }
-    async fn replace(&self, rev: i64, e: Option<&Evidence>) -> Result<i64, TinkleError> {
+    async fn replace(
+        &self,
+        rev: i64,
+        e: Option<&Evidence>,
+        watch: Option<Watch>,
+    ) -> Result<i64, TinkleError> {
         let bytes = e.map(Message::encode_to_vec);
         let (channel, id) = match self.room {
             Room::ChatId(id) => (false, id),
             Room::ChannelId(id) => (true, id),
         };
         self.membership
-            .journal(move |j| j.replace_management(channel, id, rev, bytes))
+            .journal(move |j| {
+                visible(&watch).map_err(|_| tinkle_sdk_storage::StorageError::IntentConflict)?;
+                j.replace_management(channel, id, rev, bytes)
+            })
             .await
     }
+    /// Inspect the complete original response before a nested decoder can
+    /// combine duplicate fields into a manager grant. No user sidecar is published.
+    async fn read_exact<T: Message + Default>(
+        &self,
+        method: &'static str,
+        request: impl Message,
+    ) -> Result<T, TinkleError> {
+        let token = crate::CancelToken::new();
+        let mut read = std::pin::pin!(self.membership.client.call_initialized(
+            method,
+            request.encode_to_vec(),
+            30_000,
+            &token,
+        ));
+        let bytes = poll_fn(|cx| {
+            self.membership.check()?;
+            read.as_mut().poll(cx)
+        })
+        .await?;
+        self.membership.check()?;
+        let rpc = tinkle_sdk_schema::methods::RPC_INVENTORY
+            .iter()
+            .find(|rpc| rpc.path == method)
+            .ok_or_else(invalid)?;
+        crate::service_catalog::mutation_response::exact_fields(rpc.output_type, &bytes)?;
+        T::decode(bytes.as_slice()).map_err(|_| invalid())
+    }
+
     async fn authorize(&self) -> Result<(), TinkleError> {
         self.membership.check()?;
         if self.legacy == LegacyCheck::Unknown {
@@ -226,29 +285,35 @@ impl Management {
                 "legacy group management is query-only".into(),
             ));
         }
-        let client = &self.membership.client;
         let owner = self.membership.owner;
         let allowed = match self.room {
             Room::ChatId(id) => {
-                let reply = client
-                    .messages()
-                    .get_chats(p::GetChatsRequest { chat_ids: vec![id] })
+                let reply: p::GetChatsResponse = self
+                    .read_exact(GET_CHATS, p::GetChatsRequest { chat_ids: vec![id] })
                     .await?;
-                reply.chats.iter().any(|c| {
-                    c.chat_id == id && c.owner_id == owner && c.chat_type() == p::ChatType::Group
-                })
+                matches!(reply.chats.as_slice(), [c] if c.chat_id == id
+                    && c.owner_id == owner && c.chat_type() == p::ChatType::Group)
             }
             Room::ChannelId(channel_id) => {
-                let reply = client
-                    .channels()
-                    .get_participant(p::GetParticipantRequest {
-                        channel_id,
-                        user_id: owner,
-                    })
+                let reply: p::GetParticipantResponse = self
+                    .read_exact(
+                        GET_PARTICIPANT,
+                        p::GetParticipantRequest {
+                            channel_id,
+                            user_id: owner,
+                        },
+                    )
                     .await?;
                 reply.participant.is_some_and(|v| {
-                    let granted = v.role()==p::ChannelParticipantRole::Owner || (v.role()==p::ChannelParticipantRole::Admin && v.admin_scopes.is_some_and(|a| a.manage_video_chats));
-                    granted && matches!(v.user.and_then(|u|u.user_type), Some(p::user::UserType::Data(d)) if d.id==owner)
+                    use p::ChannelParticipantRole::{Admin, Owner};
+                    let granted = v.role() == Owner
+                        || (v.role() == Admin
+                            && v.admin_scopes.is_some_and(|a| a.manage_video_chats));
+                    granted
+                        && v.banned_rights.is_none()
+                        && matches!(v.user.and_then(|u|u.user_type),
+                            Some(p::user::UserType::Data(d)) if d.id == owner
+                                && d.deleted != Some(true) && d.bot != Some(true))
                 })
             }
         };
@@ -257,32 +322,15 @@ impl Management {
         }
         self.membership.check()
     }
-    async fn lookup(&self, id: i64) -> Result<(Outcome, u64), TinkleError> {
+    async fn lookup(&self, id: i64) -> Result<p::GroupCall, TinkleError> {
         if id <= 0 {
             return Err(invalid());
         }
-        self.membership.check()?;
-        let r = self
-            .membership
-            .client
-            .calls()
-            .get_group_call(p::GetGroupCallRequest { group_call_id: id })
-            .await?;
-        self.membership.check()?;
-        let c = r
-            .group_call
-            .filter(|c| c.group_call_id == id && c.target == self.target() && c.revision > 0)
-            .ok_or_else(invalid)?;
-        use p::group_call::State::*;
-        Ok((
-            match c.state.ok_or_else(invalid)? {
-                ScheduledFor(_) => Outcome::Scheduled,
-                StartedAt(_) => Outcome::Live,
-                CancelledAt(_) => Outcome::Cancelled,
-                EndedAt(_) => Outcome::Ended,
-            },
-            c.revision,
-        ))
+        let (call, _) = self.membership.live(id).await?;
+        if call.target != self.target() {
+            return Err(invalid());
+        }
+        Ok(call)
     }
     /// Dispatch only against the room version the caller reviewed. No implicit retry.
     pub async fn confirm(&self, command: Command) -> Result<Outcome, TinkleError> {
@@ -294,7 +342,20 @@ impl Management {
         if self.pending() {
             return Err(changed());
         }
+        let watch = match command {
+            Command::Invite { call, .. }
+            | Command::Start { call, .. }
+            | Command::Cancel { call, .. } => {
+                if call <= 0 {
+                    return Err(invalid());
+                }
+                Some(self.membership.watch(call))
+            }
+            _ => None,
+        };
         self.authorize().await?;
+        visible(&watch)?;
+        let mut observed = None;
         let now = now_ms()?;
         let key = || crate::direct_calls::new_key(now as u64);
         let (request, shown_revision) = match command {
@@ -326,8 +387,10 @@ impl Management {
                 if user <= 0 || user == self.membership.owner || revision == 0 {
                     return Err(invalid());
                 }
-                let (state, rev) = self.lookup(call).await?;
-                if !matches!(state, Outcome::Scheduled | Outcome::Live) || rev != revision {
+                let current = self.lookup(call).await?;
+                if !matches!(state(&current)?, Outcome::Scheduled | Outcome::Live)
+                    || current.revision != revision
+                {
                     return Err(changed());
                 }
                 (
@@ -343,13 +406,15 @@ impl Management {
                 if revision == 0 {
                     return Err(invalid());
                 }
-                let (state, rev) = self.lookup(call).await?;
-                if rev < revision {
+                let current = self.lookup(call).await?;
+                visible(&watch)?;
+                if current.revision < revision {
                     return Err(changed());
                 }
-                if state != Outcome::Scheduled || rev != revision {
-                    return Ok(state);
+                if state(&current)? != Outcome::Scheduled || current.revision != revision {
+                    return state(&current);
                 }
+                observed = Some(current);
                 (
                     if matches!(command, Command::Start { .. }) {
                         Request::Start(p::StartScheduledGroupCallRequest {
@@ -371,8 +436,9 @@ impl Management {
             shown_revision,
             created_call: None,
         };
-        let rev = self.replace(self.revision, Some(&e)).await?;
-        self.resolve(e, rev, true).await
+        visible(&watch)?;
+        let rev = self.replace(self.revision, Some(&e), watch.clone()).await?;
+        self.resolve(e, rev, true, watch, observed).await
     }
     /// Claim exactly this handle's evidence. Unkeyed transitions are *never* reissued here.
     /// End recovery only reads GetGroupCall under current disclosure authority; only a
@@ -380,11 +446,23 @@ impl Management {
     pub async fn recover(&self) -> Result<Outcome, TinkleError> {
         let _writer = self.membership.writer()?;
         let e = self.pending.clone().ok_or_else(changed)?;
+        let watch = e.call().map(|id| {
+            // An invitation can already be terminal on an exact replay.
+            // Its original ID is still private and subject to current access.
+            if matches!(e.request, Some(Request::Invite(_))) {
+                self.membership
+                    .generation
+                    .call_visibility
+                    .watch(CallScope::Review(id))
+            } else {
+                self.membership.watch(id)
+            }
+        });
         if !matches!(e.request, Some(Request::End(_))) {
             self.authorize().await?;
         }
-        let rev = self.replace(self.revision, Some(&e)).await?;
-        self.resolve(e, rev, false).await
+        let rev = self.replace(self.revision, Some(&e), watch.clone()).await?;
+        self.resolve(e, rev, false, watch, None).await
     }
 
     // Only a definite rejection of the *first* keyed send rules out a prior remote commit.
@@ -394,9 +472,9 @@ impl Management {
         first: bool,
         result: Result<T, TinkleError>,
     ) -> Result<T, TinkleError> {
-        if let Err(e @ TinkleError::Syntra(syntra_core::error::SyntraError::Rpc { .. })) = &result {
-            if first && !e.is_unknown_outcome() {
-                self.replace(rev, None).await?;
+        if let Err(e) = &result {
+            if first && refused(e) && self.membership.check().is_ok() {
+                self.replace(rev, None, None).await?;
             }
         }
         result
@@ -406,31 +484,70 @@ impl Management {
         mut e: Evidence,
         mut rev: i64,
         first: bool,
+        mut watch: Option<Watch>,
+        observed: Option<p::GroupCall>,
     ) -> Result<Outcome, TinkleError> {
         self.membership.check()?;
+        visible(&watch)?;
         let calls = self.membership.client.calls();
         let outcome = match e.request.as_ref().ok_or_else(invalid)? {
             Request::Create(r) => {
                 let id = match e.created_call {
                     Some(id) => id,
                     None => {
-                        let reply = calls.create_group_call(r.clone()).await;
+                        let reply = if first {
+                            calls.create_group_call(r.clone()).await
+                        } else {
+                            retained::<p::CreateGroupCallResponse>(
+                                &self.membership.client,
+                                callsservice::CREATE_GROUP_CALL,
+                                &r.encode_to_vec(),
+                            )
+                            .await
+                        };
                         let id = self.keyed_reply(rev, first, reply).await?.group_call_id;
                         if id <= 0 {
                             return Err(invalid());
                         }
+                        watch = Some(self.membership.watch(id));
                         e.created_call = Some(id);
-                        rev = self.replace(rev, Some(&e)).await?;
+                        // Retain the accepted ID even when disclosure is withdrawn.
+                        rev = self.replace(rev, Some(&e), None).await?;
                         id
                     }
                 };
-                self.lookup(id).await?.0
+                visible(&watch)?;
+                let call = self.lookup(id).await?;
+                if call.creator_user_id != self.membership.owner {
+                    return Err(invalid());
+                }
+                // A scheduled call may already have started or terminated. An
+                // immediate call cannot be scheduled or cancelled.
+                match call.state {
+                    Some(p::group_call::State::ScheduledFor(at)) if Some(at) != r.scheduled_for => {
+                        return Err(invalid())
+                    }
+                    Some(p::group_call::State::CancelledAt(_)) if r.scheduled_for.is_none() => {
+                        return Err(invalid())
+                    }
+                    _ => state(&call)?,
+                }
             }
             Request::Invite(r) => {
-                if !first && self.lookup(r.group_call_id).await?.1 < e.shown_revision {
+                if !first && self.lookup(r.group_call_id).await?.revision < e.shown_revision {
                     return Err(changed());
                 }
-                let reply = calls.invite_group_call_participants(r.clone()).await;
+                visible(&watch)?;
+                let reply = if first {
+                    calls.invite_group_call_participants(r.clone()).await
+                } else {
+                    retained::<p::InviteGroupCallParticipantsResponse>(
+                        &self.membership.client,
+                        callsservice::INVITE_GROUP_CALL_PARTICIPANTS,
+                        &r.encode_to_vec(),
+                    )
+                    .await
+                };
                 let ids = self.keyed_reply(rev, first, reply).await?.invitation_ids;
                 match ids.as_slice() {
                     [id] if *id > 0 => Outcome::Invited(*id),
@@ -439,40 +556,57 @@ impl Management {
             }
             Request::End(r) => {
                 // Retained legacy evidence is query-only, regardless of the caller's path.
-                let (state, current) = self.lookup(r.group_call_id).await?;
+                let current = self.lookup(r.group_call_id).await?;
                 // Even a successful command reply or a newer live snapshot cannot
                 // clear uncertainty: an admitted End may still be executing remotely.
-                if state != Outcome::Ended || current <= e.shown_revision {
+                if state(&current)? != Outcome::Ended || current.revision <= e.shown_revision {
                     return Err(changed());
                 }
                 Outcome::Ended
             }
             request => {
-                let id = match request {
-                    Request::Start(r) => {
-                        if first {
-                            let _ = calls.start_scheduled_group_call(*r).await;
-                        }
-                        r.group_call_id
+                let id = e.call().ok_or_else(invalid)?;
+                let result = match request {
+                    Request::Start(r) if first => {
+                        calls.start_scheduled_group_call(*r).await.map(|_| ())
                     }
-                    Request::Cancel(r) => {
-                        if first {
-                            let _ = calls.cancel_scheduled_group_call(*r).await;
-                        }
-                        r.group_call_id
+                    Request::Cancel(r) if first => {
+                        calls.cancel_scheduled_group_call(*r).await.map(|_| ())
                     }
+                    Request::Start(_) | Request::Cancel(_) => Ok(()),
                     _ => return Err(invalid()),
                 };
-                let (state, current) = self.lookup(id).await?;
-                if current < e.shown_revision
-                    || (current == e.shown_revision && state != Outcome::Scheduled)
+                if self.membership.check().is_err() {
+                    result?;
+                    return Err(changed());
+                }
+                // Cancel itself may invalidate the original watch. Require a
+                // fresh read for the winner, never replay the transition.
+                let read = self.membership.watch(id);
+                let current = self.lookup(id).await?;
+                let outcome = state(&current)?;
+                if observed
+                    .as_ref()
+                    .is_some_and(|before| !snapshot::follows(before, &current))
+                    || current.revision < e.shown_revision
+                    || (current.revision == e.shown_revision && outcome != Outcome::Scheduled)
+                    || (outcome == Outcome::Scheduled && !result.as_ref().is_err_and(refused))
                 {
                     return Err(changed());
                 }
-                state
+                if matches!(outcome, Outcome::Cancelled | Outcome::Ended) {
+                    watch = Some(read);
+                }
+                outcome
             }
         };
-        self.replace(rev, None).await?;
+        visible(&watch)?;
+        if !matches!(e.request, Some(Request::End(_))) {
+            self.authorize().await?;
+            visible(&watch)?;
+        }
+        self.replace(rev, None, watch.clone()).await?;
+        visible(&watch)?;
         Ok(outcome)
     }
 }

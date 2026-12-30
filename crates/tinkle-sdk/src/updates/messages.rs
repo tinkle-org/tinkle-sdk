@@ -2,29 +2,16 @@
 //! notification and reply delivery are independent of recipient progress.
 use super::*;
 use p::update::Change;
+use tinkle_sdk_schema::methods::messagesservice::GET_MESSAGES;
 use tinkle_sdk_storage::DialogCacheFence;
 
-pub(super) fn valid_marker(x: &p::MessageChanged) -> bool {
-    #[cfg(tinkle_async_actions)]
-    if (x.change_kind() == p::TargetChangeKind::Representation)
-        != x.representation_revision.is_some()
-        || x.representation_revision == Some(0)
-    {
-        return false;
-    }
-    true
-}
+#[cfg(test)]
+#[path = "process_death_tests.rs"]
+mod process_death;
 
 impl Page {
     pub(super) fn pin_target(hint: &p::MessagePinsChanged) -> Result<String, TinkleError> {
-        let mut seen = HashSet::new();
-        if hint.thread_root_id.is_some_and(|id| id <= 0)
-            || hint.message_ids.len() > tinkle_sdk_schema::MAX_MESSAGE_IDS_PER_REQUEST
-            || hint
-                .message_ids
-                .iter()
-                .any(|&id| id <= 0 || !seen.insert(id))
-        {
+        if !crate::response_updates::valid_pins(hint) {
             return Err(invalid());
         }
         key(hint.target)
@@ -47,6 +34,127 @@ impl Page {
 }
 
 impl Client {
+    /// Shared by recipient pages and deferred room markers. A refusal is not
+    /// an empty disclosure; only a validated reply can establish omissions.
+    pub(super) async fn exact_messages(
+        &self,
+        owner: i64,
+        key: &str,
+        ids: &[i64],
+        budget: usize,
+    ) -> Result<(tinkle_sdk_storage::CacheOps, Vec<i64>, usize), TinkleError> {
+        let target = parse_target_key(key)?;
+        let request = p::GetMessagesRequest {
+            target: Some(target),
+            message_ids: ids.to_vec(),
+        };
+        self.check_owner_read(Some(owner))?;
+        self.cache_read_admission(GET_MESSAGES, &format!("user:{owner}"))?;
+        let wire = self.update_rpc(GET_MESSAGES, &request).await?;
+        let remaining = budget.checked_sub(wire.len()).ok_or_else(invalid)?;
+        crate::service_catalog::mutation_response::exact_fields(
+            ".tinkle.v1.GetMessagesResponse",
+            &wire,
+        )?;
+        let reply = p::GetMessagesResponse::decode(&*wire).map_err(|_| invalid())?;
+        let mut missing = ids.to_vec();
+        for m in &reply.messages {
+            let index = missing
+                .iter()
+                .position(|id| *id == m.message_id)
+                .ok_or_else(invalid)?;
+            missing.remove(index);
+            if !matches!(m.body_revision, Some(1..))
+                || !crate::chats::engagement::valid_engagement(m)
+            {
+                return Err(invalid());
+            }
+        }
+        let ops = crate::chats::history_ops(owner, target, key, &reply.messages, &[], &[])?;
+        Ok((ops, missing, remaining))
+    }
+
+    /// Coalesce chat pins and non-channel markers by conversation. The journal
+    /// still owns mutations; an exact omission only retires the old disclosure.
+    pub(super) async fn refresh_message_selectors(
+        &self,
+        page: &mut Page,
+        mut pos: Position,
+        owner: i64,
+        mut chats: std::collections::BTreeMap<String, std::collections::BTreeSet<i64>>,
+    ) -> Result<Position, TinkleError> {
+        use tinkle_sdk_schema::MAX_MESSAGE_IDS_PER_REQUEST;
+
+        let mut groups = HashSet::new();
+        let mut channels = HashSet::new();
+        for (key, id) in std::mem::take(&mut page.applied.exact) {
+            if page.access.contains(&key) {
+                continue;
+            }
+            if let Some(p::target::Kind::ChatId(room)) = parse_target_key(&key)?.kind {
+                // Unknown rooms retain the existing durable channel obligation.
+                if !groups.contains(&room) && !channels.contains(&room) {
+                    let group = self
+                        .cloud_db(move |db| {
+                            Ok(db
+                                .get_chat(&format!("user:{owner}"), room)?
+                                .as_ref()
+                                .and_then(crate::chats::is_channel)
+                                == Some(false))
+                        })
+                        .await?;
+                    if group {
+                        groups.insert(room);
+                    } else {
+                        channels.insert(room);
+                    }
+                }
+                if channels.contains(&room) {
+                    page.applied.exact.push((key, id));
+                    continue;
+                }
+            }
+            chats.entry(key).or_default().insert(id);
+        }
+        let mut budget = 2 * 1024 * 1024;
+        for (key, ids) in chats {
+            let target = parse_target_key(&key)?;
+            if target.kind == Some(p::target::Kind::UserId(owner)) {
+                return Err(invalid());
+            }
+            page.repair(key.clone());
+            if page.access.contains(&key) {
+                continue;
+            }
+            let ids: Vec<_> = ids.into_iter().collect();
+            for batch in ids.chunks(MAX_MESSAGE_IDS_PER_REQUEST) {
+                let (ops, missing, remaining) =
+                    self.exact_messages(owner, &key, batch, budget).await?;
+                budget = remaining;
+                let disclosed = missing.len() != batch.len();
+                if !missing.is_empty() {
+                    // Do not publish an earlier positive sibling after a current miss.
+                    page.applied.messages.retain(|(t, ops)| {
+                        t != &key || !ops.messages.iter().any(|m| missing.contains(&m.message_id))
+                    });
+                    let caller = self.background_clone();
+                    let scope = key.clone();
+                    pos = self
+                        .cloud_db(move |db| {
+                            pos.withhold_exact_messages(db, &scope, &missing, || {
+                                caller.check_owner_read(Some(owner)).is_ok()
+                            })
+                        })
+                        .await?;
+                }
+                if disclosed {
+                    page.applied.messages.push((key.clone(), ops));
+                }
+            }
+        }
+        Ok(pos)
+    }
+
     /// Before foreground discovery starts, run only explicitly requested targets.
     /// The foreground owner takes over the same queue, never a second reader.
     pub(in crate::client) async fn supervise_message_repairs(&self) {
@@ -142,16 +250,27 @@ impl Client {
                 timeout(PAGE_TIME, self.restore_history_heads(&mut page)).await,
                 Ok(Ok(()))
             ) {
-                let (_, head) = page.applied.restored.pop().ok_or_else(invalid)?;
                 let q = pass.clone();
                 let scope = deployment.to_owned();
                 let caller = self.background_clone();
                 self.cloud_db(move |db| {
-                    q.restore_message_access(db, &scope, &proof, &head, || {
+                    let current = || {
                         caller
                             .check_owner_read(None)
                             .is_ok_and(|id| q.principal == format!("user:{id}"))
-                    })
+                    };
+                    match (
+                        page.applied.restored.as_slice(),
+                        page.applied.hidden.as_slice(),
+                    ) {
+                        ([(target, head)], []) if target == &w.target => {
+                            q.restore_message_access(db, &scope, &proof, head, current)
+                        }
+                        ([], [target]) if target == &w.target => {
+                            q.finish_hidden_access(db, &scope, &proof, current)
+                        }
+                        _ => Err(StorageError::CacheScopeChanged),
+                    }
                 })
                 .await?;
             } else {
@@ -226,6 +345,112 @@ impl Client {
         Ok(Some((owner, proof)))
     }
 
+    /// Only confirmed removals and access withdrawals can outlive the receiving socket.
+    #[cfg(tinkle_async_actions)]
+    pub(in crate::client) async fn persist_reply_withdrawals(
+        &self,
+        owner: i64,
+        proof: &DialogCacheFence,
+        entries: &[p::Update],
+    ) -> Result<(), TinkleError> {
+        let generation = self.bound_transfer_generation().ok_or_else(invalid)?;
+        let scope = generation.message_deployment.get().ok_or_else(invalid)?;
+        let db = self.sqlite_storage().ok_or_else(invalid)?;
+        if generation
+            .account_incarnation
+            .get()
+            .is_some_and(|&n| n != proof.incarnation())
+            || generation
+                .profile
+                .get()
+                .is_some_and(|p| p.owner != owner || !Arc::ptr_eq(&p.db, &db))
+        {
+            return Err(crate::cache_read::closed());
+        }
+        for chunk in entries.chunks(100) {
+            let mut page = Page::new(format!("user:{owner}"));
+            let mut rooms = Vec::new();
+            for entry in chunk {
+                if let Some(Change::ChatRemoved(v)) = &entry.change {
+                    if v.chat_id > 0 {
+                        rooms.push(v.chat_id);
+                    }
+                    continue;
+                }
+                if let Some(
+                    change @ (Change::MessagesRemoved(_) | Change::ConversationAccessChanged(_)),
+                ) = &entry.change
+                {
+                    // Invalid selectors are not authority, even on an otherwise valid reply.
+                    let _ = page.project(change.clone(), &self.cloud_namespace);
+                }
+            }
+            if page.applied.messages.is_empty() && page.access.is_empty() && rooms.is_empty() {
+                continue;
+            }
+            let pending = Arc::new((page.applied.messages, page.access, rooms));
+            let mut delay = Duration::from_millis(10);
+            loop {
+                let guard = self.checkpoint_save.clone().lock_owned().await;
+                let db = db.clone();
+                let fence = proof.clone().for_message_repair();
+                let deployment = scope.clone();
+                let generation = generation.clone();
+                let caller = self.background_clone();
+                let work = pending.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    let current = || {
+                        generation.profile.get().map_or_else(
+                            // A Returning client may have no protected provider. Its
+                            // admitted negative still belongs to the original source,
+                            // principal and cache, not to the lifetime of the socket.
+                            || {
+                                generation.returning
+                                    && !caller.authorization.is_signed_out()
+                                    && caller.retirement.revision() == generation.source_revision
+                            },
+                            |p| {
+                                !p.revoked.is_cancelled()
+                                    && caller.retirement.current().is_some_and(|b| {
+                                        b.profile.get().is_some_and(|active| Arc::ptr_eq(active, p))
+                                    })
+                            },
+                        )
+                    };
+                    if !current() {
+                        return Err(StorageError::CacheScopeChanged);
+                    }
+                    if !work.2.is_empty() {
+                        fence.withdraw_reply_chats(&db, &work.2, current)?;
+                    }
+                    if !work.0.is_empty() || !work.1.is_empty() {
+                        fence.persist_message_withdrawals(
+                            &db,
+                            &deployment,
+                            &work.0,
+                            &work.1,
+                            current,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| invalid())?;
+                match result {
+                    Ok(()) => break,
+                    Err(StorageError::CacheScopeChanged) => return Err(crate::cache_read::closed()),
+                    Err(_) => {
+                        // No durable guard yet; keep admission bounded until storage recovers.
+                        sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(1));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn apply_message_updates(
         &self,
         proof: Option<(i64, DialogCacheFence)>,
@@ -233,7 +458,6 @@ impl Client {
         mgr: &SyncManager,
     ) {
         let Some((owner, proof)) = proof else { return };
-        let _ = self.engagement_hints(owner, &proof, entries).await;
         let unread = entries
             .iter()
             .filter_map(Self::unread_hint)
@@ -264,6 +488,7 @@ impl Client {
         }
         let mut overflow = page.access.len() > 100 || page.applied.messages.len() > 100;
         let mut budget = 2 * 1024 * 1024;
+        let mut projections = HashSet::new();
         for entry in entries {
             let Some(change) = &entry.change else {
                 continue;
@@ -275,11 +500,14 @@ impl Client {
                     | Change::MessageReactionsChanged(_)
                     | Change::PollChanged(_)
                     | Change::HistoryChanged(_)
-                    | Change::MessageChanged(_)
             ) {
                 continue;
             }
             let size = entry.encoded_len();
+            // Charge identical projections once, never conflating different bodies at one revision.
+            if !overflow && size <= 2 * 1024 * 1024 && !projections.insert(entry.encode_to_vec()) {
+                continue;
+            }
             if size > budget || page.applied.messages.len() + page.applied.targets.len() >= 100 {
                 overflow = true;
             }
@@ -290,7 +518,6 @@ impl Client {
                     Change::MessageReactionsChanged(x) => x.message.as_ref().and_then(|m| m.target),
                     Change::PollChanged(x) => x.message.as_ref().and_then(|m| m.target),
                     Change::HistoryChanged(x) => x.target,
-                    Change::MessageChanged(x) => x.target,
                     _ => None,
                 };
                 if let Ok(target) = key(target) {
@@ -304,19 +531,41 @@ impl Client {
                 continue;
             }
         }
+        drop(projections);
+        // Keep only selectors, not marker presentations. Bound dedup across
+        // storage batches by the reply decoder's maximum sibling count.
+        const MAX_MARKERS: usize = 4096;
+        let mut seen = HashSet::new();
+        for entry in entries {
+            let Some(Change::MessageChanged(m)) = &entry.change else {
+                continue;
+            };
+            if !valid_marker(m) {
+                continue;
+            }
+            let Ok(target) = key(m.target) else { continue };
+            if seen.len() < MAX_MARKERS && seen.insert((target.clone(), m.message_id)) {
+                page.applied.exact.push((target.clone(), m.message_id));
+            }
+            page.repair(target);
+        }
+        drop(seen);
         let mut applied = page.applied;
         if overflow {
             applied.messages.retain(|(target, ops)| {
                 if ops.messages.is_empty() {
                     return true;
                 }
-                applied.targets.push(target.clone());
+                if !applied.targets.contains(target) {
+                    applied.targets.push(target.clone());
+                }
                 false
             });
         }
         let messages_pending =
             !applied.messages.is_empty() || !applied.targets.is_empty() || !page.access.is_empty();
         if !messages_pending && unread.is_empty() {
+            let _ = self.engagement_hints(owner, &proof, entries).await;
             return;
         }
         let Ok(deployment) = self.recipient_deployment().await else {
@@ -358,8 +607,8 @@ impl Client {
                 if result.is_ok() {
                     break;
                 }
-                // Both durable paths failed. Apply backpressure while this
-                // generation is admitted, retaining the original proof.
+                // Neither queue accepted the batch. Keep backpressure and the
+                // original proof even when the independent withdrawal survived.
                 match self.check_owner_read(Some(owner)) {
                     Ok(_) | Err(TinkleError::SecureStore) => {}
                     Err(_) => return,
@@ -377,6 +626,7 @@ impl Client {
         if messages_pending {
             mgr.cloud_hints.fetch_add(1, Ordering::SeqCst);
         }
+        let _ = self.engagement_hints(owner, &proof, entries).await;
     }
 
     async fn message_incarnation_changed(&self, owner: i64, expected: u64) -> bool {

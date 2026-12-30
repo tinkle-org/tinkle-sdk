@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{recent_reactions::RecentReaction, sending::Scope, Client, SendError, TinkleError};
 use bytes::Bytes;
+use prost::Message;
 use std::collections::HashSet;
 use tinkle_sdk_schema::{methods::messagesservice as rpc, proto as p};
 use tinkle_sdk_storage::updates::EngagementRead;
@@ -185,6 +186,16 @@ pub(crate) fn valid_engagement(m: &p::Message) -> bool {
 
 pub(crate) fn valid_poll_change(m: &p::Message) -> bool {
     poll(m).is_some_and(|p| p.results.is_some()) && valid_engagement(m)
+}
+
+/// Compare opaque option identities in both directions, even without a cached poll.
+pub(crate) fn vote_matches(poll: &p::Poll, options: &[Bytes]) -> bool {
+    poll.results.as_ref().is_some_and(|r| {
+        r.results.iter().filter(|v| v.chosen).count() == options.len()
+            && r.results
+                .iter()
+                .all(|v| v.chosen == options.contains(&v.option))
+    })
 }
 
 fn binding(cache: &Cache<'_>, key: &str, message_id: i64, poll: &p::Poll) -> String {
@@ -383,14 +394,9 @@ impl Chat {
             save_to_recents: save_to_recents.then_some(true),
             ..Default::default()
         };
-        crate::community::engagement::replace(
-            self,
-            &self.client,
-            self.scope.owner,
-            subject,
-            request,
-        )
-        .await?;
+        let prepared =
+            crate::community::engagement::prepare(&self.client, self.scope.owner, request).await?;
+        crate::community::engagement::replace(self, self.scope.owner, subject, prepared).await?;
         self.scope.check(&self.client)?;
         Ok(())
     }
@@ -430,51 +436,55 @@ impl Chat {
         let repair = self
             .reserve_engagement(&caller, &subject, EngagementRead::Poll)
             .await?;
-        let result = async {
-            subject.check(&caller, &scope)?;
+        let owner = self.scope.owner;
+        let target = subject.message.target;
+        let (method, request) = if closing {
+            (
+                rpc::CLOSE_POLL,
+                p::ClosePollRequest { target, message_id }.encode_to_vec(),
+            )
+        } else {
+            (
+                rpc::SEND_VOTE,
+                p::SendVoteRequest {
+                    target,
+                    message_id,
+                    options: subject.options.clone(),
+                }
+                .encode_to_vec(),
+            )
+        };
+        let commit = async |reply: p::Message| {
             let old = poll(&subject.message).ok_or(SendError::InvalidRequest)?;
-            let target = subject.message.target;
-            let reply = if closing {
-                caller
-                    .messages()
-                    .close_poll(p::ClosePollRequest { target, message_id })
-                    .await
-                    .map(|r| r.message)
-            } else {
-                caller
-                    .messages()
-                    .send_vote(p::SendVoteRequest {
-                        target,
-                        message_id,
-                        options: subject.options.clone(),
-                    })
-                    .await
-                    .map(|r| r.message)
-            }
-            .map_err(rejected)?
-            .ok_or(SendError::Conflict)?;
             let current = poll(&reply).ok_or(SendError::Conflict)?;
-            let results = current.results.as_ref().ok_or(SendError::Conflict)?;
             if !same_poll(old, current)
-                || (closing && !current.closed)
-                || (!closing
-                    && results
-                        .results
-                        .iter()
-                        .any(|r| r.chosen != subject.options.contains(&r.option)))
+                || (closing && (!current.closed || current.results.is_none()))
+                || (!closing && !vote_matches(current, &subject.options))
             {
                 return Err(SendError::Conflict);
             }
-            let ops = subject.reply_ops(self.scope.owner, &reply)?;
+            let ops = subject.reply_ops(owner, &reply)?;
             subject.check(&caller, &scope)?;
+            let origin = caller.background_clone();
+            let original = scope.clone();
+            let (live, _waiter) = oneshot::channel::<()>();
+            let fence = subject.fence;
             scope
-                .store(move |db, _, _| subject.fence.commit_engagement(db, &ops, None))
-                .await?;
-            Ok(())
-        }
+                .store(move |db, _, _| {
+                    fence.commit_engagement_fenced(db, &ops, None, || {
+                        !live.is_closed()
+                            && original.check().is_ok()
+                            && origin.check_read_owner(owner).is_ok()
+                    })
+                })
+                .await
+        };
+        let result = Box::pin(crate::community::engagement::send_checked(
+            &caller, owner, &scope, method, request, commit,
+        ))
         .await;
         repair.complete(result).await?;
-        active(&caller)?;
+        delivered(&caller, owner, &scope).await?;
         self.scope.check(&self.client)?;
         Ok(())
     }
@@ -512,16 +522,27 @@ impl Chat {
         let namespace = deployment.clone();
         let origin = caller.background_clone();
         let db = caller.sqlite_storage().ok_or(SendError::NoStorage)?;
-        let serial = caller
-            .cloud_db(move |db| {
-                fence.reserve_engagement_read(db, &namespace, &key, id, read, || {
-                    active(&origin).is_ok()
-                })
-            })
-            .await?;
+        let caller = caller.background_clone();
+        let (ready, reserved) = oneshot::channel();
         let (done, receipt) = oneshot::channel();
         let finish = tokio::spawn(async move {
             let _keep = (permit, producer, dispatch);
+            // Own the write even if the caller is dropped while SQLite is busy.
+            let reservation = caller
+                .cloud_db(move |db| {
+                    fence.reserve_engagement_dispatch(db, &namespace, &key, id, read, || {
+                        active(&origin).is_ok()
+                    })
+                })
+                .await;
+            let serial = match reservation {
+                Ok(serial) => serial,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return Ok(());
+                }
+            };
+            let _ = ready.send(Ok(()));
             let committed = tokio::select! { biased;
                 result = receipt => result.unwrap_or(false),
                 _ = socket.closed.cancelled() => false,
@@ -535,9 +556,12 @@ impl Chat {
                 .await;
                 Ok(())
             } else {
-                repair.rearm_with_engagement(Some((id, read))).await
+                repair.rearm_with_engagement(Some((id, read))).await?;
+                super::read_db(move || proof.release_rearmed_dispatch(&db, &deployment, serial))
+                    .await
             }
         });
+        reserved.await.map_err(|_| SendError::ScopeChanged)??;
         Ok(EngagementRepair { done, finish })
     }
 }
@@ -602,6 +626,33 @@ impl Subject {
         ops.dialogs.clear();
         Ok(ops)
     }
+}
+
+// Cleanup and sibling delivery both wait after commit. A cache wipe need not
+// replace the socket or change the account, so check the original incarnation too.
+pub(crate) async fn delivered(caller: &Client, owner: i64, scope: &Scope) -> Result<(), SendError> {
+    let db = caller.sqlite_storage().ok_or(SendError::NoStorage)?;
+    let inc = scope.cache_incarnation();
+    if super::read_db(move || db.cache_principal_incarnation(&format!("user:{owner}"))).await?
+        != inc
+    {
+        return Err(SendError::ScopeChanged);
+    }
+    scope.check()?;
+    caller
+        .check_read_owner(owner)
+        .map_err(|_| SendError::ScopeChanged)
+}
+
+#[cfg(test)]
+pub(crate) async fn held_revision(
+    gates: (
+        super::Arc<tokio::sync::Notify>,
+        super::Arc<tokio::sync::Notify>,
+    ),
+    sub: &super::ChatRevisionSubscription,
+) -> Result<Option<super::ChatRevision>, TinkleError> {
+    super::snapshots::tests::HOLD.scope(gates, sub.next()).await
 }
 
 pub(crate) fn active(caller: &Client) -> Result<(), SendError> {

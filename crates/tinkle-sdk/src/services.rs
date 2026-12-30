@@ -46,7 +46,7 @@ fn ids(values: &[i64], max: usize, empty: bool) -> Result<(), TinkleError> {
 }
 
 /// Exact-set APIs reject duplicate identifiers instead of normalizing caller order/content.
-fn distinct_ids(values: &[i64], max: usize, empty: bool) -> Result<(), TinkleError> {
+pub(crate) fn distinct_ids(values: &[i64], max: usize, empty: bool) -> Result<(), TinkleError> {
     ids(values, max, empty)?;
     require(
         values
@@ -461,7 +461,28 @@ where
     Req: Message,
     Resp: Message + Default,
 {
-    call_with_withdrawals(client, method, req, timeout_ms, &mut Vec::new()).await
+    Box::pin(call_with_withdrawals(
+        client,
+        method,
+        req,
+        timeout_ms,
+        &mut Vec::new(),
+    ))
+    .await
+}
+
+/// Bound a local wait, never the handoff of received withdrawals to their owner.
+pub(crate) async fn preflight<T>(
+    budget: &syntra_runtime::elapsed::ElapsedDeadline,
+    token: &crate::CancelToken,
+    capture: impl std::future::Future<Output = Result<T, TinkleError>>,
+) -> Result<T, TinkleError> {
+    use syntra_core::SyntraError;
+    tokio::select! { biased;
+        _ = budget.expired() => Err(SyntraError::DeadlineExceeded("call budget elapsed".into()).into()),
+        _ = token.cancelled() => Err(SyntraError::Cancelled("call cancelled".into()).into()),
+        result = Box::pin(capture) => result,
+    }
 }
 
 /// Keep independently framed negatives available to the original fenced reply owner
@@ -473,23 +494,75 @@ pub(crate) async fn call_with_withdrawals<Req: Message, Resp: Message + Default>
     timeout_ms: u32,
     withdrawals: &mut Vec<p::Update>,
 ) -> Result<Resp, TinkleError> {
+    let (response, ()) =
+        call_checked(client, method, req, timeout_ms, withdrawals, |_| Ok(())).await?;
+    Ok(response)
+}
+
+/// The scoped owner has additional evidence (e.g. the selected edit revision).
+/// Check it before publishing any directory sidecars from the original wire.
+pub(crate) async fn call_checked<Req: Message, Resp: Message + Default, T>(
+    client: &Client,
+    method: &str,
+    req: &Req,
+    timeout_ms: u32,
+    withdrawals: &mut Vec<p::Update>,
+    check: impl FnOnce(&mut Resp) -> Result<T, TinkleError>,
+) -> Result<(Resp, T), TinkleError> {
     if method.starts_with("/tinkle.v1.MessagesService/") && req.encoded_len() > 262144 {
         return Err(TinkleError::Codec(
             "Messages request exceeds payload budget".into(),
         ));
     }
+    if (tinkle_sdk_schema::methods::is_channel_command(method)
+        || tinkle_sdk_schema::methods::is_bot_setting(method)
+        || crate::publications::owns(method)
+        || tinkle_sdk_schema::methods::is_social_edit(method)
+        || tinkle_sdk_schema::methods::is_boost_snapshot(method)
+        || tinkle_sdk_schema::methods::is_billing_operation(method)
+        || tinkle_sdk_schema::methods::is_direct_call_command(method)
+        || tinkle_sdk_schema::methods::is_call_control(method)
+        || crate::sending::direct::stickers::owns(method))
+        && req.encoded_len() > tinkle_sdk_schema::methods::UNARY_REQUEST_LIMIT
+    {
+        return Err(TinkleError::Codec("request exceeds service budget".into()));
+    }
     let mut buf = Vec::with_capacity(req.encoded_len());
     req.encode(&mut buf)
         .map_err(|e| TinkleError::Codec(format!("encode {method}: {e}")))?;
+    if let Some(command) = crate::sending::direct::command(method) {
+        let (_, checked) = Box::pin(crate::sending::direct::call(
+            client,
+            command,
+            crate::sending::direct::Payload::Typed(buf),
+            timeout_ms,
+            &crate::CancelToken::new(),
+            |bytes| {
+                let mut response = Resp::decode(bytes)
+                    .map_err(|_| TinkleError::Codec("inconsistent send receipt".into()))?;
+                let value = check(&mut response)?;
+                Ok((response, value))
+            },
+        ))
+        .await?;
+        return Ok(checked);
+    }
     let carrier = carriers::owns(method);
     let (budget, ingress) = if carrier {
         let budget = client.call_budget(timeout_ms)?;
-        let ingress = Box::pin(UserIngress::capture(client)).await?;
+        let ingress = preflight(
+            &budget,
+            &crate::CancelToken::new(),
+            UserIngress::capture(client),
+        )
+        .await?;
         (Some(budget), ingress)
     } else {
         (None, None)
     };
     let caller = ingress.as_ref().map_or(client, |value| value.caller());
+    let engagement = crate::community::engagement::Direct::capture(caller, method, &buf)?;
+    let content = ContentReceipt::capture(client, method, &buf)?;
     let remaining = budget
         .as_ref()
         .map(Client::remaining_timeout_ms)
@@ -497,10 +570,17 @@ pub(crate) async fn call_with_withdrawals<Req: Message, Resp: Message + Default>
         .unwrap_or(timeout_ms);
     let result = caller.call_raw(method, buf, remaining).await;
     let out = carriers::received(method, result, ingress.as_ref())?;
-    let response = crate::service_catalog::mutation_response::validate(method, &out)
+    let validation = match engagement {
+        Some(command) => command.validate(method, &out),
+        None => crate::service_catalog::mutation_response::validate(method, &out),
+    };
+    let (response, value) = validation
         .and_then(|()| {
-            Resp::decode(out.as_slice())
-                .map_err(|e| TinkleError::Codec(format!("decode {method}: {e}")))
+            let filtered = content.validate(method, &out)?;
+            let mut response = Resp::decode(filtered.as_deref().unwrap_or(&out))
+                .map_err(|e| TinkleError::Codec(format!("decode {method}: {e}")))?;
+            let value = check(&mut response)?;
+            Ok((response, value))
         })
         .inspect_err(|_| {
             carriers::retain_rejected(method, Some(&out), ingress.as_ref());
@@ -519,7 +599,138 @@ pub(crate) async fn call_with_withdrawals<Req: Message, Resp: Message + Default>
         ))
         .await;
     }
-    Ok(response)
+    Ok((response, value))
+}
+
+enum ContentReceipt {
+    History(String, Option<Option<u64>>),
+    Delete(usize),
+    Pin,
+    Clear,
+    Edit(Box<p::EditMessageRequest>, Option<i64>),
+    Other,
+}
+
+impl ContentReceipt {
+    fn capture(client: &Client, method: &str, bytes: &[u8]) -> Result<Self, TinkleError> {
+        use tinkle_sdk_schema::methods::messagesservice as m;
+        let invalid = |_| TinkleError::Codec("invalid content command".into());
+        Ok(match method {
+            m::DELETE_HISTORY => {
+                let req = p::DeleteHistoryRequest::decode(bytes).map_err(invalid)?;
+                Self::History(
+                    req.operation_id,
+                    client
+                        .command_cache
+                        .as_ref()
+                        .and_then(|c| c.history_progress),
+                )
+            }
+            m::DELETE_MESSAGES => {
+                let req = p::DeleteMessagesRequest::decode(bytes).map_err(invalid)?;
+                let ids: std::collections::HashSet<_> = req.message_ids.into_iter().collect();
+                Self::Delete(ids.len())
+            }
+            m::SET_MESSAGE_PIN => Self::Pin,
+            m::UNPIN_ALL_MESSAGES => Self::Clear,
+            m::EDIT_MESSAGE => {
+                let request = p::EditMessageRequest::decode(bytes).map_err(invalid)?;
+                let source = client
+                    .trust_source
+                    .try_read()
+                    .map_err(|_| crate::cache_read::closed())?;
+                let owner = match &*source {
+                    crate::TrustSource::Returning { enrollment, .. } => enrollment.active_user_id,
+                    _ => None,
+                };
+                Self::Edit(Box::new(request), owner)
+            }
+            _ => Self::Other,
+        })
+    }
+
+    // A negative acknowledgment is still a typed response, but only independent
+    // withdrawals may reach the ordinary router. Contradictions take its error path.
+    fn validate(self, method: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>, TinkleError> {
+        use crate::service_catalog::mutation_response::channel_negatives;
+        let invalid = |_| TinkleError::Codec("invalid content receipt".into());
+        match self {
+            Self::History(id, retained) => {
+                let mut r = p::DeleteHistoryResponse::decode(bytes).map_err(invalid)?;
+                if !r.success && bytes.is_empty() {
+                    return Ok(None); // Empty compatibility refusal grants nothing.
+                }
+                let matches = r.operation_id == id && (!r.success || r.completed.is_some());
+                // The retained owner classifies contradictions as Conflict, not an RPC error.
+                require(
+                    matches || retained.is_some(),
+                    "inconsistent history receipt",
+                )?;
+                if !matches
+                    || !r.success
+                    || retained.flatten().is_some_and(|n| r.processed_count < n)
+                {
+                    r.updates = channel_negatives(method, bytes);
+                    return Ok(Some(r.encode_to_vec()));
+                }
+            }
+            Self::Delete(count) => {
+                let r = p::DeleteMessagesResponse::decode(bytes).map_err(invalid)?;
+                require(
+                    usize::try_from(r.deleted_count).is_ok_and(|n| n <= count),
+                    "invalid deletion count",
+                )?;
+            }
+            Self::Pin => {
+                let mut r = p::SetMessagePinResponse::decode(bytes).map_err(invalid)?;
+                if !r.success {
+                    r.updates = channel_negatives(method, bytes);
+                    return Ok(Some(r.encode_to_vec()));
+                }
+            }
+            Self::Clear => {
+                let r = p::UnpinAllMessagesResponse::decode(bytes).map_err(invalid)?;
+                require(r.unpinned_count >= 0, "invalid unpin count")?;
+            }
+            Self::Edit(req, owner) => {
+                let r = p::EditMessageResponse::decode(bytes).map_err(invalid)?;
+                if let Some(body) = r.message {
+                    use p::MessageScheduledState::{NotScheduled, Pending, Sent, Unspecified};
+                    let scheduled = body.scheduled_state();
+                    let consistent = match p::MessageScheduledState::try_from(body.scheduled_state)
+                    {
+                        Ok(Pending) => {
+                            body.accept_seq.is_none() && matches!(body.schedule_date, Some(1..))
+                        }
+                        Ok(Sent) => {
+                            matches!(body.accept_seq, Some(1..))
+                                && matches!(body.schedule_date, Some(1..))
+                        }
+                        Ok(Unspecified | NotScheduled) => {
+                            matches!(body.accept_seq, Some(1..)) && body.schedule_date.is_none()
+                        }
+                        Err(_) => false,
+                    };
+                    require(
+                        consistent
+                            && (req.schedule_date.is_none() || scheduled == Pending)
+                            && body.from_id > 0
+                            && owner == Some(body.from_id),
+                        "invalid edit author or delivery state",
+                    )?;
+                    crate::chats::check_edit_patch(&req, &body)?;
+                } else {
+                    // Update-only compatibility replies are not body receipts.
+                    require(
+                        r.users.is_empty() && r.chats.is_empty(),
+                        "unbound edit sidecars",
+                    )?;
+                }
+            }
+            Self::Other => {}
+        }
+        Ok(None)
+    }
 }
 
 // The public facade reports this local validation failure as Codec. Only this
@@ -1028,6 +1239,13 @@ typed_methods! { Account, "AccountService",
     update_profile(UpdateProfileRequest) -> UpdateProfileResponse, "UpdateProfile", |r| { require(r.name.as_ref().is_none_or(|v| !v.trim().is_empty() && v.chars().count() <= 100) && r.about.as_ref().is_none_or(|v| v.chars().count() <= 500), "invalid profile")?; };
     update_username(UpdateUsernameRequest) -> UpdateUsernameResponse, "UpdateUsername", |r| { require(r.username.len() <= 64, "invalid username")?; };
     validate_username(ValidateUsernameRequest) -> ValidateUsernameResponse, "ValidateUsername", |r| { require(!r.username.is_empty() && r.username.len() <= 64, "invalid username")?; };
+    get_profile_photos(GetProfilePhotosRequest) -> GetProfilePhotosResponse, "GetProfilePhotos", |r| { require(r.user_id.is_none_or(|v| v > 0), "invalid profile user")?; };
+    select_profile_photo(SelectProfilePhotoRequest) -> SelectProfilePhotoResponse, "SelectProfilePhoto", |r| { require(r.photo_id > 0 && r.expected_revision > 0, "gallery photo/revision required")?; };
+    delete_profile_photo(DeleteProfilePhotoRequest) -> DeleteProfilePhotoResponse, "DeleteProfilePhoto", |r| { require(r.photo_id > 0 && r.expected_revision > 0, "gallery photo/revision required")?; };
+}
+
+#[cfg(not(tinkle_async_actions))]
+typed_methods! { Account, "AccountService",
     set_profile_photo(SetProfilePhotoRequest) -> SetProfilePhotoResponse, "SetProfilePhoto", |r| {
         require(r.expected_revision > 0, "gallery revision required")?;
         let source = r.source.as_ref().ok_or_else(|| TinkleError::Codec("profile photo source required".into()))?;
@@ -1035,12 +1253,21 @@ typed_methods! { Account, "AccountService",
         let m = source.metadata.as_ref().ok_or_else(|| TinkleError::Codec("photo metadata required".into()))?;
         require(m.width > 0 && m.height > 0 && m.width <= 4096 && m.height <= 4096 && !m.animated && (1..=2).contains(&m.format), "invalid photo metadata")?;
         validation(m.validation.as_ref())?; source_thumbnail!(source, 160)?;
-        #[cfg(not(tinkle_async_actions))]
         require(source.variants.len() <= 1 && source.variants.iter().all(|v| v.role==1 && v.file_id!=source.file_id && v.width.is_some_and(|n|(1..=160).contains(&n)) && v.height.is_some_and(|n|(1..=160).contains(&n))), "invalid profile thumbnail")?;
     };
-    get_profile_photos(GetProfilePhotosRequest) -> GetProfilePhotosResponse, "GetProfilePhotos", |r| { require(r.user_id.is_none_or(|v| v > 0), "invalid profile user")?; };
-    select_profile_photo(SelectProfilePhotoRequest) -> SelectProfilePhotoResponse, "SelectProfilePhoto", |r| { require(r.photo_id > 0 && r.expected_revision > 0, "gallery photo/revision required")?; };
-    delete_profile_photo(DeleteProfilePhotoRequest) -> DeleteProfilePhotoResponse, "DeleteProfilePhoto", |r| { require(r.photo_id > 0 && r.expected_revision > 0, "gallery photo/revision required")?; };
+}
+
+#[cfg(tinkle_async_actions)]
+impl Account<'_> {
+    /// Submit once. The SDK consumes sibling updates and returns only the checked receipt.
+    pub async fn set_profile_photo(
+        &self,
+        request: p::SetProfilePhotoRequest,
+    ) -> Result<p::SetProfilePhotoResponse, TinkleError> {
+        self.client
+            .call_set_profile_photo(request.encode_to_vec(), 30_000, &crate::CancelToken::new())
+            .await
+    }
 }
 
 /// Sticker and custom-emoji catalog and owner authoring on the authenticated channel.
@@ -1103,7 +1330,7 @@ pub(crate) fn asset(source: Option<&p::StickerAssetSource>, kind: i32) -> Result
 }
 
 /// Short names are ASCII identifiers, case-insensitive on the server.
-fn pack_name(name: &str) -> Result<(), TinkleError> {
+pub(crate) fn pack_name(name: &str) -> Result<(), TinkleError> {
     require(
         (5..=32).contains(&name.len())
             && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
@@ -1143,7 +1370,7 @@ typed_methods! { Stickers, "StickersService",
     delete_pack(DeletePackRequest) -> DeletePackResponse, "DeletePack", |r| { require(r.pack_id > 0 && r.expected_revision > 0, "invalid pack revision")?; };
     add_pack_asset(AddPackAssetRequest) -> AddPackAssetResponse, "AddPackAsset", |r| { require(r.pack_id > 0 && r.asset_id > 0 && r.asset_version > 0 && r.expected_revision > 0, "invalid pack/asset version")?; };
     remove_pack_asset(RemovePackAssetRequest) -> RemovePackAssetResponse, "RemovePackAsset", |r| { require(r.pack_id > 0 && r.asset_id > 0 && r.expected_revision > 0, "invalid pack revision/asset")?; };
-    reorder_pack_assets(ReorderPackAssetsRequest) -> ReorderPackAssetsResponse, "ReorderPackAssets", |r| { require(r.pack_id > 0 && r.expected_revision > 0, "invalid pack revision")?; distinct_ids(&r.asset_ids, 120, true)?; };
+    reorder_pack_assets(ReorderPackAssetsRequest) -> ReorderPackAssetsResponse, "ReorderPackAssets", |r| { require(r.pack_id > 0 && r.expected_revision > 0, "invalid pack revision")?; distinct_ids(&r.asset_ids, 100, true)?; };
     publish_pack(PublishPackRequest) -> PublishPackResponse, "PublishPack", |r| { require(r.pack_id > 0 && r.expected_revision > 0, "invalid pack revision")?; };
     unpublish_pack(UnpublishPackRequest) -> UnpublishPackResponse, "UnpublishPack", |r| { require(r.pack_id > 0 && r.expected_revision > 0, "invalid pack revision")?; };
 }
@@ -1548,6 +1775,78 @@ impl<'a> Files<'a> {
 #[cfg(all(test, tinkle_async_actions, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn blocked_carrier_ingress_expires_or_cancels_without_dispatch() {
+        use crate::session_review_tests::support;
+        use std::{sync::Arc, time::Duration};
+        use syntra_core::ErrorCode;
+        use tinkle_sdk_schema::methods::messagesservice as m;
+        use tokio::time::timeout;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = support::config(listener.local_addr().unwrap());
+        config.connection.max_rpc_timeout = Duration::from_millis(150);
+        config.connection.default_timeout = config.connection.max_rpc_timeout;
+        let client = Client::new_sqlite(
+            config,
+            support::source(),
+            Arc::new(crate::Storage::open_in_memory().unwrap()),
+        );
+        let (tx, mut calls) = tokio::sync::mpsc::channel(4);
+        let server = tokio::spawn(async move {
+            support::accept(listener.accept().await.unwrap().0, move |request, _| {
+                tx.try_send(request.method).unwrap();
+                async { syntra_core::proto::Frame::default() }
+            })
+            .await
+            .unwrap()
+        });
+        client.connect().await.unwrap();
+        let host = server.await.unwrap();
+        // UserIngress must await this read lock. Never release it to make progress.
+        let held = client.trust_source.write().await;
+        let limit = Duration::from_secs(3);
+        let req = p::SearchRequest::default();
+        let mut typed = Box::pin(call_typed::<_, p::SearchResponse>(
+            &client,
+            m::SEARCH,
+            &req,
+            50,
+        ));
+        assert!(futures_util::poll!(&mut typed).is_pending());
+        let error = timeout(limit, typed).await.unwrap().unwrap_err();
+        assert_eq!(error.code(), ErrorCode::DeadlineExceeded);
+
+        let messages = client.messages();
+        for cancel in [true, false] {
+            let token = crate::CancelToken::new();
+            let mut read = Box::pin(messages.get_send_status(
+                p::GetSendStatusRequest {
+                    target: Some(p::Target {
+                        kind: Some(p::target::Kind::ChatId(7)),
+                    }),
+                    idempotency_key: -1,
+                },
+                Some(token.clone()),
+            ));
+            assert!(futures_util::poll!(&mut read).is_pending());
+            let expected = if cancel {
+                token.cancel();
+                ErrorCode::Cancelled
+            } else {
+                ErrorCode::DeadlineExceeded
+            };
+            assert_eq!(
+                timeout(limit, read).await.unwrap().unwrap_err().code(),
+                expected
+            );
+        }
+        drop(held);
+        client.close().await;
+        host.close().await;
+        assert!(calls.try_recv().is_err());
+    }
 
     /// Synchronous viewer deletion must pass the shared action guard without becoming a send action.
     #[test]

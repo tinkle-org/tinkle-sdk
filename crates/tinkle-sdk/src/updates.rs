@@ -1,26 +1,64 @@
 //! One recipient page at a time, inline in the foreground scan. Only this path
 //! consumes recovery positions; live hints and command replies cannot move them.
 use super::*;
+use crate::response_updates::valid_account_change;
+use crate::response_updates::{valid_marker, valid_read, valid_removals};
 use tinkle_sdk_schema::methods::messagesservice::GET_RECENT_REACTIONS;
 use tinkle_sdk_schema::methods::updatesservice::{GET_UPDATE_STATE, LIST_UPDATES};
 use tinkle_sdk_storage::updates::{
     Acceptances, Applied, Pending, Position, RecentReactions, Transition,
 };
 
+#[path = "updates/benefits.rs"]
+mod benefits;
+#[cfg(test)]
+#[path = "updates/benefits_tests.rs"]
+mod benefits_tests;
+#[cfg(test)]
+pub(crate) use benefits_tests::empty_inventory_reply;
+#[path = "updates/bots.rs"]
+mod bots;
+#[path = "updates/calls.rs"]
+mod calls;
+pub(super) use calls::CallListSweep;
+#[cfg(test)]
+#[path = "updates/calls_tests.rs"]
+mod calls_tests;
 #[path = "updates/channel.rs"]
 mod channel;
+#[path = "updates/configuration.rs"]
+mod configuration;
+#[path = "updates/daily_tray.rs"]
+mod daily_tray;
+pub(super) use daily_tray::DailySweep;
+#[path = "updates/ledger.rs"]
+mod ledger;
+pub(super) use ledger::LedgerSweep;
+#[cfg(test)]
+#[path = "updates/configuration_tests.rs"]
+mod configuration_tests;
+#[cfg(test)]
+pub(crate) use configuration_tests::empty_foreground_reply;
 #[path = "updates/engagement.rs"]
 mod engagement;
+#[cfg(test)]
+#[path = "updates/incremental_tests.rs"]
+mod incremental_tests;
 #[cfg(test)]
 #[path = "updates/message_tests.rs"]
 mod message_tests;
 #[path = "updates/messages.rs"]
 mod messages;
 #[cfg(test)]
+#[path = "updates/mixed_tests.rs"]
+mod mixed_tests;
+#[cfg(test)]
 #[path = "updates/own_dialog_tests.rs"]
 mod own_dialog_tests;
 #[path = "updates/participants.rs"]
 mod participants;
+#[path = "updates/publications.rs"]
+mod publications;
 #[path = "updates/unread.rs"]
 mod unread;
 
@@ -30,17 +68,40 @@ mod account_tests;
 #[cfg(test)]
 #[path = "updates/reaction_tests.rs"]
 mod reaction_tests;
+#[cfg(test)]
+#[path = "updates/recipient_restart_tests.rs"]
+mod recipient_restart_tests;
+#[path = "updates/representations.rs"]
+mod representations;
+#[cfg(test)]
+#[path = "updates/representations_tests.rs"]
+mod representations_tests;
+#[path = "updates/rooms.rs"]
+mod rooms;
+#[cfg(test)]
+#[path = "updates/rooms_tests.rs"]
+mod rooms_tests;
 #[path = "updates/settlement.rs"]
 mod settlement;
 #[cfg(test)]
 #[path = "updates/settlement_tests.rs"]
 mod settlement_tests;
+#[path = "updates/stickers.rs"]
+mod stickers;
+pub(super) use stickers::StickerSweep;
+#[cfg(test)]
+#[path = "updates/stickers_tests.rs"]
+mod stickers_tests;
 #[cfg(test)]
 #[path = "updates/thread_tests.rs"]
 mod thread_tests;
-#[cfg(test)]
 #[path = "updates/threads.rs"]
 mod threads;
+#[path = "updates/visual_jobs.rs"]
+mod visual_jobs;
+#[cfg(test)]
+#[path = "updates/visual_jobs_tests.rs"]
+mod visual_jobs_tests;
 
 const LIMIT: i32 = 32;
 
@@ -48,6 +109,7 @@ const LIMIT: i32 = 32;
 pub(super) enum Step {
     Scan,
     Rescan,
+    Dialogs(u64),
     More,
     Done,
     Failed,
@@ -65,14 +127,21 @@ fn token(state: Option<p::UpdateState>) -> Result<bytes::Bytes, TinkleError> {
 }
 
 struct Page {
+    benefits: benefits::Requests,
+    bots: bots::Requests,
+    calls: calls::Requests,
     principal: String,
     applied: Applied,
     removed: HashSet<(String, i64)>,
     access: Vec<String>,
-    #[cfg(test)]
     recent_reactions: bool,
-    #[cfg(test)]
     threads: threads::Requests,
+    sender: settlement::Requests,
+    visual: visual_jobs::Requests,
+    publications: publications::Requests,
+    representations: representations::Requests,
+    stickers: stickers::Requests,
+    rooms: rooms::Requests,
 }
 
 fn key(target: Option<p::Target>) -> Result<String, TinkleError> {
@@ -82,14 +151,21 @@ fn key(target: Option<p::Target>) -> Result<String, TinkleError> {
 impl Page {
     fn new(principal: String) -> Self {
         Self {
+            benefits: benefits::Requests::default(),
+            bots: bots::Requests::default(),
+            calls: calls::Requests::default(),
             principal,
             applied: Applied::default(),
             removed: HashSet::new(),
             access: Vec::new(),
-            #[cfg(test)]
             recent_reactions: false,
-            #[cfg(test)]
             threads: threads::Requests::default(),
+            sender: settlement::Requests::default(),
+            visual: visual_jobs::Requests::default(),
+            publications: publications::Requests::default(),
+            representations: representations::Requests::default(),
+            stickers: stickers::Requests::default(),
+            rooms: rooms::Requests::default(),
         }
     }
 
@@ -123,18 +199,10 @@ impl Page {
             MessagesRemoved(x) => {
                 let target = key(x.target)?;
                 let mut ops = tinkle_sdk_storage::CacheOps::default();
-                let mut seen = HashSet::new();
-                if !(1..=100).contains(&x.removals.len()) {
+                if !valid_removals(&x) {
                     return Err(invalid());
                 }
                 for r in x.removals {
-                    if r.message_id <= 0
-                        || !matches!(r.scope, 1 | 2)
-                        || r.message_revision.is_some_and(|v| v <= 0)
-                        || !seen.insert(r.message_id)
-                    {
-                        return Err(invalid());
-                    }
                     ops.remove_messages.push((target.clone(), r.message_id));
                 }
                 self.applied.messages.push((target, ops));
@@ -142,21 +210,15 @@ impl Page {
             }
             HistoryChanged(x) => self.repair(key(x.target)?),
             MessageChanged(x) => {
-                if x.message_id <= 0
-                    || x.body_revision <= 0
-                    || !messages::valid_marker(&x)
-                    || x.change_kind() == p::TargetChangeKind::Unspecified
-                    || x.body_invalidated
-                        && matches!(
-                            x.change_kind(),
-                            p::TargetChangeKind::Deleted | p::TargetChangeKind::Revoked
-                        )
-                {
+                if !valid_marker(&x) {
                     return Err(invalid());
                 }
                 // Neither a visibility floor nor an animation is authoritative here.
                 let target = key(x.target)?;
-                self.applied.exact.push((target.clone(), x.message_id));
+                let selector = (target.clone(), x.message_id);
+                if !self.applied.exact.contains(&selector) {
+                    self.applied.exact.push(selector);
+                }
                 self.repair(target);
             }
             DialogChanged(x) => self.dialog(x.target)?,
@@ -172,45 +234,20 @@ impl Page {
                 self.dialog(x.target)?;
             }
             RecentReactionsChanged(_) => {
-                #[cfg(test)]
-                {
-                    self.recent_reactions = true;
-                }
-                #[cfg(not(test))]
-                return Err(invalid());
+                self.recent_reactions = true;
             }
             ThreadChanged(_hint) => {
-                #[cfg(test)]
                 self.threads.add(_hint.target, _hint.thread_root_id, None)?;
-                #[cfg(not(test))]
-                return Err(invalid());
             }
             MessagePinsChanged(_hint) => {
-                #[cfg(test)]
                 self.threads.pins(_hint)?;
-                #[cfg(not(test))]
-                return Err(invalid());
             }
             ReadStateChanged(x) => {
-                if x.thread_root_id == Some(x.max_message_id) {
-                    return Err(invalid());
-                }
-                if !matches!(x.scope, 1 | 2)
-                    || x.max_message_id < 0
-                    || x.unread_count.is_some_and(|v| v < 0)
-                    || x.scope == 2
-                        && !matches!(
-                            x.target.and_then(|t| t.kind),
-                            Some(p::target::Kind::UserId(_))
-                        )
-                {
+                if !valid_read(&x) {
                     return Err(invalid());
                 }
                 if let Some(_root) = x.thread_root_id {
-                    #[cfg(test)]
                     self.threads.add(x.target, _root, Some(x.scope()))?;
-                    #[cfg(not(test))]
-                    return Err(invalid());
                 } else {
                     self.applied.unread.push(unread::markers(key(x.target)?));
                     self.dialog(x.target)?;
@@ -218,12 +255,7 @@ impl Page {
             }
             UnreadMentionsChanged(x) => {
                 if let Some(_root) = x.thread_root_id {
-                    #[cfg(test)]
-                    {
-                        self.threads.scope(x.target, _root)?.mentions = true;
-                    }
-                    #[cfg(not(test))]
-                    return Err(invalid());
+                    self.threads.scope(x.target, _root)?.mentions = true;
                 } else {
                     self.applied.unread.push(unread::mentions(key(x.target)?));
                     self.dialog(x.target)?;
@@ -231,12 +263,7 @@ impl Page {
             }
             UnreadReactionsChanged(x) => {
                 if let Some(_root) = x.thread_root_id {
-                    #[cfg(test)]
-                    {
-                        self.threads.scope(x.target, _root)?.reactions = true;
-                    }
-                    #[cfg(not(test))]
-                    return Err(invalid());
+                    self.threads.scope(x.target, _root)?.reactions = true;
                 } else {
                     self.applied.unread.push(unread::reactions(key(x.target)?));
                     self.dialog(x.target)?;
@@ -256,20 +283,51 @@ impl Page {
             | NotificationSettingsChanged(_)
             | ContentSettingsChanged(_)
             | ProfilePhotosChanged(_)) => {
-                #[cfg(test)]
                 if !valid_account_change(&_account, None) {
                     return Err(invalid());
                 }
-                #[cfg(not(test))]
-                return Err(invalid());
             }
             ConfigurationChanged(_) => self.applied.demand.config = true,
-            SendStatusChanged(x) => {
-                key(x.target)?;
-                if x.idempotency_key == 0 || x.revision == 0 {
-                    return Err(invalid());
-                }
-                self.applied.demand.actions = true;
+            // Administrative records have no consumer read, projection or delivery.
+            WorkforceUserInfoChanged(_) => return Err(invalid()),
+            SendStatusChanged(_hint) => {
+                self.sender.status(_hint)?;
+            }
+            ScheduledMessagesChanged(_hint) => {
+                self.sender.schedule(_hint)?;
+            }
+            ChatPhotoUpdateChanged(_hint) => {
+                self.visual.chat(_hint)?;
+            }
+            ChannelPhotoUpdateChanged(_hint) => {
+                self.visual.channel(_hint)?;
+            }
+            ProfilePhotoUpdateChanged(_hint) => {
+                self.visual.profile(_hint)?;
+            }
+            AssetChangeChanged(_hint) => {
+                self.visual.asset(_hint)?;
+            }
+            _hint @ (InstalledPacksChanged(_)
+            | StickerPackChanged(_)
+            | StickerAssetChanged(_)
+            | RecentStickersChanged(_)
+            | FavoriteStickersChanged(_)) => {
+                self.stickers.add(_hint)?;
+            }
+            _hint @ (ChatPhotoRepresentationChanged(_)
+            | ProfilePhotoRepresentationChanged(_)
+            | StickerAssetRepresentationChanged(_)) => {
+                self.representations.add(_hint)?;
+            }
+            _change @ (DailyChanged(_)
+            | DailyRemoved(_)
+            | DailyAvailabilityChanged(_)
+            | DailySeenChanged(_)
+            | PostChanged(_)
+            | PostRemoved(_)
+            | PostLikesChanged(_)) => {
+                self.publications.add(_change, &self.principal)?;
             }
             ReconciliationRequired(_) => {
                 self.applied.refresh = true;
@@ -281,53 +339,42 @@ impl Page {
             TypingChanged(_) | RoomOnlineCountChanged(_) => return Err(invalid()),
             // Do not translate removals or private
             // selectors into a generic dialog rescan and silently acknowledge them.
-            ScheduledMessagesChanged(_)
-            | ChatAdded(_)
+            _hint @ (ChatAdded(_)
             | ChatChanged(_)
             | ChatRemoved(_)
             | ChatMembersChanged(_)
             | ChatMemberPermissionsChanged(_)
             | ChatSettingsChanged(_)
-            | JoinRequestsChanged(_)
-            | InstalledPacksChanged(_)
-            | StickerPackChanged(_)
-            | StickerAssetChanged(_)
-            | RecentStickersChanged(_)
-            | FavoriteStickersChanged(_)
-            | ChatPhotoUpdateChanged(_)
-            | ChannelPhotoUpdateChanged(_)
-            | ProfilePhotoUpdateChanged(_)
-            | AssetChangeChanged(_)
-            | ChatPhotoRepresentationChanged(_)
-            | ProfilePhotoRepresentationChanged(_)
-            | StickerAssetRepresentationChanged(_)
-            | BotCommandsChanged(_)
+            | JoinRequestsChanged(_)) => {
+                self.rooms.add(&_hint)?;
+            }
+            _hint @ (BotCommandsChanged(_)
             | BotLaunchTargetChanged(_)
             | BotChanged(_)
-            | BotPermissionsChanged(_)
-            | WorkforceUserInfoChanged(_)
-            | CallChanged(_)
-            | CallSignalsAvailable(_)
-            | CallConnectionRefreshRequired(_)
+            | BotPermissionsChanged(_)) => {
+                self.bots.add(&_hint, &self.principal)?;
+            }
+            // Live wake only. The recipient position is never a signaling receipt.
+            CallSignalsAvailable(_) => return Err(invalid()),
+            // No selected endpoint proof in this worker.
+            CallConnectionRefreshRequired(_) => return Err(invalid()),
+            _hint @ (CallChanged(_)
             | GroupCallChanged(_)
             | GroupCallParticipantsChanged(_)
             | GroupCallInvitationChanged(_)
             | GroupCallStartReminderChanged(_)
             | CallPresentationChanged(_)
             | CallHistoryChanged(_)
-            | GroupCallAccessChanged(_)
-            | DailyChanged(_)
-            | DailyRemoved(_)
-            | DailyAvailabilityChanged(_)
-            | DailySeenChanged(_)
-            | PostChanged(_)
-            | PostRemoved(_)
-            | PostLikesChanged(_)
-            | PaymentChanged(_)
+            | GroupCallAccessChanged(_)) => {
+                self.calls.add(_hint, &self.principal)?;
+            }
+            _hint @ (PaymentChanged(_)
             | RefundChanged(_)
             | MyEntitlementsChanged(_)
             | MyBoostsChanged(_)
-            | BoostStatusChanged(_) => return Err(invalid()),
+            | BoostStatusChanged(_)) => {
+                self.benefits.add(&_hint)?;
+            }
         }
         Ok(())
     }
@@ -358,8 +405,8 @@ impl Page {
 }
 
 impl Client {
-    /// An access hint never grants visibility. Require a newly disclosed, exact
-    /// history head; empty history is ambiguous and keeps the target quarantined.
+    /// Only a fresh disclosure can lift quarantine. An explicit end or a definite
+    /// target miss can finish the read while leaving the conversation hidden.
     async fn restore_history_heads(&self, page: &mut Page) -> Result<(), TinkleError> {
         let mut remaining = 2 * 1024 * 1024;
         for target in &page.access {
@@ -368,26 +415,65 @@ impl Client {
                 limit: 1,
                 ..Default::default()
             };
-            let wire = self
+            let wire = match self
                 .update_rpc(tinkle_sdk_schema::sync::GET_HISTORY_METHOD, &request)
-                .await?;
+                .await
+            {
+                // PermissionDenied and Unauthenticated invalidate session authority.
+                Err(
+                    e @ TinkleError::Syntra(syntra_core::SyntraError::Rpc {
+                        code: crate::ErrorCode::NotFound,
+                        ..
+                    }),
+                ) if !e.is_unknown_outcome() => {
+                    self.check_owner_read(None)?;
+                    page.applied.hidden.push(target.clone());
+                    continue;
+                }
+                result => result?,
+            };
             if wire.len() > remaining {
                 return Err(invalid());
             }
             remaining -= wire.len();
+            // Do not let protobuf merging turn conflicting boundaries into an end.
+            crate::service_catalog::mutation_response::exact_fields(
+                ".tinkle.v1.GetHistoryResponse",
+                &wire,
+            )
+            .map_err(|_| invalid())?;
             let mut history = p::GetHistoryResponse::decode(&*wire).map_err(|_| invalid())?;
-            if history.messages.len() != 1 || history.count < 0 {
+            if history.messages.is_empty()
+                && history.more_available == Some(false)
+                && history.count == 0
+                && history.offset_id_offset.is_none()
+            {
+                page.applied.hidden.push(target.clone());
+                continue;
+            }
+            if history.messages.len() != 1
+                || history.count < 0
+                || history.offset_id_offset.is_some_and(|id| id <= 0)
+            {
                 return Err(invalid());
             }
             let head = history.messages.pop().ok_or_else(invalid)?;
-            if head.target != request.target {
+            if head.target != request.target
+                || page.applied.messages.iter().any(|(key, ops)| {
+                    key == target
+                        && ops
+                            .remove_messages
+                            .iter()
+                            .any(|(_, id)| *id == head.message_id)
+                })
+            {
                 return Err(invalid());
             }
             let ops = page.body_ops(target, &head)?;
             page.applied.restored.push((target.clone(), ops));
         }
         // A same-page body may predate withdrawal. Only the fresh history read
-        // can hydrate it. Keep terminal removals and schedule a full target scan.
+        // can hydrate it. Keep terminal removals, but never scan hidden targets.
         page.applied
             .messages
             .retain(|(target, ops)| ops.messages.is_empty() || !page.access.contains(target));
@@ -399,6 +485,12 @@ impl Client {
         path: &'static str,
         req: &impl Message,
     ) -> Result<Vec<u8>, TinkleError> {
+        let admission = self.recipient_admission();
+        if admission_changed(&admission)
+            || matches!(path, GET_UPDATE_STATE | LIST_UPDATES) && !self.recipient_call_admitted()
+        {
+            return Err(invalid());
+        }
         let progress = CallProgress {
             expected_owner: Some(self.check_owner_read(None)?),
             ..Default::default()
@@ -415,6 +507,9 @@ impl Client {
             )
             .await?;
         self.check_call_admission_progress(path, Some(&progress))?;
+        if admission_changed(&admission) {
+            return Err(invalid());
+        }
         if wire.len() > 2 * 1024 * 1024 {
             return Err(invalid());
         }
@@ -440,7 +535,37 @@ impl Client {
     async fn position(&self, pass: &Pass) -> Result<Position, TinkleError> {
         let q = pass.clone();
         let namespace = self.recipient_deployment().await?;
-        self.cloud_db(move |db| q.position(db, &namespace)).await
+        let pos = if let Some(database) = self.pass_database.clone() {
+            let account = self
+                .call_generation
+                .as_ref()
+                .and_then(|g| g.profile.get())
+                .ok_or_else(invalid)?
+                .account_digest();
+            self.cloud_db(move |db| q.protected_position(db, &namespace, &account, &database))
+                .await
+                .inspect_err(|_| self.refuse_recipient_progress())?
+        } else {
+            self.cloud_db(move |db| q.position(db, &namespace)).await?
+        };
+        let pos = if self.incremental_sync_enabled() {
+            pos.retain_discovery_for_incremental()
+        } else {
+            pos
+        };
+        // A deployment grant must independently cover the billing partition.
+        let pos = if self.committed_sync_enabled() && self.recipient_billing_admitted() {
+            pos.require_inventory_build(self.cloud_namespace.clone())
+        } else {
+            pos
+        };
+        // Bind every supervisor capture, including a resumed build written by an
+        // older client. Direct storage projections do not run discovery.
+        Ok(if self.committed_sync_enabled() {
+            pos.require_discovery(self.cloud_namespace.clone())
+        } else {
+            pos
+        })
     }
 
     /// The private read never consumes a recipient position. Only the page caller
@@ -501,20 +626,34 @@ impl Client {
         }
     }
 
+    /// A replacement scan can establish new eligibility without starting
+    /// another recipient cut. Initial and reset builds are already armed.
+    pub(super) async fn arm_rediscovery(&self, pass: &Pass) -> Result<(), TinkleError> {
+        let pos = self.position(pass).await?;
+        if pos.pending() != Pending::Build {
+            let caller = self.background_clone();
+            self.cloud_db(move |db| {
+                pos.begin_rediscovery(db, || {
+                    caller.incremental_sync_enabled() && caller.check_cloud_generation().is_ok()
+                })
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn initial_cut(&self, pos: Position) -> Result<(), TinkleError> {
+        let admission = self.recipient_admission();
         let wire = self
             .update_rpc(GET_UPDATE_STATE, &p::GetUpdateStateRequest {})
             .await?;
-        let resp = p::GetUpdateStateResponse::decode(&*wire).map_err(|_| invalid())?;
-        let next = token(resp.state)?;
-        #[cfg(test)]
+        let next = starting_cut(&wire)?;
         let account = self.recipient_account_rebuild().await?;
-        #[cfg(test)]
         let repair = account.clone();
         let owner = self.background_clone();
         self.cloud_db(move |db| {
             let transition = Transition::Cut(&next);
-            #[cfg(test)]
+            let pos = pos.rebuild_config(account.is_some());
             let transition =
                 account
                     .as_ref()
@@ -522,16 +661,22 @@ impl Client {
                         next: &next,
                         account,
                     });
-            pos.commit(db, transition, || owner.check_owner_read(None).is_ok())
+            pos.commit(db, transition, || {
+                !admission_changed(&admission) && owner.check_owner_read(None).is_ok()
+            })
         })
         .await?;
-        #[cfg(test)]
+        if let Some(scope) = self
+            .call_generation
+            .as_ref()
+            .and_then(|g| g.inventory.get())
+        {
+            scope.refresh();
+        }
         if let Some(work) = repair {
-            wake_account_repair(
-                self,
-                self.call_generation.as_ref().ok_or_else(invalid)?,
-                &work,
-            );
+            let generation = self.call_generation.as_ref().ok_or_else(invalid)?;
+            generation.cloud.hint();
+            wake_account_repair(self, generation, &work);
         }
         Ok(())
     }
@@ -542,47 +687,49 @@ impl Client {
         &self,
         pass: &Pass,
         mgr: &SyncManager,
-    ) -> Result<(), TinkleError> {
+    ) -> Result<Option<(Position, String)>, TinkleError> {
         let pos = self.position(pass).await?;
+        // A pending build owns a durable cut even though it cannot poll yet.
+        let existing = pos.pending() == Pending::Build || pos.checkpoint().is_some();
+        if !self.recipient_progress_allowed(existing) {
+            self.refuse_recipient_progress();
+            return Err(invalid());
+        }
         if pos.pending() != Pending::None {
             let generation = self.call_generation.as_ref().ok_or_else(invalid)?;
             self.check_owner_read(None)?;
             let demand = pos.demand();
             if demand.sessions {
-                self.session_state.dirty(Some(generation.clone()));
+                self.session_state.withdraw_recipient(generation.clone());
             }
             if demand.config {
-                generation.cloud.hint();
+                generation.cloud.repair(pos.config_revision());
             }
             if demand.actions {
                 mgr.mark_action_hint();
             }
-            let q = pass.clone();
-            let _repair = self
+            let (pos, _repair) = self
                 .cloud_db(move |db| {
-                    let targets = pos.targets(db)?;
-                    if targets.len() > 132 {
-                        return Err(StorageError::CacheScopeChanged);
+                    if pos.pending() == Pending::Build {
+                        pos.resume_discovery(db)?;
                     }
-                    for batch in targets.chunks(100) {
-                        q.discover(db, batch, 0)?;
-                    }
-                    pos.account_repair(db)
+                    let repair = pos.account_repair(db)?;
+                    Ok((pos, repair))
                 })
                 .await?;
-            #[cfg(test)]
             {
                 generation.account_updates.repair(_repair.0, _repair.1);
                 // The profile worker retries its missing row and starts fresh on
                 // every generation. Re-invalidating here would fence its own reads.
                 if _repair.3 && !demand.sessions {
-                    self.session_state.dirty(Some(generation.clone()));
+                    self.session_state.withdraw_recipient(generation.clone());
                 }
             }
+            return Ok(Some((pos, String::new())));
         } else if pos.checkpoint().is_none() {
             self.initial_cut(pos).await?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// A build is a barrier. A refresh is not: poll from the applied position
@@ -592,27 +739,95 @@ impl Client {
         pass: &Pass,
         scanned: bool,
     ) -> Result<Step, TinkleError> {
+        // This proof survives every await, even when a partial or a repair
+        // page cannot use the separate terminal read-owner barrier.
+        let admission = self.recipient_admission();
+        if admission_changed(&admission) {
+            return Err(invalid());
+        }
+        let generation = self.call_generation.as_ref().ok_or_else(invalid)?;
+        let dialogs = generation.dialogs.revision();
+        // A failed live withdrawal may be the only work on a quiet poll.
+        self.flush_call_access().await?;
         let mut pos = self.position(pass).await?;
         if pos.pending() == Pending::Build && !scanned {
             return Ok(Step::Scan);
         }
+        // Cold discovery normally runs after publication. A committed pass must
+        // admit its positive counts first, one bounded batch per turn.
+        if scanned && self.committed_sync_enabled() {
+            if let Some(after) = generation.cloud.unread_after(pass.id, dialogs) {
+                let scope = self.recipient_deployment().await?;
+                let next = self.discover_unread(pass, &scope, after, dialogs).await?;
+                generation.cloud.record_unread(pass.id, dialogs, next);
+                if next.is_some() {
+                    return Ok(Step::More);
+                }
+            }
+        }
         if scanned && pos.pending() != Pending::None {
             let terminal = pos.pending() == Pending::Refresh && !pos.partial();
-            let owner = self.background_clone();
-            self.cloud_db(move |db| {
-                pos.commit(db, Transition::Scanned, || {
-                    owner.check_owner_read(None).is_ok()
-                })
-            })
-            .await?;
+            if pos.pending() == Pending::Refresh {
+                let (prior, broad) = self
+                    .cloud_db(move |db| {
+                        let broad = pos.requires_dialog_repair(db)?;
+                        Ok((pos, broad))
+                    })
+                    .await?;
+                if broad {
+                    // The recovered history no longer agrees with the prior
+                    // list. Keep the obligation and run unfiltered discovery.
+                    return Ok(Step::Rescan);
+                }
+                pos = prior;
+            }
             if terminal {
+                pos = timeout(PAGE_TIME, publications::rebuild(self, pass, pos))
+                    .await
+                    .map_err(|_| invalid())??;
+                if publications::more_due(self, pass).await? {
+                    return Ok(Step::More);
+                }
+            }
+            if pos.pending() == Pending::Build {
+                let (next, more) =
+                    timeout(PAGE_TIME, calls::continue_build(self, pass, pos, dialogs))
+                        .await
+                        .map_err(|_| invalid())??;
+                if more {
+                    return Ok(Step::More);
+                }
+                let (next, more) =
+                    timeout(PAGE_TIME, rooms::continue_build(self, pass, next, dialogs))
+                        .await
+                        .map_err(|_| invalid())??;
+                if more {
+                    return Ok(Step::More);
+                }
+                pos = next;
+            }
+            self.finish_recipient_scan_at(pos, dialogs).await?;
+            if terminal {
+                if self.incremental_sync_enabled() {
+                    let finished = self.position(pass).await?;
+                    if self
+                        .cloud_db(move |db| finished.awaiting_discovery_poll(db))
+                        .await?
+                    {
+                        return Ok(Step::More);
+                    }
+                }
                 return Ok(Step::Done);
             }
             pos = self.position(pass).await?;
         }
+        let pos = self.publication_fence(pos, pass).await?;
+        let pos = self.cloud_db(move |db| pos.fence_bots(db)).await?;
+        let mut pos = self.cloud_db(move |db| pos.fence_calls(db)).await?;
         let after = pos.checkpoint().ok_or_else(invalid)?;
-        let generation = self.call_generation.as_ref().ok_or_else(invalid)?;
         let revision = generation.dialogs.revision();
+        let barrier = configuration::Barrier::capture(self).await?;
+        let catalog_epoch = generation.sticker_catalog.load(Ordering::SeqCst);
         let wire = self
             .update_rpc(
                 LIST_UPDATES,
@@ -624,19 +839,40 @@ impl Client {
             .await?;
         let result = decode(&wire)?;
         use p::list_updates_response::Result::*;
+        let names = match &result {
+            Complete(batch)
+                if scanned && self.incremental_sync_enabled() && !batch.updates.is_empty() =>
+            {
+                batch
+                    .updates
+                    .iter()
+                    .map(|entry| match &entry.change {
+                        Some(p::update::Change::DialogChanged(row)) => key(row.target).ok(),
+                        _ => None,
+                    })
+                    .collect::<Option<HashSet<_>>>()
+            }
+            _ => None,
+        };
+        let history_only = matches!(&result, Complete(batch)
+            if !batch.updates.is_empty() && batch.updates.iter().all(|entry|
+                matches!(entry.change, Some(p::update::Change::HistoryChanged(_)))));
         let partial = matches!(result, Partial(_));
+        let unchanged = matches!(&result, CaughtUp(state) if state.checkpoint.as_ref() == after);
         let mut page = Page::new(pass.principal.clone());
         let next = match result {
             ResetRequired(reset) => {
+                generation.activity.fence_management();
+                if let Some(rooms) = generation.activity.boost_status.get() {
+                    rooms.invalidate_all();
+                }
                 let next = token(reset.baseline)?;
-                #[cfg(test)]
                 let account = self.recipient_account_rebuild().await?;
-                #[cfg(test)]
                 let repair = account.clone();
                 let owner = self.background_clone();
                 self.cloud_db(move |db| {
                     let transition = Transition::Reset(&next);
-                    #[cfg(test)]
+                    let pos = pos.rebuild_config(account.is_some());
                     let transition =
                         account
                             .as_ref()
@@ -644,10 +880,14 @@ impl Client {
                                 next: &next,
                                 account,
                             });
-                    pos.commit(db, transition, || owner.check_owner_read(None).is_ok())
+                    pos.commit(db, transition, || {
+                        !admission_changed(&admission) && owner.check_owner_read(None).is_ok()
+                    })
                 })
                 .await?;
-                #[cfg(test)]
+                if let Some(scope) = generation.inventory.get() {
+                    scope.refresh();
+                }
                 if let Some(work) = repair {
                     wake_account_repair(self, generation, &work);
                 }
@@ -656,7 +896,12 @@ impl Client {
             CaughtUp(s) => token(Some(s))?,
             Complete(batch) | Partial(batch) => {
                 generation.activity.withdraw(&batch.updates);
-                #[cfg(test)]
+                let prior = after.to_vec();
+                let next = token(batch.next_state);
+                // No batch can repeat its input. Still apply independently
+                // valid withdrawals before refusing the rest of the page.
+                let blocked = !next.as_ref().is_ok_and(|n| n.as_ref() != after);
+                let mut failure = None;
                 let (mut account, blocked) = {
                     let owner = self.check_owner_read(None)?;
                     if pass.principal != format!("user:{owner}") {
@@ -664,12 +909,12 @@ impl Client {
                     }
                     let (mut work, valid) = account_withdrawal(owner, &batch.updates);
                     if !work.is_empty() {
-                        self.bind_recipient_account(owner, &mut work).await?;
+                        if let Err(error) = self.bind_recipient_account(owner, &mut work).await {
+                            failure = Some(error);
+                            work = Default::default();
+                        }
                     }
-                    let blocked = !valid
-                        || !token(batch.next_state.clone())
-                            .is_ok_and(|next| !partial || Some(next.as_ref()) != pos.checkpoint());
-                    ((!work.is_empty()).then_some(work), blocked)
+                    ((!work.is_empty()).then_some(work), blocked || !valid)
                 };
                 // Scan every sibling before rejecting an unsupported change. A
                 // revocation is immediately actionable even on a blocked page.
@@ -681,46 +926,106 @@ impl Client {
                         _ => None,
                     })
                     .collect();
-                if !denied.is_empty() {
-                    #[cfg(test)]
+                if blocked || batch.updates.iter().any(requires_independent_withdrawal) {
                     if let Some(work) = account.take() {
-                        // Quarantine can commit its negatives but return None after
-                        // racing hydration. Persist account negatives before that exit too.
-                        pos = self.withdraw_recipient_account(pos, &work).await?;
+                        pos = match self.withdraw_recipient_account(pos, &work).await {
+                            Ok(pos) => pos,
+                            Err(error) => {
+                                failure = Some(error);
+                                self.withdrawal_position(pass).await?
+                            }
+                        };
                     }
+                }
+                if !denied.is_empty() {
                     let owner = self.background_clone();
-                    #[cfg(test)]
                     let thread_page = Some(threads::page_digest(&wire));
-                    #[cfg(not(test))]
-                    let thread_page = None;
-                    pos = self
+                    let quarantine = self
                         .cloud_db(move |db| {
                             pos.quarantine_page(db, &denied, thread_page.as_ref(), || {
                                 owner.check_owner_read(None).is_ok()
                             })
                         })
-                        .await?
-                        .ok_or_else(invalid)?;
-                }
-                #[cfg(test)]
-                {
-                    if blocked {
-                        if let Some(work) = account {
-                            self.withdraw_recipient_account(pos, &work).await?;
+                        .await
+                        .and_then(|pos| pos.ok_or_else(invalid));
+                    pos = match quarantine {
+                        Ok(pos) => pos,
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                            self.withdrawal_position(pass).await?
                         }
-                        return Err(invalid());
+                    };
+                }
+                {
+                    // A failed withdrawal must not skip independent domains. A
+                    // recaptured proof may only be used for further withdrawals.
+                    macro_rules! withdraw {
+                        ($operation:expr) => {
+                            pos = match $operation.await {
+                                Ok(pos) => pos,
+                                Err(error) => {
+                                    failure.get_or_insert(error);
+                                    self.withdrawal_position(pass).await?
+                                }
+                            };
+                        };
                     }
+                    withdraw!(bots::withdraw(self, pass, pos, &batch.updates));
+                    withdraw!(rooms::withdraw(self, pass, pos, &batch.updates, &wire));
+                    withdraw!(calls::withdraw(self, pass, pos, &batch.updates));
+                    withdraw!(self.withdraw_publications(pos, pass, &batch.updates));
+                    withdraw!(benefits::withdraw(self, pass, pos, &batch.updates));
                     page.applied.account = account;
                 }
-                for entry in batch.updates {
-                    // The outbox uses ServerTrust::outbox_namespace(), not the cut's binding hash.
-                    page.project(entry.change.ok_or_else(invalid)?, &self.cloud_namespace)?;
+                if blocked {
+                    failure.get_or_insert_with(invalid);
                 }
-                token(batch.next_state)?
+                // Keep scanning past rejected siblings. Page::project validates the
+                // entire removal list before staging any of its identities.
+                for entry in batch.updates {
+                    if failure.is_some()
+                        && !matches!(entry.change, Some(p::update::Change::MessagesRemoved(_)))
+                    {
+                        continue;
+                    }
+                    // The outbox uses ServerTrust::outbox_namespace(), not the cut's binding hash.
+                    if let Err(error) = entry
+                        .change
+                        .ok_or_else(invalid)
+                        .and_then(|change| page.project(change, &self.cloud_namespace))
+                    {
+                        failure.get_or_insert(error);
+                    }
+                }
+                // Never split a valid page, even if a later read or checkpoint write fails.
+                if let Some(error) = failure {
+                    let mut removals = page.applied.messages;
+                    removals.retain(|(_, ops)| !ops.remove_messages.is_empty());
+                    if !removals.is_empty() && pos.checkpoint() == Some(&prior) {
+                        let owner = self.background_clone();
+                        let principal = page.principal;
+                        self.cloud_db(move |db| {
+                            pos.withdraw_messages(db, &removals, || {
+                                owner
+                                    .check_owner_read(None)
+                                    .is_ok_and(|id| principal == format!("user:{id}"))
+                            })
+                        })
+                        .await?;
+                    }
+                    return Err(error);
+                }
+                if page.applied.demand.actions && page.applied.demand.config {
+                    page.applied.account = Some(
+                        self.recipient_account_rebuild()
+                            .await?
+                            .ok_or_else(invalid)?,
+                    );
+                }
+                next?
             }
         };
-        #[cfg(test)]
-        if !page.threads.is_empty() {
+        if !page.threads.is_empty() || !page.applied.exact.is_empty() {
             let Some(ready) = timeout(PAGE_TIME, self.refresh_threads(&mut page, pass, pos, &wire))
                 .await
                 .map_err(|_| invalid())??
@@ -742,7 +1047,6 @@ impl Client {
             .await
             .map_err(|_| invalid())??;
         }
-        #[cfg(test)]
         if page.recent_reactions {
             let owner = self.check_owner_read(None)?;
             if pass.principal != format!("user:{owner}") {
@@ -750,22 +1054,132 @@ impl Client {
             }
             page.applied.recent_reactions = Some(self.fetch_recent_reactions(owner).await?);
         }
-        let refresh = page.applied.refresh || !page.applied.targets.is_empty();
-        let rescan = page.applied.needs_refresh();
+        let pos = timeout(
+            PAGE_TIME,
+            page.stickers.reconcile(self, pass, pos, &mut page.applied),
+        )
+        .await
+        .map_err(|_| invalid())??;
+        let (pos, sender) = timeout(
+            PAGE_TIME,
+            page.sender.reconcile(self, pass, pos, &mut page.applied),
+        )
+        .await
+        .map_err(|_| invalid())??;
+        let (pos, visual) = timeout(
+            PAGE_TIME,
+            page.visual.reconcile(self, pass, pos, &mut page.applied),
+        )
+        .await
+        .map_err(|_| invalid())??;
+        let (pos, photos) = timeout(
+            PAGE_TIME,
+            page.representations
+                .reconcile(self, pass, pos, &mut page.applied),
+        )
+        .await
+        .map_err(|_| invalid())??;
+        let pos = timeout(PAGE_TIME, page.publications.reconcile(self, pass, pos))
+            .await
+            .map_err(|_| invalid())??;
+        let (pos, benefits) = timeout(PAGE_TIME, page.benefits.reconcile(self, pass, pos))
+            .await
+            .map_err(|_| invalid())??;
+        let bot_revision = page.bots.read_fence(generation);
+        let pos = timeout(PAGE_TIME, page.bots.reconcile(self, pass, pos))
+            .await
+            .map_err(|_| invalid())??;
+        let pos = timeout(PAGE_TIME, page.calls.reconcile(self, pass, pos))
+            .await
+            .map_err(|_| invalid())??;
+        let pos = timeout(PAGE_TIME, page.rooms.reconcile(self, pass, pos))
+            .await
+            .map_err(|_| invalid())??;
+        let (pos, scoped) = if history_only && scanned && self.incremental_sync_enabled() {
+            let applied = std::mem::take(&mut page.applied);
+            let (pos, applied, scoped) = self
+                .cloud_db(move |db| {
+                    let mut pos = pos;
+                    let scoped = pos.plan_history_repair(db, &applied)?;
+                    Ok((pos, applied, scoped))
+                })
+                .await?;
+            page.applied = applied;
+            (pos, scoped)
+        } else {
+            (pos, false)
+        };
+        let (pos, renewal) = if let Some(names) = names {
+            self.cloud_db(move |db| {
+                let proof =
+                    pos.capture_dialog_refresh(db, &names.into_iter().collect::<Vec<_>>())?;
+                Ok((pos, proof))
+            })
+            .await?
+        } else {
+            (pos, None)
+        };
+        let refresh = page.applied.refresh || !scoped && !page.applied.targets.is_empty();
+        let config = page.applied.demand.config || pos.demand().config;
+        let (cache, prior) = pos.config_revision();
+        // A mixed page can already have persisted an independent withdrawal
+        // at the old token, even if no remaining sibling requests a scan.
+        let rescan = page.applied.needs_refresh()
+            || self.committed_sync_enabled() && scanned && pos.pending() != Pending::None;
+        // A terminal page without new work bypasses Transition::Scanned. It
+        // must meet the same read-owner barrier before advancing the token.
+        let barrier = barrier.filter(|_| !partial && !rescan && pos.pending() == Pending::None);
         let owner = self.background_clone();
         let principal = page.principal;
         let g = generation.clone();
-        #[cfg(test)]
         let account = page.applied.account.clone();
+        let catalog_changed = page.applied.stickers.is_some();
+        let (live, _waiter) = tokio::sync::oneshot::channel::<()>();
         self.cloud_db(move |db| {
-            let change = Transition::Page {
-                next: &next,
-                partial,
-                applied: &page.applied,
+            let pos = match &barrier {
+                Some(b) => b.bind(pos, &g)?,
+                None => pos,
+            };
+            let change = if unchanged {
+                Transition::Unchanged
+            } else {
+                Transition::Page {
+                    next: &next,
+                    partial,
+                    applied: &page.applied,
+                }
             };
             g.dialogs
                 .with_revision(revision, || {
                     Ok(pos.commit(db, change, || {
+                        if barrier.as_ref().is_some_and(|b| !b.current(&owner, &g)) {
+                            return false;
+                        }
+                        if bot_revision
+                            .is_some_and(|v| !crate::sending::direct::bots::current(&g, v))
+                        {
+                            return false;
+                        }
+                        if admission_changed(&admission) {
+                            return false;
+                        }
+                        if catalog_changed
+                            && g.sticker_catalog.load(Ordering::SeqCst) != catalog_epoch
+                        {
+                            return false;
+                        }
+                        if !sender.current() {
+                            return false;
+                        }
+                        if visual.as_ref().is_some_and(|guard| !guard.current()) {
+                            return false;
+                        }
+                        if photos.as_ref().is_some_and(|guard| !guard.current()) {
+                            return false;
+                        }
+                        if live.is_closed() || !benefits.current() {
+                            return false;
+                        }
                         owner
                             .check_owner_read(None)
                             .is_ok_and(|id| principal == format!("user:{id}"))
@@ -775,14 +1189,40 @@ impl Client {
         })
         .await?;
         self.check_cloud_generation()?;
-        #[cfg(test)]
+        if catalog_changed {
+            // The just-committed order may have introduced packs without
+            // details. The sweep that ran before this poll cannot attest it.
+            generation.sticker_pending.store(true, Ordering::SeqCst);
+        }
+        if config {
+            // A successful page advances the checked local revision exactly once.
+            generation.cloud.repair((cache, prior + 1));
+        }
         if let Some(work) = &account {
             wake_account_repair(self, generation, work);
         }
         if refresh {
             generation.dialogs.hint(&[]);
         }
-        if rescan {
+        if let Some(renewal) = renewal {
+            let expected = revision.wrapping_add(1);
+            // The page and broad refresh obligation are already durable.
+            // Losing this optional in-pass proof only costs a full rescan.
+            return Ok(
+                match timeout(PAGE_TIME, self.recheck_dialogs(pass, renewal, expected)).await {
+                    Ok(Ok(())) => Step::Dialogs(expected),
+                    Ok(Err(error)) if error.recovery_decision() == RecoveryDecision::Auth => {
+                        return Err(error)
+                    }
+                    _ => Step::Rescan,
+                },
+            );
+        }
+        if scoped {
+            // Both lanes were rearmed atomically with this page. No unrelated
+            // dialog or history needs another admission turn.
+            Ok(Step::Scan)
+        } else if rescan {
             Ok(Step::Rescan)
         } else if partial {
             Ok(Step::More)
@@ -790,34 +1230,64 @@ impl Client {
             // The recipient round finished, but the scan must still retire its
             // own durable obligations before publishing completion.
             Ok(Step::Scan)
+        } else if self.committed_sync_enabled() && publications::more_due(self, pass).await? {
+            Ok(Step::More)
         } else {
             Ok(Step::Done)
         }
     }
-}
 
-#[cfg(test)]
-fn valid_account_change(change: &p::update::Change, owner: Option<i64>) -> bool {
-    use p::update::Change::*;
-    match change {
-        UserChanged(x) => x.user_id > 0,
-        PeerBlockChanged(x) => x.user_id > 0 && owner != Some(x.user_id),
-        PrivacyChanged(x) => (1..=6).contains(&x.kind),
-        NotificationSettingsChanged(x) => {
-            x.scopes.len() <= 32 && x.scopes.iter().all(|s| (1..=3).contains(s))
+    async fn recheck_dialogs(
+        &self,
+        pass: &Pass,
+        proof: tinkle_sdk_storage::updates::DialogRefresh,
+        revision: u64,
+    ) -> Result<(), TinkleError> {
+        let mut scan = DialogScan::default();
+        let page = self
+            .load_dialogs_at_revision(&mut scan, 100, Some(pass.incarnation), revision)
+            .await?;
+        if scan.more() || page.dialogs.len() > 100 || !self.incremental_sync_enabled() {
+            return Err(invalid());
         }
-        ProfilePhotosChanged(x) => x.user_id > 0 && owner.is_none_or(|id| x.user_id == id),
-        SessionChanged(x) => tinkle_sdk_schema::sync::session_id(&x.session_id),
-        _ => true,
+        let members = page
+            .dialogs
+            .into_iter()
+            .map(|row| Ok((key(row.target)?, row.top_message, row.space_id)))
+            .collect::<Result<Vec<_>, TinkleError>>()?;
+        let pos = self
+            .position(pass)
+            .await?
+            .rechecked_dialogs(proof, members)
+            .map_err(|_| invalid())?;
+        self.finish_recipient_scan_at(pos, revision).await
     }
 }
 
-#[cfg(test)]
+fn requires_independent_withdrawal(entry: &p::Update) -> bool {
+    use p::update::Change::*;
+    // A mixed page may fail in another reader before the account transaction.
+    !matches!(
+        entry.change.as_ref(),
+        Some(
+            UserChanged(_)
+                | ContactsChanged(_)
+                | PeerBlockChanged(_)
+                | PrivacyChanged(_)
+                | NotificationSettingsChanged(_)
+                | ContentSettingsChanged(_)
+                | ProfilePhotosChanged(_)
+                | SessionChanged(_)
+        )
+    )
+}
+
 fn account_withdrawal(
     owner: i64,
     entries: &[p::Update],
 ) -> (tinkle_sdk_storage::updates::AccountWithdrawal, bool) {
     use p::update::Change::*;
+    use tinkle_sdk_schema::sync::{recipient_policy, RecipientPolicy};
     let mut work = tinkle_sdk_storage::updates::AccountWithdrawal::default();
     let mut valid = true;
     let mut probe = Page::new(format!("user:{owner}"));
@@ -826,7 +1296,11 @@ fn account_withdrawal(
             valid = false;
             continue;
         };
-        if !valid_account_change(change, Some(owner)) {
+        if matches!(
+            recipient_policy(change),
+            RecipientPolicy::LiveOnly | RecipientPolicy::Restricted
+        ) || !valid_account_change(change, Some(owner))
+        {
             valid = false;
             continue;
         }
@@ -862,6 +1336,16 @@ fn account_withdrawal(
             ProfilePhotosChanged(_) => {
                 work.slots.insert(11);
             }
+            ProfilePhotoRepresentationChanged(x)
+                if x.user_id == owner
+                    && x.photo_id > 0
+                    && x.main_file_id > 0
+                    && x.representation_revision > 0 =>
+            {
+                // A current avatar says nothing about nonselected gallery
+                // entries. Keep their repair pending at the old checkpoint.
+                work.slots.insert(11);
+            }
             SessionChanged(_) => {
                 work.slots.insert(12);
             }
@@ -871,7 +1355,6 @@ fn account_withdrawal(
     (work, valid)
 }
 
-#[cfg(test)]
 fn wake_account_repair(
     client: &Client,
     generation: &Arc<crate::liveness::LiveGeneration>,
@@ -886,12 +1369,18 @@ fn wake_account_repair(
     }
     // The session coordinator, not the preference worker, owns slot 12.
     if work.slots.contains(&12) {
-        client.session_state.dirty(Some(generation.clone()));
+        client.session_state.withdraw_recipient(generation.clone());
     }
 }
 
-#[cfg(test)]
 impl Client {
+    async fn withdrawal_position(&self, pass: &Pass) -> Result<Position, TinkleError> {
+        let next = self.position(pass).await?;
+        let next = self.publication_fence(next, pass).await?;
+        self.cloud_db(move |db| next.fence_bots(db)?.fence_calls(db))
+            .await
+    }
+
     async fn withdraw_recipient_account(
         &self,
         pos: Position,
@@ -976,123 +1465,102 @@ fn field<'a>(wire: &mut &'a [u8]) -> Result<(u32, &'a [u8]), TinkleError> {
     Ok((tag, value))
 }
 
+fn single_field(mut wire: &[u8], expected: u32) -> Result<&[u8], TinkleError> {
+    let (tag, value) = field(&mut wire)?;
+    if tag != expected || !wire.is_empty() {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+fn checkpoint_bytes(state: &[u8]) -> Result<bytes::Bytes, TinkleError> {
+    let value = single_field(state, 1)?;
+    if !(1..=16384).contains(&value.len()) {
+        return Err(invalid());
+    }
+    Ok(bytes::Bytes::copy_from_slice(value))
+}
+
+fn starting_cut(wire: &[u8]) -> Result<bytes::Bytes, TinkleError> {
+    checkpoint_bytes(single_field(wire, 1)?)
+}
+
 fn decode(wire: &[u8]) -> Result<p::list_updates_response::Result, TinkleError> {
-    #[cfg(test)]
-    let sanitized = sanitize_account_wire(wire)?;
-    #[cfg(test)]
-    let wire = sanitized.as_deref().unwrap_or(wire);
+    use p::list_updates_response::Result::{CaughtUp, Complete, Partial, ResetRequired};
     let mut rest = wire;
     let (tag, mut batch) = field(&mut rest)?;
     if !rest.is_empty() {
         return Err(invalid());
     }
-    let mut invalid_recents = None;
-    if matches!(tag, 2 | 3) {
-        let mut count = 0;
-        let mut state = false;
-        while !batch.is_empty() {
-            match field(&mut batch)? {
-                (1, mut update) if count < LIMIT => {
-                    if !update.is_empty() {
-                        // The owner-only hint has no selectors. Preserve access
-                        // withdrawals for the quarantine pass on a blocked page.
-                        let (change, body) = field(&mut update)?;
-                        if change == 11 && !body.is_empty() {
-                            invalid_recents = Some(count as usize);
-                        }
-                    }
-                    if !update.is_empty() {
-                        return Err(invalid());
-                    }
-                    count += 1;
-                }
-                (2, _) if !state => state = true,
-                _ => return Err(invalid()),
-            }
+    match tag {
+        1 => {
+            return Ok(CaughtUp(p::UpdateState {
+                checkpoint: checkpoint_bytes(batch)?,
+            }))
         }
-    }
-    let mut result = p::ListUpdatesResponse::decode(wire)
-        .map_err(|_| invalid())?
-        .result
-        .ok_or_else(invalid)?;
-    if let Some(index) = invalid_recents {
-        use p::list_updates_response::Result::{Complete, Partial};
-        let (Complete(batch) | Partial(batch)) = &mut result else {
-            return Err(invalid());
-        };
-        batch.updates.get_mut(index).ok_or_else(invalid)?.change = None;
-    }
-    if matches!(&result,p::list_updates_response::Result::Complete(batch) if batch.updates.is_empty())
-    {
-        return Err(invalid());
-    }
-    Ok(result)
-}
-
-// Test-supervisor policy only. An invalid leaf blocks progress, but must not erase
-// an independently valid withdrawal elsewhere in a structurally bounded page.
-#[cfg(test)]
-fn sanitize_account_wire(wire: &[u8]) -> Result<Option<Vec<u8>>, TinkleError> {
-    let mut rest = wire;
-    let (tag, mut batch) = field(&mut rest)?;
-    if !rest.is_empty() || !matches!(tag, 2 | 3) {
-        return Ok(None);
+        4 => {
+            return Ok(ResetRequired(p::UpdateResetRequired {
+                baseline: Some(p::UpdateState {
+                    checkpoint: starting_cut(batch)?,
+                }),
+            }));
+        }
+        2 | 3 => {}
+        _ => return Err(invalid()),
     }
     let mut updates = Vec::new();
     let mut state = None;
-    let mut changed = false;
+    let mut invalid_state = false;
     while !batch.is_empty() {
         match field(&mut batch)? {
             (1, raw) if updates.len() < LIMIT as usize => {
-                let mut update = raw;
-                let invalid_leaf = if update.is_empty() {
-                    false
-                } else {
-                    let (kind, body) = field(&mut update)?;
-                    // Bound packed IDs before allocating and reject merged target/root selectors.
-                    let bad = match kind {
-                        6 | 9 | 16 | 18 | 19 => {
-                            body.len() > 1100
-                                || !p::Update::decode(raw).is_ok_and(|u| u.encode_to_vec() == raw)
-                        }
-                        28..=35 => account_wire(kind, body).is_err(),
-                        _ => false,
-                    };
-                    if !update.is_empty() {
-                        return Err(invalid());
-                    }
-                    bad
-                };
-                if invalid_leaf {
-                    changed = true;
-                    updates.push(p::Update::default());
-                } else {
-                    updates.push(p::Update::decode(raw).map_err(|_| invalid())?);
-                }
+                // A bounded, independently framed sibling can still withdraw access.
+                updates.push(decode_entry(raw).unwrap_or_default());
             }
-            (2, raw) if state.is_none() => {
-                state = Some(p::UpdateState::decode(raw).map_err(|_| invalid())?)
-            }
+            (2, raw) if state.is_none() && !invalid_state => match checkpoint_bytes(raw) {
+                Ok(checkpoint) => state = Some(p::UpdateState { checkpoint }),
+                Err(_) => invalid_state = true,
+            },
+            (2, _) => invalid_state = true,
             _ => return Err(invalid()),
         }
     }
-    Ok(changed.then(|| {
-        let batch = p::UpdateBatch {
-            updates,
-            next_state: state,
-        };
-        p::ListUpdatesResponse {
-            result: Some(if tag == 2 {
-                p::list_updates_response::Result::Complete(batch)
-            } else {
-                p::list_updates_response::Result::Partial(batch)
-            }),
-        }
-        .encode_to_vec()
-    }))
+    if tag == 2 && updates.is_empty() {
+        return Err(invalid());
+    }
+    let batch = p::UpdateBatch {
+        updates,
+        next_state: if invalid_state { None } else { state },
+    };
+    Ok(if tag == 2 {
+        Complete(batch)
+    } else {
+        Partial(batch)
+    })
 }
 
-#[cfg(test)]
+fn decode_entry(raw: &[u8]) -> Result<p::Update, TinkleError> {
+    tinkle_sdk_schema::sync::validate_update_selectors(raw).map_err(|_| invalid())?;
+    let mut rest = raw;
+    let (tag, body) = field(&mut rest)?;
+    if !rest.is_empty() || matches!(tag, 11 | 54 | 56) && !body.is_empty() {
+        return Err(invalid());
+    }
+    if matches!(tag, 6 | 9 | 10 | 16 | 18 | 19) && body.len() > 1100 {
+        return Err(invalid());
+    }
+    match tag {
+        28..=35 => account_wire(tag, body)?,
+        41..=44 if !visual_jobs::valid_wire(raw) => return Err(invalid()),
+        67 | 71 if body.len() > 256 * 1024 => return Err(invalid()),
+        68..=70 | 72..=73 if body.len() > 64 => return Err(invalid()),
+        _ => {}
+    }
+    crate::service_catalog::mutation_response::exact_fields(".tinkle.v1.Update", raw)
+        .map_err(|_| invalid())?;
+    p::Update::decode(raw).map_err(|_| invalid())
+}
+
 fn account_wire(tag: u32, mut body: &[u8]) -> Result<(), TinkleError> {
     use prost::encoding::{decode_key, decode_varint, WireType};
     if matches!(tag, 29 | 33) {
@@ -1163,6 +1631,88 @@ mod tests {
     use p::list_updates_response::Result::{Complete, Partial};
 
     #[test]
+    fn recipient_wire_round_preserves_filtered_progress_and_explicit_reset() {
+        use p::list_updates_response::Result::{CaughtUp, ResetRequired};
+        let cut = starting_cut(b"\x0a\x04\x0a\x02\x00\xff").unwrap();
+        assert_eq!(
+            p::ListUpdatesRequest {
+                after_checkpoint: cut,
+                limit: LIMIT
+            }
+            .encode_to_vec(),
+            b"\x0a\x02\x00\xff\x10\x20"
+        );
+        let Partial(first) = decode(b"\x1a\x09\x12\x07\x0a\x05round").unwrap() else {
+            panic!("filtered prefix must continue");
+        };
+        assert!(first.updates.is_empty());
+        assert_eq!(token(first.next_state).unwrap().as_ref(), b"round");
+        let Complete(last) =
+            decode(b"\x12\x0e\x0a\x05\xb2\x01\x02\x08\x07\x12\x05\x0a\x03end").unwrap()
+        else {
+            panic!("missing final room withdrawal");
+        };
+        assert!(matches!(
+            &last.updates[..],
+            [p::Update {
+                change: Some(p::update::Change::ChatRemoved(p::ChatRemoved {
+                    chat_id: 7
+                }))
+            }]
+        ));
+        let CaughtUp(current) = decode(b"\x0a\x05\x0a\x03end").unwrap() else {
+            panic!("expected terminal state");
+        };
+        assert_eq!(token(last.next_state).unwrap(), current.checkpoint);
+        let ResetRequired(reset) = decode(b"\x22\x0b\x0a\x09\x0a\x07rebuild").unwrap() else {
+            panic!("reset must remain distinct from progress");
+        };
+        assert_eq!(token(reset.baseline).unwrap().as_ref(), b"rebuild");
+    }
+
+    #[test]
+    fn checkpoint_fields_are_single_and_opaque_before_merge() {
+        let state = [10, 2, 0xff, 0];
+        let cut = [10, 4, 10, 2, 0xff, 0];
+        assert_eq!(starting_cut(&cut).unwrap().as_ref(), [0xff, 0]);
+        assert!(starting_cut(&[cut, cut].concat()).is_err());
+        for raw in [&[][..], &[10, 0], &[18, 1, 7], &[state, state].concat()] {
+            let nested = [&[10, raw.len() as u8][..], raw].concat();
+            assert!(starting_cut(&nested).is_err());
+            assert!(decode(&[&[10, raw.len() as u8][..], raw].concat()).is_err());
+            assert!(decode(&[&[34, nested.len() as u8][..], &nested].concat()).is_err());
+        }
+        // A malformed state invalidates progress but not independent withdrawals.
+        let change = p::Update {
+            change: Some(p::update::Change::ConversationAccessChanged(
+                p::ConversationAccessChanged {
+                    target: Some(parse_target_key("target:room:7").unwrap()),
+                },
+            )),
+        };
+        let mut batch = p::UpdateBatch {
+            updates: vec![change.clone()],
+            next_state: Some(p::UpdateState {
+                checkpoint: vec![7].into(),
+            }),
+        }
+        .encode_to_vec();
+        batch.extend([18, 4, 10, 2, 0xff, 0]);
+        let Partial(decoded) = decode(&[&[26, batch.len() as u8][..], &batch].concat()).unwrap()
+        else {
+            panic!()
+        };
+        assert!(decoded.next_state.is_none());
+        assert_eq!(decoded.updates, [change]);
+        for tag in [5, 10, 13, 27] {
+            let mut raw = Vec::new();
+            prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, &mut raw);
+            raw.extend([8, 10, 2, 8, 7, 10, 2, 16, 8]);
+            assert!(decode_entry(&raw).is_err());
+        }
+    }
+
+    #[test]
     fn reject_unknown_ambiguous_and_oversized_pages_before_application() {
         let state = p::UpdateState {
             checkpoint: vec![0xff, 0].into(),
@@ -1215,11 +1765,15 @@ mod tests {
             let projected = page.project(change, &"a".repeat(64));
             assert_eq!(
                 projected.is_ok(),
-                matches!(tag, 11 | 29 | 32 | 33 | 54 | 56),
+                matches!(tag, 11 | 29 | 32 | 33 | 36 | 39 | 40 | 54 | 56 | 65),
                 "{tag}"
             );
             if tag == 11 {
                 assert!(page.recent_reactions && !page.applied.needs_refresh());
+            } else if matches!(tag, 36 | 39 | 40) {
+                assert!(!page.stickers.is_empty() && !page.applied.needs_refresh());
+            } else if tag == 65 {
+                assert!(page.calls.history && !page.applied.needs_refresh());
             } else if projected.is_ok() && !matches!(tag, 29 | 32 | 33) {
                 assert!(page.applied.needs_refresh());
             }

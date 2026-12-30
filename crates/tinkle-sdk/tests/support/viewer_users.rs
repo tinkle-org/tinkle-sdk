@@ -105,6 +105,8 @@ async fn assert_basic(client: &Client, f: &Fixture, label: &str) {
 
 #[tokio::test]
 async fn ordinary_message_mutation_search_reaction_poll_and_thread_facades_publish_basic_users() {
+    use tinkle_sdk_schema::proto as p;
+
     let f = Fixture::new().await;
     let dir = tempfile::tempdir().unwrap();
     let (client, _) = manual(&f, &dir.path().join("carriers.sqlite")).await;
@@ -126,7 +128,10 @@ async fn ordinary_message_mutation_search_reaction_poll_and_thread_facades_publi
             user_ids: vec![PEER],
             ..Default::default()
         },
-        CreateChatResponse
+        CreateChatResponse, chat: Some(p::Chat {
+            chat_id: 5, title: "group".into(), chat_type: p::ChatType::Group as i32,
+            owner_id: OWNER, ..Default::default()
+        })
     );
     check!(
         ADD_CHAT_PARTICIPANT,
@@ -138,12 +143,55 @@ async fn ordinary_message_mutation_search_reaction_poll_and_thread_facades_publi
         },
         AddChatParticipantResponse
     );
-    check!(SEND_MESSAGE, send_message, SendMessageRequest { target:target(), message:"hello".into(), idempotency_key:9, ..Default::default() }, SendMessageResponse, message:Some(body()));
-    check!(SEND_MEDIA, send_media, SendMediaRequest { target:target(), idempotency_key:10, media:Some(MediaSource { media:Some(media_source::Media::Geo(GeoPointSource::default())) }), ..Default::default() }, SendMediaResponse, message:Some(body()));
+    check!(SEND_MESSAGE, send_message, SendMessageRequest {
+        target: target(), message: "hello".into(), idempotency_key: 9, ..Default::default()
+    }, SendMessageResponse, message: Some(p::Message { message: "hello".into(), ..body() }));
+    check!(SEND_MEDIA, send_media, SendMediaRequest {
+        target: target(), idempotency_key: 10,
+        media: Some(MediaSource { media: Some(media_source::Media::Geo(GeoPointSource::default())) }),
+        ..Default::default()
+    }, SendMediaResponse, message: Some(p::Message {
+        message_id: 2, accept_seq: Some(2), message: String::new(),
+        media: Some(p::Media { media: Some(p::media::Media::Geo(Default::default())) }),
+        ..body()
+    }));
+    let album = [3, 4].map(|id| p::Message {
+        message_id: id,
+        accept_seq: Some(id),
+        album_id: Some(17),
+        message: String::new(),
+        media: Some(p::Media {
+            media: Some(p::media::Media::Photo(p::Photo {
+                file_id: 81,
+                ..Default::default()
+            })),
+        }),
+        ..body()
+    });
+    let status = SendStatus {
+        target: target(),
+        idempotency_key: 1,
+        revision: 2,
+        state: SendState::Succeeded as i32,
+        retain_until: Some(prost_types::Timestamp {
+            seconds: 4_100_000_000,
+            nanos: 0,
+        }),
+        accepted: (1..=2)
+            .zip(&album)
+            .map(|(idempotency_key, message)| SendReceipt {
+                idempotency_key,
+                message_id: Some(message.message_id),
+                album_id: message.album_id,
+                reference_withheld: Some(false),
+            })
+            .collect(),
+        ..Default::default()
+    };
     check!(SEND_ALBUM, send_album, SendAlbumRequest { target:target(), items:(1..=2).map(|idempotency_key| AlbumItem {
         idempotency_key, media:Some(MediaSource { media:Some(media_source::Media::Photo(PhotoSource { file_id:81, ..Default::default() })) }), ..Default::default()
-    }).collect(), ..Default::default() }, SendAlbumResponse, messages:vec![body(), body()]);
-    check!(EDIT_MESSAGE, edit_message, EditMessageRequest { target:target(), message_id:1, message:Some("edit".into()), ..Default::default() }, EditMessageResponse, message:Some(body()));
+    }).collect(), ..Default::default() }, SendAlbumResponse, messages: album.into(), send_status: Some(status));
+    check!(EDIT_MESSAGE, edit_message, EditMessageRequest { target:target(), message_id:1, message:Some("edit".into()), ..Default::default() }, EditMessageResponse, message:Some(tinkle_sdk_schema::proto::Message { message: "edit".into(), body_revision: Some(2), ..body() }));
     check!(
         START_BOT,
         start_bot,
@@ -155,7 +203,7 @@ async fn ordinary_message_mutation_search_reaction_poll_and_thread_facades_publi
             idempotency_key: 11,
             ..Default::default()
         },
-        StartBotResponse
+        StartBotResponse, message: Some(p::Message { message: "/start".into(), ..body() })
     );
     check!(SEARCH, search, SearchRequest { target:target(), query:"text".into(), limit:10, ..Default::default() }, SearchResponse, source:SearchSource::Server as i32, coverage:SearchCoverage::Indexed as i32, more_available:Some(false));
     check!(
@@ -308,7 +356,7 @@ async fn channel_nested_users_do_not_persist_roles_and_roster_ids_only_withdraw(
             ..Default::default()
         },
     );
-    client
+    let receipt = client
         .channels()
         .invite_to_channel(InviteToChannelRequest {
             channel_id: 5,
@@ -316,6 +364,15 @@ async fn channel_nested_users_do_not_persist_roles_and_roster_ids_only_withdraw(
         })
         .await
         .unwrap();
+    assert_eq!(
+        receipt.invited_users.unwrap().users,
+        [User {
+            user_type: Some(user::UserType::Data(user::UserData {
+                id: PEER,
+                ..Default::default()
+            }))
+        }]
+    );
     assert_basic(&client, &f, "invited").await;
     reply(
         &f,
@@ -1169,6 +1226,120 @@ async fn held_channel_sidecar_loses_to_a_live_peer_invalidation_without_foregrou
         [LocalUser::Unknown { .. }, LocalUser::Unknown { .. }]
     ));
     assert_eq!(f.state.lock().unwrap().application_calls, calls);
+    observer.stop();
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn room_users_are_not_receipt_fields_after_a_directory_write_failure() {
+    let f = Fixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("room-sidecars.sqlite");
+    let (client, _) = manual(&f, &path).await;
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER reject_room_user BEFORE INSERT ON directory_v1
+        WHEN NEW.user_id>0 BEGIN SELECT RAISE(ABORT,'sidecar failure'); END;",
+    )
+    .unwrap();
+    let request = AddChatParticipantRequest {
+        chat_id: 5,
+        user_id: PEER,
+        ..Default::default()
+    };
+    reply(
+        &f,
+        messages::ADD_CHAT_PARTICIPANT,
+        AddChatParticipantResponse {
+            users: vec![data("not committed", None)],
+            ..Default::default()
+        },
+    );
+    let calls = f.state.lock().unwrap().application_calls;
+    let receipt: AddChatParticipantResponse = client
+        .files()
+        .call(messages::ADD_CHAT_PARTICIPANT, &request, 3000)
+        .await
+        .unwrap();
+    assert!(receipt.users.is_empty());
+    assert!(receipt.missing.is_empty());
+    assert_eq!(f.state.lock().unwrap().application_calls, calls + 1);
+    assert_no_visible(&client, vec![PEER]).await;
+    sql.execute_batch("DROP TRIGGER reject_room_user").unwrap();
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn held_creation_reply_cannot_return_a_withdrawn_profile() {
+    let f = Fixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, _) = manual(&f, &dir.path().join("held-creation.sqlite")).await;
+    let observer = client.subscribe_account_revisions(OWNER).await.unwrap();
+    let before = observer.next().await.unwrap().unwrap().directory;
+    reply(
+        &f,
+        messages::CREATE_CHAT,
+        CreateChatResponse {
+            chat: Some(Chat {
+                chat_id: 91,
+                title: "Team".into(),
+                owner_id: OWNER,
+                chat_type: ChatType::Group as i32,
+                ..Default::default()
+            }),
+            users: vec![data("withdrawn", None)],
+            ..Default::default()
+        },
+    );
+    let gate = arm(&f, messages::CREATE_CHAT);
+    let request = CreateChatRequest {
+        title: "Team".into(),
+        user_ids: vec![PEER],
+        ..Default::default()
+    };
+    let messages = client.messages();
+    let work = messages.call::<_, CreateChatResponse>(messages::CREATE_CHAT, &request, 5000);
+    tokio::pin!(work);
+    tokio::select! {
+        _ = &mut work => panic!("creation finished early"),
+        r = timeout(WAIT, gate.entered.notified()) => r.unwrap(),
+    }
+    let host = f
+        .state
+        .lock()
+        .unwrap()
+        .live_hosts
+        .iter()
+        .rev()
+        .filter_map(std::sync::Weak::upgrade)
+        .find(|h| !h.is_closed())
+        .unwrap();
+    host.notify(
+        prost_types::Any {
+            type_url: tinkle_sdk_schema::sync::DIALOG_UPDATE_URL.into(),
+            value: Update {
+                change: Some(update::Change::UserChanged(UserChanged { user_id: PEER })),
+            }
+            .encode_to_vec(),
+        }
+        .encode_to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        timeout(WAIT, observer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .directory
+            > before
+    );
+    gate.released.notify_one();
+    let receipt = timeout(WAIT, work).await.unwrap().unwrap();
+    assert_eq!(receipt.chat.unwrap().chat_id, 91);
+    assert!(receipt.users.is_empty());
+    assert_no_visible(&client, vec![PEER]).await;
     observer.stop();
     client.stop().await;
 }
@@ -2087,7 +2258,16 @@ async fn membership_commands_withdraw_ids_or_unknown_room_provenance_without_gra
         channels::JOIN_CHANNEL,
         join_channel,
         JoinChannelRequest { channel_id: 5 },
-        JoinChannelResponse::default()
+        JoinChannelResponse {
+            chat: Some(Chat {
+                chat_id: 5,
+                chat_type: ChatType::Channel as i32,
+                title: "joined".into(),
+                owner_id: PEER,
+                ..Default::default()
+            }),
+            updates: vec![]
+        }
     );
     negative!(
         channels,

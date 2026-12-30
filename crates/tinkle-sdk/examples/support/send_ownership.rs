@@ -23,7 +23,7 @@ struct State {
     original: Option<(String, Vec<u8>, i64)>,
     message: Option<Message>,
     job: Option<ScheduledMessage>,
-    attempts: usize,
+    retried: bool,
 }
 
 fn target(id: i64) -> Option<Target> {
@@ -73,7 +73,6 @@ impl Fixture {
     // Receipt bytes and the retry comparison come from the same frozen request, not a second generated key.
     fn send(&self, method: &str, bytes: &[u8], log: &Mutex<Value>) -> Option<(Vec<u8>, bool)> {
         let mut state = self.state.lock().unwrap();
-        state.attempts += 1;
         let (key, text, reply, due, media) = if self.kind == "poll" {
             if method != m::SEND_MEDIA {
                 return None;
@@ -108,6 +107,9 @@ impl Fixture {
                         id: 501,
                         question: poll.question,
                         answers: poll.answers,
+                        public_voters: poll.public_voters,
+                        multiple_choice: poll.multiple_choice,
+                        quiz: poll.quiz,
                         ..Default::default()
                     })),
                 }),
@@ -163,6 +165,7 @@ impl Fixture {
             if !exact || *original_key != key {
                 return None;
             }
+            state.retried = true;
         } else {
             state.original = Some((method.into(), bytes.to_vec(), key));
             let row = Message {
@@ -182,6 +185,11 @@ impl Fixture {
                     nanos: 0,
                 }),
                 schedule_date: due,
+                scheduled_state: if due.is_some() {
+                    MessageScheduledState::Pending
+                } else {
+                    MessageScheduledState::NotScheduled
+                } as i32,
                 accept_seq: due.is_none().then_some(2),
                 body_revision: Some(1),
                 ..Default::default()
@@ -255,7 +263,7 @@ impl Fixture {
         let mut state = self.state.lock().unwrap();
         let initial = Message {
             message_id: 101,
-            from_id: if actor == 71 { 42 } else { 71 },
+            from_id: 42,
             target: peer,
             message: "Only in fixture history".into(),
             accept_seq: Some(1),
@@ -273,7 +281,7 @@ impl Fixture {
                 self.kind != "schedule"
                     && (actor == 42
                         || self.reply == "received"
-                        || self.reply == "lost" && state.attempts >= 2)
+                        || self.reply == "lost" && state.retried)
             })
             .map(|r| Message {
                 target: initial.target,
@@ -846,11 +854,37 @@ mod tests {
                     let read = b
                         .call_raw(m::GET_HISTORY, history(target(71)), 5000)
                         .await?;
-                    let expected = if kind == "schedule" { 1 } else { 2 };
+                    let peer = GetHistoryResponse::decode(read.as_slice())?.messages;
+                    let retry = a.call_raw(&method, bytes, 5000).await?;
+                    let row = if method == m::SEND_MEDIA {
+                        SendMediaResponse::decode(retry.as_slice())?.message
+                    } else {
+                        SendMessageResponse::decode(retry.as_slice())?.message
+                    }
+                    .ok_or_else(|| anyhow::anyhow!("missing retry body for {kind}"))?;
                     anyhow::ensure!(
-                        GetHistoryResponse::decode(read.as_slice())?.messages.len() == expected
+                        row.from_id == 71 && row.target == target(42) && row.message_id == 102
                     );
-                    a.call_raw(&method, bytes, 5000).await?;
+                    let read = a
+                        .call_raw(m::GET_HISTORY, history(target(42)), 5000)
+                        .await?;
+                    let sender = GetHistoryResponse::decode(read.as_slice())?.messages;
+                    let expected = if kind == "schedule" { 1 } else { 2 };
+                    anyhow::ensure!(sender.len() == expected && peer.len() == expected);
+                    for (outgoing, mut incoming) in sender.iter().zip(peer) {
+                        anyhow::ensure!(incoming.target == target(71));
+                        incoming.target = target(42);
+                        anyhow::ensure!(*outgoing == incoming);
+                    }
+                    anyhow::ensure!(sender
+                        .last()
+                        .is_some_and(|m| m.message_id == 101 && m.from_id == 42));
+                    if kind == "schedule" {
+                        anyhow::ensure!(row.scheduled_state() == MessageScheduledState::Pending);
+                        anyhow::ensure!(row.accept_seq.is_none());
+                    } else {
+                        anyhow::ensure!(row.accept_seq == Some(2) && sender[0] == row);
+                    }
                     let trace = control(address, json!({"op":"requests","id":fixture["id"]})).await;
                     let events = trace["sends"]
                         .as_array()

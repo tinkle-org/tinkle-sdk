@@ -1855,6 +1855,7 @@ name = "tinkle-sdk-storage"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tinkle-sdk-schema",

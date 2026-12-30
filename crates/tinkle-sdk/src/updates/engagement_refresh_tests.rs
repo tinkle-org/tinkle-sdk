@@ -1,6 +1,6 @@
 use super::*;
 
-fn empty(rev: i64) -> p::Message {
+pub(super) fn empty(rev: i64) -> p::Message {
     p::Message {
         reactions: Some(p::MessageReactions {
             message_id: 1,
@@ -117,6 +117,96 @@ async fn answer_poll(calls: &mut Calls, message: p::Message) {
             .encode_to_vec(),
         ))
         .unwrap();
+}
+
+#[tokio::test]
+async fn superseded_aggregate_cannot_publish_and_exact_misses_retire_stale_disclosure() {
+    use tinkle_sdk_storage::updates::EngagementRead;
+
+    run(async |client, reader, pass, db, sql, calls| {
+        let changes = vec![
+            reaction_update(reacted(1)),
+            poll_update(poll_body(1, true, &[0], false)),
+        ];
+        let (step, ()) = tokio::join!(reader.update_step(pass, true), calls.page(changes));
+        assert!(matches!(step, Ok(Step::Rescan)));
+        let scope = reader.recipient_deployment().await.unwrap();
+        let chat = client.chat(ChatId::Room(7)).unwrap();
+        let observer = client.subscribe_chat_revisions(42).await.unwrap();
+        let before = observer.next().await.unwrap().unwrap();
+        let reserve = |id, read| {
+            db.capture_dialog_scope(USER)
+                .unwrap()
+                .reserve_engagement_read(db, &scope, ROOM, id, read, || true)
+                .unwrap()
+        };
+        let next = || {
+            db.next_engagement_refresh(USER, &scope, 0)
+                .unwrap()
+                .unwrap()
+        };
+        reserve(2, EngagementRead::Poll);
+        let (result, serial) = tokio::join!(reader.refresh_engagement(42, &scope, next()), async {
+            let (r, reply) = calls.0.recv().await.unwrap();
+            assert_eq!(r.method, rpc::GET_POLL_RESULTS);
+            let serial = reserve(2, EngagementRead::Poll);
+            reply
+                .send(Outcome::Payload(
+                    p::GetPollResultsResponse {
+                        message: Some(poll_body(2, true, &[0], true)),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                ))
+                .unwrap();
+            serial
+        });
+        assert!(result.is_err());
+        assert_eq!(next().serial, serial);
+        assert!(!chat.local_poll(2).await.unwrap().poll.unwrap().closed);
+        assert_eq!(chat.local_poll(2).await.unwrap().revision, before.revision);
+        for (code, success) in [
+            (crate::ErrorCode::Unavailable, false),
+            (crate::ErrorCode::NotFound, true),
+        ] {
+            let (result, ()) = tokio::join!(reader.refresh_engagement(42, &scope, next()), async {
+                let (r, reply) = calls.0.recv().await.unwrap();
+                assert_eq!(r.method, rpc::GET_POLL_RESULTS);
+                reply
+                    .send(Outcome::Error(RpcError {
+                        code: code as i32,
+                        message: String::new(),
+                    }))
+                    .unwrap();
+            });
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(chat.local_poll(2).await.unwrap().poll.is_none(), success);
+        }
+        assert!(observer.next().await.unwrap().unwrap().revision > before.revision);
+        assert!(chat.local_reactions(1).await.unwrap().results.is_some());
+        reserve(1, EngagementRead::Reactions { recents: false });
+        let (result, ()) = tokio::join!(reader.refresh_engagement(42, &scope, next()), async {
+            let (r, reply) = calls.0.recv().await.unwrap();
+            assert_eq!(r.method, rpc::GET_MESSAGES);
+            assert_eq!(
+                p::GetMessagesRequest::decode(&*r.payload)
+                    .unwrap()
+                    .message_ids,
+                [1]
+            );
+            reply.send(Outcome::Payload(vec![])).unwrap();
+        });
+        result.unwrap();
+        assert!(chat.local_reactions(1).await.unwrap().results.is_none());
+        assert_eq!(count(sql, "engagement_refresh_v1"), 0);
+        assert_eq!(count(sql, "message_tombstones"), 0);
+        assert_eq!(
+            reader.position(pass).await.unwrap().checkpoint(),
+            Some(b"next".as_slice())
+        );
+        assert_eq!(db.load_journal(USER, ROOM).unwrap(), None);
+    })
+    .await;
 }
 
 #[tokio::test]

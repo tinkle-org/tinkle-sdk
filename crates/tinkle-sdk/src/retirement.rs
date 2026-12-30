@@ -70,7 +70,10 @@ struct BindingState {
 }
 
 impl BindingState {
-    fn advance(&mut self) {
+    fn advance(&mut self, session: Option<&crate::session::SessionCoordinator>) {
+        if let Some(session) = session {
+            session.retire_review_source(self.revision);
+        }
         self.revision = self.revision.wrapping_add(1);
         std::mem::take(&mut self.changed).cancel();
     }
@@ -169,7 +172,7 @@ impl RetirementObserver {
         // Retain metadata for the next foreground interval, but fence in-flight
         // observations and protected reads from the interval being retired.
         let mut state = self.binding.lock().unwrap_or_else(|e| e.into_inner());
-        state.advance();
+        state.advance(self.session.as_deref());
         if let Some(current) = &state.current {
             let mut retained = (**current).clone();
             retained.install_revision = state.revision;
@@ -243,7 +246,7 @@ impl RetirementObserver {
     /// Invalidate predecessor evidence before a source/persistence transition.
     pub(crate) fn invalidate(&self) {
         let mut state = self.binding.lock().unwrap_or_else(|e| e.into_inner());
-        state.advance();
+        state.advance(self.session.as_deref());
         state.current = None;
         self.loss.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
@@ -261,7 +264,7 @@ impl RetirementObserver {
             self.record(EnrollmentObservation::Unsupported);
         }
         let mut state = self.binding.lock().unwrap_or_else(|e| e.into_inner());
-        state.advance();
+        state.advance(self.session.as_deref());
         let binding = Arc::new(RetainedEnrollment {
             profile: Default::default(),
             trust,
@@ -343,7 +346,7 @@ impl RetirementObserver {
         if state.current.as_ref().is_some_and(|current| {
             current.restoring && Arc::ptr_eq(&current.identity, &expected.identity)
         }) {
-            state.advance();
+            state.advance(self.session.as_deref());
             state.current = None;
         }
     }
@@ -355,7 +358,7 @@ impl RetirementObserver {
             current.restoring && Arc::ptr_eq(&current.identity, &expected.identity)
         }) {
             let mut retained = (**current).clone();
-            state.advance();
+            state.advance(self.session.as_deref());
             retained.install_revision = state.revision;
             retained.restoring = false;
             retained.negative_only = true;
@@ -381,7 +384,7 @@ impl RetirementObserver {
             return false;
         }
         let mut pending = (**current).clone();
-        state.advance();
+        state.advance(self.session.as_deref());
         pending.install_revision = state.revision;
         pending.restoring = true;
         state.current = Some(Arc::new(pending));

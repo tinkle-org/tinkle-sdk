@@ -30,10 +30,20 @@ async fn unread(
     count: i32,
     messages: Vec<p::Message>,
 ) {
+    unread_page(calls, method, Some(ROOT), offset_id, count, messages).await;
+}
+
+pub(super) async fn unread_page(
+    calls: &mut Calls,
+    method: &str,
+    thread_root_id: Option<i64>,
+    offset_id: i64,
+    count: i32,
+    messages: Vec<p::Message>,
+) {
     let (r, tx) = calls.recv().await.unwrap();
     assert_eq!(r.method, method);
     let target = target(DM);
-    let thread_root_id = Some(ROOT);
     let bytes = match method {
         GET_UNREAD_MENTIONS => {
             assert_eq!(
@@ -106,6 +116,107 @@ impl Fixture {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(ids, expected.unwrap_or_default());
+    }
+}
+
+#[tokio::test]
+async fn denied_exact_thread_pin_resumes_without_publishing_discovery() {
+    use super::super::own_dialog_tests as gateway;
+
+    let f = Fixture::new().await;
+    let old = body(DM, REPLY, 1);
+    f.seed(std::slice::from_ref(&old));
+    let pass = f.pass.clone();
+    let dir = f.close().await;
+    let path = dir.path().join("threads.sqlite");
+    let mut current = body(DM, REPLY, 3);
+    current.personal_pin = Some(true);
+    for denied in [true, false] {
+        let db = Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+        let (client, mut server) = gateway::connected(db.clone()).await;
+        let reader = client.own_dialog_scope(42).await.unwrap();
+        let pass = Pass {
+            id: if denied { 42 } else { 43 },
+            ..pass.clone()
+        };
+        pass.begin(&db).unwrap();
+        let stored = || {
+            let snap = db.capture_search_snapshot(USER).unwrap();
+            let bytes = db.search_reference(&snap, DM, REPLY).unwrap().unwrap();
+            p::Message::decode(&*bytes).unwrap()
+        };
+        let (step, ()) = tokio::join!(reader.update_step(&pass, true), async {
+            server
+                .page(
+                    b"cut",
+                    b"next",
+                    vec![p::Update {
+                        change: Some(pins(&[REPLY])),
+                    }],
+                )
+                .await;
+            if denied {
+                for offset_id in [None, Some(REPLY)] {
+                    let mut page = listed(DM);
+                    if offset_id.is_some() {
+                        page.messages.clear();
+                    }
+                    server
+                        .request(
+                            LIST_THREAD_MESSAGES,
+                            p::ListThreadMessagesRequest {
+                                target: target(DM),
+                                message_id: ROOT,
+                                offset_id,
+                                limit: 32,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .send(Outcome::Payload(page.encode_to_vec()))
+                        .unwrap();
+                }
+            }
+            let held = server
+                .request(
+                    GET_MESSAGES,
+                    p::GetMessagesRequest {
+                        target: target(DM),
+                        message_ids: vec![ROOT, REPLY],
+                    },
+                )
+                .await;
+            assert_eq!(stored(), old);
+            assert_eq!(
+                reader.position(&pass).await.unwrap().checkpoint(),
+                Some(b"cut".as_slice())
+            );
+            if denied {
+                gateway::deny(held);
+            } else {
+                held.send(Outcome::Payload(
+                    p::GetMessagesResponse {
+                        messages: vec![body(DM, ROOT, 1), current.clone()],
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                ))
+                .unwrap();
+            }
+        });
+        if denied {
+            assert!(step.is_err() && client.session_state.denied());
+            assert_eq!(stored(), old);
+        } else {
+            assert!(matches!(step, Ok(Step::Done)));
+            assert_eq!(stored(), current);
+            assert_eq!(
+                reader.position(&pass).await.unwrap().checkpoint(),
+                Some(b"next".as_slice())
+            );
+        }
+        assert_eq!(db.load_journal(USER, DM).unwrap(), Some(71));
+        server.close(client).await;
     }
 }
 

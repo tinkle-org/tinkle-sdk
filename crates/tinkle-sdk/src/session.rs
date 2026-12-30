@@ -145,6 +145,8 @@ enum Transition {
     Network(Arc<LiveGeneration>, bool),
     Authentication(bool),
     Denial(Arc<LiveGeneration>),
+    ReviewSourceRetired(u64),
+    RecipientWithdrawal(Arc<LiveGeneration>),
     SignedOut(SessionSignOutReason),
     Cleanup(SessionCleanup),
     Store(bool),
@@ -455,6 +457,10 @@ impl SessionCoordinator {
     pub(crate) fn denial(&self, generation: Arc<LiveGeneration>) {
         self.submit(Transition::Denial(generation));
     }
+    /// A source can be withdrawn while the old transport is still draining.
+    pub(crate) fn retire_review_source(&self, revision: u64) {
+        self.submit(Transition::ReviewSourceRetired(revision));
+    }
     /// Offline access must distinguish a known denial from ordinary disconnection.
     pub(crate) fn denied(&self) -> bool {
         self.owner.lock().unwrap_or_else(|e| e.into_inner()).denied
@@ -483,6 +489,12 @@ impl SessionCoordinator {
     /// Coalesce hints; a hint received during a fetch leaves another fetch due.
     pub(crate) fn dirty(&self, generation: Option<Arc<LiveGeneration>>) {
         self.submit(Transition::Dirty(generation));
+    }
+
+    /// Slot 12 was withdrawn. Supersede the retained review and any in-flight
+    /// reply before waking the same generation's review worker.
+    pub(crate) fn withdraw_recipient(&self, generation: Arc<LiveGeneration>) {
+        self.submit(Transition::RecipientWithdrawal(generation));
     }
 
     /// Start one supervised read worker. It never retains the host ownership anchor.
@@ -559,6 +571,9 @@ impl SessionCoordinator {
                 wake.await;
                 continue;
             };
+            if generation.source_revision != client.retirement.revision() {
+                continue;
+            }
             let caller = client.for_session_generation(generation.clone());
             let attempt = retry
                 .take()
@@ -645,6 +660,8 @@ impl Reducer {
     /// Reduce one typed transition and replace the latest mailbox atomically with the snapshot.
     fn apply(&mut self, event: Transition) {
         let previous = self.state.clone();
+        let prior = self.generation.clone();
+        let prior_session = self.preference_epoch;
         let signed_out = self.state.status.authorization == SessionAuthorization::SignedOut;
         match event {
             Transition::Network(generation, true)
@@ -685,6 +702,17 @@ impl Reducer {
                 self.dirty = true;
                 self.demand = self.demand.saturating_add(1);
             }
+            Transition::ReviewSourceRetired(revision)
+                if self
+                    .generation
+                    .as_ref()
+                    .is_some_and(|g| g.source_revision == revision) =>
+            {
+                // Supersede both an in-flight reply and an unread mailbox snapshot.
+                self.state.sessions = None;
+                self.dirty = false;
+                self.demand = self.demand.saturating_add(1);
+            }
             Transition::SignedOut(reason) => {
                 self.last_call_owner = None;
                 self.state.reason.get_or_insert(reason);
@@ -702,6 +730,13 @@ impl Reducer {
                 self.dirty = false;
                 self.demand = self.demand.saturating_add(1);
             }
+            Transition::RecipientWithdrawal(generation)
+                if !signed_out && self.matches(&generation) =>
+            {
+                self.state.sessions = None;
+                self.dirty = true;
+                self.demand = self.demand.saturating_add(1);
+            }
             Transition::Dirty(generation)
                 if !signed_out && generation.as_ref().is_none_or(|g| self.matches(g)) =>
             {
@@ -715,6 +750,14 @@ impl Reducer {
                 self.state.sessions = Some(sessions);
             }
             _ => {}
+        }
+        if previous.status.authorization == SessionAuthorization::Active
+            && (self.state.status.authorization != SessionAuthorization::Active
+                || self.preference_epoch != prior_session)
+        {
+            if let Some(retired) = prior {
+                retired.retire_displays(prior_session);
+            }
         }
         if self.state != previous {
             self.state.revision = self.state.revision.saturating_add(1);
@@ -920,6 +963,54 @@ mod tests {
             owner.snapshot().status.authorization,
             SessionAuthorization::SignedOut
         );
+    }
+
+    #[tokio::test]
+    async fn recipient_withdrawal_replaces_unread_review_and_fences_held_replies() {
+        let owner = SessionCoordinator::new(false);
+        let retired = active(&owner);
+        let current = active(&owner);
+        let demand = owner.owner.lock().unwrap().demand;
+        owner.submit(Transition::Review(
+            current.clone(),
+            demand,
+            vec![Default::default()],
+        ));
+        let stream = owner.subscribe(CancelToken::new()).unwrap();
+        let before = owner.snapshot();
+        owner.dirty(Some(current.clone()));
+        assert_eq!(owner.snapshot(), before);
+        let held = {
+            let mut reducer = owner.owner.lock().unwrap();
+            reducer.dirty = false;
+            reducer.demand
+        };
+        owner.withdraw_recipient(retired);
+        assert_eq!(owner.snapshot(), before);
+        assert!(owner.review_current(&current, held));
+
+        owner.withdraw_recipient(current.clone());
+        owner.submit(Transition::Review(
+            current.clone(),
+            held,
+            vec![Default::default()],
+        ));
+        let withdrawn = stream.next().await.unwrap();
+        assert!(withdrawn.sessions.is_none());
+        assert_eq!(withdrawn.status, before.status);
+        assert!(withdrawn.revision > before.revision);
+        stream.stop();
+        let replacement = owner.subscribe(CancelToken::new()).unwrap();
+        assert_eq!(replacement.next().await.unwrap(), withdrawn);
+        let fresh = {
+            let mut reducer = owner.owner.lock().unwrap();
+            assert!(reducer.dirty);
+            reducer.dirty = false;
+            reducer.demand
+        };
+        assert!(fresh > held);
+        owner.submit(Transition::Review(current, fresh, vec![]));
+        assert_eq!(replacement.next().await.unwrap().sessions, Some(vec![]));
     }
 
     #[tokio::test]

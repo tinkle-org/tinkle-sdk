@@ -9,16 +9,29 @@ pub enum Step {
     Claim { body: Vec<u8>, deadline: u64 },
 }
 
+fn reservation(r: &p::CreateInvoiceRequest) -> bool {
+    matches!(&r.purpose, Some(p::create_invoice_request::Purpose::Premium(q))
+        if !q.checkout_fence.is_empty() && matches!(&q.product,
+            Some(p::premium_checkout_request::Product::AppleProductId(id)) if super::validation::id(id)))
+}
+
+fn claim(r: &p::ClaimStoreCheckoutRequest) -> bool {
+    super::validation::id(&r.invoice_id) && r.expected_revision > 0
+}
+
 /// Reuse the exact old command for the same server inputs. A different, valid
 /// fence or reservation revision starts a different command; corruption does not.
 impl Step {
     pub fn command(self, saved: Option<Vec<u8>>, candidate: String) -> Result<Vec<u8>, E> {
         macro_rules! encode_command {
-            ($body:expr, $ty:ty) => {{
+            ($body:expr, $ty:ty, $valid:ident) => {{
                 let mut req = <$ty>::decode($body.as_slice()).map_err(|_| E::Invalid)?;
+                if !req.request_id.is_empty() || !$valid(&req) || req.encode_to_vec() != $body {
+                    return Err(E::Invalid);
+                }
                 if let Some(saved) = saved {
                     let old = <$ty>::decode(saved.as_slice()).map_err(|_| E::Storage)?;
-                    if !uuid(&old.request_id) || old.encode_to_vec() != saved {
+                    if !uuid(&old.request_id) || !$valid(&old) || old.encode_to_vec() != saved {
                         return Err(E::Storage);
                     }
                     req.request_id = old.request_id;
@@ -34,8 +47,8 @@ impl Step {
             }};
         }
         match self {
-            Step::Reserve(body) => encode_command!(body, p::CreateInvoiceRequest),
-            Step::Claim { body, .. } => encode_command!(body, p::ClaimStoreCheckoutRequest),
+            Step::Reserve(body) => encode_command!(body, p::CreateInvoiceRequest, reservation),
+            Step::Claim { body, .. } => encode_command!(body, p::ClaimStoreCheckoutRequest, claim),
             Step::Blocked => Err(E::Invalid),
         }
     }
@@ -47,21 +60,15 @@ pub fn step(
     now: u64,
     created_invoice: Option<&[u8]>,
 ) -> Result<Step, E> {
+    super::exact(".tinkle.v1.GetMyEntitlementsResponse", snapshot)?;
+    if let Some(quote) = created_invoice {
+        super::exact(".tinkle.v1.Invoice", quote)?;
+    }
     let r = p::GetMyEntitlementsResponse::decode(snapshot).map_err(|_| E::Invalid)?;
     let e = r.entitlements.ok_or(E::Invalid)?;
-    if sku.is_empty()
-        || e.environment != p::PaymentEnvironment::Lab as i32
-        || e.revision == 0
+    if !super::validation::id(&sku)
+        || super::validation::coverage(&e, &r.checkout_fence).is_err()
         || e.premium_until.is_some()
-        || !e.billing_sources.iter().all(|s| {
-            matches!(
-                p::PaymentOrigin::try_from(s.origin),
-                Ok(p::PaymentOrigin::Apple | p::PaymentOrigin::Play)
-            ) && matches!(
-                p::PremiumSourceState::try_from(s.state),
-                Ok(p::PremiumSourceState::NotCovered | p::PremiumSourceState::Revoked)
-            )
-        })
     {
         return Ok(Step::Blocked);
     }

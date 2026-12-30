@@ -665,44 +665,47 @@ async fn recipient_account_negatives_survive_quarantine_hydration_race_before_re
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recipient_account_negatives_survive_nonadvancing_partial_before_repair_and_retry() {
-    recipient_fixture(async |client, reader, pass, db, observer, scope, calls| {
-        let positive = "target:user:55";
-        db.save_journal(OWNER, positive, 91).unwrap();
-        let step = exchange(reader.update_step(pass, true), async {
-            let (_, send) = calls.recv().await.unwrap();
-            let mut updates = hints();
-            updates.push(p::Update {
-                change: Some(Change::MessageAdded(p::MessageAdded {
-                    message: Some(positive_message(positive, 18)),
-                })),
-            });
-            send.send(recipient_reply(updates, b"cut", true)).unwrap();
+    for partial in [true, false] {
+        recipient_fixture(async |client, reader, pass, db, observer, scope, calls| {
+            let positive = "target:user:55";
+            db.save_journal(OWNER, positive, 91).unwrap();
+            let step = exchange(reader.update_step(pass, true), async {
+                let (_, send) = calls.recv().await.unwrap();
+                let mut updates = hints();
+                updates.push(p::Update {
+                    change: Some(Change::MessageAdded(p::MessageAdded {
+                        message: Some(positive_message(positive, 18)),
+                    })),
+                });
+                send.send(recipient_reply(updates, b"cut", partial))
+                    .unwrap();
+            })
+            .await;
+            assert!(matches!(step, Err(TinkleError::Codec(_))));
+            assert!(db.cached_message_ids(OWNER, positive).unwrap().is_empty());
+            assert_eq!(db.load_journal(OWNER, positive).unwrap(), Some(91));
+            assert!(observer
+                .directory_lists(&observer.directory_fence(OWNER, scope).unwrap())
+                .unwrap()
+                .contacts
+                .is_none());
+            assert!(observer
+                .preference_snapshot(OWNER, scope)
+                .unwrap()
+                .entry(10)
+                .unwrap()
+                .payload()
+                .is_none());
+            let pos = reader.position(pass).await.unwrap();
+            assert_eq!(pos.checkpoint(), Some(b"cut".as_slice()));
+            assert_eq!(pos.account_repair(db).unwrap(), (true, true, false, true));
+            assert!(reader.update_step(pass, true).await.is_err());
+            seed_recipient_scope(reader, db, scope).await;
+            caught_up_after_repair(reader, pass, calls, b"cut").await;
+            assert!(!client.committed_sync_enabled());
         })
         .await;
-        assert!(matches!(step, Err(TinkleError::Codec(_))));
-        assert!(db.cached_message_ids(OWNER, positive).unwrap().is_empty());
-        assert_eq!(db.load_journal(OWNER, positive).unwrap(), Some(91));
-        assert!(observer
-            .directory_lists(&observer.directory_fence(OWNER, scope).unwrap())
-            .unwrap()
-            .contacts
-            .is_none());
-        assert!(observer
-            .preference_snapshot(OWNER, scope)
-            .unwrap()
-            .entry(10)
-            .unwrap()
-            .payload()
-            .is_none());
-        let pos = reader.position(pass).await.unwrap();
-        assert_eq!(pos.checkpoint(), Some(b"cut".as_slice()));
-        assert_eq!(pos.account_repair(db).unwrap(), (true, true, false, true));
-        assert!(reader.update_step(pass, true).await.is_err());
-        seed_recipient_scope(reader, db, scope).await;
-        caught_up_after_repair(reader, pass, calls, b"cut").await;
-        assert!(!client.committed_sync_enabled());
-    })
-    .await;
+    }
 }
 
 #[test]

@@ -73,6 +73,45 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS recipient_threads_v1
     END;";
 
 impl Position {
+    /// A denied recipient read invalidates this thread's private snapshot, not
+    /// its messages or the page position. Never resume its partial discovery.
+    #[doc(hidden)]
+    pub fn deny_thread_read(
+        self,
+        db: &Storage,
+        target: &str,
+        root: i64,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        let stage = self
+            .thread_stage
+            .as_ref()
+            .ok_or(StorageError::CacheScopeChanged)?;
+        let mut conn = db.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.check_owner(&tx)?;
+        let p = &self.pass.principal;
+        if Storage::dialog_scope_tx(&tx, p)? != self.proof
+            || tx.execute(
+                "DELETE FROM recipient_thread_work WHERE id=? AND step=? AND principal=?
+                 AND deployment=? AND revision=? AND EXISTS(
+                    SELECT 1 FROM recipient_thread_scopes WHERE work=recipient_thread_work.id AND target=?)",
+                params![stage.id, stage.step, p, self.deployment, self.revision, target],
+            )? != 1
+        {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        tx.execute(
+            "DELETE FROM recipient_threads_v1 WHERE principal=? AND deployment=? AND target=? AND root=?",
+            params![p, self.deployment, target, root],
+        )?;
+        if !current() {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn withhold_thread(
         &mut self,
         tx: &Transaction<'_>,

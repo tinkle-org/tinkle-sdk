@@ -67,6 +67,85 @@ The [typed UniFFI exports](native-chat-reads.md#typed-local-reads) use `TinkleCl
 for Rust `Client` and the same `Chat` and `MessageThread` receivers. Start each
 traversal with `cursor = None`.
 
+### Private billing history
+
+`client.local_billing_summary().await?` reads the protected account's
+[LAB display](../crates/tinkle-sdk-storage/src/billing_summary.rs). It never
+requests a list, starts a purchase or restores a transaction. Without the
+original session's authorization the list and offer are unavailable. Treat
+`payments` and `coverage` independently: `None` means unknown, not an empty
+ledger or an expired subscription. Only a complete authorized traversal
+can produce an empty list. A refund does not rewrite the settlement.
+
+Subscribe to [chat revisions](#local-revision-subscription) and replace the
+display on each change. An expired offer can disappear while authorized
+history remains readable. Neither history, an unresolved checkout nor a
+positive eligibility observation is a checkout permit or proof of ownership.
+An explicit purchase needs a new server decision.
+
+### Boost policy
+
+`client.local_boost_policy().await?` returns the local chat revision and
+`extra_shared_pins`. `None` means no confirmed policy is available. A value
+of 1–5 is the last recorded non-stacking allowance, not the room's effective
+limit, the caller's eligibility or permission to pin.
+
+The [foreground worker](../crates/tinkle-sdk/src/cloud_config.rs) requests
+the allowance once after committing a configuration pair. Replacing that pair
+withdraws the previous allowance. Both withdrawal and publication wake
+[chat observers](#local-revision-subscription) without invalidating dialog
+hydration or paging. Neither a miss nor subscription attachment requests it.
+
+### Owner boost inventory
+
+`client.local_boost_inventory().await?` returns a chat revision and a
+`BoostInventoryState`. `Unknown` includes missing, withdrawn and expired
+snapshots. Only a confirmed no-slot response means `Ineligible`. `Available`
+and `Assigned` carry the exclusive Unix deadline in seconds. An assignment
+also identifies a group or channel, without granting access to that room.
+
+Use the confirmed `owner_revision` for an explicit assignment, not the chat
+revision. The [foreground reader](../crates/tinkle-sdk/src/boost_inventory.rs)
+does not retry commands. Matching inventory cannot settle an uncertain write.
+Offline reads and pending chat revision subscriptions retire expired slots
+locally, without asking the network for a replacement.
+
+### Room boost status
+
+Use `chat.local_boost_status(channel).await?` on a room chat. Pass `false`
+for a group and `true` for a channel or broadcast. A direct chat is invalid.
+Compare `revision` with the chat observation, not with `room_revision`.
+The latter identifies one room's aggregate. `active_boost_count` can be zero.
+When the aggregate is unknown, all three room fields, including
+`shared_pin_limit`, are absent.
+
+The [room reader](../crates/tinkle-sdk/src/chats/boost_status.rs) uses the
+dialog and cached chat kind to select candidates. Only `GetBoostStatus` can
+authorize a display result. The local display window lasts at most 60 seconds
+on the original socket and stream. It ends sooner on withdrawal or reset.
+Offline reopening requires another authorized lookup by the supervisor.
+Neither the total nor the limit authorizes contributor reads or pin changes.
+
+### Boost contributors
+
+Use `chat.local_boost_contributors(channel)` to read one committed page
+and the last exact lookup. A missing `page_basis` means no page, even when
+an exact lookup is available. A present basis and no IDs means a confirmed
+empty page. A missing `boosting` means unknown, never false.
+
+Only an explicit [management request](../crates/tinkle-sdk/src/chats/boost_status/contributors.rs)
+can populate this window. Call `request_boost_contributors(channel, None)`
+to start. When `has_more` is true, pass the displayed `page_basis` to advance.
+Rust binds the continuation to the actor, room, revision and page size of 25.
+Each page replaces its predecessor. Restart explicitly after a stale page.
+Use `request_boost_lookup(channel, user_id)` for one account, not a search
+through pages. A newer room revision retires older contributor results.
+
+Management access is separate from membership and slot ownership. The
+window lasts at most 60 seconds on the same socket. A denial withdraws both
+identities and continuation, not the independently authorized aggregate.
+Reopening offline cannot restore this disclosure.
+
 ### Chat list and summary
 
 | [List operation](../crates/tinkle-sdk/src/chats/list.rs) | `LocalChatPage.chats` |
@@ -105,7 +184,7 @@ the winning body's thread header. `total_count`, `read_inbox_max_id`, and
 `read_outbox_max_id` are optional thread data. A positive marker must name a
 visible reply, even outside the page; an unverifiable marker or inconsistent
 count suppresses the summary. Absence is distinct from zero. These queries do
-not run [test-only thread recovery](rpc-inventory.md#resumable-thread-recovery-test-only).
+not run [supervisor thread recovery](rpc-inventory.md#resumable-thread-recovery-test-only).
 
 ### Coverage and continuations
 
@@ -170,6 +249,8 @@ let page = thread.local_unread_mentions(None, 25).await?;
 ```
 
 `LocalReadState` reports optional `read_inbox_max_id` and `read_outbox_max_id`.
+The outgoing watermark applies only to direct conversations. Its absence on
+a room does not mark a fresh room snapshot as pending or imply a zero watermark.
 Zero is a known empty marker. To locate a marker in history, compare its
 `read_inbox_accept_seq` or `read_outbox_accept_seq` with `ChatMessage.accept_seq`
 in the same conversation. Never compare IDs to determine order.
@@ -512,7 +593,8 @@ discard it on owner change.
 Call [`subscribe_chat_revisions(owner)`](../crates/tinkle-sdk/src/chats/revisions.rs)
 (UniFFI `subscribeChatRevisions`) before the first snapshot. The resulting
 `ChatRevisionSubscription` reports changes to the owner's chat list, histories,
-and outbox without connecting or starting synchronization. Its first `next()`
+outbox, boost policy, owner inventory, room totals and contributor windows
+without connecting or starting synchronization. Its first `next()`
 returns a `ChatRevision` with the current SQLite revision, including zero, not
 the rows themselves. Later pulls can coalesce several commits.
 
@@ -522,6 +604,10 @@ is shared across that principal's chats, not a counter for one chat or thread.
 It can change even when the visible head and message text stay the same:
 draft metadata, pins, nullable counts, thread summaries, reaction or poll
 results, participant pages, names, and outbox changes all contribute.
+The observation revision also includes a separate clock for boost policy,
+inventory, room totals and contributor windows. Those changes do not invalidate
+an in-flight dialog repair. Contributor IDs and the server continuation live
+only in the original process, even though the clock persists across reopen.
 
 Use `ChatMessage.body_revision` for a particular message and
 `ChatOutboxSummary.revision` for a particular job. Neither is the snapshot

@@ -24,20 +24,13 @@ pub(super) fn disclosed_id(
     req: &p::SendMessageRequest,
     r: &p::SendMessageResponse,
 ) -> Result<Option<i64>, SendError> {
-    let mut id = None;
-    for update in &r.updates {
-        if let Some(p::update::Change::MessageAccepted(a)) = &update.change {
-            if a.target != req.target
-                || a.idempotency_key != req.idempotency_key
-                || a.message_id <= 0
-                || id.is_some_and(|v| v != a.message_id)
-            {
-                return Err(SendError::InvalidRequest);
-            }
-            id = Some(a.message_id);
-        }
-    }
-    Ok(id)
+    receipt::identity(
+        req.target,
+        req.idempotency_key,
+        req.schedule_date,
+        r.message.as_ref(),
+        &r.updates,
+    )
 }
 
 fn project(job: OutgoingJob) -> Result<TextResult, SendError> {

@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 use tinkle_sdk_schema::methods::messagesservice::{SEND_MEDIA, SEND_MESSAGE};
 use tinkle_sdk_storage::{OutgoingJob, StorageError::IntentConflict};
 
+#[path = "settlement/recovery.rs"]
+mod recovery;
+pub(super) use recovery::Requests;
+
 /// Pure callback under the page transaction. Never infer the key from a job name,
 /// or synthesize a scheduled result, file status, album mapping or message body.
 pub(super) fn receipt(

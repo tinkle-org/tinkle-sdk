@@ -207,18 +207,50 @@ impl Storage {
         scope: &ThreadScope,
         replies: &[(i64, i64, Option<i64>)],
     ) -> Result<(), StorageError> {
+        self.check_message_page(&scope.target, scope.root, replies, None)
+    }
+
+    /// Send IDs are unknown before dispatch. Check each disclosed row against the
+    /// original withdrawal boundary, not a fresh grant at receipt time.
+    pub fn check_send_page(
+        &self,
+        proof: &MessageCacheFence,
+        origin: &DialogCacheFence,
+        rows: &[(i64, i64, Option<i64>)],
+    ) -> Result<(), StorageError> {
+        let Some(&(first, _, _)) = rows.first() else {
+            return Err(StorageError::CacheScopeChanged);
+        };
+        if origin.snapshot.principal != proof.principal
+            || origin.snapshot.database_id != proof.database_id
+            || origin.incarnation != proof.incarnation
+            || !matches!(origin.message_admission, MessageAdmission::Live { .. })
+        {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        self.check_message_page(proof, first, rows, Some(origin.snapshot.revision))
+    }
+
+    fn check_message_page(
+        &self,
+        proof: &MessageCacheFence,
+        anchor: i64,
+        rows: &[(i64, i64, Option<i64>)],
+        send_boundary: Option<i64>,
+    ) -> Result<(), StorageError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        let proof = &scope.target;
         let p = &proof.principal;
         let target = &proof.target_key;
-        let now = thread_scope(&tx, p, target, scope.root)?;
+        let now = thread_scope(&tx, p, target, anchor)?;
         if !proof.valid
             || now.database_id != proof.database_id
             || now.incarnation != proof.incarnation
             || now.generation != proof.generation
-            || now.read_epoch != proof.read_epoch
-            || replies.len() > 100
+            // Arming an unrelated removal can create the target's first epoch.
+            // Sends have exact per-body withdrawal stamps; thread reads do not.
+            || (send_boundary.is_none() && now.read_epoch != proof.read_epoch)
+            || rows.len() > 100
         {
             return Err(StorageError::CacheScopeChanged);
         }
@@ -227,13 +259,16 @@ impl Storage {
                 WHERE principal=?1 AND conversation_key=?2 AND message_id=?3)
              OR EXISTS(SELECT 1 FROM message_body_floors
                 WHERE principal=?1 AND conversation_key=?2 AND message_id=?3 AND minimum_revision>?5)
+             OR EXISTS(SELECT 1 FROM message_body_access_v1
+                WHERE principal=?1 AND target=?2 AND message_id=?3 AND withdrawn_at>?6)
              OR EXISTS(SELECT 1 FROM messages WHERE principal=?1 AND conversation_key=?2
                 AND message_id=?3 AND (accept_seq<>?4 OR body_revision>?5))",
         )?;
-        for &(id, seq, revision) in replies {
-            if blocked.query_row(params![p, target, id, seq, revision.unwrap_or(0)], |r| {
-                r.get::<_, bool>(0)
-            })? {
+        for &(id, seq, revision) in rows {
+            if blocked.query_row(
+                params![p, target, id, seq, revision.unwrap_or(0), send_boundary],
+                |r| r.get::<_, bool>(0),
+            )? {
                 return Err(StorageError::CacheScopeChanged);
             }
         }

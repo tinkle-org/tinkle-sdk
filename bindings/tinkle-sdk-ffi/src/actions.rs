@@ -178,7 +178,7 @@ macro_rules! direct {
                     if request.len() > 16384 {
                         return Err(FfiSendError::InvalidRequest);
                     }
-                    tinkle_sdk_schema::wire::validate_request(
+                    tinkle_sdk_schema::sync::validate_action_selector(
                         concat!("/tinkle.v1.", $service, "/", $wire),
                         &request,
                     )
@@ -386,7 +386,70 @@ mod tests {
         client.core_client().close().await;
     }
 
-    /// The candidate adapter persists exact UUID/CAS bytes; unknown fields do not get stripped.
+    #[cfg(tinkle_async_actions)]
+    #[tokio::test]
+    async fn send_selectors_reject_merged_keys_and_targets_but_allow_field_reordering() {
+        let client = client();
+        // Each selector is a target followed by a signed key. Neither the target
+        // message nor its oneof may be merged from two selectors.
+        for bytes in [
+            vec![10, 2, 16, 7, 16, 1, 16, 2],
+            vec![10, 2, 16, 7, 10, 2, 16, 8, 16, 1],
+            vec![10, 4, 8, 7, 16, 8, 16, 1],
+        ] {
+            assert!(matches!(
+                client
+                    .messages_get_send_status(bytes.clone(), TransferControl::new())
+                    .await,
+                Err(FfiSendError::InvalidRequest)
+            ));
+            assert!(matches!(
+                client
+                    .messages_cancel_send(bytes, TransferControl::new())
+                    .await,
+                Err(FfiSendError::InvalidRequest)
+            ));
+        }
+        assert!(matches!(
+            client
+                .messages_cancel_send(vec![16, 1, 10, 2, 16, 7], TransferControl::new())
+                .await,
+            Err(FfiSendError::Rpc {
+                error: crate::FfiError::NotConnected
+            })
+        ));
+        client.core_client().close().await;
+    }
+
+    #[cfg(tinkle_async_actions)]
+    #[tokio::test]
+    async fn profile_status_and_cancel_reject_merged_selectors_before_admission() {
+        let client = client();
+        let selector = |id: &str| {
+            tinkle_sdk_schema::proto::GetProfilePhotoUpdateRequest {
+                request_id: id.into(),
+            }
+            .encode_to_vec()
+        };
+        let first = selector("11111111-1111-4111-8111-111111111111");
+        let other = selector("22222222-2222-4222-8222-222222222222");
+        for bytes in [first.repeat(2), [first, other].concat()] {
+            assert!(matches!(
+                client
+                    .account_get_profile_photo_update(bytes.clone(), TransferControl::new())
+                    .await,
+                Err(FfiSendError::InvalidRequest)
+            ));
+            assert!(matches!(
+                client
+                    .account_cancel_profile_photo_update(bytes, TransferControl::new())
+                    .await,
+                Err(FfiSendError::InvalidRequest)
+            ));
+        }
+        client.core_client().close().await;
+    }
+
     #[cfg(tinkle_async_actions)]
     #[tokio::test]
     async fn profile_adapter_preserves_request_and_rejects_unknown_fields() {
@@ -411,8 +474,27 @@ mod tests {
                 ..Default::default()
             }),
         };
-        let mut bytes = request.encode_to_vec();
-        bytes.extend([0x10, 7]);
+        // Put the revision first to distinguish byte preservation from re-encoding.
+        let mut bytes = vec![0x10, 7];
+        bytes.extend(
+            p::SetProfilePhotoRequest {
+                expected_revision: 0,
+                ..request.clone()
+            }
+            .encode_to_vec(),
+        );
+        assert_eq!(
+            p::SetProfilePhotoRequest::decode(bytes.as_slice()).unwrap(),
+            request
+        );
+        let mut duplicate = bytes.clone();
+        duplicate.extend([0x10, 7]);
+        assert!(matches!(
+            client
+                .sending_enqueue_profile_photo("duplicate".into(), duplicate)
+                .await,
+            Err(FfiSendError::InvalidRequest)
+        ));
         let job = client
             .sending_enqueue_profile_photo("profile".into(), bytes.clone())
             .await

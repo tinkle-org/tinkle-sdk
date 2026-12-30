@@ -104,6 +104,22 @@ async fn rejected_send_status_withdraws_without_publishing_or_retrying() {
                     state: SendState::Pending as i32,
                     ..Default::default()
                 }),
+                ..Default::default()
+            }
+            .encode_to_vec()
+            .repeat(2),
+            true,
+            false,
+        ),
+        (
+            GetSendStatusResponse {
+                send_status: Some(SendStatus {
+                    target: target(),
+                    idempotency_key: 9,
+                    revision: 1,
+                    state: SendState::Pending as i32,
+                    ..Default::default()
+                }),
                 messages: vec![body()], // Pending cannot disclose accepted bodies.
                 users: vec![data("not a disclosure", None)],
                 ..Default::default()
@@ -141,7 +157,98 @@ async fn rejected_send_status_withdraws_without_publishing_or_retrying() {
 
 #[cfg(tinkle_async_actions)]
 #[tokio::test]
+async fn original_send_status_rejects_foreign_or_edited_bodies_on_both_paths() {
+    let f = Fixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, _) = manual(&f, &dir.path().join("status-original.sqlite")).await;
+    let request = GetSendStatusRequest {
+        target: target(),
+        idempotency_key: -9,
+    };
+    for raw in [false, true] {
+        for edited in [false, true] {
+            let calls = seed(&client, &f).await;
+            let mut message = body();
+            if edited {
+                message.edit_date = Some(prost_types::Timestamp {
+                    seconds: 123,
+                    nanos: 0,
+                });
+            } else {
+                message.from_id = OWNER + 1;
+            }
+            reply(
+                &f,
+                messages::GET_SEND_STATUS,
+                GetSendStatusResponse {
+                    send_status: Some(SendStatus {
+                        target: target(),
+                        idempotency_key: -9,
+                        revision: 3,
+                        state: SendState::Succeeded as i32,
+                        retain_until: Some(prost_types::Timestamp {
+                            seconds: 2_000_000_000,
+                            nanos: 0,
+                        }),
+                        accepted: vec![SendReceipt {
+                            idempotency_key: -9,
+                            message_id: Some(message.message_id),
+                            reference_withheld: Some(false),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    messages: vec![message],
+                    users: vec![data("undisclosed", None)],
+                    ..Default::default()
+                },
+            );
+            let result = if raw {
+                client
+                    .call_raw(messages::GET_SEND_STATUS, request.encode_to_vec(), 3000)
+                    .await
+                    .map(drop)
+            } else {
+                client
+                    .messages()
+                    .get_send_status(request, None)
+                    .await
+                    .map(drop)
+            };
+            assert!(
+                matches!(result, Err(TinkleError::Codec(_))),
+                "raw={raw} edited={edited}"
+            );
+            withdrawn(&client, &f, calls, false).await;
+        }
+    }
+    client.stop().await;
+}
+
+#[cfg(tinkle_async_actions)]
+#[tokio::test]
 async fn malformed_send_status_refetch_still_withdraws_stale_disclosures() {
+    assert_rejected_refetch(vec![0xff]).await;
+}
+
+#[cfg(tinkle_async_actions)]
+#[tokio::test]
+async fn send_status_refetch_cannot_regress_from_processing_to_pending() {
+    let earlier = GetSendStatusResponse {
+        send_status: Some(SendStatus {
+            target: target(),
+            idempotency_key: 9,
+            revision: 1,
+            state: SendState::Pending as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_rejected_refetch(earlier.encode_to_vec()).await;
+}
+
+#[cfg(tinkle_async_actions)]
+async fn assert_rejected_refetch(second: Vec<u8>) {
     let f = Fixture::new().await;
     let dir = tempfile::tempdir().unwrap();
     let (client, _) = manual(&f, &dir.path().join("status-refetch.sqlite")).await;
@@ -153,8 +260,8 @@ async fn malformed_send_status_refetch_still_withdraws_stale_disclosures() {
             send_status: Some(SendStatus {
                 target: target(),
                 idempotency_key: 9,
-                revision: 1,
-                state: SendState::Pending as i32,
+                revision: 2,
+                state: SendState::Processing as i32,
                 ..Default::default()
             }),
             ..Default::default()
@@ -189,7 +296,7 @@ async fn malformed_send_status_refetch_still_withdraws_stale_disclosures() {
             value: SendStatusChanged {
                 target: target(),
                 idempotency_key: 9,
-                revision: 2,
+                revision: 3,
             }
             .encode_to_vec(),
         }
@@ -209,7 +316,7 @@ async fn malformed_send_status_refetch_still_withdraws_stale_disclosures() {
     })
     .await
     .unwrap();
-    script_bytes(&f, messages::GET_SEND_STATUS, vec![0xff]);
+    script_bytes(&f, messages::GET_SEND_STATUS, second);
     gate.released.notify_one();
     assert!(matches!(
         timeout(WAIT, read).await.unwrap(),

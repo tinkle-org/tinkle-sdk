@@ -85,6 +85,9 @@ pub struct ChatOnlineCountSnapshot {
 
 #[derive(Default)]
 pub(crate) struct LiveActivity {
+    pub(crate) boost_status: OnceLock<Arc<super::RoomStatuses>>,
+    pub(crate) management_changes: std::sync::atomic::AtomicU64,
+    boost_revisions: std::sync::Mutex<HashMap<tinkle_sdk_storage::boosts::Room, u64>>,
     // Never adopt another principal or a new cache on an existing socket.
     binding: OnceLock<(i64, u64, u64)>,
     state: watch::Sender<State>,

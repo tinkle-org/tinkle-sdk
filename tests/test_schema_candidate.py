@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import types
 import unittest
 from unittest.mock import patch
 
@@ -35,14 +36,17 @@ class SchemaCandidateTests(unittest.TestCase):
         (self.root / ".cargo/config.toml").write_text("")
 
     def generate(self, stale_crate=None, fail_command=False, room_queries=False,
-                 omit_output=None, local_crate=None):
+                 omit_output=None, local_crate=None, offline_boosts=False):
         """Run the candidate helper on disposable fixtures with Buf and Cargo mocked."""
         commands = []
         def record(command, **kwargs):
             # Keep only assertions about owned overrides, never a diagnostic copy of the env.
             env = kwargs.pop("env", {})
             options = {"WIRE_ID": "compact-wire-reset-v2", "ASYNC_ACTIONS": "1",
-                       "MEDIA_CONTRACT": "singular-thumbnail-compact-wire-reset-v2", "ROOM_QUERIES": "1"}
+                       "MEDIA_CONTRACT": "singular-thumbnail-compact-wire-reset-v2", "ROOM_QUERIES": "1",
+                       "BOOST_REJECTION": "1"}
+            kwargs["offline"] = env.get("CARGO_NET_OFFLINE") == "true"
+            kwargs["fixture"] = env.get("TINKLE_BOOST_FIXTURE") == str(self.output / "boost-fixture")
             for name, expected in options.items():
                 key = "TINKLE_SCHEMA_CANDIDATE_" + name
                 if key in env:
@@ -75,12 +79,51 @@ class SchemaCandidateTests(unittest.TestCase):
         args = [str(self.script), "--schema", str(self.schema), "--output", str(self.output), "--async-actions"]
         if room_queries:
             args.append("--room-queries")
+        if offline_boosts:
+            args.append("--offline-boosts")
         with patch.object(sys, "argv", [*args, "--", "true"]), \
                 patch("subprocess.run", side_effect=run), \
                 patch("subprocess.check_output", side_effect=check_output), \
                 redirect_stdout(io.StringIO()):
             runpy.run_path(str(self.script), run_name="__main__")
         return commands
+
+    def test_offline_contract_is_explicit_and_never_calls_remote_generation(self):
+        def generate(root, output, descriptor, crate, package, pin, env):
+            self.assertEqual(descriptor.read_bytes(), b"descriptor")
+            self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+            path = crate / "src/tinkle/v1/tinkle.v1.rs"
+            path.parent.mkdir(parents=True)
+            path.write_text("matched")
+            return {"plugin": "local:verified-prost-delta"}
+
+        with patch.dict(sys.modules, {"offline_boosts": types.SimpleNamespace(generate=generate)}):
+            commands = self.generate(room_queries=True, offline_boosts=True)
+        self.assertEqual([c[:2] for c, _ in commands if c[0] == "buf"], [["buf", "build"]])
+        self.assertIn("--as-file-descriptor-set", commands[0][0])
+        self.assertTrue(all(flags["offline"] for _, flags in commands))
+        self.assertTrue(all(flags["BOOST_REJECTION"] and flags["fixture"]
+                            for cmd, flags in commands if cmd[0] == "cargo"))
+        self.assertTrue(any("service_catalog" in cmd for cmd, _ in commands))
+        self.assertFalse((self.output / "buf.gen.yaml").exists())
+
+    def test_general_generation_never_inherits_rejection_or_fixture(self):
+        with patch.dict(os.environ, {"TINKLE_SCHEMA_CANDIDATE_BOOST_REJECTION": "1",
+                                     "TINKLE_BOOST_FIXTURE": str(self.output / "boost-fixture")}):
+            for _, flags in self.generate(room_queries=True):
+                self.assertNotIn("BOOST_REJECTION", flags)
+                self.assertFalse(flags["fixture"])
+        template = (self.output / "buf.gen.yaml").read_text()
+        self.assertIn("local: protoc-gen-prost", template)
+        self.assertNotIn("remote:", template)
+
+    def test_offline_mode_rejects_shadowed_well_known_types_before_build(self):
+        shadow = self.schema / "google/protobuf/empty.proto"
+        shadow.parent.mkdir(parents=True)
+        shadow.write_text('syntax = "proto3";')
+        with self.assertRaisesRegex(SystemExit, "outside tinkle/v1"):
+            self.generate(room_queries=True, offline_boosts=True)
+        self.assertFalse((self.output / "candidate.json").exists())
 
     def test_async_actions_capability_is_explicit_and_isolated(self):
         commands = self.generate()
@@ -179,6 +222,14 @@ class SchemaCandidateTests(unittest.TestCase):
         self.generate()
         self.assertFalse(stale.exists())
 
+    def test_missing_source_retires_prior_success_before_generation(self):
+        self.generate()
+        self.assertTrue((self.output / "candidate.json").is_file())
+        self.schema.rmdir()
+        with self.assertRaisesRegex(SystemExit, "schema directory is missing"):
+            self.generate()
+        self.assertFalse((self.output / "candidate.json").exists())
+
     def test_repeat_generation_cannot_use_stale_outputs(self):
         for omitted in ("descriptor", "prost"):
             with self.subTest(omitted=omitted):
@@ -250,6 +301,70 @@ class SchemaCandidateTests(unittest.TestCase):
                 invoke.assert_not_called()
 
 
+class OfflineBindingTests(unittest.TestCase):
+    """Exercise descriptor comparisons without a registry, checkout or compiler."""
+
+    def setUp(self):
+        try:
+            from scripts import offline_boosts as generator
+        except ModuleNotFoundError as error:
+            if error.name not in ("google", "google.protobuf"):
+                raise
+            self.skipTest("Python protobuf is required only for offline generation")
+        self.generator = generator
+        self.descriptor = generator.pb.FileDescriptorSet()
+        for file, name in [("boosts", "ApplyBoostsResponse"), ("channels", "ChannelFull")]:
+            entry = self.descriptor.file.add(name=f"tinkle/v1/{file}.proto", package="tinkle.v1")
+            entry.message_type.add(name=name)
+        wire = ", ".join(f"0x{byte:02x}" for byte in self.descriptor.SerializeToString())
+        self.source = ("pub struct ApplyBoostsResponse {\n}\npub struct ChannelFull {\n}\n"
+                       f"pub const FILE_DESCRIPTOR_SET: &[u8] = &[{wire}];")
+        boosts, channels = self.descriptor.file
+        response = boosts.message_type[0]
+        stale = generator.pb.DescriptorProto(name="ApplyBoostsStaleFirstExecution")
+        stale.field.add(name="request_id", number=1, type=9, label=1, json_name="requestId")
+        stale.field.add(name="expected_revision", number=2, type=4, label=1, json_name="expectedRevision")
+        response.field.add(name="stale_first_execution", number=4, label=1, type=11,
+                           type_name=".tinkle.v1.ApplyBoostsStaleFirstExecution", json_name="staleFirstExecution")
+        boosts.message_type.insert(0, stale)
+        channels.message_type[0].field.add(name="usernames", number=13, type=11, label=1,
+                                           type_name=".tinkle.v1.ChannelUsernames", json_name="usernames")
+        names = channels.message_type.add(name="ChannelUsernames")
+        names.field.add(name="revision", number=1, type=4, label=1, json_name="revision")
+        names.field.add(name="assignments", number=2, type=11, label=3,
+                        type_name=".tinkle.v1.ChannelUsername", json_name="assignments")
+        alias = channels.message_type.add(name="ChannelUsername")
+        alias.field.add(name="username", number=1, type=9, label=1, json_name="username")
+        alias.oneof_decl.add(name="_active")
+        alias.field.add(name="active", number=2, type=8, label=1, json_name="active",
+                        proto3_optional=True, oneof_index=0)
+
+    def binding(self):
+        return self.generator.rust_binding(self.source, self.descriptor.SerializeToString())
+
+    def test_only_reviewed_descriptor_is_emitted(self):
+        rust = self.binding()
+        self.assertIn("pub expected_revision: u64,", rust)
+        self.assertIn("pub stale_first_execution: ::core::option::Option<ApplyBoostsStaleFirstExecution>", rust)
+        self.assertIn("pub active: ::core::option::Option<bool>", rust)
+        self.assertNotIn("FILE_DESCRIPTOR_SET", rust)
+
+    def test_rejects_changed_tag_presence_and_unrelated_rpc(self):
+        for field, attribute, value in [
+            (self.descriptor.file[0].message_type[1].field[0], "number", 5),
+            (self.descriptor.file[0].message_type[0].field[1], "type", 3),
+            (self.descriptor.file[1].message_type[2].field[1], "proto3_optional", False),
+        ]:
+            previous = getattr(field, attribute)
+            setattr(field, attribute, value)
+            with self.assertRaisesRegex(SystemExit, "unreviewed descriptor"):
+                self.binding()
+            setattr(field, attribute, previous)
+        self.descriptor.file[0].service.add(name="OtherService")
+        with self.assertRaisesRegex(SystemExit, "unreviewed descriptor"):
+            self.binding()
+
+
 class SchemaCfgTests(unittest.TestCase):
     """Run the real shared build script to verify fail-closed capability combinations."""
 
@@ -305,6 +420,18 @@ class SchemaCfgTests(unittest.TestCase):
         self.assertEqual(selected.returncode, 0, selected.stderr)
         self.assertIn("cargo:rustc-cfg=tinkle_room_queries", selected.stdout)
         self.assertNotEqual(self.configure(**candidate, ROOM_QUERIES="true").returncode, 0)
+
+    def test_boost_rejection_never_comes_from_the_published_or_partial_contract(self):
+        flag = "cargo:rustc-cfg=tinkle_boost_rejection"
+        self.assertNotIn(flag, self.configure().stdout)
+        self.assertNotEqual(self.configure(BOOST_REJECTION="1").returncode, 0)
+        candidate = {"WIRE_ID": "compact-wire-reset-v2", "ASYNC_ACTIONS": "1",
+                     "MEDIA_CONTRACT": "singular-thumbnail-compact-wire-reset-v2"}
+        self.assertNotEqual(self.configure(**candidate, BOOST_REJECTION="1").returncode, 0)
+        candidate["ROOM_QUERIES"] = "1"
+        self.assertNotIn(flag, self.configure(**candidate).stdout)
+        self.assertIn(flag, self.configure(**candidate, BOOST_REJECTION="1").stdout)
+        self.assertNotEqual(self.configure(**candidate, BOOST_REJECTION="true").returncode, 0)
 
     def test_invalid_flag_diagnostics_do_not_echo_values(self):
         """Test only the intended diagnostic, not environment or raw child output."""

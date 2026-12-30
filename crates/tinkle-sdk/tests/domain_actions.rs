@@ -1,11 +1,20 @@
 //! Durable domain-key recovery, cancellation races and independent accepted identities.
 #![cfg(tinkle_async_actions)]
+#[path = "domain_actions/asset_change.rs"]
+mod asset_change;
+#[path = "domain_actions/channel_photo.rs"]
+mod channel_photo;
+#[path = "domain_actions/chat_photo.rs"]
+mod chat_photo;
 mod support;
+#[path = "support/mutation_response.rs"]
+mod wire;
 use prost::Message;
 use std::sync::{
     atomic::{AtomicI32, Ordering},
     Arc, Mutex,
 };
+use syntra_core::secure_channel::{self, Mode, Secret32};
 use tinkle_sdk::{Client, OutgoingRequest, OutgoingState as S, SendError, SendRetry, Storage};
 use tinkle_sdk_schema::proto as p;
 
@@ -13,6 +22,7 @@ use tinkle_sdk_schema::proto as p;
 static TEST_ADMISSION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 const UUID: &str = "11111111-1111-4111-8111-111111111111";
+const UPDATE_UUID: &str = "22222222-2222-4222-8222-222222222222";
 fn target() -> Option<p::Target> {
     Some(p::Target {
         kind: Some(p::target::Kind::ChatId(7)),
@@ -101,10 +111,25 @@ async fn all_photo_and_asset_owners_persist_original_keys_and_cancel_claimed_wor
         let recorded = calls.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let handle = support::accept(stream, move |r, _| {
+            let mut security = support::server_security();
+            security.mode = Mode::Returning;
+            security.store = Some(Arc::new(Keys));
+            let handle = support::accept_with_security(stream, security, move |r, _| {
                 let phase = remote_phase.clone();
                 let calls = recorded.clone();
                 async move {
+                    if r.method.ends_with("/GetSessions") {
+                        return reply(vec![]);
+                    }
+                    if r.method.ends_with("/KeepAlive") {
+                        let ping = p::KeepAliveRequest::decode(r.payload.as_slice()).unwrap();
+                        return reply(
+                            p::KeepAliveResponse {
+                                sequence: ping.sequence,
+                            }
+                            .encode_to_vec(),
+                        );
+                    }
                     calls
                         .lock()
                         .unwrap()
@@ -226,7 +251,7 @@ async fn all_photo_and_asset_owners_persist_original_keys_and_cancel_claimed_wor
                             let v =
                                 p::UpdateStickerAssetRequest::decode(r.payload.as_slice()).unwrap();
                             assert_eq!(v.expected_version, 5);
-                            assert_eq!(v.request_id, UUID);
+                            assert_eq!(v.request_id, UPDATE_UUID);
                             Some(v.asset_id)
                         } else {
                             let v =
@@ -235,7 +260,12 @@ async fn all_photo_and_asset_owners_persist_original_keys_and_cancel_claimed_wor
                             None
                         };
                         let s = p::AssetChange {
-                            request_id: UUID.into(),
+                            request_id: if asset_id.is_some() {
+                                UPDATE_UUID
+                            } else {
+                                UUID
+                            }
+                            .into(),
                             asset_id,
                             state,
                             revision: state as u64,
@@ -275,16 +305,34 @@ async fn all_photo_and_asset_owners_persist_original_keys_and_cancel_claimed_wor
             handle.close().await;
         });
         let db = Arc::new(Storage::open_in_memory().unwrap());
-        let client = Client::new_sqlite(config, support::source(), db.clone());
+        let client = Client::new_sqlite(config, returning(), db.clone());
         client.set_principal_user_id(42).await;
-        let mut raw = p::EditPhotoRequest {
+        let canonical = p::EditPhotoRequest {
             channel_id: 7,
             photo: photo(),
             request_id: UUID.into(),
         }
         .encode_to_vec();
-        // Explicit scalar presence is legal and must be preserved, not reserialized away.
-        raw.extend([0x08, 7]);
+        // Singular IDs cannot be merged, even when both values agree.
+        let method = tinkle_sdk_schema::methods::channelsservice::EDIT_PHOTO;
+        for duplicate in [7, 8] {
+            let mut bad = canonical.clone();
+            bad.extend([0x08, duplicate]);
+            assert!(matches!(
+                client
+                    .sending()
+                    .enqueue_action_raw("channel".into(), method.into(), bad)
+                    .await,
+                Err(SendError::InvalidRequest)
+            ));
+        }
+        // Legal field reordering must survive preparation and dispatch unchanged.
+        let raw = wire::joined([
+            wire::message(3, UUID.as_bytes()),
+            wire::message(2, photo().unwrap().encode_to_vec()),
+            wire::scalar(1, 7),
+        ]);
+        assert_ne!(raw, canonical);
         client
             .sending()
             .enqueue_chat_photo(
@@ -333,7 +381,7 @@ async fn all_photo_and_asset_owners_persist_original_keys_and_cancel_claimed_wor
                     asset_id: 31,
                     source: asset(),
                     expected_version: 5,
-                    request_id: UUID.into(),
+                    request_id: UPDATE_UUID.into(),
                     ..Default::default()
                 },
             )
@@ -371,6 +419,11 @@ async fn all_photo_and_asset_owners_persist_original_keys_and_cancel_claimed_wor
         cancel_owner!(cancel_profile_photo_update, "profile");
         cancel_owner!(cancel_asset_change, "create");
         cancel_owner!(cancel_asset_change, "update");
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, bytes)| path == method && bytes == &raw));
         phase.store(terminal, Ordering::SeqCst);
         for id in ["chat", "channel", "profile", "create", "update"] {
             let j = client
@@ -442,6 +495,26 @@ fn send_status(keys: &[i64], state: i32, withheld: bool) -> p::SendStatus {
     }
 }
 
+fn edited_body(message_id: i64, album_id: Option<i64>) -> p::Message {
+    p::Message {
+        message_id,
+        album_id,
+        target: target(),
+        from_id: 42,
+        accept_seq: Some(message_id),
+        body_revision: Some(9),
+        message: "edited elsewhere".into(),
+        media: Some(p::Media {
+            media: Some(p::media::Media::Photo(p::Photo {
+                file_id: 99,
+                representation_revision: Some(1),
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    }
+}
+
 /// A lost response survives restart; receipt order and current-body reads never resurrect old media.
 #[tokio::test]
 async fn lost_album_and_single_send_recover_current_bodies_and_all_ordered_receipts() {
@@ -493,6 +566,8 @@ async fn lost_album_and_single_send_recover_current_bodies_and_all_ordered_recei
                             }
                             assert!(r.method.ends_with("/GetMessages"));
                             let q = p::GetMessagesRequest::decode(r.payload.as_slice()).unwrap();
+                            assert!(!withheld);
+                            assert_eq!(q.target, target());
                             assert_eq!(
                                 q.message_ids,
                                 (0..keys.len()).map(|i| 10 + i as i64).collect::<Vec<_>>()
@@ -501,24 +576,9 @@ async fn lost_album_and_single_send_recover_current_bodies_and_all_ordered_recei
                                 p::GetMessagesResponse {
                                     messages: q
                                         .message_ids
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, id)| p::Message {
-                                            message_id: *id,
-                                            target: target(),
-                                            from_id: 42,
-                                            accept_seq: Some(i as i64 + 1),
-                                            body_revision: Some(9),
-                                            message: "edited elsewhere".into(),
-                                            media: Some(p::Media {
-                                                media: Some(p::media::Media::Photo(p::Photo {
-                                                    file_id: 99,
-                                                    representation_revision: Some(1),
-                                                    ..Default::default()
-                                                })),
-                                            }),
-                                            ..Default::default()
-                                        })
+                                        .into_iter()
+                                        .rev()
+                                        .map(|id| edited_body(id, album.then_some(700)))
                                         .collect(),
                                     ..Default::default()
                                 }
@@ -621,6 +681,8 @@ async fn lost_album_and_single_send_recover_current_bodies_and_all_ordered_recei
             assert_eq!(messages.len(), if withheld { 0 } else { keys.len() });
             for row in messages {
                 let body = p::Message::decode(row.proto.as_slice()).unwrap();
+                assert_eq!(body.album_id, album.then_some(700));
+                assert_eq!(body.from_id, 42);
                 assert_eq!(body.message, "edited elsewhere");
                 assert!(
                     matches!(body.media.unwrap().media,Some(p::media::Media::Photo(p))if p.file_id==99)
@@ -639,6 +701,184 @@ async fn lost_album_and_single_send_recover_current_bodies_and_all_ordered_recei
             server.await.unwrap();
         }
     }
+}
+
+/// A bad current body must not publish its siblings or undo the original acceptance.
+#[tokio::test]
+async fn retained_send_recovery_checks_sender_and_album_before_hydrating() {
+    use tinkle_sdk_schema::methods::messagesservice as m;
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    for (method, from_id, album_id) in [
+        (m::SEND_MEDIA, 43, None),
+        (m::SEND_MEDIA, 42, Some(700)),
+        (m::SEND_ALBUM, 43, Some(700)),
+        (m::SEND_ALBUM, 42, None),
+        (m::SEND_ALBUM, 42, Some(701)),
+    ] {
+        let c = action_hint_cases()
+            .into_iter()
+            .find(|c| c.submit == method)
+            .unwrap();
+        let keys: &[i64] = if method == m::SEND_ALBUM {
+            &[i64::MAX, -1]
+        } else {
+            &[i64::MIN]
+        };
+        let status = send_status(keys, 3, false);
+        let lookup = || {
+            (
+                c.query,
+                c.selector.clone(),
+                reply(wire::message(1, status.encode_to_vec())),
+            )
+        };
+        let request = p::GetMessagesRequest {
+            target: target(),
+            message_ids: status
+                .accepted
+                .iter()
+                .map(|r| r.message_id.unwrap())
+                .collect(),
+        };
+        let fetch = |messages| {
+            (
+                m::GET_MESSAGES,
+                request.encode_to_vec(),
+                reply(
+                    p::GetMessagesResponse {
+                        messages,
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                ),
+            )
+        };
+        let mut bodies: Vec<_> = status
+            .accepted
+            .iter()
+            .map(|r| edited_body(r.message_id.unwrap(), r.album_id))
+            .collect();
+        let last = bodies.last_mut().unwrap();
+        let edited = last.clone();
+        last.from_id = from_id;
+        last.album_id = album_id;
+        let steps = vec![
+            (
+                c.submit,
+                c.request.clone(),
+                reply(c.submitted_pending.clone()),
+            ),
+            lookup(),
+            fetch(bodies),
+            lookup(),
+            // GetMessages may omit the first album member.
+            fetch(vec![edited.clone()]),
+        ];
+        let db = Arc::new(Storage::open_in_memory().unwrap());
+        let (client, host, pending) = scripted(db.clone(), steps).await;
+        enqueue_case(&client, "send".into(), &c).await;
+        let sending = client.sending();
+        sending
+            .resume("send".into(), SendRetry::Never, None)
+            .await
+            .unwrap();
+        let result = sending.get_send_status("send".into(), None).await;
+        assert!(
+            matches!(result, Err(SendError::InvalidRequest)),
+            "{method}: sender {from_id}, album {album_id:?}"
+        );
+        let accepted = sending.get("send".into()).await.unwrap();
+        assert_eq!(accepted.state, S::ActionSucceeded);
+        assert_eq!(accepted.payload, c.request);
+        assert_eq!(
+            sending.retained_send_status("send".into()).await.unwrap(),
+            Some(status)
+        );
+        let messages = || {
+            db.get_messages("user:42", "target:room:7", 10, None)
+                .unwrap()
+        };
+        let due = || db.send_hydration_due("user:42", &accepted.source).unwrap();
+        assert!(messages().is_empty());
+        for id in request.message_ids {
+            assert!(db
+                .list_message_files("user:42", "target:room:7", id)
+                .unwrap()
+                .is_empty());
+        }
+        assert_eq!(due(), ["send"]);
+        let recovered = sending.get_send_status("send".into(), None).await.unwrap();
+        assert_eq!(recovered, accepted);
+        let rows = messages();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(p::Message::decode(&*rows[0].proto).unwrap(), edited);
+        assert!(due().is_empty());
+        assert!(pending.lock().unwrap().is_empty());
+        client.close().await;
+        host.close().await;
+    }
+}
+
+#[tokio::test]
+async fn profile_raw_and_typed_writers_share_one_uuid_across_reopen() {
+    use tinkle_sdk_schema::methods::accountservice::SET_PROFILE_PHOTO;
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("claims.db");
+    let open = async || {
+        let db = Storage::open(path.to_str().unwrap()).unwrap();
+        let client = Client::new_sqlite(
+            support::config("127.0.0.1:1".parse().unwrap()),
+            returning(),
+            Arc::new(db),
+        );
+        client.set_principal_user_id(42).await;
+        client
+    };
+    let left = open().await;
+    let right = open().await;
+    let raw = wire::joined([
+        wire::message(3, UUID),
+        wire::message(1, profile().source.unwrap().encode_to_vec()),
+        wire::scalar(2, 7),
+    ]);
+    let typed = profile().encode_to_vec();
+    assert_ne!(raw, typed);
+    let a = left.sending();
+    let b = right.sending();
+    let (a, b) = tokio::join!(
+        a.enqueue_action_raw("raw".into(), SET_PROFILE_PHOTO.into(), raw.clone()),
+        b.enqueue_profile_photo("typed".into(), profile())
+    );
+    let (winner, loser, other_bytes) = match (a, b) {
+        (Ok(job), Err(SendError::Conflict)) if job.payload == raw => (job, "typed", typed),
+        (Err(SendError::Conflict), Ok(job)) if job.payload == typed => (job, "raw", raw),
+        result => panic!("unexpected claim results: {result:?}"),
+    };
+    left.close().await;
+    right.close().await;
+    drop((left, right));
+
+    let client = open().await;
+    let sending = client.sending();
+    let enqueue = |id, bytes| sending.enqueue_action_raw(id, SET_PROFILE_PHOTO.into(), bytes);
+    assert_eq!(
+        enqueue(winner.job_id.clone(), winner.payload.clone())
+            .await
+            .unwrap(),
+        winner
+    );
+    assert!(matches!(
+        enqueue(winner.job_id.clone(), other_bytes).await,
+        Err(SendError::Conflict)
+    ));
+    assert!(matches!(
+        enqueue(loser.into(), winner.payload.clone()).await,
+        Err(SendError::Conflict)
+    ));
+    assert_eq!(sending.jobs().await.unwrap().len(), 1);
+    assert_eq!(sending.get(winner.job_id.clone()).await.unwrap(), winner);
+    client.close().await;
 }
 
 /// Invalid UUIDs, zero numeric keys, recursive unknown fields and mismatched owner methods consume no job.
@@ -731,6 +971,7 @@ async fn durable_sticker_update_requires_source_or_fallback_and_validates_presen
         (
             "source-only",
             p::UpdateStickerAssetRequest {
+                request_id: UPDATE_UUID.into(),
                 source: asset(),
                 ..request
             },
@@ -1305,6 +1546,7 @@ struct HintCase {
     submitted_pending: Vec<u8>,
     queried_pending: Vec<u8>,
     queried_success: Vec<u8>,
+    queried_canceled: Vec<u8>,
     hint: Vec<u8>,
 }
 
@@ -1318,6 +1560,8 @@ fn action_hint_cases() -> Vec<HintCase> {
             pending.$field = Some(($snapshot)(1));
             let mut success = <$lookup>::default();
             success.$field = Some(($snapshot)(3));
+            let mut canceled = <$lookup>::default();
+            canceled.$field = Some(($snapshot)(5));
             cases.push(HintCase {
                 submit: $submit,
                 query: $query,
@@ -1326,6 +1570,7 @@ fn action_hint_cases() -> Vec<HintCase> {
                 submitted_pending: submitted.encode_to_vec(),
                 queried_pending: pending.encode_to_vec(),
                 queried_success: success.encode_to_vec(),
+                queried_canceled: canceled.encode_to_vec(),
                 hint: prost_types::Any {
                     type_url: concat!("type.googleapis.com/tinkle.v1.", stringify!($hint)).into(),
                     value: $notification.encode_to_vec(),
@@ -1541,22 +1786,1710 @@ fn action_hint_cases() -> Vec<HintCase> {
     cases
 }
 
+struct Keys;
+impl secure_channel::KeyStore for Keys {
+    fn lookup(&self, c: &secure_channel::Context) -> Result<Secret32, secure_channel::Error> {
+        if c.epoch != 1 || c.handle != [8; 8] {
+            return Err(secure_channel::Error::Authentication);
+        }
+        Ok(Secret32::new([9; 32]))
+    }
+}
+
+fn returning() -> tinkle_sdk::TrustSource {
+    let enrollment = p::DeviceEnrollmentStatus {
+        operation_id: UUID.into(),
+        session_id: "22222222-2222-4222-8222-222222222222".into(),
+        handle: vec![8; 8].into(),
+        enrollment_epoch: 1,
+        scope: 1,
+        state: 2,
+        user_id: 42,
+        account_auth_epoch: 1,
+        expires_at: Some(prost_types::Timestamp {
+            seconds: 4_102_444_800,
+            nanos: 0,
+        }),
+    };
+    tinkle_sdk::TrustSource::Returning {
+        trust: support::trust(),
+        enrollment: tinkle_sdk::Enrollment::from_active_status([9; 32], &enrollment).unwrap(),
+    }
+}
+
+async fn enqueue_case(client: &Client, id: String, c: &HintCase) {
+    let sending = client.sending();
+    let request = match c.submit {
+        tinkle_sdk_schema::methods::messagesservice::SEND_MEDIA => {
+            OutgoingRequest::Media(p::SendMediaRequest::decode(c.request.as_slice()).unwrap())
+        }
+        tinkle_sdk_schema::methods::messagesservice::SEND_ALBUM => {
+            OutgoingRequest::Album(p::SendAlbumRequest::decode(c.request.as_slice()).unwrap())
+        }
+        _ => {
+            sending
+                .enqueue_action_raw(id, c.submit.into(), c.request.clone())
+                .await
+                .unwrap();
+            return;
+        }
+    };
+    sending.enqueue(id, request).await.unwrap();
+}
+
+type Expected = (&'static str, Vec<u8>, syntra_core::proto::Frame);
+
+async fn scripted(
+    db: Arc<Storage>,
+    steps: Vec<Expected>,
+) -> (
+    Client,
+    syntra_net::tcp::HostHandle,
+    Arc<Mutex<std::collections::VecDeque<Expected>>>,
+) {
+    scripted_with_storage(Some(db), steps).await
+}
+
+async fn scripted_with_storage(
+    db: Option<Arc<Storage>>,
+    steps: Vec<Expected>,
+) -> (
+    Client,
+    syntra_net::tcp::HostHandle,
+    Arc<Mutex<std::collections::VecDeque<Expected>>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = support::config(listener.local_addr().unwrap());
+    let pending = Arc::new(Mutex::new(std::collections::VecDeque::from(steps)));
+    let script = pending.clone();
+    let server = tokio::spawn(async move {
+        let mut security = support::server_security();
+        security.mode = Mode::Returning;
+        security.store = Some(Arc::new(Keys));
+        support::accept_with_security(listener.accept().await.unwrap().0, security, move |r, _| {
+            let script = script.clone();
+            async move {
+                match r.method.as_str() {
+                    "/tinkle.v1.AccountService/GetSessions" => return reply(vec![]),
+                    "/tinkle.v1.ConnectionService/KeepAlive" => {
+                        let q = p::KeepAliveRequest::decode(&*r.payload).unwrap();
+                        return reply(
+                            p::KeepAliveResponse {
+                                sequence: q.sequence,
+                            }
+                            .encode_to_vec(),
+                        );
+                    }
+                    _ => {}
+                }
+                let response = {
+                    let mut script = script.lock().unwrap();
+                    let (method, payload, response) = script.pop_front().expect("unexpected RPC");
+                    assert_eq!(r.method, method);
+                    assert_eq!(r.payload, payload, "{method}");
+                    response
+                };
+                if response.body.is_none() {
+                    // The test closes the peer after observing the exact request.
+                    std::future::pending::<()>().await;
+                }
+                response
+            }
+        })
+        .await
+        .unwrap()
+    });
+    let client = match db {
+        Some(db) => Client::new_sqlite(config, returning(), db),
+        None => Client::new(config, returning(), tinkle_sdk::InMemoryCursorStore::new()),
+    };
+    client.set_principal_user_id(42).await;
+    client.connect().await.unwrap();
+    (client, server.await.unwrap(), pending)
+}
+
+fn mixed_reply(tag: u32, receipt: Vec<u8>, id: i64, removed: i64) -> Vec<u8> {
+    use p::update::Change;
+    let entry = |change| {
+        p::Update {
+            change: Some(change),
+        }
+        .encode_to_vec()
+    };
+    let add = |message_id| {
+        entry(Change::MessageAdded(p::MessageAdded {
+            message: Some(p::Message {
+                target: target(),
+                message_id,
+                from_id: 3,
+                message: "sibling".into(),
+                body_revision: Some(1),
+                accept_seq: Some(message_id),
+                ..Default::default()
+            }),
+        }))
+    };
+    let remove = |message_id| {
+        entry(Change::MessagesRemoved(p::MessagesRemoved {
+            target: target(),
+            removals: vec![p::MessageRemoval {
+                message_id,
+                scope: 1,
+                message_revision: None,
+            }],
+        }))
+    };
+    wire::joined([
+        wire::message(tag, add(id)),
+        wire::message(tag, [0xff]),
+        wire::message(tag, wire::message(999, [])),
+        receipt,
+        // Last-one-wins decoding would incorrectly remove the independent addition.
+        wire::message(tag, wire::joined([add(id), remove(id)])),
+        wire::message(tag, remove(removed)),
+        wire::message(tag, add(removed)),
+        wire::message(tag, add(id)),
+        wire::message(tag, wire::scalar(1, 0)),
+    ])
+}
+
+fn visible(db: &Storage, id: i64) -> bool {
+    let snapshot = db.capture_search_snapshot("user:42").unwrap();
+    db.search_reference(&snapshot, "target:room:7", id)
+        .unwrap()
+        .is_some()
+}
+
+#[path = "support/send_replies.rs"]
+mod send_replies;
+
+#[tokio::test]
+async fn durable_replies_route_independent_frames_and_keep_only_exact_status() {
+    use tinkle_sdk_schema::methods::{
+        accountservice as a, channelsservice as ch, messagesservice as m, stickersservice as s,
+    };
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    for c in action_hint_cases() {
+        let (tag, cancel) = match c.submit {
+            a::SET_PROFILE_PHOTO => (4, a::CANCEL_PROFILE_PHOTO_UPDATE),
+            ch::EDIT_PHOTO => (3, ch::CANCEL_PHOTO_UPDATE),
+            m::EDIT_CHAT_PHOTO => (3, m::CANCEL_CHAT_PHOTO_UPDATE),
+            s::CREATE_STICKER_ASSET | s::UPDATE_STICKER_ASSET => (3, s::CANCEL_ASSET_CHANGE),
+            m::SEND_MEDIA | m::SEND_ALBUM => (0, m::CANCEL_SEND),
+            _ => unreachable!(),
+        };
+        let db = Arc::new(Storage::open_in_memory().unwrap());
+        let submission = if tag == 0 {
+            c.submitted_pending.clone()
+        } else {
+            mixed_reply(tag, c.submitted_pending.clone(), 51, 50)
+        };
+        // Each cancel has the exact Get selector and the same field-1 private status.
+        let decision = mixed_reply(2, c.queried_success.clone(), 52, 51);
+        let ambiguous = mixed_reply(2, c.queried_success.repeat(2), 53, 52);
+        let steps = vec![
+            (c.submit, c.request.clone(), reply(submission)),
+            (cancel, c.selector.clone(), reply(decision)),
+            (
+                cancel,
+                c.selector.clone(),
+                reply(c.queried_canceled.clone()),
+            ),
+            (cancel, c.selector.clone(), reply(ambiguous)),
+            (
+                c.query,
+                c.selector.clone(),
+                reply(c.queried_success.clone()),
+            ),
+        ];
+        let (client, host, pending) = scripted(db.clone(), steps).await;
+        let id = "original".to_string();
+        enqueue_case(&client, id.clone(), &c).await;
+        let sending = client.sending();
+        let job = sending
+            .resume(id.clone(), SendRetry::Never, None)
+            .await
+            .unwrap();
+        assert_eq!(job.state, S::ActionPending);
+        assert_eq!(job.response, c.submitted_pending);
+        assert_eq!(visible(&db, 51), tag != 0, "{}", c.submit);
+        assert!(!visible(&db, 50));
+        let decide = || async {
+            match cancel {
+                a::CANCEL_PROFILE_PHOTO_UPDATE => {
+                    sending.cancel_profile_photo_update(id.clone(), None).await
+                }
+                ch::CANCEL_PHOTO_UPDATE => {
+                    sending.cancel_channel_photo_update(id.clone(), None).await
+                }
+                m::CANCEL_CHAT_PHOTO_UPDATE => {
+                    sending.cancel_chat_photo_update(id.clone(), None).await
+                }
+                s::CANCEL_ASSET_CHANGE => sending.cancel_asset_change(id.clone(), None).await,
+                m::CANCEL_SEND => sending.cancel_send(id.clone(), None).await,
+                _ => unreachable!(),
+            }
+        };
+        let committed = decide().await.unwrap();
+        assert_eq!(committed.state, S::ActionSucceeded, "{cancel}");
+        assert_eq!(committed.payload, c.request);
+        assert!(!visible(&db, 51) && visible(&db, 52), "{cancel}");
+        assert!(matches!(decide().await, Err(SendError::Conflict)));
+        assert!(visible(&db, 52));
+        assert!(matches!(decide().await, Err(SendError::InvalidRequest)));
+        assert!(!visible(&db, 52) && !visible(&db, 53), "{cancel}");
+        let reread = sending
+            .resume(id, SendRetry::ExactKeyedRequest, None)
+            .await
+            .unwrap();
+        assert_eq!(reread.response, committed.response);
+        assert_eq!(reread.revision, committed.revision);
+        assert!(!visible(&db, 52));
+        assert!(db
+            .load_journal("user:42", "target:room:7")
+            .unwrap()
+            .is_none());
+        assert!(db
+            .cached_message_ids("user:43", "target:room:7")
+            .unwrap()
+            .is_empty());
+        assert!(pending.lock().unwrap().is_empty());
+        client.close().await;
+        host.close().await;
+    }
+}
+
+#[tokio::test]
+async fn direct_cancels_route_withdrawals_without_settling_or_publishing_bodies() {
+    use tinkle_sdk_schema::methods::{
+        accountservice as a, channelsservice as ch, messagesservice as m, stickersservice as s,
+    };
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let cases = action_hint_cases();
+    let seed = cases
+        .iter()
+        .find(|c| c.submit == m::EDIT_CHAT_PHOTO)
+        .unwrap();
+    for c in &cases {
+        let method = match c.submit {
+            m::SEND_MEDIA | m::SEND_ALBUM => m::CANCEL_SEND,
+            m::EDIT_CHAT_PHOTO => m::CANCEL_CHAT_PHOTO_UPDATE,
+            ch::EDIT_PHOTO => ch::CANCEL_PHOTO_UPDATE,
+            a::SET_PROFILE_PHOTO => a::CANCEL_PROFILE_PHOTO_UPDATE,
+            s::CREATE_STICKER_ASSET | s::UPDATE_STICKER_ASSET => s::CANCEL_ASSET_CHANGE,
+            _ => unreachable!(),
+        };
+        for ambiguous in [false, true] {
+            let receipt = c.queried_success.repeat(if ambiguous { 2 } else { 1 });
+            let steps = vec![
+                (
+                    seed.submit,
+                    seed.request.clone(),
+                    reply(mixed_reply(3, seed.submitted_pending.clone(), 51, 50)),
+                ),
+                (
+                    method,
+                    c.selector.clone(),
+                    reply(mixed_reply(2, receipt, 52, 51)),
+                ),
+            ];
+            let db = Arc::new(Storage::open_in_memory().unwrap());
+            let (client, host, pending) = scripted(db.clone(), steps).await;
+            let id = "unchanged".to_string();
+            enqueue_case(&client, id.clone(), seed).await;
+            let job = client
+                .sending()
+                .resume(id.clone(), SendRetry::Never, None)
+                .await
+                .unwrap();
+            assert!(visible(&db, 51));
+            macro_rules! direct {
+                ($family:ident, $name:ident, $request:ident) => {
+                    client
+                        .$family()
+                        .$name(p::$request::decode(&*c.selector).unwrap(), None)
+                        .await
+                        .map(|r| r.encode_to_vec())
+                };
+            }
+            let result = match method {
+                m::CANCEL_SEND => direct!(messages, cancel_send, CancelSendRequest),
+                m::CANCEL_CHAT_PHOTO_UPDATE => direct!(
+                    messages,
+                    cancel_chat_photo_update,
+                    CancelChatPhotoUpdateRequest
+                ),
+                ch::CANCEL_PHOTO_UPDATE => {
+                    direct!(channels, cancel_photo_update, CancelPhotoUpdateRequest)
+                }
+                a::CANCEL_PROFILE_PHOTO_UPDATE => direct!(
+                    account,
+                    cancel_profile_photo_update,
+                    CancelProfilePhotoUpdateRequest
+                ),
+                s::CANCEL_ASSET_CHANGE => {
+                    direct!(stickers, cancel_asset_change, CancelAssetChangeRequest)
+                }
+                _ => unreachable!(),
+            };
+            if ambiguous {
+                assert!(matches!(result, Err(tinkle_sdk::TinkleError::Codec(_))));
+            } else {
+                assert_eq!(result.unwrap(), c.queried_success, "{method}");
+            }
+            assert!(!visible(&db, 51) && !visible(&db, 52), "{method}");
+            assert_eq!(client.sending().get(id).await.unwrap(), job);
+            assert_eq!(client.sending().jobs().await.unwrap().len(), 1);
+            assert!(pending.lock().unwrap().is_empty());
+            client.close().await;
+            host.close().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancel_conflict_after_withholding_routes_only_withdrawals() {
+    use tinkle_sdk_schema::methods::messagesservice as m;
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let c = action_hint_cases()
+        .into_iter()
+        .find(|c| c.submit == m::EDIT_CHAT_PHOTO)
+        .unwrap();
+    let disclosed = |id| p::ChatPhotoUpdate {
+        chat_id: 7,
+        operation_id: 19,
+        state: 3,
+        revision: 2,
+        photo_id: Some(id),
+        reference_withheld: Some(false),
+        retain_until: deadline(3),
+        ..Default::default()
+    };
+    let first = p::EditChatPhotoResponse {
+        success: true,
+        photo_update: Some(disclosed(41)),
+        updates: vec![],
+    };
+    let steps = vec![
+        (
+            c.submit,
+            c.request.clone(),
+            reply(mixed_reply(3, first.encode_to_vec(), 51, 50)),
+        ),
+        (
+            c.query,
+            c.selector.clone(),
+            reply(c.queried_success.clone()),
+        ),
+        (
+            m::CANCEL_CHAT_PHOTO_UPDATE,
+            c.selector.clone(),
+            reply(mixed_reply(
+                2,
+                wire::message(1, disclosed(42).encode_to_vec()),
+                52,
+                51,
+            )),
+        ),
+    ];
+    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (client, host, pending) = scripted(db.clone(), steps).await;
+    let id = "photo".to_string();
+    enqueue_case(&client, id.clone(), &c).await;
+    let sending = client.sending();
+    let committed = sending
+        .resume(id.clone(), SendRetry::Never, None)
+        .await
+        .unwrap();
+    assert_eq!(committed.response, first.encode_to_vec());
+    let hidden = sending
+        .get_chat_photo_update(id.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        sending
+            .retained_chat_photo_update(id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .photo_id,
+        None
+    );
+    assert!(visible(&db, 51));
+    assert!(matches!(
+        sending.cancel_chat_photo_update(id.clone(), None).await,
+        Err(SendError::Conflict)
+    ));
+    assert!(!visible(&db, 51));
+    assert!(!visible(&db, 52));
+    assert_eq!(sending.get(id.clone()).await.unwrap(), hidden);
+    assert_eq!(
+        db.outgoing_action_evidence("user:42", &hidden.source, &id)
+            .unwrap(),
+        Some(disclosed(41).encode_to_vec())
+    );
+    assert!(pending.lock().unwrap().is_empty());
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn imported_cancel_rejects_stale_revision_before_sibling_publication() {
+    use tinkle_sdk::sending::attachments::{Command, Lane, LegacySelector};
+    use tinkle_sdk_schema::methods::messagesservice as m;
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let keys = [i64::MIN, -5];
+    let selector = p::CancelSendRequest {
+        target: target(),
+        idempotency_key: keys[0],
+    };
+    let cancel = |revision, id| {
+        let mut status = send_status(&keys, 2, true);
+        status.revision = revision;
+        (
+            m::CANCEL_SEND,
+            selector.encode_to_vec(),
+            reply(mixed_reply(
+                2,
+                wire::message(1, status.encode_to_vec()),
+                id,
+                id - 1,
+            )),
+        )
+    };
+    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (client, host, pending) = scripted(db.clone(), vec![cancel(2, 51), cancel(1, 52)]).await;
+    let sending = client.sending();
+    let room = target().unwrap();
+    sending
+        .adopt_chat_selector(
+            42,
+            room,
+            Lane::Media,
+            LegacySelector {
+                id: UUID.into(),
+                keys: keys.into(),
+                asset: None,
+            },
+        )
+        .await
+        .unwrap();
+    let decide = || sending.chat_attachment(42, room, Lane::Media, Command::Cancel);
+    assert_eq!(decide().await.unwrap(), Some(S::ActionProcessing));
+    let job = sending.get(UUID.into()).await.unwrap();
+    assert!(visible(&db, 51));
+    assert!(matches!(decide().await, Err(SendError::Conflict)));
+    assert!(!visible(&db, 51));
+    assert!(!visible(&db, 52));
+    assert_eq!(sending.get(UUID.into()).await.unwrap(), job);
+    assert!(pending.lock().unwrap().is_empty());
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn ambiguous_visual_submissions_recover_only_by_original_selector() {
+    use tinkle_sdk_schema::methods::{
+        accountservice as a, channelsservice as ch, messagesservice as m, stickersservice as s,
+    };
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    for c in action_hint_cases() {
+        let mut bad = c.submitted_pending.clone();
+        match c.submit {
+            a::SET_PROFILE_PHOTO => bad.extend(wire::scalar(2, 8)),
+            ch::EDIT_PHOTO => bad.extend(wire::scalar(1, 1)),
+            m::EDIT_CHAT_PHOTO => {
+                let mut r = p::EditChatPhotoResponse::decode(&*bad).unwrap();
+                r.photo_update.as_mut().unwrap().operation_id += 1;
+                bad = r.encode_to_vec();
+            }
+            s::CREATE_STICKER_ASSET | s::UPDATE_STICKER_ASSET => {
+                let r = p::GetAssetChangeResponse::decode(&*c.queried_success).unwrap();
+                let mut status = r.asset_change.unwrap();
+                status.asset_id = Some(31);
+                status.reference_withheld = Some(false);
+                status.accepted = Some(p::AssetReference {
+                    asset_id: 31,
+                    asset_version: 5,
+                });
+                bad = wire::message(2, status.encode_to_vec());
+            }
+            _ => continue,
+        }
+        let db = Arc::new(Storage::open_in_memory().unwrap());
+        let steps = vec![
+            (c.submit, c.request.clone(), reply(bad)),
+            (
+                c.query,
+                c.selector.clone(),
+                reply(c.queried_success.repeat(2)),
+            ),
+            (
+                c.query,
+                c.selector.clone(),
+                reply(c.queried_success.clone()),
+            ),
+        ];
+        let (client, host, pending) = scripted(db, steps).await;
+        let id = "unknown".to_string();
+        enqueue_case(&client, id.clone(), &c).await;
+        let sending = client.sending();
+        for _ in 0..2 {
+            assert!(matches!(
+                sending
+                    .resume(id.clone(), SendRetry::ExactKeyedRequest, None)
+                    .await,
+                Err(SendError::InvalidRequest)
+            ));
+            let job = sending.get(id.clone()).await.unwrap();
+            assert_eq!(job.state, S::ActionUnconfirmed);
+            assert!(job.response.is_empty());
+            assert_eq!(job.payload, c.request);
+        }
+        let job = sending.resume(id, SendRetry::Never, None).await.unwrap();
+        assert_eq!(job.state, S::ActionSucceeded);
+        assert!(pending.lock().unwrap().is_empty());
+        client.close().await;
+        host.close().await;
+    }
+}
+
+#[tokio::test]
+async fn profile_noop_recovers_at_original_revision_without_resubmitting() {
+    use tinkle_sdk_schema::methods::accountservice as a;
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let request = profile();
+    let status = |gallery_revision| p::ProfilePhotoUpdate {
+        request_id: request.request_id.clone(),
+        state: 3,
+        revision: 2,
+        gallery_revision,
+        reference_withheld: Some(true),
+        retain_until: Some(prost_types::Timestamp {
+            seconds: 2_000_000_000,
+            nanos: 0,
+        }),
+        ..Default::default()
+    };
+    let expected = request.expected_revision;
+    let query = p::GetProfilePhotoUpdateRequest {
+        request_id: request.request_id.clone(),
+    }
+    .encode_to_vec();
+    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (client, host, pending) = scripted(
+        db,
+        vec![
+            (
+                a::SET_PROFILE_PHOTO,
+                request.encode_to_vec(),
+                reply(
+                    p::SetProfilePhotoResponse {
+                        gallery_revision: expected - 1,
+                        photo_update: Some(status(expected - 1)),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                ),
+            ),
+            (
+                a::GET_PROFILE_PHOTO_UPDATE,
+                query,
+                reply(
+                    p::GetProfilePhotoUpdateResponse {
+                        photo_update: Some(status(expected)),
+                        photo: None,
+                    }
+                    .encode_to_vec(),
+                ),
+            ),
+        ],
+    )
+    .await;
+    let id = "profile-noop".to_owned();
+    let sending = client.sending();
+    sending
+        .enqueue_profile_photo(id.clone(), request)
+        .await
+        .unwrap();
+    assert!(matches!(
+        sending.resume(id.clone(), SendRetry::Never, None).await,
+        Err(SendError::InvalidRequest)
+    ));
+    let recovered = sending.resume(id, SendRetry::Never, None).await.unwrap();
+    assert_eq!(recovered.state, S::ActionSucceeded);
+    let receipt = p::SetProfilePhotoResponse::decode(recovered.response.as_slice()).unwrap();
+    assert_eq!(receipt.gallery_revision, expected);
+    assert_eq!(receipt.photo_update.unwrap().reference_withheld, Some(true));
+    assert!(pending.lock().unwrap().is_empty());
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn direct_profile_photo_refuses_bootstrap_without_dispatch() {
+    use tinkle_sdk_schema::methods::accountservice::SET_PROFILE_PHOTO;
+
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new_sqlite(
+        support::config(listener.local_addr().unwrap()),
+        support::source(),
+        Arc::new(Storage::open_in_memory().unwrap()),
+    );
+    client.set_principal_user_id(42).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = calls.clone();
+    let server = async {
+        support::accept(listener.accept().await.unwrap().0, move |_, _| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            async { reply(vec![]) }
+        })
+        .await
+        .unwrap()
+    };
+    let (connected, host) = tokio::join!(client.connect(), server);
+    connected.unwrap();
+
+    let request = profile();
+    assert!(matches!(
+        client.account().set_profile_photo(request.clone()).await,
+        Err(tinkle_sdk::TinkleError::NotConnected(_))
+    ));
+    assert!(matches!(
+        client
+            .call_raw(SET_PROFILE_PHOTO, request.encode_to_vec(), 1_000)
+            .await,
+        Err(tinkle_sdk::TinkleError::NotConnected(_))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn direct_profile_photo_accepts_returning_without_sqlite() {
+    use tinkle_sdk_schema::methods::accountservice::SET_PROFILE_PHOTO;
+
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let request = profile();
+    let response = p::SetProfilePhotoResponse {
+        photo_update: Some(p::ProfilePhotoUpdate {
+            request_id: request.request_id.clone(),
+            state: 1,
+            revision: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (client, host, pending) = scripted_with_storage(
+        None,
+        vec![(
+            SET_PROFILE_PHOTO,
+            request.encode_to_vec(),
+            reply(response.encode_to_vec()),
+        )],
+    )
+    .await;
+    assert_eq!(
+        client.account().set_profile_photo(request).await.unwrap(),
+        response
+    );
+    assert!(pending.lock().unwrap().is_empty());
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn direct_profile_photo_checks_receipt_before_siblings_and_preserves_raw_request() {
+    use tinkle_sdk::TinkleError;
+    use tinkle_sdk_schema::methods::accountservice::SET_PROFILE_PHOTO;
+
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let request = profile();
+    let source = request.source.as_ref().unwrap();
+    let raw = wire::joined([
+        wire::message(3, request.request_id.as_bytes()),
+        wire::scalar(2, request.expected_revision),
+        wire::message(1, source.encode_to_vec()),
+    ]);
+    let canonical = request.encode_to_vec();
+    assert_ne!(raw, canonical);
+    assert_eq!(
+        p::SetProfilePhotoRequest::decode(raw.as_slice()).unwrap(),
+        request
+    );
+    let photo = p::ProfilePhoto {
+        photo_id: 73,
+        user_id: 42,
+        file_id: source.file_id,
+        metadata: source.metadata,
+        created_at: Some(prost_types::Timestamp {
+            seconds: 1_900_000_000,
+            nanos: 0,
+        }),
+        ..Default::default()
+    };
+    let good = p::SetProfilePhotoResponse {
+        gallery_revision: request.expected_revision,
+        photo: Some(photo.clone()),
+        photo_update: Some(p::ProfilePhotoUpdate {
+            request_id: request.request_id.clone(),
+            state: 3,
+            revision: 2,
+            gallery_revision: request.expected_revision,
+            photo_id: Some(photo.photo_id),
+            reference_withheld: Some(false),
+            retain_until: deadline(3),
+            ..Default::default()
+        }),
+        updates: vec![],
+    };
+    let mut wrong_owner = good.clone();
+    wrong_owner.photo.as_mut().unwrap().user_id = 43;
+    let mut missing_timestamp = good.clone();
+    missing_timestamp.photo.as_mut().unwrap().created_at = None;
+    let mut same_ids = good.clone();
+    same_ids.photo.as_mut().unwrap().photo_id = photo.file_id;
+    same_ids.photo_update.as_mut().unwrap().photo_id = Some(photo.file_id);
+    let mut wrong_uuid = good.clone();
+    wrong_uuid.photo_update.as_mut().unwrap().request_id =
+        "33333333-3333-4333-8333-333333333333".into();
+    let mut below_floor = good.clone();
+    below_floor.gallery_revision -= 1;
+    below_floor.photo_update.as_mut().unwrap().gallery_revision -= 1;
+    let mut mismatched_revision = good.clone();
+    mismatched_revision.gallery_revision += 1;
+    let mut withheld = good.clone();
+    let hidden = withheld.photo_update.as_mut().unwrap();
+    hidden.photo_id = None;
+    hidden.reference_withheld = Some(true);
+    let invalid = [
+        wrong_owner.encode_to_vec(),
+        missing_timestamp.encode_to_vec(),
+        same_ids.encode_to_vec(),
+        wrong_uuid.encode_to_vec(),
+        below_floor.encode_to_vec(),
+        mismatched_revision.encode_to_vec(),
+        withheld.encode_to_vec(),
+        good.encode_to_vec().repeat(2),
+        Vec::new(),
+    ];
+    for route in ["typed", "raw", "raw_cancellable", "generic"] {
+        let wire_request = if matches!(route, "raw" | "raw_cancellable") {
+            &raw
+        } else {
+            &canonical
+        };
+        let mut steps = vec![(
+            SET_PROFILE_PHOTO,
+            wire_request.clone(),
+            reply(mixed_reply(4, good.encode_to_vec(), 51, 50)),
+        )];
+        steps.extend(invalid.iter().map(|receipt| {
+            (
+                SET_PROFILE_PHOTO,
+                wire_request.clone(),
+                reply(mixed_reply(4, receipt.clone(), 52, 51)),
+            )
+        }));
+        let db = Arc::new(Storage::open_in_memory().unwrap());
+        let (client, host, pending) = scripted(db.clone(), steps).await;
+        if route == "raw" {
+            let mut ambiguous = raw.clone();
+            ambiguous.extend(wire::scalar(2, request.expected_revision));
+            assert!(matches!(
+                client.call_raw(SET_PROFILE_PHOTO, ambiguous, 30_000).await,
+                Err(TinkleError::Codec(_))
+            ));
+            assert_eq!(pending.lock().unwrap().len(), 1 + invalid.len());
+        }
+        if route == "raw_cancellable" {
+            let cancel = tinkle_sdk::CancelToken::new();
+            cancel.cancel();
+            let error = client
+                .call_raw_cancellable(SET_PROFILE_PHOTO, raw.clone(), 30_000, &cancel)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tinkle_sdk::ErrorCode::Cancelled);
+            assert_eq!(pending.lock().unwrap().len(), 1 + invalid.len());
+        }
+        let invoke = || async {
+            match route {
+                "typed" => client.account().set_profile_photo(request.clone()).await,
+                "raw" => {
+                    let bytes = client
+                        .call_raw(SET_PROFILE_PHOTO, raw.clone(), 30_000)
+                        .await?;
+                    Ok(p::SetProfilePhotoResponse::decode(bytes.as_slice()).unwrap())
+                }
+                "raw_cancellable" => {
+                    let bytes = client
+                        .call_raw_cancellable(
+                            SET_PROFILE_PHOTO,
+                            raw.clone(),
+                            30_000,
+                            &tinkle_sdk::CancelToken::new(),
+                        )
+                        .await?;
+                    Ok(p::SetProfilePhotoResponse::decode(bytes.as_slice()).unwrap())
+                }
+                _ => {
+                    client
+                        .messages()
+                        .call(SET_PROFILE_PHOTO, &request, 30_000)
+                        .await
+                }
+            }
+        };
+        let accepted = invoke().await.unwrap();
+        assert!(accepted.updates.is_empty(), "{route}");
+        assert_eq!(accepted, good, "{route}");
+        assert!(visible(&db, 51) && !visible(&db, 50), "{route}");
+        for _ in &invalid {
+            assert!(
+                matches!(invoke().await, Err(TinkleError::Codec(_))),
+                "{route}"
+            );
+            assert!(!visible(&db, 51) && !visible(&db, 52), "{route}");
+        }
+        assert!(client.sending().jobs().await.unwrap().is_empty());
+        assert!(db
+            .load_journal("user:42", "target:room:7")
+            .unwrap()
+            .is_none());
+        assert!(pending.lock().unwrap().is_empty());
+        client.close().await;
+        host.close().await;
+    }
+}
+
+#[tokio::test]
+async fn retained_profile_photo_binds_optional_bodies_on_submit_and_lookup() {
+    use tinkle_sdk_schema::methods::accountservice as a;
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let request = profile();
+    let source = request.source.as_ref().unwrap();
+    let photo = p::ProfilePhoto {
+        photo_id: 73,
+        user_id: 42,
+        file_id: source.file_id,
+        metadata: source.metadata,
+        created_at: Some(prost_types::Timestamp {
+            seconds: 1_900_000_000,
+            nanos: 0,
+        }),
+        representation_revision: Some(1),
+        thumbnail: Some(p::Thumbnail {
+            file_id: source.file_id + 1,
+            width: 1,
+            height: 1,
+        }),
+        ..Default::default()
+    };
+    let status = p::ProfilePhotoUpdate {
+        request_id: request.request_id.clone(),
+        state: 3,
+        revision: 2,
+        gallery_revision: request.expected_revision,
+        photo_id: Some(photo.photo_id),
+        reference_withheld: Some(false),
+        retain_until: deadline(3),
+        ..Default::default()
+    };
+    let withheld = p::ProfilePhotoUpdate {
+        photo_id: None,
+        reference_withheld: Some(true),
+        ..status.clone()
+    };
+    let selector = p::GetProfilePhotoUpdateRequest {
+        request_id: request.request_id.clone(),
+    }
+    .encode_to_vec();
+    let lookup = |status, photo| {
+        p::GetProfilePhotoUpdateResponse {
+            photo_update: Some(status),
+            photo,
+        }
+        .encode_to_vec()
+    };
+    let good_lookup = lookup(status.clone(), Some(photo.clone()));
+    let wrong_actor = p::ProfilePhoto {
+        user_id: 43,
+        ..photo.clone()
+    };
+    let withheld_body = lookup(withheld.clone(), Some(photo.clone()));
+    let bad_lookups = [
+        lookup(
+            status.clone(),
+            Some(p::ProfilePhoto {
+                created_at: None,
+                ..photo.clone()
+            }),
+        ),
+        lookup(
+            p::ProfilePhotoUpdate {
+                photo_id: Some(photo.file_id),
+                ..status.clone()
+            },
+            Some(p::ProfilePhoto {
+                photo_id: photo.file_id,
+                ..photo.clone()
+            }),
+        ),
+        lookup(
+            status.clone(),
+            Some(p::ProfilePhoto {
+                file_id: photo.file_id + 2,
+                ..photo.clone()
+            }),
+        ),
+        lookup(
+            status.clone(),
+            Some(p::ProfilePhoto {
+                photo_id: photo.photo_id + 1,
+                ..photo.clone()
+            }),
+        ),
+        lookup(
+            status.clone(),
+            Some(p::ProfilePhoto {
+                metadata: None,
+                ..photo.clone()
+            }),
+        ),
+        wire::joined([
+            lookup(status.clone(), Some(wrong_actor.clone())),
+            wire::message(2, photo.encode_to_vec()),
+        ]),
+    ];
+
+    for submit_valid in [true, false] {
+        let submit = p::SetProfilePhotoResponse {
+            gallery_revision: request.expected_revision,
+            photo: Some(if submit_valid {
+                photo.clone()
+            } else {
+                wrong_actor.clone()
+            }),
+            photo_update: Some(status.clone()),
+            updates: vec![],
+        };
+        let mut steps = vec![(
+            a::SET_PROFILE_PHOTO,
+            request.encode_to_vec(),
+            reply(mixed_reply(4, submit.encode_to_vec(), 51, 50)),
+        )];
+        steps.extend(
+            bad_lookups
+                .iter()
+                .cloned()
+                .chain([
+                    good_lookup.clone(),
+                    lookup(withheld.clone(), None),
+                    withheld_body.clone(),
+                ])
+                .map(|wire| (a::GET_PROFILE_PHOTO_UPDATE, selector.clone(), reply(wire))),
+        );
+        let db = Arc::new(Storage::open_in_memory().unwrap());
+        let (client, host, pending) = scripted(db.clone(), steps).await;
+        let id = "profile-body".to_owned();
+        let sending = client.sending();
+        sending
+            .enqueue_profile_photo(id.clone(), request.clone())
+            .await
+            .unwrap();
+        let submitted = sending.resume(id.clone(), SendRetry::Never, None).await;
+        let before = sending.get(id.clone()).await.unwrap();
+        if submit_valid {
+            assert_eq!(submitted.unwrap(), before);
+            assert_eq!(before.state, S::ActionSucceeded);
+        } else {
+            assert!(matches!(submitted, Err(SendError::InvalidRequest)));
+            assert_eq!(before.state, S::ActionUnconfirmed);
+            assert!(before.response.is_empty());
+        }
+        assert_eq!(visible(&db, 51), submit_valid);
+        let evidence = || {
+            db.outgoing_action_evidence("user:42", &before.source, &id)
+                .unwrap()
+        };
+        let prior = evidence();
+        assert_eq!(prior, submit_valid.then(|| status.encode_to_vec()));
+        for _ in &bad_lookups {
+            assert!(matches!(
+                sending.get_profile_photo_update(id.clone(), None).await,
+                Err(SendError::InvalidRequest)
+            ));
+            assert_eq!(sending.get(id.clone()).await.unwrap(), before);
+            assert_eq!(evidence(), prior);
+        }
+
+        let accepted = sending
+            .get_profile_photo_update(id.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(accepted.state, S::ActionSucceeded);
+        assert_eq!(accepted.payload, request.encode_to_vec());
+        if submit_valid {
+            assert_eq!(accepted, before);
+        }
+        let receipt = p::SetProfilePhotoResponse::decode(accepted.response.as_slice()).unwrap();
+        assert_eq!(receipt.gallery_revision, request.expected_revision);
+        assert_eq!(receipt.photo_update, Some(status.clone()));
+        assert!(receipt.photo.is_none() && receipt.updates.is_empty());
+        let hidden = sending
+            .get_profile_photo_update(id.clone(), None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            sending.get_profile_photo_update(id.clone(), None).await,
+            Err(SendError::InvalidRequest)
+        ));
+        assert_eq!(sending.get(id.clone()).await.unwrap(), hidden);
+        assert_eq!(
+            sending
+                .retained_profile_photo_update(id.clone())
+                .await
+                .unwrap(),
+            Some(withheld.clone())
+        );
+        assert_eq!(evidence(), Some(status.encode_to_vec()));
+        assert!(pending.lock().unwrap().is_empty());
+        client.close().await;
+        host.close().await;
+    }
+}
+
+#[tokio::test]
+async fn retained_profile_photo_rejects_substituted_authored_sidecars() {
+    use image::ImageEncoder;
+    use tinkle_sdk_schema::methods::accountservice as a;
+
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let preview = |shade| {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .write_image(&[shade; 3], 1, 1, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        p::InlinePreview {
+            width: 1,
+            height: 1,
+            jpeg: jpeg.into(),
+        }
+    };
+    let mut request = profile();
+    let source = request.source.as_mut().unwrap();
+    let metadata = source.metadata.as_mut().unwrap();
+    metadata.width = 4;
+    metadata.height = 4;
+    source.inline_preview = Some(preview(0));
+    let thumbnail = p::Thumbnail {
+        file_id: source.file_id + 1,
+        width: 1,
+        height: 1,
+    };
+    source.thumbnail = Some(p::ThumbnailSource {
+        file_id: thumbnail.file_id,
+        width: thumbnail.width,
+        height: thumbnail.height,
+    });
+    let photo = p::ProfilePhoto {
+        photo_id: 73,
+        user_id: 42,
+        file_id: source.file_id,
+        metadata: source.metadata,
+        created_at: Some(prost_types::Timestamp {
+            seconds: 1_900_000_000,
+            nanos: 0,
+        }),
+        inline_preview: source.inline_preview.clone(),
+        representation_revision: Some(1),
+        thumbnail: Some(thumbnail),
+    };
+    let status = p::ProfilePhotoUpdate {
+        request_id: request.request_id.clone(),
+        state: 3,
+        revision: 2,
+        gallery_revision: request.expected_revision,
+        photo_id: Some(photo.photo_id),
+        reference_withheld: Some(false),
+        retain_until: deadline(3),
+        ..Default::default()
+    };
+    let substituted = [
+        p::ProfilePhoto {
+            inline_preview: Some(preview(255)),
+            ..photo.clone()
+        },
+        p::ProfilePhoto {
+            thumbnail: Some(p::Thumbnail {
+                file_id: thumbnail.file_id + 1,
+                ..thumbnail
+            }),
+            ..photo.clone()
+        },
+        p::ProfilePhoto {
+            thumbnail: Some(p::Thumbnail {
+                width: 2,
+                height: 2,
+                ..thumbnail
+            }),
+            ..photo.clone()
+        },
+    ];
+    let omitted = p::ProfilePhoto {
+        inline_preview: None,
+        thumbnail: None,
+        ..photo.clone()
+    };
+    let selector = p::GetProfilePhotoUpdateRequest {
+        request_id: request.request_id.clone(),
+    }
+    .encode_to_vec();
+    for bad in substituted {
+        let submit = p::SetProfilePhotoResponse {
+            gallery_revision: request.expected_revision,
+            photo_update: Some(status.clone()),
+            photo: Some(bad.clone()),
+            ..Default::default()
+        };
+        let mut steps = vec![(
+            a::SET_PROFILE_PHOTO,
+            request.encode_to_vec(),
+            reply(submit.encode_to_vec()),
+        )];
+        steps.extend(
+            [bad, omitted.clone(), photo.clone()]
+                .into_iter()
+                .map(|body| {
+                    let response = p::GetProfilePhotoUpdateResponse {
+                        photo_update: Some(status.clone()),
+                        photo: Some(body),
+                    };
+                    (
+                        a::GET_PROFILE_PHOTO_UPDATE,
+                        selector.clone(),
+                        reply(response.encode_to_vec()),
+                    )
+                }),
+        );
+        let db = Arc::new(Storage::open_in_memory().unwrap());
+        let (client, host, pending) = scripted(db, steps).await;
+        let sending = client.sending();
+        let id = "authored-sidecars".to_owned();
+        sending
+            .enqueue_profile_photo(id.clone(), request.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            sending.resume(id.clone(), SendRetry::Never, None).await,
+            Err(SendError::InvalidRequest)
+        ));
+        let unconfirmed = sending.get(id.clone()).await.unwrap();
+        assert_eq!(unconfirmed.state, S::ActionUnconfirmed);
+        assert!(unconfirmed.response.is_empty());
+        assert!(matches!(
+            sending.get_profile_photo_update(id.clone(), None).await,
+            Err(SendError::InvalidRequest)
+        ));
+        assert_eq!(sending.get(id.clone()).await.unwrap(), unconfirmed);
+        let recovered = sending
+            .get_profile_photo_update(id.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(recovered.state, S::ActionSucceeded);
+        assert_eq!(
+            sending.get_profile_photo_update(id, None).await.unwrap(),
+            recovered
+        );
+        let receipt = p::SetProfilePhotoResponse::decode(recovered.response.as_slice()).unwrap();
+        assert_eq!(receipt.photo_update.as_ref(), Some(&status));
+        assert!(receipt.photo.is_none());
+        assert!(pending.lock().unwrap().is_empty());
+        client.close().await;
+        host.close().await;
+    }
+}
+
+fn profile_rpc_error(code: syntra_core::ErrorCode) -> syntra_core::proto::Frame {
+    use syntra_core::proto::{frame, rpc_result, Frame, RpcError, RpcResult};
+    Frame {
+        body: Some(frame::Body::Result(RpcResult {
+            outcome: Some(rpc_result::Outcome::Error(RpcError {
+                code: code as i32,
+                message: "unavailable".into(),
+            })),
+        })),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn lost_profile_set_reopens_by_original_uuid_even_after_removal() {
+    use syntra_core::{proto::Frame, ErrorCode};
+    use tinkle_sdk_schema::methods::accountservice as a;
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("set.db");
+    let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+    let id = "local-photo".to_string();
+    let mut request = profile();
+    let source = request.source.as_mut().unwrap();
+    source.thumbnail = Some(p::ThumbnailSource {
+        file_id: 10,
+        width: 1,
+        height: 1,
+    });
+    let bytes = wire::joined([
+        wire::message(3, UUID),
+        wire::scalar(2, request.expected_revision),
+        wire::message(1, source.encode_to_vec()),
+    ]);
+    assert_ne!(bytes, request.encode_to_vec());
+    let db = open();
+    let steps = vec![(a::SET_PROFILE_PHOTO, bytes.clone(), Frame::default())];
+    let (client, host, script) = scripted(db.clone(), steps).await;
+    let sending = client.sending();
+    let prepared = sending
+        .enqueue_action_raw(id.clone(), a::SET_PROFILE_PHOTO.into(), bytes.clone())
+        .await
+        .unwrap();
+    assert_eq!(prepared.target_key, "target:user:42");
+    assert_eq!(prepared.payload, bytes);
+    assert_eq!(prepared.state, S::ActionPrepared);
+    assert_eq!(script.lock().unwrap().len(), 1);
+    let read = |db: &Storage| {
+        db.profile_photo_snapshot("user:42", &prepared.source, &id)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(read(&open()), (prepared.clone(), None));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut set = Box::pin(sending.resume(id.clone(), SendRetry::Never, None));
+        tokio::select! {
+            result = &mut set => panic!("Set returned before socket loss: {result:?}"),
+            () = async {
+                while !script.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            } => (),
+        }
+        let (dispatch, evidence) = read(&db);
+        assert_eq!(dispatch.state, S::ActionDispatching);
+        assert_eq!(dispatch.payload, bytes);
+        assert!(dispatch.response.is_empty() && evidence.is_none());
+        host.close().await;
+        assert!(set.await.is_err());
+    })
+    .await
+    .unwrap();
+    client.close().await;
+    drop((client, db));
+
+    let db = open();
+    let uncertain = read(&db);
+    assert!(matches!(
+        uncertain.0.state,
+        S::ActionUnconfirmed | S::ActionDispatching
+    ));
+    assert_eq!(uncertain.0.payload, bytes);
+    assert!(uncertain.0.response.is_empty() && uncertain.1.is_none());
+    let selector = p::GetProfilePhotoUpdateRequest {
+        request_id: UUID.into(),
+    }
+    .encode_to_vec();
+    let get = |status| {
+        let response = p::GetProfilePhotoUpdateResponse {
+            photo_update: Some(status),
+            photo: None,
+        };
+        (
+            a::GET_PROFILE_PHOTO_UPDATE,
+            selector.clone(),
+            reply(response.encode_to_vec()),
+        )
+    };
+    let removed = || {
+        let gallery = p::GetProfilePhotosResponse {
+            photos: vec![],
+            selected_photo_id: Some(0),
+            gallery_revision: Some(9),
+        };
+        (
+            a::GET_PROFILE_PHOTOS,
+            vec![],
+            reply(gallery.encode_to_vec()),
+        )
+    };
+    let success = p::ProfilePhotoUpdate {
+        request_id: UUID.into(),
+        state: 3,
+        revision: 3,
+        photo_id: Some(73),
+        reference_withheld: Some(false),
+        gallery_revision: 8,
+        retain_until: deadline(3),
+        ..Default::default()
+    };
+    let hidden = p::ProfilePhotoUpdate {
+        photo_id: None,
+        reference_withheld: Some(true),
+        ..success.clone()
+    };
+    let steps = vec![
+        (
+            a::GET_PROFILE_PHOTO_UPDATE,
+            selector.clone(),
+            profile_rpc_error(ErrorCode::NotFound),
+        ),
+        removed(),
+        get(p::ProfilePhotoUpdate {
+            request_id: "22222222-2222-4222-8222-222222222222".into(),
+            ..success.clone()
+        }),
+        get(success.clone()),
+        get(hidden.clone()),
+    ];
+    let (client, host, script) = scripted(db.clone(), steps).await;
+    let sending = client.sending();
+    let retry = sending
+        .resume(id.clone(), SendRetry::ExactKeyedRequest, None)
+        .await;
+    assert!(matches!(retry, Err(SendError::Rpc(e)) if e.code() == ErrorCode::NotFound));
+    let gallery = client
+        .account()
+        .get_owner_photo_gallery_for(42)
+        .await
+        .unwrap();
+    assert_eq!(
+        (gallery.gallery_revision, gallery.selected_photo_id),
+        (9, 0)
+    );
+    assert!(gallery.photos.is_empty());
+    assert_eq!(read(&db), uncertain);
+    let check = || sending.get_profile_photo_update(id.clone(), None);
+    assert!(matches!(check().await, Err(SendError::InvalidRequest)));
+    assert_eq!(read(&db), uncertain);
+    let accepted = check().await.unwrap();
+    assert_eq!(accepted.state, S::ActionSucceeded);
+    assert_eq!(accepted.payload, bytes);
+    let withheld = check().await.unwrap();
+    assert_eq!(withheld.state, S::ActionSucceeded);
+    let retained = sending.retained_profile_photo_update(id.clone()).await;
+    assert_eq!(retained.unwrap(), Some(hidden.clone()));
+    assert!(script.lock().unwrap().is_empty());
+    client.close().await;
+    host.close().await;
+    drop((client, db));
+
+    let db = open();
+    let prior = (withheld, Some(success.encode_to_vec()));
+    assert_eq!(read(&db), prior);
+    let conflicts = [
+        p::ProfilePhotoUpdate {
+            photo_id: Some(74),
+            ..success.clone()
+        },
+        p::ProfilePhotoUpdate {
+            gallery_revision: 9,
+            ..hidden.clone()
+        },
+        p::ProfilePhotoUpdate {
+            revision: 2,
+            ..hidden.clone()
+        },
+        p::ProfilePhotoUpdate {
+            revision: 4,
+            ..hidden.clone()
+        },
+        p::ProfilePhotoUpdate {
+            state: 5,
+            gallery_revision: 0,
+            reference_withheld: None,
+            ..hidden.clone()
+        },
+    ];
+    let mut steps: Vec<_> = conflicts.iter().cloned().map(get).collect();
+    steps.extend([get(hidden), get(success.clone()), removed()]);
+    let (client, host, script) = scripted(db.clone(), steps).await;
+    let sending = client.sending();
+    let check = || sending.get_profile_photo_update(id.clone(), None);
+    for _ in conflicts {
+        assert!(matches!(check().await, Err(SendError::Conflict)));
+        assert_eq!(read(&db), prior);
+    }
+    assert_eq!(check().await.unwrap(), prior.0);
+    let restored = check().await.unwrap();
+    assert_eq!(restored.response, accepted.response);
+    assert_eq!(restored.payload, bytes);
+    let retained = sending.retained_profile_photo_update(id.clone()).await;
+    assert_eq!(retained.unwrap(), Some(success));
+    let current = client.account().get_owner_photo_gallery_for(42).await;
+    assert_eq!(current.unwrap(), gallery);
+    assert!(script.lock().unwrap().is_empty());
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn profile_cancel_requires_a_durable_fence_and_recovers_a_failed_write_by_get() {
+    use tinkle_sdk_schema::methods::accountservice as a;
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let c = action_hint_cases()
+        .into_iter()
+        .find(|c| c.submit == a::SET_PROFILE_PHOTO)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cancel.db");
+    let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+    let db = open();
+    let cancel = |bytes| {
+        (
+            a::CANCEL_PROFILE_PHOTO_UPDATE,
+            c.selector.clone(),
+            reply(bytes),
+        )
+    };
+    let pending = p::SetProfilePhotoResponse::decode(&*c.submitted_pending)
+        .unwrap()
+        .photo_update
+        .unwrap();
+    let steps = vec![
+        (
+            c.submit,
+            c.request.clone(),
+            reply(c.submitted_pending.clone()),
+        ),
+        cancel(wire::message(1, pending.encode_to_vec())),
+        cancel(mixed_reply(2, c.queried_canceled.clone(), 55, 54)),
+    ];
+    let (client, host, script) = scripted(db.clone(), steps).await;
+    let id = "cancel-write".to_string();
+    enqueue_case(&client, id.clone(), &c).await;
+    let sending = client.sending();
+    let job = sending
+        .resume(id.clone(), SendRetry::Never, None)
+        .await
+        .unwrap();
+    let before = (job.clone(), Some(pending.encode_to_vec()));
+    let read = |db: &Storage| {
+        db.profile_photo_snapshot("user:42", &job.source, &id)
+            .unwrap()
+            .unwrap()
+    };
+    assert!(matches!(
+        sending.cancel_profile_photo_update(id.clone(), None).await,
+        Err(SendError::InvalidRequest)
+    ));
+    assert_eq!(read(&db), before);
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER reject_evidence BEFORE INSERT ON outgoing_action_evidence_v1
+         BEGIN SELECT RAISE(ABORT, 'reject'); END;",
+    )
+    .unwrap();
+    assert!(matches!(
+        sending.cancel_profile_photo_update(id.clone(), None).await,
+        Err(SendError::Storage)
+    ));
+    assert_eq!(read(&db), before);
+    assert!(!visible(&db, 55));
+    assert!(script.lock().unwrap().is_empty());
+    sql.execute_batch("DROP TRIGGER reject_evidence").unwrap();
+    client.close().await;
+    host.close().await;
+    drop((client, db, sql));
+
+    let db = open();
+    assert_eq!(read(&db), before);
+    let steps = vec![(c.query, c.selector, reply(c.queried_canceled))];
+    let (client, host, script) = scripted(db.clone(), steps).await;
+    let sending = client.sending();
+    let recovered = sending
+        .resume(id.clone(), SendRetry::ExactKeyedRequest, None)
+        .await
+        .unwrap();
+    assert_eq!(recovered.state, S::ActionCanceled);
+    assert_eq!(recovered.payload, c.request);
+    assert_eq!(recovered.revision, job.revision + 1);
+    assert!(!visible(&db, 55));
+    assert!(script.lock().unwrap().is_empty());
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn lost_profile_cancel_reopens_for_exact_read_and_denial_never_undoes_success() {
+    use syntra_core::proto::Frame;
+    use syntra_core::ErrorCode;
+    use tinkle_sdk_schema::methods::accountservice as a;
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let c = action_hint_cases()
+        .into_iter()
+        .find(|c| c.submit == a::SET_PROFILE_PHOTO)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gallery.db");
+    let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+    let cancel = |code| {
+        (
+            a::CANCEL_PROFILE_PHOTO_UPDATE,
+            c.selector.clone(),
+            profile_rpc_error(code),
+        )
+    };
+    let steps = vec![
+        (
+            c.submit,
+            c.request.clone(),
+            reply(c.submitted_pending.clone()),
+        ),
+        (
+            a::CANCEL_PROFILE_PHOTO_UPDATE,
+            c.selector.clone(),
+            Frame::default(),
+        ),
+    ];
+    let (client, host, pending) = scripted(open(), steps).await;
+    let id = "profile".to_string();
+    enqueue_case(&client, id.clone(), &c).await;
+    let sending = client.sending();
+    let job = sending
+        .resume(id.clone(), SendRetry::Never, None)
+        .await
+        .unwrap();
+    assert_eq!(job.state, S::ActionPending);
+    let mut attempt = Box::pin(sending.cancel_profile_photo_update(id.clone(), None));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            result = &mut attempt => panic!("premature result: {result:?}"),
+            () = async {
+                while !pending.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            } => (),
+        }
+        host.close().await;
+        assert!(attempt.await.is_err());
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        sending.get(id.clone()).await.unwrap().revision,
+        job.revision
+    );
+    assert!(pending.lock().unwrap().is_empty());
+    client.close().await;
+    drop(client);
+    let steps = vec![
+        (
+            c.query,
+            c.selector.clone(),
+            reply(c.queried_success.clone()),
+        ),
+        cancel(ErrorCode::PermissionDenied),
+    ];
+    let (client, host, pending) = scripted(open(), steps).await;
+    let sending = client.sending();
+    let job = sending
+        .resume(id.clone(), SendRetry::ExactKeyedRequest, None)
+        .await
+        .unwrap();
+    assert_eq!(job.state, S::ActionSucceeded);
+    let result = sending.cancel_profile_photo_update(id.clone(), None).await;
+    assert!(matches!(result, Err(SendError::Rpc(e)) if e.code() == ErrorCode::PermissionDenied));
+    let retained = sending
+        .retained_profile_photo_update(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((retained.state, retained.gallery_revision), (3, 8));
+    assert!(pending.lock().unwrap().is_empty());
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn cancel_album_requires_complete_order_and_processing_rereads_once() {
+    use tinkle_sdk_schema::methods::messagesservice as m;
+    let _test = TEST_ADMISSION.acquire().await.unwrap();
+    let c = action_hint_cases()
+        .into_iter()
+        .find(|c| c.submit == m::SEND_ALBUM)
+        .unwrap();
+    for terminal in [3, 5] {
+        let cancel = |keys: &[i64], state, updates| {
+            let response = p::CancelSendResponse {
+                send_status: Some(send_status(keys, state, true)),
+                updates,
+            };
+            (
+                m::CANCEL_SEND,
+                c.selector.clone(),
+                reply(response.encode_to_vec()),
+            )
+        };
+        let keys = [i64::MAX, -1];
+        let hint = p::Update {
+            change: Some(p::update::Change::SendStatusChanged(p::SendStatusChanged {
+                target: target(),
+                idempotency_key: -1,
+                revision: 999,
+            })),
+        };
+        let mut outcome = send_status(&keys, terminal, true);
+        outcome.revision = 3;
+        let steps = vec![
+            (
+                c.submit,
+                c.request.clone(),
+                reply(c.submitted_pending.clone()),
+            ),
+            cancel(&keys[..1], 3, vec![]),
+            cancel(&[-1, i64::MAX], 3, vec![]),
+            cancel(&keys, 1, vec![]),
+            cancel(&keys, 2, vec![hint.clone(), hint]),
+            (
+                c.query,
+                c.selector.clone(),
+                reply(wire::message(1, outcome.encode_to_vec())),
+            ),
+        ];
+        let (client, host, pending) =
+            scripted(Arc::new(Storage::open_in_memory().unwrap()), steps).await;
+        let id = "album".to_string();
+        enqueue_case(&client, id.clone(), &c).await;
+        let sending = client.sending();
+        let job = sending
+            .resume(id.clone(), SendRetry::Never, None)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            assert!(sending.cancel_send(id.clone(), None).await.is_err());
+            assert_eq!(
+                sending.get(id.clone()).await.unwrap().revision,
+                job.revision
+            );
+        }
+        let result = sending.cancel_send(id.clone(), None).await.unwrap();
+        assert_eq!(result.revision, job.revision + 2);
+        assert_eq!(
+            sending.retained_send_status(id).await.unwrap(),
+            Some(outcome)
+        );
+        assert!(pending.lock().unwrap().is_empty());
+        client.close().await;
+        host.close().await;
+    }
+}
+
 /// In-flight hints require another read. Restart polls only pending work and sends due for hydration.
 #[tokio::test]
 async fn status_pushes_redemand_inflight_reads_and_restart_skips_settled_actions() {
     let _test = TEST_ADMISSION.acquire().await.unwrap();
     use std::sync::atomic::AtomicUsize;
-    use syntra_core::secure_channel::{self, Mode, Secret32};
     use syntra_runtime::{ConnectionConfig, FnHandler, HandlerOutcome};
-    struct Keys;
-    impl secure_channel::KeyStore for Keys {
-        fn lookup(&self, c: &secure_channel::Context) -> Result<Secret32, secure_channel::Error> {
-            if c.epoch != 1 || c.handle != [8; 8] {
-                return Err(secure_channel::Error::Authentication);
-            }
-            Ok(Secret32::new([9; 32]))
-        }
-    }
     let cases = Arc::new(action_hint_cases());
     // Keep the last job pending so the first recovery rotation must pass every settled job.
     let pending_index = cases.len() - 1;
@@ -1666,60 +3599,14 @@ async fn status_pushes_redemand_inflight_reads_and_restart_skips_settled_actions
     });
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("cache.sqlite");
-    let enrollment = p::DeviceEnrollmentStatus {
-        operation_id: UUID.into(),
-        session_id: "22222222-2222-4222-8222-222222222222".into(),
-        handle: vec![8; 8].into(),
-        enrollment_epoch: 1,
-        scope: 1,
-        state: 2,
-        user_id: 42,
-        account_auth_epoch: 1,
-        expires_at: Some(prost_types::Timestamp {
-            seconds: 4_102_444_800,
-            nanos: 0,
-        }),
-    };
-    let source = || tinkle_sdk::TrustSource::Returning {
-        trust: support::trust(),
-        enrollment: tinkle_sdk::Enrollment::from_active_status([9; 32], &enrollment).unwrap(),
-    };
     let storage = Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
-    let client = Client::new_sqlite(config.clone(), source(), storage.clone());
+    let client = Client::new_sqlite(config.clone(), returning(), storage.clone());
     client.set_principal_user_id(42).await;
     client.connect().await.unwrap();
     let host = host_rx.recv().await.unwrap();
     for (i, c) in cases.iter().enumerate() {
         let id = format!("hint-{i}");
-        if c.submit.ends_with("/SendMedia") {
-            client
-                .sending()
-                .enqueue(
-                    id.clone(),
-                    OutgoingRequest::Media(
-                        p::SendMediaRequest::decode(c.request.as_slice()).unwrap(),
-                    ),
-                )
-                .await
-                .unwrap();
-        } else if c.submit.ends_with("/SendAlbum") {
-            client
-                .sending()
-                .enqueue(
-                    id.clone(),
-                    OutgoingRequest::Album(
-                        p::SendAlbumRequest::decode(c.request.as_slice()).unwrap(),
-                    ),
-                )
-                .await
-                .unwrap();
-        } else {
-            client
-                .sending()
-                .enqueue_action_raw(id.clone(), c.submit.into(), c.request.clone())
-                .await
-                .unwrap();
-        }
+        enqueue_case(&client, id.clone(), c).await;
         assert_eq!(
             client
                 .sending()
@@ -1794,7 +3681,7 @@ async fn status_pushes_redemand_inflight_reads_and_restart_skips_settled_actions
     drop(client);
     drop(storage);
     let storage = Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
-    let client = Client::new_sqlite(config, source(), storage.clone());
+    let client = Client::new_sqlite(config, returning(), storage.clone());
     client.set_principal_user_id(42).await;
     client.start(vec![]).await.unwrap();
     let _host = host_rx.recv().await.unwrap();

@@ -37,6 +37,71 @@ fn work(scope: &str) -> AccountWithdrawal {
         slots: BTreeSet::from([4, 8, 10, 11, 12]),
     }
 }
+
+#[test]
+fn protected_cut_reopens_only_for_its_original_store_and_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let open = || Storage::open(path.to_str().unwrap()).unwrap();
+    let db = open();
+    let database = db.authored_cache_identity().unwrap();
+    let q = pass(&db, P, 1);
+    let capture = || {
+        q.protected_position(&db, "installation", "profile", &database)
+            .unwrap()
+    };
+    let commit = |scope, accept| {
+        let mut account = work(scope);
+        account.slots = (1..=12).collect();
+        capture().commit(
+            &db,
+            Transition::AccountCut {
+                next: b"held",
+                account: &account,
+            },
+            || accept,
+        )
+    };
+    assert!(commit("another", true).is_err());
+    assert!(commit("profile", false).is_err());
+    assert!(capture().pending() == Pending::None);
+    commit("profile", true).unwrap();
+    drop(db);
+
+    let db = open();
+    let q = pass(&db, P, 2);
+    let other = Storage::open_in_memory().unwrap();
+    let replacement = other.authored_cache_identity().unwrap();
+    let read = || q.protected_position(&db, "installation", "profile", &database);
+    let held = read().unwrap();
+    assert!(held.pending() == Pending::Build && held.checkpoint().is_none());
+    assert!(q
+        .protected_position(&db, "installation", "other", &database)
+        .is_err());
+    assert!(q
+        .protected_position(&db, "installation", "profile", &replacement)
+        .is_err());
+    assert!(q
+        .protected_position(&db, "other", "profile", &database)
+        .is_err());
+    let lost = pass(&other, P, 1);
+    assert!(lost
+        .protected_position(&other, "installation", "profile", &database)
+        .is_err());
+    db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE recipient_account_scope_v1 SET scope='replacement' WHERE principal=?",
+            [P],
+        )
+        .unwrap();
+    assert!(read().is_err());
+    assert!(held
+        .withdraw_account(&db, &work("replacement"), || true)
+        .is_err());
+    assert!(q.position(&db, "installation").unwrap().pending() == Pending::Build);
+}
+
 fn value(slot: u8) -> Value {
     Value {
         slot,
@@ -122,6 +187,69 @@ fn repair(db: &Storage, p: &str, s: &str) {
         }),
     )
     .unwrap();
+}
+
+#[test]
+fn hidden_owner_read_survives_reopen_but_not_a_new_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("cache");
+    let open = || Storage::open(file.to_str().unwrap()).unwrap();
+    let db = open();
+    let a = pass(&db, P, 1);
+    cut(&db, &a, "a");
+    seed(&db, P, "scope");
+    let request = AccountWithdrawal {
+        scope: "scope".into(),
+        profile_deployment: "trust".into(),
+        enrollment: "scope".into(),
+        profile: true,
+        ..Default::default()
+    };
+    let slot = |db: &Storage| db.profile_slot(P, "trust", "scope").unwrap();
+    let withdraw = |db: &Storage, a: &Pass| {
+        a.position(db, "a")
+            .unwrap()
+            .withdraw_account(db, &request, || true)
+            .unwrap();
+    };
+    let finish = |db: &Storage, a: &Pass| {
+        a.position(db, "a")
+            .unwrap()
+            .commit(db, Transition::Scanned, || true)
+    };
+    let stale = slot(&db);
+    withdraw(&db, &a);
+    assert!(db.commit_profile_read(stale, None, || true).is_err());
+    db.commit_profile(slot(&db), None).unwrap();
+    db.commit_profile_read(db.profile_slot(P, "trust", "other").unwrap(), None, || true)
+        .unwrap();
+    assert!(finish(&db, &a).is_err());
+    let before = slot(&db).revision;
+    assert!(db.commit_profile_read(slot(&db), None, || false).is_err());
+    assert_eq!(slot(&db).revision, before);
+    assert!(finish(&db, &a).is_err());
+    db.commit_profile_read(slot(&db), None, || true).unwrap();
+    db.invalidate_profile(P, "trust", "scope").unwrap();
+    assert!(finish(&db, &a).is_err());
+    db.commit_profile_read(slot(&db), None, || true).unwrap();
+    drop(db);
+    let db = open();
+    let a = pass(&db, P, 2);
+    assert!(slot(&db).row.is_none());
+    finish(&db, &a).unwrap();
+    withdraw(&db, &a);
+    assert!(finish(&db, &a).is_err());
+    let late = slot(&db);
+    db.clear_principal(P).unwrap();
+    assert!(db.commit_profile_read(late, None, || true).is_err());
+    let count: i64 = db
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM self_profile_hidden_v1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[test]
