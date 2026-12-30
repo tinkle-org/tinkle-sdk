@@ -503,6 +503,8 @@ impl Client {
         let mut call_lists = updates::CallListSweep::default();
         let mut dailies = updates::DailySweep::default();
         let mut ledger = updates::LedgerSweep::default();
+        let mut rooms = updates::RoomSweep::default();
+        let mut bots = updates::BotSweep::default();
         let mut retry = Instant::now();
         loop {
             self.check_cloud_generation()?;
@@ -581,10 +583,14 @@ impl Client {
             let call_status = call_lists.turn(self, &pass).await?;
             let daily_status = dailies.turn(self, &pass).await?;
             let ledger_status = ledger.turn(self, &pass).await?;
+            let room_status = Box::pin(rooms.turn(self, &pass)).await?;
+            let bot_status = Box::pin(bots.turn(self, &pass)).await?;
+            let community = [room_status, bot_status];
             let q = pass.clone();
             let progress = self.cloud_db(move |db| q.progress(db)).await?;
             let admitting = repair_after.is_some() || recipient_after.is_some();
             let busy = admitting
+                || community.contains(&Status::CatchingUp)
                 || ran_target && progress != Progress::Complete
                 || boost_status == Status::CatchingUp
                 || ledger_status == Status::CatchingUp
@@ -676,6 +682,20 @@ impl Client {
             // or completion of a recipient rebuild.
             let reported = match (status, boost_status) {
                 (_, Status::Failed) => Status::Failed,
+                (Status::CaughtUp, _) if community.contains(&Status::Failed) => Status::Failed,
+                (Status::CaughtUp, _) if community.contains(&Status::CatchingUp) => {
+                    Status::CatchingUp
+                }
+                // A recipient poll can enqueue display work after both turns.
+                // That invalidates readiness, not recipient progress.
+                (Status::CaughtUp, _)
+                    if generation.profile.get().is_some()
+                        && (generation.room_demand.pending_work()
+                            || generation.bot_demand.serial.load(Ordering::SeqCst)
+                                != generation.bot_demand.published.load(Ordering::SeqCst)) =>
+                {
+                    Status::CatchingUp
+                }
                 (Status::CaughtUp, _) if committed && self.protected_reads_pending(generation) => {
                     Status::CatchingUp
                 }

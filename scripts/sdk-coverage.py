@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "tinkle-org_schema_community_neoeinstein-prost"
 VERSION = "0.5.0-20261201080057-95f17503ad84.2"
 CHECKSUM = "404a0f3718ace9f020faeb4196590e4bcd1775bb793bf755d214c8d1fb107472"
-CATALOG = "81bd1a91bbb165125daf2075e495ca407f0228cac88fbbca830e15ac52c62ab7"
+CATALOG = "0d427f86897cb9cd8b8ae5b74a329be36802c918e608c745f18d2754504788bf"
 
 # Family/method, Rust operation or internal trigger, focused Rust test.
 CONTACT = "tests/contact_reads.rs::independent_reads_preserve_contact_details_and_blocked_page_order"
@@ -34,6 +34,8 @@ ACTIVITY = 'src/updates/activity_tests.rs::'
 
 ENROLL = "tests/enrollment_integration.rs::"
 INSTALL = ENROLL + "secure_persistence_precedes_bootstrap_activation_and_fresh_returning"
+BOT_RUNTIME = "tests/bot_runtime.rs::"
+BOT_STAGE = BOT_RUNTIME + "protected_exact_retry_rotation_and_retirement"
 SESSIONS = ENROLL + "account_sessions_list_and_revoke_use_the_published_contract"
 REVIEW = "src/session_review_tests.rs::"
 ACCOUNT_STATE = "tests/support/account_state.rs::"
@@ -123,6 +125,9 @@ EXECUTION = [
     ("Messages/ListMessageChanges", "client::list_message_changes", "tests/client_integration.rs::list_message_changes_validates_pages", ".list_message_changes("),
     ("Auth/SendCode", "services::send_code", INSTALL, "response.verification_id,", '"send-code"'),
     ("Auth/SignIn", "services::sign_in", INSTALL, "DeviceEnrollmentState::Staged", '"candidate-durable"'),
+    ("Auth/SignInBot", "enrollment/bot::sign_in_bot", BOT_STAGE,
+     "peer.bootstrap(bot.sign_in_bot(token())).await.unwrap()", "bot.checkpoint().await.unwrap(), Some(BotCheckpoint::Staged)",
+     "bot.restore().await, Err(BotError::Conflict)", "peer.bootstrap(bot.sign_in_bot(token())).await, Err(BotError::InvalidReply)"),
     ("Auth/ActivateEnrollment", "services::activate_enrollment", INSTALL,
      '"activation-bootstrap"', '"active-durable"', "active.state, DeviceEnrollmentState::Active", "Mode::Returning"),
     ("Auth/ResumeEnrollment", "services::resume_enrollment",
@@ -475,6 +480,7 @@ DIRECT = {
     "Connection/InitConnect": ("client::call_initialized_inner", 'call_cancellable("/tinkle.v1.ConnectionService/InitConnect",'),
     "Connection/KeepAlive": ("client::call_keep_alive", ".call_initialized_with_budget(crate::liveness::KEEP_ALIVE_METHOD,"),
     "Auth/SignIn": ("services::stage_sign_in", "secret_call(&provisioning,tinkle_sdk_schema::methods::authservice::SIGN_IN,"),
+    "Auth/SignInBot": ("enrollment/bot::stage", "self.secret(auth::SIGN_IN_BOT,proto::SignInBotRequest{"),
     "Auth/ResumeEnrollment": ("services::resume_enrollment", 'secret_call(&provisioning,"/tinkle.v1.AuthService/ResumeEnrollment",'),
     "Auth/ActivateEnrollment": ("enrollment::activate_persisted", 'secret_call(&client,"/tinkle.v1.AuthService/ActivateEnrollment",'),
     "Auth/RotateEnrollment": ("services::rotate_enrollment", 'secret_call(self.client,"/tinkle.v1.AuthService/RotateEnrollment",'),
@@ -1623,7 +1629,8 @@ def call_list_evidence(sdk, rows, record):
     owner_operation(sdk, 'liveness::bind_display', 'self.display_runtime.get_or_init(tokio::runtime::Handle::current);', sync=True)
     owner_operation(sdk, 'liveness::retire_displays', 'letdb=profile.db.clone();letprincipal=format!("user:{}",profile.owner);'
                     'runtime.spawn_blocking(move||{let_=db.retire_call_session(&principal,session);'
-                    'let_=db.retire_daily_session(&principal,session);let_=db.retire_billing_session(&principal,session);});', sync=True)
+                    'let_=db.retire_daily_session(&principal,session);let_=db.retire_billing_session(&principal,session);'
+                    'let_=db.retire_community_session(&principal,session);});', sync=True)
     owner_operation(sdk, 'call_updates::observe', 'ifc.call_id>0&&c.revision>0{self.refresh_lists();}',
                     'Some(Change::CallHistoryChanged(_))=>{self.refresh_lists();self.invalidate(|w|matches!(w.scope,Scope::History))}',
                     'Some(Change::CallPresentationChanged(v))ifv.revision>0=>{ifmatches!(v.call.and_then(|c|c.kind),'
@@ -3533,7 +3540,8 @@ def channel_repair_evidence(sdk, rows, record, fixture):
 def activity_evidence(sdk, rows, record):
     module = 'chats/activity::'
     activity = flow_source((sdk / 'src/chats/activity.rs').read_text())
-    require('modactivity;pubuseactivity::*;' in compact(flow_source((sdk / 'src/chats.rs').read_text())) and
+    chats = compact(flow_source((sdk / 'src/chats.rs').read_text()))
+    require('modactivity;' in chats and 'pubuseactivity::*;' in chats and
             'modsampling;modstate;' in compact(activity), 'missing activity module')
     owner_operation(sdk, module + 'wire', 'Self::Typing=>A::Typing', 'Self::Cancel=>A::Cancel', sync=True)
     owner_operation(sdk, module + 'send_activity', 'self.send_scoped(None,action).await')
@@ -5010,7 +5018,102 @@ def raw_denial(sdk, key, row):
         "Err(tinkle_sdk::TinkleError::Configuration", calls=(".call_raw(path,", ".call_raw_cancellable(path,"))
 
 
+def bot_enrollment_evidence(sdk, rows):
+    # The human client's refusal and the host's target policy are not enrollment fixtures.
+    row = rows["Auth/SignInBot"]
+    require(row["route"] == "Managed" and row["route_owner"] == "enrollment/bot::stage"
+            and "adapter" not in row and row.get("execution_test") == BOT_STAGE
+            and row.get("execution_owner") == "enrollment/bot::sign_in_bot",
+            "review protected bot enrollment evidence")
+    runtime = compact(flow_source((sdk / "src/bot_runtime.rs").read_text()))
+    require('#[cfg(not(target_arch="wasm32"))]pubmodbot_runtime;' in compact(flow_source((sdk / "src/lib.rs").read_text()))
+            and 'pub(crate)modbot;' in compact(flow_source((sdk / "src/enrollment.rs").read_text()))
+            and 'pubusecrate::enrollment::bot::{BotCheckpoint,BotHost,' in runtime
+            and 'pub(crate)modtransport;' in runtime, "missing native bot host")
+    raw_denial(sdk, "Auth/SignInBot", row)
+    owner_operation(sdk, "enrollment/bot::sign_in_bot", "self.stage(token,false).await")
+    owner_operation(sdk, row["route_owner"],
+                    "version=self.save(version,Some(&slot)).await?;slot}};self.bootstrap(version).await?;",
+                    "self.secret(auth::SIGN_IN_BOT,proto::SignInBotRequest{operation_id:slot.current.operation_id.clone(),"
+                    "resume_secret:capability(&slot.current)?,bot_token:std::mem::take(&mut*token.0),}",
+                    "bot.bot!=Some(true)||bot.deleted==Some(true)||reply.enrollment.as_ref().is_none_or(|e|e.user_id!=bot.id)",
+                    "self.save(version,Some(&slot)).await?;Ok(())")
+    owner_operation(sdk, "enrollment/bot::bootstrap",
+                    "self.transport.open(&self.config,TrustSource::Bootstrap(self.trust.clone())).await?;"
+                    "letresult=self.current(version).await;")
+    owner_operation(sdk, "enrollment/bot::secret", "request.wipe();letresponse=self.transport.invoke(&self.config,path,bytes).await;")
+    owner_operation(sdk, "bot_runtime/transport::open", "self.close().await?;",
+                    "Client::dial_pinned(config,&self.port,&budget)",
+                    "syntra_net::tcp::connect_stream_with_budget(")
+    owner_operation(sdk, "bot_runtime/transport::invoke",
+                    "if!allowed(self.returning,method){returnErr(BotError::Invalid);}",
+                    "handle.conn.call_cancellable(path,std::mem::take(&mut*encoded),timeout,&attempt.cancel,)",
+                    "check_wire(method,&reply)?;if!one_shot{self.initialized=true;attempt.retire=None;}")
+    owner_operation(sdk, "bot_runtime/transport::allowed", "ifreturning{matches!(method,conn::KEEP_ALIVE|auth::ROTATE_ENROLLMENT"
+                    "|bots::GET_COMMANDS|bots::SET_COMMANDS|bots::CLEAR_COMMANDS|bots::GET_BOT_PROFILE|bots::UPDATE_BOT_PROFILE"
+                    "|bots::GET_LAUNCH_TARGET|bots::SET_LAUNCH_TARGET|bots::SET_REQUESTED_GROUP_SCOPES"
+                    "|bots::SET_REQUESTED_BROADCAST_SCOPES|dm::SEND_MESSAGE|dm::GET_MESSAGES)"
+                    "}else{matches!(method,auth::SIGN_IN_BOT|auth::RESUME_ENROLLMENT"
+                    "|auth::ACTIVATE_ENROLLMENT|auth::GET_ENROLLMENT_DISPOSITION)}", sync=True)
+    row["policy_test"] = test_anchor(
+        sdk, "src/bot_runtime/transport.rs::inner_target_policy_is_closed_over_the_published_inventory",
+        calls=("assert_eq!(allowed(returning, auth::SIGN_IN_BOT), !returning)",))
+    owner_operation(sdk, "enrollment/bot::resume", "self.bootstrap(version).await?;",
+                    "self.secret(auth::RESUME_ENROLLMENT,proto::ResumeEnrollmentRequest{"
+                    "operation_id:slot.current.operation_id.clone(),resume_secret:capability(&slot.current)?,}",
+                    "self.save(version,Some(&slot)).await?;Ok(slot.checkpoint())")
+    owner_operation(sdk, "enrollment/bot::activate", "ifslot.checkpoint()!=BotCheckpoint::Staged",
+                    "expected.state=Activeasi32;", "self.secret(auth::ACTIVATE_ENROLLMENT,",
+                    "ifreply.enrollment.as_ref()!=Some(&expected){returnErr(BotError::InvalidReply);}",
+                    "letversion=self.save(version,Some(&slot)).await?;self.admit(version,&slot.current).await")
+    owner_operation(sdk, "enrollment/bot::admit", "self.prove(version,record).await?;",
+                    "self.admitted=Some((version,status.clone()));Ok(status.user_id)")
+    owner_operation(sdk, 'enrollment/bot::check_rotation', 'next.enrollment_epoch<=old.enrollment_epoch',
+                    'next.handle==old.handle', 'candidate.key.as_ref().ok_or_else(invalid)?.snapshot()?',
+                    'previous.key.as_ref().ok_or_else(invalid)?.snapshot()?', sync=True)
+    owner_operation(sdk, 'enrollment/bot::observe_retirement', 'ifslot.checkpoint()==BotCheckpoint::Pending',
+                    'self.retired(version,slot.previous.as_ref().ok_or(BotError::Conflict)?).await')
+    owner_operation(sdk, 'bot_runtime::get_messages', 'body.target!=request.target', '!remaining.remove(&body.message_id)',
+                    'p::MessageScheduledState::try_from(body.scheduled_state)', '(Ok(Sent),Some(1..))')
+    owner_operation(sdk, "enrollment/bot::prove", "letsource=record.returning()", "self.transport.open(&self.config,source)",
+                    "self.transport.invoke(&self.config,conn::KEEP_ALIVE,", ".sequence!=1", "self.current(version).await}")
+    fixture = (sdk / "tests/bot_runtime.rs").read_text()
+    check_function(fixture, "replace", "s.version!=expected", "assert!(!blob.expose_secret().windows(TOKEN.len()).any(|part|part==TOKEN.as_bytes()))")
+    check_function(fixture, "stage", "assert!(bytes.windows(id.len()).any(|part|part==id.as_bytes()))",
+                   "assert!(bytes.windows(32).any(|part|part==secret))", "assert!(self.capability==secret)", sync=True)
+    check_function(fixture, "rpc", "auth::SIGN_IN_BOT=>{letr=p::SignInBotRequest::decode(b).unwrap();",
+                   "self.stage(r.operation_id,&r.resume_secret,1)", "assert!(self.capability==r.resume_secret.as_ref())",
+                   "assert!(self.stored.as_ref().unwrap().windows(32).any(|part|part==e.authorization_key.as_ref()))", sync=True)
+    check_function(fixture, "lookup", "assert!(bytes.windows(status.len()).any(|part|part==status))", sync=True)
+    check_function(fixture, "accept", "security.mode=Mode::Returning;", "support::accept_with_metadata(",
+                   "s.rpc(r,returning,labels.is_some())")
+    check_function(fixture, "activate", "tokio::join!(bot.activate(),async{(self.accept(false).await,self.accept(true).await)})",
+                   "assert_eq!(result.unwrap(),BOT)")
+    test_anchor(sdk, BOT_STAGE, calls=("peer.bootstrap(bot.sign_in_bot(token())).await.unwrap()",
+                                      "assert_eq!(id.unwrap(), BOT)", "peer.activate(&mut bot).await"))
+    managed_application(sdk, rows, "Auth/SignInBot", "enrollment/bot::activate", "rust-bot-enrollment",
+                        BOT_RUNTIME + "cancelled_delivery_recovers_without_token_and_never_enters_a_human_session",
+                        "peer.state().calls, [ auth::SIGN_IN_BOT, " + "auth::RESUME_ENROLLMENT, " * 4
+                        + "auth::ACTIVATE_ENROLLMENT, KEEP_ALIVE ]",
+                        "bot.checkpoint().await.unwrap(), Some(BotCheckpoint::Active)",
+                        calls=("bot.sign_in_bot(token())", "peer.1.received.notified()", "peer.bootstrap(bot.resume()).await.unwrap()",
+                               "peer.activate(&mut bot).await", "assert!(peer.state().issued.as_ref().unwrap().operation_id != prior)"),
+                        support=supporting(sdk, BOT_RUNTIME, [
+                            ("rejected_pin_never_sends_a_credential_or_falls_back", "assert!(rejected.is_err())", "Err(BotError::Transport)"),
+                            ("rotation_requires_a_new_key_and_handle_even_on_recovery",
+                             "bot.rotate().await, Err(BotError::InvalidReply)", "peer.bootstrap(bot.resume())"),
+                            ("interrupted_rotation_probes_only_the_predecessor_and_preserves_pending_work",
+                             "bot.observe_retirement()", "assert_eq!(peer.state().version, version)", "Some(BotCheckpoint::Pending)"),
+                            ("exact_dm_reads_require_consistent_delivery_metadata",
+                             "bot.get_messages(HUMAN, vec![88])", "(Sent, None)", "(NotScheduled, Some(1))"),
+                            ("credential_denial_outage_malformed_identity_and_stale_retirement_are_not_cleanup",
+                             "ErrorCode::Unavailable, BotError::Unavailable", "ErrorCode::Unauthenticated, BotError::Denied",
+                             "assert_eq!(error, expected)", "Err(BotError::InvalidReply)", "Some(BotCheckpoint::Staged)"),
+                        ], "bot.sign_in_bot(token())"))
+
+
 def bot_evidence(sdk, rows):
+    bot_enrollment_evidence(sdk, rows)
     owner_operation(sdk, "bot_sessions::owns", "matches!(method,GET_BOT_SESSIONS|REVOKE_BOT_SESSION)", sync=True)
     owner_operation(sdk, "client::call_initialized_tracked", "ifbot_sessions::owns(method){returnErr(TinkleError::Configuration(")
     owner_operation(sdk, "client::call_initialized_inner", "ifbot_sessions::owns(method){self.check_bot_session_scope()?")
@@ -5064,6 +5167,7 @@ def desktop_evidence(sdk, rows):
     owner_operation(sdk, "restricted::lookup", ".get_group_call(", "c.group_call_id==id", "==Some(target)")
     owner_operation(sdk, "client::call_initialized_tracked",
                     "ifmatches!(method,tinkle_sdk_schema::methods::callsservice::END_GROUP_CALL"
+                    "|tinkle_sdk_schema::methods::authservice::SIGN_IN_BOT"
                     "|tinkle_sdk_schema::methods::channelsservice::GET_CHANNEL_MESSAGES"
                     "|tinkle_sdk_schema::methods::helpservice::ACCEPT_TERMS_OF_SERVICE)"
                     "{returnErr(TinkleError::Configuration(")
@@ -5639,6 +5743,108 @@ def publication_viewer(sdk):
     ])
 
 
+def community_read_evidence(sdk, rows):
+    """Local display, maintenance and explicit availability have different owners."""
+    sweep = 'updates/room_state::'
+    pages = 'updates/room_state/pages::'
+    cases = 'src/updates/room_state/tests.rs::'
+    group = cases + 'room_state_group_live_pages_past_400_stay_partial_and_queries_are_local'
+    channel = cases + 'room_state_channel_exact_viewer_restricted_filter_and_join_requests'
+    owner_operation(sdk, 'cloud::run_cloud_pass', 'rooms.turn(self,&pass)', 'bots.turn(self,&pass)')
+    owner_operation(sdk, sweep + 'turn', 'db.claim_room(', 'reader.details(kind,now).await?',
+                    'reader.advance(&mutroom).await?', 'claim.finish(db,value,due,expires,')
+    owner_operation(sdk, sweep + 'read', 'self.client.update_rpc(method,request).await?',
+                    'exact_fields(rpc.output_type,&wire)?')
+    owner_operation(sdk, sweep + 'refresh_basic', 'self.confirm_route(kind).await?',
+                    'fence.repair_reply_chat(db,id,true,ops.as_ref(),', 'g.room_demand.visible(id).is_some()')
+    owner_operation(sdk, 'chats/room_commands::before_dispatch', 'caller.chat(ChatId::Room(basis.id))?',
+                    'latest.viewer!=basis.viewer', '!latest.permits(self.owner,*right)', 'self.started.swap(true,SeqCst)')
+    owner_operation(sdk, 'chats/room/local::room_selection', 'selected.bytes(&db)?',
+                    'scope.resolve::<usize>(cursor.as_deref(),binding.as_bytes())?',
+                    '.preference_epoch(&socket)?', 'before!=current.as_ref().and_then(|(_,lease)|*lease)',
+                    forbidden=('call_raw(', 'update_rpc(', 'request_sync('))
+    test_anchor(sdk, cases + 'room_action_rechecks_the_selected_actor_after_initialization',
+                calls=('init.lock().await', 'room.set_history_ttl(60)', '.withdraw_room_state(&pass, Some(&[7])',
+                       'assert!(rx.try_recv().is_err())'))
+    test_anchor(sdk, cases + 'room_live_leaves_and_envelopes_withdraw_before_authorized_repair',
+                calls=('tinkle_sdk_schema::sync::DIALOG_UPDATE_URL', 'Change::ChatRemoved(',
+                       'p::ConversationAccessChanged', 'sweep.turn(&reader, &pass)'))
+    test_anchor(sdk, cases + 'channel_denial_malformed_pages_and_conflicting_actor_never_prove_membership',
+                calls=('channels::GET_PARTICIPANT,', 'channels::GET_PARTICIPANTS,',
+                       'channels::GET_JOIN_REQUESTS,', 'Status::Failed', 'LocalCoverage::Unknown'))
+    owner_operation(sdk, pages + 'advance', 'self.group_members(room,&mutlist).await',
+                    'self.offset(&mutlist,Some(filter),room.chat.owner_id)', 'self.offset(&mutlist,None,room.chat.owner_id)')
+    owner_operation(sdk, 'updates/room_state/tests::request', 'assert_eq!(req.method,method)',
+                    'assert_eq!(req.payload,expected.encode_to_vec())')
+    test_anchor(sdk, cases + 'room_state_cancelled_claim_and_denied_roster_never_prove_empty',
+                'LocalCoverage::Unknown', 'room.local_room_member(3)', 'assert!(rx.try_recv().is_err())')
+    test_anchor(sdk, cases + 'room_state_ordinary_viewer_skips_both_privileged_channel_reads',
+                'Members::Restricted', 'LocalCoverage::Unknown', 'assert!(rx.try_recv().is_err())')
+    owner_operation(sdk, 'updates/room_state/tests::channel_pages',
+                    'channels::GET_PARTICIPANTS,', 'channels::GET_JOIN_REQUESTS,')
+    local = 'chats/room/local::'
+    for key, owner, ident, reader, fixture, result in (
+        ('Messages/GetChatDetails', sweep + 'details', 'messages::GET_CHAT_DETAILS', 'local_room_details',
+         group, 'detail.ttl_seconds, Some(300)'),
+        ('Messages/GetRoomMembers', pages + 'group_members', 'messages::GET_ROOM_MEMBERS', 'local_room_members',
+         group, 'assert_eq!(count, 501)'),
+        ('Channels/GetParticipant', sweep + 'participant', 'channels::GET_PARTICIPANT,', 'local_room_details',
+         channel, 'd.viewer.unwrap().admin_rights.unwrap().manage_participants'),
+        ('Channels/GetParticipants', pages + 'offset', 'channels::GET_PARTICIPANTS', 'local_room_members',
+         channel, 'banned.members[0].channel_restrictions.unwrap().send_media'),
+        ('Channels/GetJoinRequests', pages + 'offset', 'channels::GET_JOIN_REQUESTS', 'local_join_requests',
+         channel, 'assert_eq!(request_ids, [88, 89])'),
+    ):
+        owner_operation(sdk, owner, ident)
+        owner_operation(sdk, local + reader, 'room_selection(', forbidden=('call_raw(', 'update_rpc(', 'request_sync('))
+        fixture_read = 'channel_pages(&mut rx, 0).await' if key in (
+            'Channels/GetParticipants', 'Channels/GetJoinRequests') else ident
+        test = test_anchor(sdk, fixture, result, calls=(fixture_read, 'sweep.turn(&reader, &pass)',
+                                                     '.' + reader + '(', 'assert!(rx.try_recv().is_err())'))
+        row = rows[key]
+        require(not row['response_updates'], f'unexpected response updates: {key}')
+        row.update(execution='focused', execution_owner=owner, execution_test=test, application='focused',
+                   application_scope='committed-room-observation', application_owner=local + reader,
+                   application_test=test, repair_owner=owner)
+    for key, owner, ident in (
+        ('Messages/GetChats', sweep + 'confirm_route', 'messages::GET_CHATS,'),
+        ('Channels/GetChannels', sweep + 'confirm_route', 'channels::GET_CHANNELS,'),
+        ('Channels/GetFullChannel', sweep + 'details', 'channels::GET_FULL_CHANNEL,'),
+        ('Bots/GetCommands', 'updates/bots::commands', 'rpc::GET_COMMANDS,'),
+        ('Bots/GetLaunchTarget', 'updates/bots::launch', 'rpc::GET_LAUNCH_TARGET,'),
+        ('Bots/GetBotProfile', 'updates/bots::profile', 'rpc::GET_BOT_PROFILE,'),
+        ('Bots/ListOwnedBots', 'updates/bots::owned', 'rpc::LIST_OWNED_BOTS,'),
+        ('Bots/CanMessageMe', 'updates/bots/display::maintain', 'rpc::CAN_MESSAGE_ME,'),
+    ):
+        owner_operation(sdk, owner, ident)
+        rows[key]['repair_owner'] = owner
+    owner_operation(sdk, 'updates/bots/display::turn', 'self.maintain(client,pass).await', 'client.check_cloud_generation()?')
+    owner_operation(sdk, 'updates/bots/display::maintain', 'reader.owned().await', 'reader.commands(r).await?',
+                    'reader.profile(&req).await?', 'reader.launch(r).await?', 'scope.publish(',
+                    'scope_for(&caller,user).is_ok_and(|active|same_scope(&active,&expected))')
+    owner_operation(sdk, 'updates/bots/display::display_bot', '.cloud_db(move|db|query_scope.local(db,key))',
+                    'g.bot_demand.serial.load(Ordering::SeqCst)!=serial', 'Stamp::capture(&caller,&pass,rev)?!=stamp',
+                    '!same_scope(&scope_for(&caller,user)?,&scope)',
+                    forbidden=('track_bot(', 'request_sync(', 'update_rpc('))
+    display = test_anchor(sdk, 'src/updates/bots/display_tests.rs::protected_bot_settings_readback_and_revision_never_replay_grant',
+                          calls=('c.local_owned_bots()', 'c.local_bot_settings(permission())', 'c.allow_bot_messages(72)',
+                                 'g.bot_demand.pending.lock()', 'rpc::GET_COMMANDS,', 'rpc::GET_LAUNCH_TARGET,',
+                                 'rpc::GET_BOT_PROFILE,', 'rpc::CAN_MESSAGE_ME,', 'assert!(calls.is_empty())'))
+    for method in ('ListOwnedBots', 'GetCommands', 'GetLaunchTarget', 'GetBotProfile', 'CanMessageMe'):
+        rows['Bots/' + method].setdefault('supporting_tests', []).append(display)
+    owner = 'chats/room_commands::check_channel_username'
+    owner_operation(sdk, owner, '.action(channel::CHECK_USERNAME,Right::CheckUsername)',
+                    '.call_initialized(channel::CHECK_USERNAME,request.encode_to_vec(),',
+                    'exact_fields(".tinkle.v1.CheckUsernameResponse",&raw)?', 'latest.permits(action.owner,Right::CheckUsername)',
+                    'Ok(result.available)', forbidden=('UPDATE_USERNAME', 'TOGGLE_USERNAME'))
+    test = test_anchor(sdk, 'src/sending/room_management_tests.rs::channel_username_check_only_uses_the_selected_channel_and_current_rights',
+                       calls=('channel.check_channel_username(request.username.clone())', 'for available in [false, true]',
+                              'assert_eq!(got, available)', 'assert!(held.await.is_err())', 'crate::ErrorCode::PermissionDenied'))
+    rows['Channels/CheckUsername'].update(execution='focused', execution_owner=owner, execution_test=test,
+                                         application='focused', application_owner=owner, application_test=test,
+                                         application_scope='explicit-channel-availability')
+
+
 def rpc_rows(sdk, rows):
     trace_routes(sdk, rows)
     dispatch = test_anchor(sdk, DISPATCH, calls=(
@@ -5690,6 +5896,7 @@ def rpc_rows(sdk, rows):
     recent_read_evidence(sdk, rows["Messages/GetRecentReactions"])
     desktop_evidence(sdk, rows)
     content_evidence(sdk, rows)
+    community_read_evidence(sdk, rows)
     return {"/tinkle.v1." + key.replace("/", "Service/"): row for key, row in rows.items()}
 
 
@@ -5962,7 +6169,8 @@ def activity_page_evidence(sdk, rows, body):
             'assert!(!actors.is_current(&held)); assert!(!counts.is_current(&count))',)),
         test_anchor(sdk, ACTIVITY + 'another_members_rights_invalidate_only_that_room_and_allow_new_disclosures', calls=(
             'Change::ChatMembersChanged(', 'Change::ChatMemberPermissionsChanged(', 'assert!(!activity.is_current(&held))',
-            'assert!(!counts.is_current(&count))', 'assert!(dm.is_current(&direct))')),
+            'assert!(!counts.is_current(&count))', 'assert!(dm.is_current(&direct))',
+            'assert!(!dm.is_current(&direct))', 'assert_eq!(renewed, direct)', 'assert!(dm.is_current(&renewed))')),
         test_anchor(sdk, ACTIVITY + 'cancellation_and_sample_floors_survive_privacy_and_reconciliation',
                     'notify(&f, "PrivacyChanged",', 'notify(&f, "ReconciliationRequired",', calls=(
                         'live(&f, Change::TypingChanged(cancel))', 'assert!(!activity.is_current(&held))',
@@ -6313,7 +6521,9 @@ def domain_page_evidence(sdk, rows, source, body):
     storage = (sdk.parent / 'tinkle-sdk-storage/src/updates.rs').read_text()
     check_function(source, 'update_step', 'withdraw!(self.withdraw_publications(pos,pass,&batch.updates));',
                    'withdraw!(rooms::withdraw(self,pass,pos,&batch.updates,&wire));',
-                   *(f'withdraw!({name}::withdraw(self,pass,pos,&batch.updates));' for name in ('bots', 'calls', 'benefits')),
+                   'bots::Withdrawal::begin(generation,pass,&batch.updates);',
+                   'withdraw!(withdrawal.apply(self,pass,pos));',
+                   *(f'withdraw!({name}::withdraw(self,pass,pos,&batch.updates));' for name in ('calls', 'benefits')),
                    'failure.get_or_insert(error);', 'ifletSome(error)=failure{letmutremovals=page.applied.messages;',
                    'iflive.is_closed()||!benefits.current(){returnfalse;}',
                    'ifphotos.as_ref().is_some_and(|guard|!guard.current()){returnfalse;}')
@@ -6333,9 +6543,10 @@ def domain_page_evidence(sdk, rows, source, body):
     owner_operation(sdk, 'updates/representations/pins::recheck_pins', 'pos.check_sender_scope(db,&original,&scope)?;',
                     'self.asset(applied,pin.id,pin.version,pin.demand,Some(pin.context)).await?')
     owner_operation(sdk, 'updates/bots/local::observe', 'letstamp=Stamp::capture(client,pass,revision)?;',
-                    'pos.bot_observation(db,key)', '.strip_suffix(stamp.0.as_slice())',
+                    'pos.bot_observation(db,key)', 'stamp.open(&keys,key,sealed,|bytes|{Observation::decode(&read,bytes,user)})?',
                     'ifclient.recipient_deployment().await?!=deployment||!client.session_state.review_current(generation,demand)'
                     '||Stamp::capture(client,pass,revision)?!=stamp{returnErr(invalid());}Ok(value)')
+    owner_operation(sdk, 'updates/bots/local::open', 'plain.strip_suffix(self.0.as_slice()).map(decode).transpose()', sync=True)
     owner_operation(sdk, 'updates/bots::reconcile', 'letowned=reader.owned().await?;', 'stamp.seal(&keys,key,value)',
                     'ifStamp::capture(client,pass,revision)?!=stamp{returnErr(invalid());}',
                     'if!key.recipient&&!owned.contains_key(&key.bot){continue;}', 'reader.commands(&req).await?',
@@ -6398,7 +6609,12 @@ def domain_page_evidence(sdk, rows, source, body):
             check_function(code, 'withdraw', 'g.billing_hint(updates);',
                            'letpayments=requests.0.keys().any(|s|matches!(s,Selector::Payment(_)|Selector::Refund(_)));',
                            'pos.withdraw_benefit_page(db,minimums,slot,payments,||{caller.check_owner_read(Some(user)).is_ok()})')
-        elif domain in ('rooms', 'calls', 'bots'):
+        elif domain == 'bots':
+            check_function(code, 'begin', 'generation.bot_writers.fetch_add(1,Ordering::SeqCst);',
+                           'generation.bot_settings.fetch_add(1,Ordering::SeqCst);generation.bot_demand.hints(entries);',
+                           sync=True)
+            check_function(code, 'apply', 'pos.withdraw_bots(')
+        elif domain in ('rooms', 'calls'):
             check_function(code, 'withdraw', f'pos.withdraw_{domain}(')
         for tag, name in tags.items():
             row = rows[name]
@@ -7004,6 +7220,7 @@ def recipient_build(sdk, source):
                                 'reason="privatehostobservation,notanactivatedSDKread"))]pub(super)modlocal;',
                                 '#[path="bots/local.rs"]pub(super)modlocal;', 1)
             require('#[path="bots/local.rs"]pub(super)modlocal;uselocal::Stamp;' in code, 'missing private bot observation')
+            code = code.replace('#[cfg(test)]#[path="bots/display_tests.rs"]moddisplay_tests;', '', 1)
         if name in ('threads/scan', 'threads/unread'):
             private = ('pub(super)structScan{' if name == 'threads/scan' else 'pub(insuper::super)structUnread{')
             require(private in code, f'review thread reducer visibility: {name}')
@@ -7416,6 +7633,7 @@ def normal_worker_evidence(sdk, rows, gateway):
     check_function(app, 'open', 'letrun=Self::launch(path,store,source,fresh,!fresh).await;'
                    'run.settled(iffresh{b"cut"}else{b"replacement"}).await;assert_eq!(run.gate.plan.lock().unwrap().cuts,usize::from(fresh));')
     check_function(app, 'launch', 'source.lock().unwrap().reads.clear();', 'ifmethod==updates::LIST_UPDATES{', 'assert!(next.send((req,tx)).is_ok());',
+                   'ifprogress(db).0==b"receipts"{state.lock().unwrap().room_repair.push(req.method.clone());',
                    'Page::ResetRequired(_)=>rebuilding=true,', 'reply.send(Some(payload))',
                    'elseifmethod==messages::GET_DIALOGS&&rebuilding{assert!(hold.send(reply).is_ok());rebuilding=false;}'
                    'elseifstate.lock().unwrap().hold_call==Some(method){state.lock().unwrap().hold_call=None;'
@@ -7452,7 +7670,9 @@ def normal_worker_evidence(sdk, rows, gateway):
                    '.unwrap().contains(&14));',
                    'assert_eq!(plan.polls.last(),Some(&before.0));', 'plan.pages.pop_front(),Some(Page::Complete(b))'
                    'ifb.next_state.as_ref().unwrap().checkpoint.as_ref()==b"blocked"', 'assert!(plan.pages.is_empty());')
-    check_function(app, 'visible', 'assert_eq!(db.list_message_files(USER,ROOM,12).unwrap().len(),1);',
+    check_function(app, 'visible', 'lethistory=local_read(&self.client,&self.sql,"readscopechanged",async||{'
+                   'self.client.local_history(OWNER,ROOM.into(),16).await}).await;',
+                   'assert_eq!(db.list_message_files(USER,ROOM,12).unwrap().len(),1);',
                    'assert_eq!(db.load_journal(USER,ROOM).unwrap(),Some(7));', 'assert!(p::Message::decode(row.proto.as_slice()).unwrap()==current);')
     for name, (token, selector, handler, observed) in families.items():
         family = includes[name + '-reads']
@@ -7463,12 +7683,20 @@ def normal_worker_evidence(sdk, rows, gateway):
         check_function(app, 'exercise', f'run.apply({name}_reads::changes(),b"{token}").await;'
                        f'{name}_reads::verify(&run.client,&run.sql,&run.reads()).await;')
     check_function(includes['sender-reads'], 'prepare', 'storage.insert_outgoing(USER,&job)', 'S::Dispatching,')
+    check_function(includes['room-reads'], 'verify_repair_counts',
+                   '(messages::GET_CHATS,1),(messages::GET_ROOM_MEMBERS,1),(messages::GET_CHAT_DETAILS,1),',
+                   '(channels::GET_CHANNELS,2),(channels::GET_JOIN_REQUESTS,1),',
+                   'assert_eq!(reads.iter().filter(|m|m.as_str()==method).count(),count);', sync=True)
+    check_function(includes['private-reads'], 'verify', 'client.local_bot_settings(commands("en"))',
+                   'client.local_bot_settings(commands(""))', 'client.local_bot_settings(launch(OWNER))',
+                   'client.local_bot_settings(launch(0))')
     check_function(includes['visual-reads'], 'prepare', '.enqueue_action_raw(', 'S::ActionDispatching,')
     jobs = 'sender_reads::verify(&run.client,&run.sql,&[]).await;visual_reads::verify(&run.client,&run.sql,&[]).await;'
     check_function(app, 'exercise', 'Run::open(path,store.clone(),source.clone(),true).await;',
                    'plan.pages.push_back(Page::Partial(', 'run.apply(contents(),b"messages").await;',
                    'run.apply([4,6,9,12,14,16,17,18,19].map(change).into(),b"conversation",)',
                    'sender_reads::prepare(&run.client).await;', 'run.apply(publications,b"social").await;',
+                   'room_reads::verify_repair_counts(&source.lock().unwrap().room_repair);',
                    'run.apply(vec![change(46),change(54),change(56)],b"recheck")', 'visual_reads::prepare(&run.client).await;',
                    'fortagin[41,42,43,44,52,53,55,58,59]{run.refuse(tag).await;}',
                    'SELECTcount(*)=2ANDmax(seen)=1ANDmax(liked)=1FROMpublication_views_v1WHEREkindIN(1,2)ANDsessionISNOTNULL"',
@@ -7485,6 +7713,8 @@ def normal_worker_evidence(sdk, rows, gateway):
                    jobs + '}run.stop().await;let_=held.send(Some(vec![]));'
                    'letrun=Run::open(path,store,source.clone(),false).await;run.visible().await;' + jobs,
                    'private_reads::verify(&run.client,&run.sql,&run.reads()).await;run.apply(vec![change(27),change(15)],b"lost")',
+                   'letwithdrawn=local_read(&run.client,&run.sql,"readscopechanged",async||{'
+                   'run.client.local_history(OWNER,ROOM.into(),16).await}).await;assert!(withdrawn.is_empty());',
                    'run.stop().await;letsettled=source.lock().unwrap().settled.clone();settled}')
     return dict(scope='normal-build loopback source anchors only; not execution results',
                 admission='scripts/fixtures/recipient-admission.rs', application='scripts/fixtures/recipient-application.rs',

@@ -58,6 +58,7 @@ async fn accept(listener: &TcpListener) -> (HostHandle, Calls) {
                 | rpc::BATCH_GET_MESSAGE_REACTIONS
                 | rpc::LIST_MESSAGE_REACTIONS => vec![],
                 methods::paymentsservice::GET_MY_ENTITLEMENTS
+                | methods::botsservice::LIST_OWNED_BOTS
                 | methods::boostsservice::GET_BOOST_CONFIGURATION
                 | methods::stickersservice::GET_INSTALLED_PACKS
                 | methods::stickersservice::GET_RECENT_STICKERS

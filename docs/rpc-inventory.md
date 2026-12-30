@@ -13,9 +13,9 @@ direct `repeated tinkle.v1.Update updates` field.
 | --- | ---: | ---: | --- |
 | Unary | 164 | 87 | Named Returning calls and [supervised channel repair](#chat-reads) |
 | Facade | 73 | 41 | Specialized service methods and SDK-owned reads |
-| Managed | 27 | 4 | Connection, enrollment, account, session, push, file, bot session, and restricted desktop workflows |
+| Managed | 28 | 4 | Connection, human and bot enrollment, account, session, push, file, bot session, and restricted desktop workflows |
 | Durable | 18 | 13 | Submission, status, and cancellation workflows |
-| Unavailable | 3 | 0 | `SignInBot`, `GetUpdateState`, and `ListUpdates` have no production dispatch |
+| Unavailable | 2 | 0 | `GetUpdateState` and `ListUpdates` have no ordinary client dispatch |
 | **Total** | **285** | **145** | |
 
 The mobile compatibility catalog is a separate allowlist. Neither its
@@ -36,7 +36,7 @@ launch store UI, and the calling methods do not implement media capture or ICE.
 
 ### Opening SQLite storage
 
-[Rust storage](../crates/tinkle-sdk-storage/src/lib.rs) owns schema **13**.
+[Rust storage](../crates/tinkle-sdk-storage/src/lib.rs) owns schema **14**.
 Choose the opener according to whether the host expects an existing allocation:
 
 | Purpose | Rust | [UniFFI source](../bindings/tinkle-sdk-ffi/src/sqlite.rs) |
@@ -52,7 +52,7 @@ database can carry the same identity, and a principal wipe preserves it. It
 does not establish ownership, enrollment, or the current cache incarnation.
 
 Retained reopen requires a matching, nonempty file database with compatible
-media encoding and schema 11–13. Both openers check metadata and required
+media encoding and schema 11–14. Both openers check metadata and required
 tables before switching journal mode and again under the write lock. Migration
 and the version stamp commit together. Missing required state is an error, not
 evidence of an empty outbox. See [storage checks](sdk-coverage.md#storage-and-restart).
@@ -154,6 +154,13 @@ Only a current positive reply yields `Revoked`; an ambiguous attempt yields
 `Unconfirmed`. A later list shows current state, not proof of that attempt.
 Neither operation retries, signs in a bot, or has a mobile adapter. Both public
 raw paths reject these methods.
+
+`Auth/SignInBot` belongs to the separate Rust-only
+[`BotHost`](../crates/tinkle-sdk/src/enrollment/bot.rs). It has no named human
+client adapter, and both raw paths reject it. `sign_in_bot` stores the operation
+and recovery secret before pinned Bootstrap. It stages the candidate, not a live
+session. `activate` checks and persists ACTIVE status before a fresh Returning
+proof. Neither raw refusal nor a transport allowlist test proves enrollment.
 
 ### Desktop Rust confirmations
 

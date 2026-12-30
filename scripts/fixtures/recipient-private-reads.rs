@@ -38,6 +38,24 @@ mod private_reads {
                 }
                 .encode_to_vec()
             }
+            bots::GET_BOT_PROFILE
+                if bytes
+                    == (p::GetBotProfileRequest {
+                        bot_id: BOT,
+                        language_tag: String::new(),
+                    })
+                    .encode_to_vec() =>
+            {
+                p::GetBotProfileResponse {
+                    profile: Some(p::LocalizedBotProfile {
+                        display_name: "Default".into(),
+                        ..Default::default()
+                    }),
+                    requested_group_scopes: Some(Default::default()),
+                    requested_broadcast_scopes: Some(Default::default()),
+                }
+                .encode_to_vec()
+            }
             bots::GET_BOT_PROFILE => {
                 check(
                     p::GetBotProfileRequest {
@@ -56,6 +74,19 @@ mod private_reads {
                 }
                 .encode_to_vec()
             }
+            bots::GET_COMMANDS
+                if bytes
+                    == (p::GetCommandsRequest {
+                        bot_id: BOT,
+                        scope: Some(p::BotCommandScope {
+                            scope: Some(p::bot_command_scope::Scope::Fallback(Default::default())),
+                        }),
+                        language_tag: String::new(),
+                    })
+                    .encode_to_vec() =>
+            {
+                p::GetCommandsResponse::default().encode_to_vec()
+            }
             bots::GET_COMMANDS => {
                 check(
                     p::GetCommandsRequest {
@@ -72,6 +103,21 @@ mod private_reads {
                         name: "help".into(),
                         description: "Show help".into(),
                     }],
+                }
+                .encode_to_vec()
+            }
+            bots::GET_LAUNCH_TARGET
+                if bytes
+                    == (p::GetLaunchTargetRequest {
+                        bot_id: BOT,
+                        user_id: 0,
+                    })
+                    .encode_to_vec() =>
+            {
+                p::GetLaunchTargetResponse {
+                    launch_target: Some(p::BotLaunchTarget {
+                        target: Some(p::bot_launch_target::Target::CommandList(Default::default())),
+                    }),
                 }
                 .encode_to_vec()
             }
@@ -188,6 +234,40 @@ mod private_reads {
 
     pub(super) async fn verify(client: &Client, db: &rusqlite::Connection, reads: &[String]) {
         use crate::chats::{BoostInventoryState, BoostRoom};
+        use crate::chats::{
+            BotAudience, BotLaunchKind, BotSettingKey, BotSettingSection as Section,
+        };
+        let commands = |language: &str| BotSettingKey {
+            language_tag: Some(language.into()),
+            scope: Some(BotAudience::Fallback),
+            ..BotSettingKey::new(BOT, Section::Commands)
+        };
+        let launch = |user_id| BotSettingKey {
+            user_id: Some(user_id),
+            ..BotSettingKey::new(BOT, Section::LaunchTarget)
+        };
+        until(async || {
+            client
+                .local_bot_settings(commands("en"))
+                .await
+                .is_ok_and(|v| {
+                    v.commands
+                        .is_some_and(|c| c.len() == 1 && c[0].name == "help")
+                })
+                && client
+                    .local_bot_settings(commands(""))
+                    .await
+                    .is_ok_and(|v| v.commands.is_some_and(|c| c.is_empty()))
+                && client
+                    .local_bot_settings(launch(OWNER))
+                    .await
+                    .is_ok_and(|v| v.launch.is_some_and(|t| t.kind == BotLaunchKind::MiniApp))
+                && client.local_bot_settings(launch(0)).await.is_ok_and(|v| {
+                    v.launch
+                        .is_some_and(|t| t.kind == BotLaunchKind::CommandList)
+                })
+        })
+        .await;
         for method in [
             bots::LIST_OWNED_BOTS,
             bots::GET_COMMANDS,

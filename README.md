@@ -163,6 +163,10 @@ separate from `next_event()` and user presence reads.
 
 ## Application lifecycle and synchronization
 
+For [groups, channels and bots](docs/community.md), use committed local
+snapshots and chat revisions for browsing. Submit management changes as
+explicit commands. Bot enrollment uses a separate protected Rust host.
+
 Use `start(targets)` for supervised operation, or manual `connect`, `subscribe`
 and `reconnect`. `reconnect` performs one attempt; the existing supervisor alone
 owns automatic retry scheduling. Trust/configuration and unverified establishment failures park

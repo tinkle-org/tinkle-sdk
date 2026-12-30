@@ -269,15 +269,15 @@ class CoverageTests(unittest.TestCase):
     def test_route_ownership_is_not_behavior(self):
         rows = self.ledger["rpcs"]
         self.assertEqual(Counter(row["route"] for row in rows.values()),
-                         {"Unary": 164, "Managed": 27, "Durable": 18, "Facade": 73, "Unavailable": 3})
+                         {"Unary": 164, "Managed": 28, "Durable": 18, "Facade": 73, "Unavailable": 2})
         self.assertEqual(Counter(row["execution"] for row in rows.values()),
-                         {"focused": 233, "dispatch-only": 40, "open": 6, "unavailable": 4, "test-only": 2})
-        self.assertEqual(len({row["execution_test"] for row in rows.values() if row["execution"] == "focused"}), 103)
+                         {"focused": 240, "dispatch-only": 36, "open": 4, "unavailable": 3, "test-only": 2})
+        self.assertEqual(len({row["execution_test"] for row in rows.values() if row["execution"] == "focused"}), 107)
         self.assertEqual(Counter(row["application"] for row in rows.values()),
-                         {"focused": 222, "open": 57, "blocked": 6})
-        self.assertEqual(len({r['application_test'] for r in rows.values() if r['application'] == 'focused'}), 104)
+                         {"focused": 229, "open": 51, "blocked": 5})
+        self.assertEqual(len({r['application_test'] for r in rows.values() if r['application'] == 'focused'}), 108)
         self.assertEqual(Counter(r['execution'] for r in rows.values() if r['application'] == 'open'),
-                         {'focused': 11, 'dispatch-only': 40, 'open': 6})
+                          {'focused': 11, 'dispatch-only': 36, 'open': 4})
         for path, row in rows.items():
             self.assertIn("::", row["route_owner"], path)
             external = path in {'/tinkle.v1.PaymentsService/' + name for name in
@@ -295,7 +295,7 @@ class CoverageTests(unittest.TestCase):
         for key, owner, execution in [
             ("SocialService/GetDaily", "service_catalog::impl_services!", "dispatch-only"),
             ("MessagesService/ReadThread", "services::typed_methods!", "focused"),
-            ("AuthService/SignInBot", "client::call_initialized", "unavailable"),
+            ("AuthService/SignInBot", "enrollment/bot::stage", "focused"),
             ("UpdatesService/ListUpdates", "client::call_initialized", "test-only"),
             ("AuthService/ActivateEnrollment", "enrollment::activate_persisted", "focused"),
             ("FilesService/UploadPart", "services::upload_part", "focused"),
@@ -303,6 +303,47 @@ class CoverageTests(unittest.TestCase):
         ]:
             row = rows["/tinkle.v1." + key]
             self.assertEqual((row["route_owner"], row["execution"]), (owner, execution), key)
+
+    def test_community_reads_separate_explicit_checks_and_committed_snapshots(self):
+        rows = self.ledger['rpcs']
+        for service, method in [
+            ('Messages', 'GetRoomMembers'), ('Messages', 'GetChatDetails'), ('Channels', 'GetParticipant'),
+            ('Channels', 'GetParticipants'), ('Channels', 'GetJoinRequests'),
+        ]:
+            row = rows[f'/tinkle.v1.{service}Service/{method}']
+            self.assertTrue(row['repair_owner'].startswith('updates/room_state'))
+            self.assertTrue(row['application_owner'].startswith('chats/room/local::local_'))
+            self.assertEqual(row['application_scope'], 'committed-room-observation')
+            self.assertEqual(row['execution_test'], row['application_test'])
+            self.assertIn('src/updates/room_state/tests.rs::', row['execution_test'])
+        check = rows['/tinkle.v1.ChannelsService/CheckUsername']
+        self.assertEqual(check['application_owner'], 'chats/room_commands::check_channel_username')
+        self.assertNotIn('repair_owner', check)
+        for method in ('UpdateUsername', 'ToggleUsername'):
+            self.assertNotEqual(check['execution_test'], rows[f'/tinkle.v1.ChannelsService/{method}']['execution_test'])
+
+    def test_community_evidence_requires_current_local_delivery_and_dispatch(self):
+        sdk = ROOT / 'crates/tinkle-sdk'
+        read = Path.read_text
+        for file, guard in [
+            ('chats/room_commands', 'latest.viewer != basis.viewer'),
+            ('chats/room/local', 'before != current.as_ref().and_then(|(_, lease)| *lease)'),
+            ('updates/room_state', 'self.confirm_route(kind).await?'),
+            ('updates/bots/display', 'query_scope.local(db, key)'),
+            ('updates/bots/display', '!same_scope(&scope_for(&caller, user)?, &scope)'),
+            ('updates/bots/display', 'scope_for(&caller, user).is_ok_and(|active| same_scope(&active, &expected))'),
+            ('updates/bots/display_tests', 'c.allow_bot_messages(72)'),
+        ]:
+            target = sdk / f'src/{file}.rs'
+            self.assertIn(guard, read(target))
+
+            def changed(path):
+                return read(path).replace(guard, 'other') if path == target else read(path)
+
+            rows = {path.removeprefix('/tinkle.v1.').replace('Service/', '/'): dict(row, supporting_tests=[])
+                    for path, row in self.ledger['rpcs'].items()}
+            with self.subTest(guard=guard), patch.object(Path, 'read_text', changed), self.assertRaises(ValueError):
+                coverage['community_read_evidence'](sdk, rows)
 
     def test_boost_reads_do_not_inherit_assignment_evidence(self):
         rows = self.ledger['rpcs']
@@ -331,6 +372,8 @@ class CoverageTests(unittest.TestCase):
                 self.assertEqual(row['application_scope'], 'bot-withdrawal')
             else:
                 self.assertEqual(row['application_scope'], 'human-bot-readback')
+                self.assertIn('src/updates/bots/display_tests.rs::protected_bot_settings_readback_and_revision_never_replay_grant',
+                              row['supporting_tests'])
 
     def test_bot_sessions_are_human_owner_operations_not_bot_auth(self):
         rows = self.ledger["rpcs"]
@@ -346,7 +389,50 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(row["execution_test"], coverage["BOT_SESSIONS"])
             self.assertEqual(row["raw_denial_test"], coverage["DENIAL"])
             self.assertIn(coverage["BOT_TESTS"] + supporting, row["supporting_tests"])
-        self.assertEqual(rows["/tinkle.v1.AuthService/SignInBot"]["application"], "blocked")
+
+    def test_bot_enrollment_is_not_credited_from_refusal_or_policy(self):
+        row = self.ledger["rpcs"]["/tinkle.v1.AuthService/SignInBot"]
+        self.assertEqual((row["route"], row["execution"], row["application"]), ("Managed", "focused", "focused"))
+        self.assertEqual(row["execution_test"], "tests/bot_runtime.rs::protected_exact_retry_rotation_and_retirement")
+        self.assertEqual(row["application_test"], "tests/bot_runtime.rs::cancelled_delivery_recovers_without_token_and_never_enters_a_human_session")
+        self.assertEqual(row["application_scope"], "rust-bot-enrollment")
+        self.assertEqual(row["application_owner"], "enrollment/bot::activate")
+        self.assertNotIn("adapter", row)
+        self.assertEqual(row["raw_denial_test"], coverage["DENIAL"])
+        self.assertEqual(row["policy_test"], "src/bot_runtime/transport.rs::inner_target_policy_is_closed_over_the_published_inventory")
+        self.check_chat_drift([
+            ('lib', 'pub mod bot_runtime;'),
+            ('client', '| tinkle_sdk_schema::methods::authservice::SIGN_IN_BOT'),
+            ('../tests/service_catalog', 'methods::authservice::SIGN_IN_BOT,'),
+            ('enrollment/bot', 'self.stage(token, false)'),
+            ('enrollment/bot', 'auth::SIGN_IN_BOT'),
+            ('enrollment/bot', 'TrustSource::Bootstrap(self.trust.clone())'),
+            ('bot_runtime/transport', 'if !allowed(self.returning, method)'),
+            ('bot_runtime/transport', 'allowed(returning, auth::SIGN_IN_BOT)'),
+            ('enrollment/bot', 'self.prove(version, record).await?'),
+            ('../tests/bot_runtime', 'assert_eq!(id.unwrap(), BOT)'),
+            ('../tests/bot_runtime', 'peer.1.received.notified()'),
+            ('../tests/bot_runtime', 'bytes.windows(status.len()).any(|part| part == status)'),
+            ('../tests/bot_runtime', 'assert_eq!(error, expected)'),
+        ])
+
+    def test_bot_bootstrap_checks_current_version_after_opening(self):
+        target = ROOT / 'crates/tinkle-sdk/src/enrollment/bot.rs'
+        read = Path.read_text
+        opening = (
+            '        self.transport\n'
+            '            .open(&self.config, TrustSource::Bootstrap(self.trust.clone()))\n'
+            '            .await?;\n'
+        )
+        version_check = '        let result = self.current(version).await;\n'
+        self.assertIn(opening + version_check, read(target))
+
+        def reversed_bootstrap(path):
+            text = read(path)
+            return text.replace(opening + version_check, version_check + opening, 1) if path == target else text
+
+        with patch.object(Path, 'read_text', reversed_bootstrap), self.assertRaisesRegex(ValueError, 'in bootstrap'):
+            check()
 
     def test_recent_read_and_test_only_page_are_separate(self):
         ledger = self.ledger
@@ -812,7 +898,7 @@ class CoverageTests(unittest.TestCase):
             row = rpcs[f"/tinkle.v1.UpdatesService/{method}"]
             self.assertEqual((row["route"], row["execution"], row["application"]),
                              ("Unavailable", "test-only", "blocked"))
-        self.assertEqual(rpcs["/tinkle.v1.AuthService/SignInBot"]["execution"], "unavailable")
+        self.assertEqual(rpcs["/tinkle.v1.AuthService/SignInBot"]["execution"], "focused")
         updates = ledger["recipient_updates"]
         self.assertEqual(len(updates), 78)
         self.assertEqual(updates["MessageAccepted"]["evidence"], "test-only")
@@ -2444,6 +2530,8 @@ class CoverageTests(unittest.TestCase):
             ('updates', 'if _repair.3 && !demand.sessions'),
             ('updates/bots_tests', 'populated(&reader, &pass, false)'),
             ('updates/bots/local', '!client.session_state.review_current(generation, demand)'),
+            ('updates/bots/local', 'stamp.open(&keys, key, sealed,'),
+            ('updates/bots/local', '.strip_suffix(self.0.as_slice())'),
             ('updates/benefits', 'reader.payment(&mut pos, key, linked.remove(key))'),
             ('updates/benefits', 'pos.withdraw_benefit_page(db, minimums, slot, payments,'),
             ('updates', 'finished.awaiting_discovery_poll(db)'),

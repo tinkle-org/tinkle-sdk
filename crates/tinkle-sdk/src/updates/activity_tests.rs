@@ -669,7 +669,15 @@ async fn another_members_rights_invalidate_only_that_room_and_allow_new_disclosu
         assert!(activity.next().await.unwrap().is_none());
         assert!(counts.next().await.unwrap().is_none());
         assert!(chat.observe_activity().await.is_err());
-        assert!(dm.is_current(&direct));
+        // Removing the cached room changes the delivery proof, not the DM.
+        // The DM observer must renew the identical disclosure without a new hint.
+        while f.db.get_chat(USER, 7).unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!dm.is_current(&direct));
+        let renewed = dm.next().await.unwrap().unwrap();
+        assert_eq!(renewed, direct);
+        assert!(dm.is_current(&renewed));
     })
     .await
     .unwrap();

@@ -83,7 +83,9 @@ pub use account::{
     SelfProfileSubscription, SensitiveContentOutcome, SensitiveContentPreference,
 };
 pub use chats::activity::*;
+pub use chats::bot_settings::*;
 pub use chats::engagement::*;
+pub use chats::rooms::*;
 pub use chats::ChannelHistoryScope;
 pub use chats::{
     Chat, ChatHistorySnapshot, ChatListSnapshot, ChatOutboxSummary, ChatRevisionSubscription,

@@ -486,7 +486,7 @@ fn legacy_recovery_tables_install_atomically_and_are_required_after_upgrade() {
              DROP TABLE file_transfer_intents_v1;
              UPDATE meta SET value='12' WHERE key='schema_version';
              CREATE TRIGGER fail_upgrade BEFORE UPDATE ON meta
-             WHEN NEW.key='schema_version' AND NEW.value='13'
+             WHEN NEW.key='schema_version' AND CAST(NEW.value AS INTEGER)>12
              BEGIN SELECT RAISE(ABORT,'interrupted upgrade'); END;",
         )
         .unwrap();
@@ -508,7 +508,7 @@ fn legacy_recovery_tables_install_atomically_and_are_required_after_upgrade() {
     sql.execute_batch("DROP TRIGGER fail_upgrade").unwrap();
     for _ in 0..2 {
         let db = open().unwrap();
-        assert_eq!(version(), "13");
+        assert_eq!(version(), SCHEMA_VERSION.to_string());
         check_retained(&db, OWNER, &job);
         assert!(db.has_table("message_negative_v1").unwrap());
         assert!(db.has_table("engagement_dispatch_v1").unwrap());
@@ -529,10 +529,59 @@ fn legacy_recovery_tables_install_atomically_and_are_required_after_upgrade() {
 }
 
 #[test]
+fn community_upgrade_preserves_pending_operations_and_rolls_back_both_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("community.sqlite");
+    let path = file.to_str().unwrap();
+    let db = Storage::open(path).unwrap();
+    let identity = db.authored_cache_identity().unwrap();
+    let job = seed(&db, OWNER);
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE room_state_v1;
+         DROP TABLE bot_settings_v1;
+         UPDATE meta SET value='13' WHERE key='schema_version';
+         CREATE TRIGGER stop_before_commit BEFORE UPDATE ON meta
+         WHEN NEW.key='schema_version' AND CAST(NEW.value AS INTEGER)>13
+         BEGIN SELECT RAISE(ABORT,'interrupted community migration'); END;",
+        )
+        .unwrap();
+    drop(db);
+    let open = || Storage::open_existing(path, &identity);
+    assert!(
+        matches!(open(), Err(StorageError::Unavailable(e)) if e == "interrupted community migration")
+    );
+    let sql = Connection::open(path).unwrap();
+    let version = || {
+        sql.query_row(
+            "SELECT value FROM meta WHERE key='schema_version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(version(), "13");
+    for table in ["room_state_v1", "bot_settings_v1"] {
+        assert!(!sql.table_exists(None, table).unwrap());
+    }
+    sql.execute_batch("DROP TRIGGER stop_before_commit")
+        .unwrap();
+    for _ in 0..2 {
+        let db = open().unwrap();
+        assert_eq!(version(), SCHEMA_VERSION.to_string());
+        check_retained(&db, OWNER, &job);
+        for table in ["room_state_v1", "bot_settings_v1"] {
+            assert!(db.has_table(table).unwrap());
+        }
+    }
+}
+
+#[test]
 fn incompatible_or_damaged_storage_is_refused_without_repair_or_restamping() {
     for fault in [
         "UPDATE meta SET value='future' WHERE key='media_encoding'",
-        "UPDATE meta SET value='14' WHERE key='schema_version'",
+        "UPDATE meta SET value='15' WHERE key='schema_version'",
         "UPDATE meta SET value='bad' WHERE key='schema_version'",
         "DELETE FROM meta WHERE key='schema_version'",
         "DELETE FROM meta WHERE key='search_database_id'",
@@ -561,6 +610,8 @@ fn incompatible_or_damaged_storage_is_refused_without_repair_or_restamping() {
         "DROP TABLE engagement_refresh_v1",
         "DROP TABLE engagement_dispatch_v1",
         "DROP TABLE message_negative_v1",
+        "DROP TABLE room_state_v1",
+        "DROP TABLE bot_settings_v1",
         "UPDATE meta SET value='12' WHERE key='schema_version'; DROP TABLE message_negative_v1",
         "UPDATE meta SET value='12' WHERE key='schema_version'; DROP TABLE engagement_dispatch_v1",
         "DROP TABLE message_tombstones",

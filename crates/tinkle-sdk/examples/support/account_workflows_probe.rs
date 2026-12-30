@@ -115,6 +115,27 @@ impl Fixture {
 fn initial_progress(db: &rusqlite::Connection) -> rusqlite::Result<(i64, i64, i64, i64)> {
     db.query_row("SELECT (SELECT count(*) FROM directory_v1 WHERE user_id>0 AND basic IS NOT NULL), (SELECT count(*) FROM account_preferences_v1 WHERE payload IS NOT NULL), (SELECT count(*) FROM self_profile_v1 WHERE phone IS NOT NULL), (SELECT count(*) FROM directory_v1 WHERE user_id IN (1001,1002) AND extended IS NOT NULL)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
 }
+
+#[tokio::test]
+async fn channel_visibility_can_be_retried_after_control_without_a_host() -> anyhow::Result<()> {
+    let f = Fixture::new().await?;
+    assert_eq!(
+        f.ctl(json!({"op":"account_workflows_boost_room"})).await["ok"],
+        true
+    );
+    let display = |step| f.ctl(json!({"op":"account_workflows_display", "step":step}));
+    assert_eq!(display("populate").await["ok"], true);
+    assert!(display("channel").await["error"].is_string());
+
+    let c = f.enrolled().await?;
+    assert_eq!(display("channel").await["ok"], true);
+    assert!(display("channel").await["error"].is_string());
+    assert_eq!(display("remove-channel").await["ok"], true);
+    c.close().await;
+    f.close().await;
+    Ok(())
+}
+
 async fn complete_directory(f: &Fixture) -> anyhow::Result<()> {
     let db = rusqlite::Connection::open(f.dir.path().join("cache.sqlite"))?;
     timeout(Duration::from_secs(90), async {

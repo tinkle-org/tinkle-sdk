@@ -474,7 +474,11 @@ pub(super) fn repair(
 ) -> Result<(), TinkleError> {
     let generation = caller.bound_transfer_generation().ok_or_else(closed)?;
     entries.retain(|u| crate::response_updates::valid_action_sibling(owner, u));
-    generation.dialogs.hint(&[]);
+    // A typed action schedules its own scoped read on every exit. A settings
+    // acknowledgment alone must not restart unrelated account discovery.
+    if caller.room_dispatch.is_none() {
+        generation.dialogs.hint(&[]);
+    }
     generation.profile_hint(entries);
     repair_body_hints(entries, valid);
     Ok(())

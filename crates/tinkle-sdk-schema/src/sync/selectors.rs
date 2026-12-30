@@ -265,7 +265,7 @@ mod tests {
     fn bindings(tag: u32, name: &str, body: &[u8]) -> impl Iterator<Item = Vec<u8>> {
         let wrapped = any(DIALOG_UPDATE_URL, &frame(tag, body));
         let leaf = any(&format!("type.googleapis.com/tinkle.v1.{name}"), body);
-        let wrapped_only = matches!(tag, 10 | 11 | 20 | 21 | 25 | 26);
+        let wrapped_only = matches!(tag, 10 | 11);
         if wrapped_only {
             assert!(
                 matches!(notification(&leaf), Ok(Notification::Hint)),
@@ -419,6 +419,36 @@ mod tests {
     }
 
     #[test]
+    fn room_and_bot_leaves_preserve_the_same_selectors_as_the_dialog_envelope() {
+        let chat = frame(1, &[8, 7, 40, 1]);
+        let mut commands = vec![8, 72];
+        commands.extend(frame(2, &frame(1, &[])));
+        for (tag, name, body) in [
+            (20, "ChatAdded", chat.as_slice()),
+            (21, "ChatChanged", &[8, 7]),
+            (22, "ChatRemoved", &[8, 7]),
+            (23, "ChatMembersChanged", &[8, 7, 16, 42]),
+            (24, "ChatMemberPermissionsChanged", &[8, 7, 16, 42]),
+            (25, "ChatSettingsChanged", &[8, 7]),
+            (26, "JoinRequestsChanged", &[8, 7]),
+            (48, "BotCommandsChanged", commands.as_slice()),
+            (49, "BotLaunchTargetChanged", &[8, 72, 16, 0]),
+            (50, "BotChanged", &[8, 72]),
+            (50, "BotChanged", &[8, 72, 18, 0]),
+            (51, "BotPermissionsChanged", &[8, 72]),
+        ] {
+            let expected = p::Update::decode(frame(tag, body).as_slice()).unwrap();
+            assert!(expected.change.is_some());
+            for wire in bindings(tag, name, body) {
+                let Notification::DialogUpdate(actual) = notification(&wire).unwrap() else {
+                    panic!("missing {name}");
+                };
+                assert_eq!(*actual, expected);
+            }
+        }
+    }
+
+    #[test]
     fn live_singular_fields_cannot_be_overwritten_or_split() {
         for (tag, name, fields) in [
             (5, "MessageAccepted", &[16, 24][..]),
@@ -449,6 +479,10 @@ mod tests {
             (45, "ChatPhotoRepresentationChanged", &[8, 16, 24, 32]),
             (46, "ProfilePhotoRepresentationChanged", &[8, 16, 24, 32]),
             (47, "StickerAssetRepresentationChanged", &[10, 16, 24]),
+            (48, "BotCommandsChanged", &[8, 18, 26]),
+            (49, "BotLaunchTargetChanged", &[8, 16]),
+            (50, "BotChanged", &[8, 18]),
+            (51, "BotPermissionsChanged", &[8]),
         ] {
             for &key in fields {
                 reject(tag, name, &[key, 0, key, 0]);

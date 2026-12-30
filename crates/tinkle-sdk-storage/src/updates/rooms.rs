@@ -196,6 +196,7 @@ impl Position {
         let mut routes = BTreeMap::new();
         let mut evict = Vec::new();
         for id in required.iter().map(|v| v.0).collect::<BTreeSet<_>>() {
+            crate::room_state::withdraw(&tx, p, id)?;
             let cached: Option<Vec<u8>> = tx
                 .query_row(
                     "SELECT substr(proto,1,65537) FROM chats WHERE principal=? AND chat_id=?",

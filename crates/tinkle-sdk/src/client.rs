@@ -689,6 +689,8 @@ pub struct Client {
     pub(crate) command_cache: Option<Arc<crate::service_catalog::CommandCache>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) boost_projection: Option<Arc<crate::chats::BoostProjection>>,
+    /// The initiating room action must survive the connection initialization wait.
+    pub(crate) room_dispatch: Option<crate::chats::RoomDispatch>,
     media_pin: Option<media_lane::TransferPin>,
     /// Optional application-operation fence; reconnect cannot move a prepared send to a new source.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1286,6 +1288,7 @@ impl Client {
             command_cache: None,
             #[cfg(not(target_arch = "wasm32"))]
             boost_projection: None,
+            room_dispatch: None,
             media_pin: None,
             #[cfg(not(target_arch = "wasm32"))]
             application_fence: None,
@@ -1378,6 +1381,7 @@ impl Client {
             call_generation: None,
             command_cache: None,
             boost_projection: None,
+            room_dispatch: None,
             media_pin: None,
             application_fence: None,
             push_enrollment: None,
@@ -1998,6 +2002,21 @@ impl Client {
                         }
                         pump_generation.profile_hint(std::slice::from_ref(&update));
                         pump_generation.daily_changes(std::slice::from_ref(&update));
+                        #[cfg(tinkle_async_actions)]
+                        if let Some((owner, proof)) = &message_cache {
+                            if matches!(&update.change, Some(tinkle_sdk_schema::proto::update::Change::ChatRemoved(v)) if v.chat_id > 0)
+                            {
+                                // A room can leave the view without a separate dialog
+                                // removal. Retire the basic cache even without a scan.
+                                let _ = message_reader
+                                    .persist_reply_withdrawals(
+                                        *owner,
+                                        proof,
+                                        std::slice::from_ref(&update),
+                                    )
+                                    .await;
+                            }
+                        }
                         if pump_mgr.calls.as_ref().is_some_and(|c| {
                             c.current(
                                 current_epoch.load(Ordering::SeqCst),
@@ -2165,6 +2184,8 @@ impl Client {
                         ) {
                             pump_generation.activity.clear();
                             pump_generation.call_visibility.reset();
+                            pump_generation.room_demand.invalidate_all();
+                            pump_generation.bot_demand.invalidate_all();
                             pump_generation
                                 .bot_observations
                                 .fetch_add(1, Ordering::SeqCst);
@@ -2278,25 +2299,34 @@ impl Client {
         if self.endpoint_rejected.load(Ordering::SeqCst) {
             return Err(TinkleError::TrustRejected);
         }
-        self.config.validate()?;
-        let selected = match self.connect_lock.selected_port.load(Ordering::SeqCst) {
+        Self::dial_pinned(&self.config, &self.connect_lock.selected_port, budget).await
+    }
+
+    /// Share sticky route selection with headless transports without constructing a Client.
+    pub(crate) async fn dial_pinned(
+        config: &crate::ClientConfig,
+        selected_port: &AtomicU16,
+        budget: &syntra_net::EstablishmentBudget,
+    ) -> Result<tokio::net::TcpStream, TinkleError> {
+        config.validate()?;
+        let selected = match selected_port.load(Ordering::SeqCst) {
             0 => None,
             port => Some(port),
         };
         let dial = |port| {
             tokio::time::timeout(
-                self.config.connect_timeout,
-                tokio::net::TcpStream::connect((self.config.host.as_str(), port)),
+                config.connect_timeout,
+                tokio::net::TcpStream::connect((config.host.as_str(), port)),
             )
         };
-        let primary = selected.unwrap_or(self.config.primary_port);
+        let primary = selected.unwrap_or(config.primary_port);
         let (stream, port) = match budget
             .run(dial(primary))
             .await
             .map_err(TinkleError::from_network)?
         {
             Ok(Ok(stream)) => (stream, primary),
-            _ => match self.config.fallback_port.filter(|_| selected.is_none()) {
+            _ => match config.fallback_port.filter(|_| selected.is_none()) {
                 Some(port) => (
                     budget
                         .run(dial(port))
@@ -2309,9 +2339,7 @@ impl Client {
                 None => return Err(TinkleError::NetworkUnavailable),
             },
         };
-        self.connect_lock
-            .selected_port
-            .store(port, Ordering::SeqCst);
+        selected_port.store(port, Ordering::SeqCst);
         stream
             .set_nodelay(true)
             .map_err(|_| TinkleError::NetworkUnavailable)?;
@@ -2502,6 +2530,7 @@ impl Client {
         if matches!(
             method,
             tinkle_sdk_schema::methods::callsservice::END_GROUP_CALL
+                | tinkle_sdk_schema::methods::authservice::SIGN_IN_BOT
                 | tinkle_sdk_schema::methods::channelsservice::GET_CHANNEL_MESSAGES
                 | tinkle_sdk_schema::methods::helpservice::ACCEPT_TERMS_OF_SERVICE
         ) {
@@ -2900,6 +2929,10 @@ impl Client {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(projection) = &self.boost_projection {
             projection.before_dispatch(self)?;
+        }
+        if let Some(action) = &self.room_dispatch {
+            Box::pin(action.before_dispatch(self, method)).await?;
+            self.check_call_admission_progress(method, progress)?;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if bot_sessions::owns(method) {

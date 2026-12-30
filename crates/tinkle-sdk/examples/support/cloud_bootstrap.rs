@@ -7,9 +7,9 @@ use syntra_core::{secure_channel::Mode, ErrorCode};
 use syntra_runtime::HandlerOutcome;
 use tinkle_sdk_schema::{
     methods::{
-        accountservice, authservice as auth, boostsservice, callsservice, connectionservice,
-        contactsservice, helpservice, messagesservice as m, paymentsservice, socialservice,
-        stickersservice, usersservice,
+        accountservice, authservice as auth, boostsservice, botsservice, callsservice,
+        connectionservice, contactsservice, helpservice, messagesservice as m, paymentsservice,
+        socialservice, stickersservice, usersservice,
     },
     proto::*,
 };
@@ -110,8 +110,56 @@ fn dialogs(k: target::Kind, rev: i64) -> GetDialogsResponse {
     }
 }
 
+pub(super) fn group_read(method: &str, bytes: &[u8], id: i64, title: &str) -> Option<Vec<u8>> {
+    let members = [42, 71]
+        .into_iter()
+        .map(|user_id| Participant {
+            user_id,
+            is_admin: user_id == 42,
+            ..Default::default()
+        })
+        .collect();
+    match method {
+        m::GET_CHAT_DETAILS if GetChatDetailsRequest::decode(bytes).ok()?.chat_id == id => Some(
+            GetChatDetailsResponse {
+                chat_details: Some(ChatDetails {
+                    chat: Some(Chat {
+                        chat_id: id,
+                        chat_type: ChatType::Group as i32,
+                        title: title.into(),
+                        owner_id: 42,
+                        participants_count: 2,
+                        ..Default::default()
+                    }),
+                    participants: members,
+                    ..Default::default()
+                }),
+            }
+            .encode_to_vec(),
+        ),
+        m::GET_ROOM_MEMBERS => {
+            let request = GetRoomMembersRequest::decode(bytes).ok()?;
+            if request.target?.room != Some(room_query_target::Room::ChatId(id))
+                || request.after_user_id != 0
+                || request.limit != 100
+            {
+                return None;
+            }
+            Some(
+                GetRoomMembersResponse {
+                    members,
+                    next_after_user_id: 0,
+                }
+                .encode_to_vec(),
+            )
+        }
+        _ => None,
+    }
+}
+
 fn read(rev: i64, method: &str, bytes: &[u8], event: &mut Value) -> Option<Vec<u8>> {
     Some(match method {
+        m::GET_CHAT_DETAILS | m::GET_ROOM_MEMBERS => group_read(method, bytes, 81, label(ROOM))?,
         m::BATCH_GET_MESSAGE_REACTIONS => {
             let req = BatchGetMessageReactionsRequest::decode(bytes).ok()?;
             scoped(req.target)?;
@@ -269,6 +317,7 @@ pub fn reply(
         | accountservice::GET_SESSIONS
         | boostsservice::GET_BOOST_CONFIGURATION
         | boostsservice::GET_MY_BOOSTS
+        | botsservice::LIST_OWNED_BOTS
         | paymentsservice::GET_MY_ENTITLEMENTS
         | paymentsservice::LIST_PAYMENTS
         | socialservice::LIST_DAILY_FEED

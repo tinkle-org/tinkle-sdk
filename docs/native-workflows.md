@@ -379,6 +379,14 @@ The [loopback fixtures](../crates/tinkle-sdk/src/billing/submission/tests.rs)
 use synthetic protected records. They do not invoke a payment provider,
 validate tokens, submit funds, update entitlements or expose a new JS command.
 
+### Room management
+
+Use [local room details, member and join-request pages](community.md) through
+`Chat`. The foreground supervisor maintains them without a subscriber. A
+command reads the currently disclosed actor, then checks authorization again
+after initialization. The server makes the final decision. A title, TTL,
+moderation or approval receipt cannot install a new roster or grant access.
+
 ### Bot settings and consent
 
 The [human-only settings owner](../crates/tinkle-sdk/src/sending/direct/bots.rs)
@@ -396,8 +404,8 @@ An acknowledgment never applies a command list, grants chat rights, opens a
 launch target or proves current DM permission. Requested scopes may be unknown.
 Only `CanMessageMe` reports the recipient's current permission. A concurrent
 settings write or block invalidates held reads on that connection. A missing
-reply does not authorize automatic resubmission. The five compatibility reads
-still use the network; they are not local snapshots.
+reply does not authorize automatic resubmission. The [five supervised reads](community.md#human-bot-settings)
+maintain local snapshots; selecting a section does not issue those reads.
 
 ### Publication submission
 

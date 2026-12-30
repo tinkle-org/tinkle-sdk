@@ -161,6 +161,7 @@ pub(crate) fn current(generation: &LiveGeneration, revision: u64) -> bool {
 impl Drop for Fence<'_> {
     fn drop(&mut self) {
         if self.read_at.is_none() {
+            self.generation.bot_demand.invalidate_all();
             self.generation
                 .bot_observations
                 .fetch_add(1, Ordering::SeqCst);

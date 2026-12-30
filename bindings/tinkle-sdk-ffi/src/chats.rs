@@ -7,11 +7,13 @@ use tinkle_sdk::chats::{
 use tinkle_sdk::ChatId;
 
 pub mod activity;
+pub mod bot_settings;
 pub mod engagement;
 mod history_deletion;
 mod local;
 mod mutations;
 mod participants;
+pub mod rooms;
 mod unread;
 pub use local::*;
 pub use mutations::*;

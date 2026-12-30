@@ -41,6 +41,7 @@ pub mod attachment_outbox;
 mod authored_outbox;
 pub use authored_outbox::authored_send_lane;
 pub mod billing_summary;
+pub mod bot_settings;
 pub mod call_lists;
 pub mod chat_queries;
 pub mod cloud;
@@ -48,6 +49,7 @@ pub mod cloud_config;
 mod community;
 pub mod daily_tray;
 pub mod participants;
+pub mod room_state;
 pub mod unread;
 pub use community::{boosts, history_deletion};
 mod deletion;
@@ -67,7 +69,7 @@ mod lifecycle_tests;
 mod transaction_tests;
 
 /// Older readers must not disclose cached bodies without running withdrawal recovery.
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 
 /// Errors surfaced from storage. Messages are safe for FFI; no SQL text.
 #[derive(Debug, Error, Clone)]
@@ -936,6 +938,7 @@ impl Storage {
                 "recipient_bot_epochs_v1",
                 "recipient_bot_keys_v1",
                 "recipient_bots_v1",
+                "bot_settings_v1",
                 "recipient_benefits_v1",
                 "recipient_benefit_identity_v1",
                 "recipient_refund_links_v1",
@@ -954,6 +957,7 @@ impl Storage {
                 "recipient_call_rebuild_v1",
                 "recipient_call_chunks_v1",
                 "call_lists_v1",
+                "room_state_v1",
                 "call_history_v1",
                 "call_active_v1",
                 "call_removed_v1",
@@ -1257,6 +1261,8 @@ impl Storage {
                     WHERE type='trigger' AND name='negative_hold')))
                     OR (?1>=13 AND (SELECT count(*) FROM tables WHERE name IN
                        ('outgoing_action_evidence_v1','file_transfer_intents_v1','file_upload_negotiations_v1','recipient_round_v1'))<>4)
+                    OR (?1>=14 AND (SELECT count(*) FROM tables WHERE name IN
+                       ('room_state_v1','bot_settings_v1'))<>2)
                     OR EXISTS(SELECT name FROM required EXCEPT SELECT name FROM tables) FROM logs",
                 [version],
                 |r| r.get(0),
@@ -1422,8 +1428,10 @@ impl Storage {
         cloud::install(&tx)?;
         chat_queries::install(&tx)?;
         call_lists::install(&tx)?;
+        room_state::install(&tx)?;
         daily_tray::install(&tx)?;
         billing_summary::install(&tx)?;
+        bot_settings::install(&tx)?;
         tx.execute_batch(include_str!("dialog_coverage.sql"))?;
         tx.execute_batch(publications::SCHEMA)?;
         tx.execute_batch(cloud_config::SCHEMA)?;
@@ -2123,6 +2131,8 @@ impl Storage {
         "billing_summary_v1",
         "daily_tray_v1",
         "call_lists_v1",
+        "room_state_v1",
+        "bot_settings_v1",
         "call_direct_floors_v1",
         "cloud_config_v1",
         "boost_inventory_v1",

@@ -24,6 +24,10 @@ mod ledger;
 mod privacy;
 
 pub(crate) fn empty_foreground_reply(method: &str, payload: &[u8]) -> Option<Vec<u8>> {
+    if method == tinkle_sdk_schema::methods::botsservice::LIST_OWNED_BOTS {
+        assert!(payload.is_empty());
+        return Some(p::ListOwnedBotsResponse::default().encode_to_vec());
+    }
     if method == tinkle_sdk_schema::methods::paymentsservice::LIST_PAYMENTS {
         assert_eq!(
             payload,

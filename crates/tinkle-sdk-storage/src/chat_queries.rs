@@ -606,6 +606,37 @@ impl Storage {
         self.wake.subscribe()
     }
 
+    /// Revoke private observations only for the departing socket. Preserve
+    /// bot read selectors and independently visible basic chat metadata.
+    pub fn retire_community_session(
+        &self,
+        principal: &str,
+        session: u128,
+    ) -> Result<(), StorageError> {
+        check_account_principal(principal)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let args = params![principal, session.to_be_bytes()];
+        tx.execute(
+            "UPDATE bot_settings_v1 SET value=NULL,session=NULL WHERE principal=? AND session=?",
+            args,
+        )?;
+        if tx.execute(
+            "UPDATE room_state_v1 SET session=zeroblob(16),ticket=randomblob(16)
+             WHERE principal=? AND session=? AND value IS NOT NULL AND session<>zeroblob(16)",
+            args,
+        )? > 0
+        {
+            tx.execute(
+                "INSERT INTO display_revisions_v1 VALUES(?,1)
+                 ON CONFLICT(principal) DO UPDATE SET revision=revision+1",
+                [principal],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Read the public observation clock. Display changes must not invalidate
     /// a pending dialog read, a message hydration proof or a local page token.
     /// Those use `revision` directly, without the display-only component.
@@ -623,8 +654,26 @@ impl Storage {
             call_lists::expire(tx, principal)?;
             daily_tray::expire(tx, principal)?;
             billing_summary::expire(tx, principal)?;
+            expire_rooms(tx, principal)?;
             let current = observation_revision(tx, principal)?;
             Ok((seen != Some(current)).then_some(current))
         })
     }
+}
+
+// Room list and role expiry is independent of subscriptions and the network.
+fn expire_rooms(tx: &Transaction<'_>, principal: &str) -> Result<(), StorageError> {
+    let now = room_state::now()?;
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM room_state_v1 WHERE principal=? AND value IS NOT NULL AND expires<=?)",
+        (principal, now), |r| r.get::<_, bool>(0),
+    )? {
+        // Clearing a populated value advances the display clock in room_state_change.
+        tx.execute(
+            "UPDATE room_state_v1 SET value=NULL,due=0,ticket=randomblob(16)
+             WHERE principal=? AND value IS NOT NULL AND expires<=?",
+            (principal, now),
+        )?;
+    }
+    Ok(())
 }

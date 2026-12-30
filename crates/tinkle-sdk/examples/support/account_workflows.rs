@@ -32,13 +32,16 @@ use syntra_core::{secure_channel::Mode, ErrorCode};
 use syntra_runtime::{connection::CancelToken, HandlerOutcome, Host};
 use tinkle_sdk_schema::{
     methods::{
-        accountservice as a, authservice, connectionservice as conn, contactsservice as c,
-        messagesservice as m, socialservice as social, stickersservice as stickers,
-        usersservice as u,
+        accountservice as a, authservice, botsservice as bots, channelsservice as channels,
+        connectionservice as conn, contactsservice as c, messagesservice as m,
+        socialservice as social, stickersservice as stickers, usersservice as u,
     },
     proto::*,
 };
 use tokio_util::sync::CancellationToken;
+
+#[path = "account_workflows/community.rs"]
+mod community;
 
 const OWNER: i64 = 42;
 pub(super) const PEER_COUNT: i64 = 205;
@@ -90,10 +93,12 @@ pub struct Fixture {
     first: Authority,
     second: Authority,
     state: Mutex<State>,
+    channel_transition: tokio::sync::Mutex<()>,
 }
 struct State {
     display: Display,
     boost_room: bool,
+    community: community::Observations,
     replacement: bool,
     revision: u8,
     withheld: bool,
@@ -129,9 +134,11 @@ impl Default for Fixture {
         Self {
             first: Authority::default(),
             second: Authority::second_device(),
+            channel_transition: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
                 display: Display::Off,
                 boost_room: false,
+                community: community::Observations::default(),
                 replacement: false,
                 revision: 1,
                 withheld: false,
@@ -351,6 +358,12 @@ impl Fixture {
             return result;
         }
         let (result, gate) = {
+            // A read prompted by a channel notification must see its committed visibility.
+            let _channel_transition = if method.starts_with("/tinkle.v1.ChannelsService/") {
+                Some(self.channel_transition.lock().await)
+            } else {
+                None
+            };
             let mut s = self.state.lock().unwrap();
             let lane = match method {
                 u::GET_USER_COMPLETE => Some("profile"),
@@ -394,12 +407,30 @@ impl Fixture {
             "account_workflows_display" if fields(r, &["op", "id", "step"]) => {
                 use tinkle_sdk_schema::sync::{CALL_UPDATE_URL, DIALOG_UPDATE_URL};
                 use update::Change;
+                let channel_visibility = match r["step"].as_str() {
+                    Some("channel") => Some(true),
+                    Some("remove-channel") => Some(false),
+                    _ => None,
+                };
+                let _channel_transition = if channel_visibility.is_some() {
+                    Some(self.channel_transition.lock().await)
+                } else {
+                    None
+                };
                 let (url, change) = {
                     let mut s = self.state.lock().unwrap();
                     match (&s.display, r["step"].as_str()) {
                         (Display::Off, Some("populate")) if s.boost_room => {
                             s.display = Display::Populated;
                             return json!({"ok":true});
+                        }
+                        (Display::Populated, Some("channel" | "remove-channel")) => {
+                            let Some(change) =
+                                channel_visibility.and_then(|v| s.community.channel_change(v))
+                            else {
+                                return denied();
+                            };
+                            (DIALOG_UPDATE_URL, change)
                         }
                         (Display::Populated, Some("calls")) => {
                             s.display = Display::CallsRemoved;
@@ -455,7 +486,17 @@ impl Fixture {
                 let [host] = live.as_slice() else {
                     return denied();
                 };
-                json!({"ok":host.notify(bytes).await.is_ok()})
+                if host.notify(bytes).await.is_err() {
+                    return json!({"ok":false});
+                }
+                if let Some(visible) = channel_visibility {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .community
+                        .commit_channel_visibility(visible);
+                }
+                json!({"ok":true})
             }
             "account_workflows_boost_room" if fields(r, &["op", "id"]) => {
                 self.state.lock().unwrap().boost_room = true;
@@ -926,12 +967,7 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
                     top_message: 1,
                     ..Default::default()
                 });
-                page.chats.push(Chat {
-                    chat_id: 7,
-                    chat_type: ChatType::Group as i32,
-                    title: "Fixture room".into(),
-                    ..Default::default()
-                });
+                page.chats.push(community::group());
             }
             payload(page)
         }
@@ -1151,6 +1187,29 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
         conn::KEEP_ALIVE => payload(KeepAliveResponse {
             sequence: KeepAliveRequest::decode(bytes).ok()?.sequence,
         }),
+        bots::LIST_OWNED_BOTS if !s.boost_room && bytes.is_empty() => {
+            payload(ListOwnedBotsResponse::default())
+        }
+        m::GET_CHAT_DETAILS
+        | m::GET_ROOM_MEMBERS
+        | m::SET_HISTORY_TTL
+        | channels::GET_CHANNELS
+        | channels::GET_FULL_CHANNEL
+        | channels::GET_PARTICIPANT
+        | channels::GET_PARTICIPANTS
+        | channels::GET_JOIN_REQUESTS
+        | channels::CHECK_USERNAME
+        | channels::HIDE_JOIN_REQUEST
+        | bots::LIST_OWNED_BOTS
+        | bots::CAN_MESSAGE_ME
+        | bots::GET_BOT_PROFILE
+        | bots::GET_LAUNCH_TARGET
+        | bots::GET_COMMANDS
+        | bots::SET_COMMANDS
+            if s.boost_room =>
+        {
+            s.community.reply(method, bytes)?
+        }
         _ => {
             return Some(HandlerOutcome::error(
                 ErrorCode::Unimplemented,
