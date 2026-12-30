@@ -1,0 +1,21 @@
+crates/tinkle-sdk/tests/support/cloud_config.rs
+  s_c9a0b506b54937::t_2c0a205f612bb6 314
+  s_c9a0b506b54937::t_e17f455e105d88 219,309,327
+  s_c9a0b506b54937::t_dd28e253ce55f6 303-308,310-313,315-319,358
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6d7a065b6929c2d9d83314b3778a40445c93e99e",
+  "prompts": {},
+  "sessions": {
+    "s_c9a0b506b54937": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d3a35067fffetQuzrzgtWNYq6w",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "oscarlaw <oscarlaw2010@gmail.com>"
+    }
+  }
+}
