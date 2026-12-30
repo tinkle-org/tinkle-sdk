@@ -434,6 +434,25 @@ class CoverageTests(unittest.TestCase):
         with patch.object(Path, 'read_text', reversed_bootstrap), self.assertRaisesRegex(ValueError, 'in bootstrap'):
             check()
 
+    def test_negotiated_direct_messages_require_separate_consumer_evidence(self):
+        self.assertEqual(set(self.ledger['incoming_direct_messages']),
+                         {'human', 'baseline', 'gap', 'durable', 'reply', 'overflow'})
+        sdk = ROOT / 'crates/tinkle-sdk'
+        read = Path.read_text
+        for source, marker in [
+            ('incoming/wire', 'batch.predecessor_checkpoint != prior.checkpoint'),
+            ('incoming/wire', '.install_and_confirm(handle, state)'),
+            ('incoming/tests', 'peer.notify(text(8, 1))'),
+            ('enrollment/bot/inbox', 'inbox.prepare_reply(db, &pending, &text, key)'),
+        ]:
+            target = sdk / f'src/{source}.rs'
+            with self.subTest(marker=marker):
+                self.assertIn(marker, read(target))
+                def changed(path):
+                    return read(path).replace(marker, 'removed()') if path == target else read(path)
+                with patch.object(Path, 'read_text', changed), self.assertRaises(ValueError):
+                    coverage['incoming_evidence'](sdk)
+
     def test_recent_read_and_test_only_page_are_separate(self):
         ledger = self.ledger
         read = ledger["rpcs"]["/tinkle.v1.MessagesService/GetRecentReactions"]

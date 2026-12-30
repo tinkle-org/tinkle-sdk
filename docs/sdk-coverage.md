@@ -216,6 +216,19 @@ loss versus denial, same-owner replacement, suspension, and wipe. The
 [scan controls](rpc-inventory.md#foreground-demand-and-observation), not new RPCs,
 recipient admission, or proof of complete local history.
 
+### Negotiated direct messages
+
+`incoming_direct_messages` in the source audit tracks the [session worker](../crates/tinkle-sdk/src/incoming.rs)
+separately from both RPCs and recipient tags. The [encrypted peer cases](../crates/tinkle-sdk/src/incoming/tests.rs)
+exercise pinned setup, lost confirmations, overlapping live, replay and recipient
+deliveries, explicit gaps and independent session progress. [Storage checks](../crates/tinkle-sdk-storage/src/incoming/tests.rs)
+cover upgrade, rollback, process exit, visibility loss and the independent journal.
+The [protected bot cases](../crates/tinkle-sdk/src/enrollment/bot/inbox/tests.rs)
+check exact reply recovery, worker replacement and overflow. The
+[native boundary](../bindings/tinkle-sdk-ffi/src/client.rs) exposes human status
+and decisions, not the bot inbox or stream checkpoints. These are host checks;
+no service retention window, installed bridge or production activation is implied.
+
 ### Human sign-in
 
 `Auth/SignIn` has separate evidence for `services::sign_in` (staging) and

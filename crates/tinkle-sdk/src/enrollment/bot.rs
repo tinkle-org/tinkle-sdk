@@ -10,6 +10,8 @@ use proto::DeviceEnrollmentState::Active;
 use sha2::{Digest, Sha256};
 use tinkle_sdk_schema::methods::{authservice as auth, connectionservice as conn};
 
+pub(crate) mod inbox;
+
 /// One atomic snapshot of a dedicated, host-protected bot installation.
 /// A cleared slot retains its revision. Never recycle revisions, even on restart.
 pub struct BotSnapshot {
@@ -28,6 +30,14 @@ pub struct BotSnapshot {
 /// linearizable. The SDK bounds each callback to ten seconds.
 #[async_trait]
 pub trait BotStore: Send + Sync {
+    /// Return a shared, initially live token only while this exact revision
+    /// owns the protected inbox. Cancel it before replacement, rotation or
+    /// release, including during a blocked commit. Without this fence only
+    /// enrollment and individual bot commands are available.
+    fn inbox_retirement(&self, _revision: u64) -> Option<crate::CancelToken> {
+        None
+    }
+
     /// Read the current slot and version in the same transaction.
     async fn load(&self) -> Result<BotSnapshot, SecureStoreError>;
     /// Compare, replace and advance; errors include conflicts and ambiguous writes.
@@ -219,6 +229,7 @@ pub struct BotHost {
     store: Arc<dyn BotStore>,
     transport: Transport,
     admitted: Option<(u64, DeviceEnrollmentStatus)>,
+    inbox_claims: inbox::Claims,
 }
 
 impl BotHost {
@@ -243,6 +254,7 @@ impl BotHost {
             store,
             transport: Transport::default(),
             admitted: None,
+            inbox_claims: inbox::Claims::default(),
         })
     }
 
@@ -288,9 +300,12 @@ impl BotHost {
 
     /// Withdraw admission synchronously on first poll. Retry if shutdown is
     /// incomplete; the retained transport must join before any subsequent dial.
+    /// Report a retained inbox claim failure if the transport joined.
     pub async fn close(&mut self) -> Result<(), BotError> {
         self.admitted = None;
-        self.transport.close().await
+        let transport = self.transport.close().await;
+        let claim = self.inbox_claims.finish().await;
+        transport.and(claim.map(drop))
     }
 
     async fn bootstrap(&mut self, version: u64) -> Result<(), BotError> {

@@ -40,6 +40,10 @@ mod account_runtime;
 pub mod attachment_outbox;
 mod authored_outbox;
 pub use authored_outbox::authored_send_lane;
+mod bot_database;
+#[doc(hidden)]
+pub use bot_database::{create_bot_inbox, reopen_bot_inbox, BotInboxDatabase};
+use bot_database::{DatabaseMarkers, OpenDatabase};
 pub mod billing_summary;
 pub mod bot_settings;
 pub mod call_lists;
@@ -56,6 +60,8 @@ mod deletion;
 pub mod direct_intent;
 pub mod directory;
 pub mod group_membership;
+#[doc(hidden)]
+pub mod incoming;
 pub mod preferences;
 pub mod publications;
 pub mod self_profile;
@@ -69,7 +75,7 @@ mod lifecycle_tests;
 mod transaction_tests;
 
 /// Older readers must not disclose cached bodies without running withdrawal recovery.
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 
 /// Errors surfaced from storage. Messages are safe for FFI; no SQL text.
 #[derive(Debug, Error, Clone)]
@@ -770,6 +776,8 @@ type BackgroundSyncJobRow = (
 /// (Deleted/Revoked journal changes disclose identity and kind only).
 #[derive(Debug, Default, Clone)]
 pub struct CacheOps {
+    /// Deployment for a validated, single incoming text arrival (not an edit or a history read).
+    pub incoming_text: Option<String>,
     /// Narrow pure application comparison: only representations of an identical entity may advance.
     pub entity_representation_advance: Option<EntityRepresentationAdvance>,
     /// Application-owned pure merge under the cache transaction; storage never decodes protobufs.
@@ -838,33 +846,49 @@ pub struct Storage {
 impl Storage {
     /// Reject an incompatible cache before decoding retained protobufs or admitting network work.
     /// Unmarked populated caches cannot establish the wire identity of their rows.
-    fn check_media_encoding(conn: &Connection) -> Result<(), StorageError> {
+    fn check_media_encoding(
+        conn: &Connection,
+        database: OpenDatabase<'_>,
+    ) -> Result<(), StorageError> {
         let has_meta: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
             [],
             |r| r.get(0),
         )?;
-        let encoding: Option<String> = if has_meta {
-            conn.query_row(
-                "SELECT value FROM meta WHERE key='media_encoding'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
+        let markers = if has_meta {
+            DatabaseMarkers::read(conn)?
         } else {
-            None
+            DatabaseMarkers::default()
         };
-        let expected = env!("TINKLE_SCHEMA_WIRE_ID");
-        if encoding.as_deref().is_some_and(|v| v != expected) {
+        if (has_meta || !matches!(database, OpenDatabase::CreateBot))
+            && !markers.matches_purpose(database)
+        {
+            return Err(StorageError::Corrupt(
+                "incompatible database purpose".into(),
+            ));
+        }
+        if markers
+            .encoding
+            .as_deref()
+            .is_some_and(|v| v != database.encoding())
+        {
             return Err(StorageError::Corrupt(
                 "incompatible wire identity; use a fresh cache".into(),
             ));
         }
-        if encoding.is_none() {
+        if markers.encoding.is_none() {
+            if matches!(database, OpenDatabase::ReopenBot) {
+                return Err(StorageError::Corrupt(
+                    "missing bot database identity".into(),
+                ));
+            }
             // Visibility and synchronization state can survive without any cached bodies.
             // Schema metadata and SQLite's own index bookkeeping do not count as retained state.
             for table in [
                 "checkpoints",
+                "incoming_stream_v1",
+                "incoming_arrivals_v1",
+                "bot_inbox_v1",
                 "stream_state",
                 "cache_incarnations",
                 "message_tombstones",
@@ -1033,7 +1057,10 @@ impl Storage {
                 "db path must not be empty".into(),
             ));
         }
-        Self::from_connection(Connection::open(Path::new(path))?, None)
+        Self::from_connection(
+            Connection::open(Path::new(path))?,
+            OpenDatabase::Cache(None),
+        )
     }
 
     /// Reopen a retained database without creating it. The caller must retain the
@@ -1048,20 +1075,20 @@ impl Storage {
         let conn =
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
                 .map_err(|_| StorageError::Unavailable("cannot reopen retained database".into()))?;
-        Self::from_connection(conn, Some(identity))
+        Self::from_connection(conn, OpenDatabase::Cache(Some(identity)))
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        Self::from_connection(Connection::open_in_memory()?, None)
+        Self::from_connection(Connection::open_in_memory()?, OpenDatabase::Cache(None))
     }
 
-    fn from_connection(conn: Connection, identity: Option<&str>) -> Result<Self, StorageError> {
+    fn from_connection(conn: Connection, database: OpenDatabase<'_>) -> Result<Self, StorageError> {
         let s = Self {
             inner: Mutex::new(conn),
             contributors: Mutex::default(),
             wake: tokio::sync::watch::channel(()).0,
         };
-        s.init(identity)?;
+        s.init(database)?;
         Ok(s)
     }
 
@@ -1160,10 +1187,15 @@ impl Storage {
 
     // Check before changing journal mode and again under the writer lock, before
     // any IF NOT EXISTS or migration can turn lost state into an empty store.
-    fn check_database(conn: &Connection, identity: Option<&str>) -> Result<i64, StorageError> {
-        Self::check_media_encoding(conn)?;
+    fn check_database(conn: &Connection, database: OpenDatabase<'_>) -> Result<i64, StorageError> {
+        Self::check_media_encoding(conn, database)?;
+        let identity = match database {
+            OpenDatabase::Cache(identity) => identity,
+            _ => None,
+        };
+        let retained = identity.is_some() || matches!(database, OpenDatabase::ReopenBot);
         if !conn.table_exists(None, "meta")? {
-            if identity.is_some() {
+            if retained {
                 return Err(StorageError::CacheScopeChanged);
             }
             if conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
@@ -1172,6 +1204,9 @@ impl Storage {
                 return Err(StorageError::Corrupt("unrecognized database".into()));
             }
             return Ok(1);
+        }
+        if matches!(database, OpenDatabase::CreateBot) {
+            return Err(StorageError::CacheScopeChanged);
         }
         if let Some(expected) = identity {
             let matches: bool = conn.query_row(
@@ -1192,7 +1227,7 @@ impl Storage {
             )
             .optional()?;
         let Some(version) = version else {
-            if identity.is_some() || conn.table_exists(None, "outgoing_jobs")? {
+            if retained || conn.table_exists(None, "outgoing_jobs")? {
                 return Err(StorageError::Corrupt("missing schema version".into()));
             }
             return Ok(1);
@@ -1200,7 +1235,12 @@ impl Storage {
         let version = version
             .parse::<i64>()
             .map_err(|_| StorageError::Corrupt("invalid schema version".into()))?;
-        if !(1..=SCHEMA_VERSION).contains(&version) || (identity.is_some() && version < 11) {
+        let minimum = match database {
+            OpenDatabase::ReopenBot => 15,
+            OpenDatabase::Cache(Some(_)) => 11,
+            _ => 1,
+        };
+        if !(minimum..=SCHEMA_VERSION).contains(&version) {
             return Err(StorageError::Corrupt("unsupported schema version".into()));
         }
         if version >= 11 {
@@ -1261,8 +1301,10 @@ impl Storage {
                     WHERE type='trigger' AND name='negative_hold')))
                     OR (?1>=13 AND (SELECT count(*) FROM tables WHERE name IN
                        ('outgoing_action_evidence_v1','file_transfer_intents_v1','file_upload_negotiations_v1','recipient_round_v1'))<>4)
-                    OR (?1>=14 AND (SELECT count(*) FROM tables WHERE name IN
-                       ('room_state_v1','bot_settings_v1'))<>2)
+                     OR (?1>=14 AND (SELECT count(*) FROM tables WHERE name IN
+                        ('room_state_v1','bot_settings_v1'))<>2)
+                     OR (?1>=15 AND (SELECT count(*) FROM tables WHERE name IN
+                        ('incoming_stream_v1','incoming_arrivals_v1','bot_inbox_v1'))<>3)
                     OR EXISTS(SELECT name FROM required EXCEPT SELECT name FROM tables) FROM logs",
                 [version],
                 |r| r.get(0),
@@ -1274,14 +1316,14 @@ impl Storage {
         Ok(version)
     }
 
-    fn init(&self, identity: Option<&str>) -> Result<(), StorageError> {
+    fn init(&self, database: OpenDatabase<'_>) -> Result<(), StorageError> {
         let mut conn = self
             .inner
             .lock()
             .map_err(|_| StorageError::Corrupt("storage lock poisoned during init".into()))?;
         // Keep metadata and table inventory on the same snapshot during a racing first open.
         let preflight = conn.transaction()?;
-        Self::check_database(&preflight, identity)?;
+        Self::check_database(&preflight, database)?;
         preflight.commit()?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -1290,7 +1332,7 @@ impl Storage {
         )?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // A writer may have populated or stamped the cache since the first check.
-        let previous = Self::check_database(&tx, identity)?;
+        let previous = Self::check_database(&tx, database)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS checkpoints(
@@ -1332,9 +1374,12 @@ impl Storage {
         )?;
         tx.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES('media_encoding',?1)",
-            [env!("TINKLE_SCHEMA_WIRE_ID")],
+            [database.encoding()],
         )?;
-        Self::check_media_encoding(&tx)?;
+        if matches!(database, OpenDatabase::CreateBot) {
+            bot_database::stamp_purpose(&tx)?;
+        }
+        Self::check_media_encoding(&tx, database)?;
         if previous == 1 {
             Self::migrate_1_to_2(&tx)?;
         }
@@ -1432,6 +1477,7 @@ impl Storage {
         daily_tray::install(&tx)?;
         billing_summary::install(&tx)?;
         bot_settings::install(&tx)?;
+        incoming::install(&tx)?;
         tx.execute_batch(include_str!("dialog_coverage.sql"))?;
         tx.execute_batch(publications::SCHEMA)?;
         tx.execute_batch(cloud_config::SCHEMA)?;
@@ -2128,6 +2174,9 @@ impl Storage {
 
     // Delete pending removals before quarantine, and the entity epoch after its release trigger.
     const LOGOUT_TABLES: &'static [&'static str] = &[
+        "bot_inbox_v1",
+        "incoming_arrivals_v1",
+        "incoming_stream_v1",
         "billing_summary_v1",
         "daily_tray_v1",
         "call_lists_v1",
@@ -3424,6 +3473,13 @@ impl Storage {
             if removed {
                 continue;
             }
+            if ops.incoming_text.is_some() && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE principal=?1 AND conversation_key=?2 AND message_id=?3
+                 AND (from_id<>?4 OR (accept_seq IS NOT NULL AND accept_seq IS NOT ?5)))",
+                params![principal, target_key, m.message_id, m.from_id, m.accept_seq], |r| r.get::<_,bool>(0),
+            )? {
+                return Err(StorageError::IntentConflict);
+            }
             let floor:Option<i64>=tx.query_row("SELECT minimum_revision FROM message_body_floors WHERE principal=?1 AND conversation_key=?2 AND message_id=?3",params![principal,target_key,m.message_id],|r|r.get(0)).optional()?;
             let merged = if let Some(merge) = ops.message_merger {
                 let old:Option<Vec<u8>>=tx.query_row("SELECT proto FROM messages WHERE principal=?1 AND conversation_key=?2 AND message_id=?3",params![principal,target_key,m.message_id],|r|r.get(0)).optional()?;
@@ -3762,6 +3818,9 @@ impl Storage {
             )?;
         }
         if matches!(write, CacheWrite::Update(_)) {
+            if let Some(source) = &ops.incoming_text {
+                incoming::record_arrival(tx, principal, source, target_key, ops, &visible_ids)?;
+            }
             tx.execute(
                 "INSERT INTO stream_state(principal,stream,generation) VALUES(?,?,?)
                 ON CONFLICT(principal,stream) DO NOTHING",
@@ -5458,7 +5517,7 @@ mod tests {
             contributors: Mutex::default(),
             wake: tokio::sync::watch::channel(()).0,
         };
-        db.init(None).unwrap();
+        db.init(OpenDatabase::Cache(None)).unwrap();
         let conn = db.inner.lock().unwrap();
         assert!(conn.db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE).unwrap());
         let count: i64 = conn

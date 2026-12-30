@@ -82,6 +82,21 @@ impl Drop for Transport {
 }
 
 impl Transport {
+    pub(crate) fn retire_incoming(&mut self) {
+        self.initialized = false;
+        if let Some(handle) = &self.handle {
+            handle.suspend();
+        }
+    }
+
+    pub(crate) fn incoming(&self) -> Result<syntra_runtime::Initiator, BotError> {
+        self.handle
+            .as_ref()
+            .filter(|h| self.returning && self.initialized && !h.conn.is_closed())
+            .map(|h| h.conn.clone())
+            .ok_or(BotError::NotAdmitted)
+    }
+
     pub(crate) async fn close(&mut self) -> Result<(), BotError> {
         self.initialized = false;
         if !join_retained_transport(&mut self.handle).await {
@@ -109,15 +124,16 @@ impl Transport {
         let stream = Client::dial_pinned(config, &self.port, &budget)
             .await
             .map_err(|_| BotError::Transport)?;
+        // Keep the establishment future out of the nested enrollment polls in debug builds.
         self.handle = Some(
-            syntra_net::tcp::connect_stream_with_budget(
+            Box::pin(syntra_net::tcp::connect_stream_with_budget(
                 stream,
                 security,
                 Vec::new(),
                 config.connection.clone(),
                 Default::default(),
                 budget,
-            )
+            ))
             .await
             .map_err(|error| {
                 // A failed proof cannot switch routes or expose capabilities

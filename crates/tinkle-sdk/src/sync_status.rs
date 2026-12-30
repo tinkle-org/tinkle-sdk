@@ -5,16 +5,16 @@ use crate::cache_read::{closed, read_db};
 use tinkle_sdk_schema::methods::messagesservice::GET_DIALOGS;
 use tokio::sync::{watch, Mutex};
 
-struct Scope {
-    client: Client,
-    owner: i64,
-    authority: EnrollmentEpoch,
-    close: watch::Receiver<()>,
+pub(in crate::client) struct Scope {
+    pub(in crate::client) client: Client,
+    pub(in crate::client) owner: i64,
+    pub(in crate::client) authority: EnrollmentEpoch,
+    pub(in crate::client) close: watch::Receiver<()>,
     reading: Arc<Mutex<()>>,
 }
 
 impl Scope {
-    fn capture(client: &Client, owner: i64) -> Result<Self, TinkleError> {
+    pub(in crate::client) fn capture(client: &Client, owner: i64) -> Result<Self, TinkleError> {
         let close = client.read_scope_closed.subscribe();
         let authority = client.authorization.generation()?;
         let (epoch, revision) = client.transfer_application_fence()?;
@@ -29,7 +29,7 @@ impl Scope {
         Ok(scope)
     }
 
-    fn check(&self) -> Result<(), TinkleError> {
+    pub(in crate::client) fn check(&self) -> Result<(), TinkleError> {
         let c = &self.client;
         self.authority.check(c)?;
         c.transfer_application_fence()?;
@@ -51,7 +51,15 @@ impl Scope {
         c.cache_read_admission(GET_DIALOGS, &format!("user:{}", self.owner))
     }
 
-    async fn cache(&self) -> Result<u64, TinkleError> {
+    pub(in crate::client) async fn cache(&self) -> Result<u64, TinkleError> {
+        self.read(|db, principal| db.cache_principal_incarnation(principal))
+            .await
+    }
+
+    pub(in crate::client) async fn read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Storage, &str) -> Result<T, StorageError> + Send + 'static,
+    ) -> Result<T, TinkleError> {
         let db = self
             .client
             .sqlite_storage()
@@ -61,7 +69,7 @@ impl Scope {
         let permit = self.reading.clone().lock_owned().await;
         let cache = read_db(move || {
             let _permit = permit;
-            db.cache_principal_incarnation(&format!("user:{owner}"))
+            read(&db, &format!("user:{owner}"))
         })
         .await?;
         self.check()?;

@@ -58,6 +58,8 @@ pub(super) mod cloud;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "content_settings.rs"]
 pub(super) mod content_settings;
+#[path = "incoming.rs"]
+pub(crate) mod incoming;
 #[path = "media_lane.rs"]
 mod media_lane;
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,6 +80,7 @@ pub(super) mod self_profile;
 
 struct Live {
     cloud_task: Option<AbortTask>,
+    incoming: incoming::Lane,
     handle: syntra_net::tcp::ClientHandle,
     media: media_lane::MediaLane,
     connection_id: String,
@@ -88,6 +91,17 @@ struct Live {
     initialized: Arc<Initialization>,
     generation: Arc<LiveGeneration>,
     liveness: Option<LivenessTask>,
+}
+
+impl Live {
+    async fn shutdown_transports(&mut self) -> bool {
+        let (incoming, media, interactive) = tokio::join!(
+            self.incoming.shutdown(),
+            self.media.shutdown(),
+            crate::liveness::transport_joined(&mut self.handle),
+        );
+        incoming && media && interactive
+    }
 }
 
 /// One connection's snapshot gate and initializer cutoff.
@@ -647,6 +661,7 @@ impl CacheWritePause {
 /// is reusable across native iOS/Android via thin platform adapters.
 #[derive(Clone)]
 pub struct Client {
+    incoming: Arc<incoming::Controller>,
     #[cfg(not(target_arch = "wasm32"))]
     foreground_sync: tokio::sync::watch::Sender<cloud::Mode>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -967,9 +982,7 @@ impl Client {
             if let Some(task) = live.cloud_task.as_mut() {
                 task.shutdown().await;
             }
-            if !live.media.shutdown().await
-                || !crate::liveness::transport_joined(&mut live.handle).await
-            {
+            if !live.shutdown_transports().await {
                 return false;
             }
             live.sync_mgr.on_disconnect().await;
@@ -1240,8 +1253,7 @@ impl Client {
         self.transport_ok.store(false, Ordering::SeqCst);
         self.session_state.network(generation.clone(), false);
         // Keep Live and its handle even if this bounded attempt is incomplete.
-        let _media_joined = live.media.shutdown().await;
-        let _joined = crate::liveness::transport_joined(&mut live.handle).await;
+        live.shutdown_transports().await;
         generation.classified.store(true, Ordering::SeqCst);
         let manager = live.sync_mgr.clone();
         drop(current);
@@ -1265,6 +1277,7 @@ impl Client {
         let owner = Arc::new(ClientOwner::default());
         let lifetime = owner.gone.clone();
         Self {
+            incoming: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             search_continuations: Default::default(),
             local_pages: Default::default(),
@@ -1364,6 +1377,7 @@ impl Client {
         let owner = Arc::new(ClientOwner::default());
         let lifetime = owner.gone.clone();
         Self {
+            incoming: Default::default(),
             search_continuations: Default::default(),
             local_pages: Default::default(),
             cloud_namespace: crate::cloud_config::namespace(&trust_source),
@@ -2253,6 +2267,7 @@ impl Client {
                     .ok_or_else(|| TinkleError::NotConnected("ready transport missing".into()))?;
                 *live_w = Some(Live {
                     cloud_task: None,
+                    incoming: incoming::Lane::new(peer),
                     handle,
                     media: media_lane::MediaLane::new(peer),
                     connection_id,
@@ -2410,6 +2425,11 @@ impl Client {
         timeout_ms: u32,
         token: &CancelToken,
     ) -> Result<Vec<u8>, TinkleError> {
+        if method.starts_with("/syntra.v1.UpdateRecovery/") {
+            return Err(TinkleError::Configuration(
+                "recovery is session-owned".into(),
+            ));
+        }
         if let Some(command) = crate::sending::direct::command(method) {
             let (bytes, ()) = Box::pin(crate::sending::direct::call(
                 self,
@@ -5387,9 +5407,7 @@ impl Client {
             if let Some(task) = live.cloud_task.as_mut() {
                 task.shutdown().await;
             }
-            if !live.media.shutdown().await
-                || !crate::liveness::transport_joined(&mut live.handle).await
-            {
+            if !live.shutdown_transports().await {
                 return false;
             }
             live.sync_mgr.on_disconnect().await;
@@ -5413,6 +5431,7 @@ impl Client {
         });
         #[cfg(not(target_arch = "wasm32"))]
         self.read_scope_closed.send_replace(());
+        self.incoming.stop();
         self.close_provisioning_admission();
         self.session_state.stop_consumer();
         self.pause_retirement_schedule().await;
@@ -5464,6 +5483,7 @@ impl Client {
     async fn stop_supervisor(&self) {
         // Keep the aborted join owner in shared state if this waiter is dropped.
         let mut sup = self.sup_state.lock().await;
+        self.incoming.stop();
         sup.epoch = sup.epoch.wrapping_add(1);
         if let Some(tx) = sup.shutdown.take() {
             let _ = tx.send(());
@@ -5823,6 +5843,7 @@ impl Client {
         tokio::select! {
             _ = self.supervise_reconciliation(sig_rx, shutdown) => {},
             _ = Box::pin(self.supervise_cloud()) => {},
+            _ = Box::pin(self.supervise_incoming()) => {},
             _ = Box::pin(self.supervise_online_counts()) => {},
             _ = Box::pin(self.supervise_message_repairs()) => {},
             _ = Box::pin(self.supervise_chat_lists()) => {},

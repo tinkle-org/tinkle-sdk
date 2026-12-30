@@ -129,6 +129,7 @@ class NativeCoverageTests(unittest.TestCase):
             'Bots/AllowMessagesFrom': 'allowBotMessages',
         })
         self.assertEqual(result['chat_exports'], {
+            'direct_messages': ['startDirectMessageRecovery', 'subscribeDirectMessageRecovery', 'acceptDirectMessageGap'],
             'thread_command': 'MessageThread.sendActivity', 'local_lookup': 'Chat.localMessagesById',
             'observers': ['Chat.observeActivity', 'MessageThread.observeActivity', 'Chat.observeOnlineCount'],
             'scope_test': 'src/chats/channel.rs::channel_history_scopes_are_distinct_and_round_trip',
@@ -213,6 +214,29 @@ class NativeCoverageTests(unittest.TestCase):
             with self.subTest(file=file, old=old), patch.object(Path, 'read_text', changed):
                 with self.assertRaises(ValueError):
                     audit['source_audit'](ledger)
+
+    def test_direct_message_recovery_requires_reviewed_ffi_shapes(self):
+        ledger = audit['SDK']['check']()
+        read = Path.read_text
+        target = ROOT / 'bindings/tinkle-sdk-ffi/src/client.rs'
+        for name, old, new in [
+            ('DirectMessageStart', 'NewConsumer,\n    Resume,', 'NewConsumer,\n    Reset,\n    Resume,'),
+            ('DirectMessageStart', 'NewConsumer,\n    Resume,', 'Resume,\n    NewConsumer,'),
+            ('FfiDirectMessageRecoveryState', 'CatchingUp,\n    Ready,', 'CatchingUp,\n    Ready { data: Vec<u8> },'),
+            ('FfiDirectMessageRecoveryState', 'Ready,\n    Gap,', 'Ready,'),
+            ('FfiDirectMessageRecoveryStatus',
+             'Copy, uniffi::Record)]\npub struct FfiDirectMessageRecoveryStatus',
+             'Copy)]\npub struct FfiDirectMessageRecoveryStatus'),
+        ]:
+            self.assertEqual(read(target).count(old), 1)
+
+            def changed(path):
+                text = read(path)
+                return text.replace(old, new, 1) if path == target else text
+
+            with (self.subTest(name=name, mutation=new), patch.object(Path, 'read_text', changed),
+                  self.assertRaisesRegex(ValueError, f'review direct message recovery shape: {name}')):
+                audit['source_audit'](ledger)
 
     def test_community_candidates_must_dispatch_their_ledger_rpc(self):
         ledger = audit['SDK']['check']()

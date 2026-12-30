@@ -467,6 +467,24 @@ def chat_exports(ffi, ledger):
 
     chats = compact(source('chats'))
     lib = compact(source('lib'))
+    client = source('client')
+    exported(client, 'TinkleClient',
+             'pub async fn start_direct_message_recovery(&self,owner:i64,start:DirectMessageStart,)',
+             'self.inner.start_direct_message_recovery(owner,start).await.map_err(FfiError::from)',
+             'inner:self.inner.subscribe_direct_message_recovery(owner).await?',
+             'Ok(self.inner.accept_direct_message_gap(owner,gap_id).await?)')
+    exported(client, 'DirectMessageRecoverySubscription',
+             'pub async fn next(&self)->Result<Option<FfiDirectMessageRecoveryStatus>,FfiError>'
+             '{Ok(self.inner.next().await?.map(Into::into))}', 'pub fn stop(&self){self.inner.stop();}')
+    client_code = compact(SDK['RUST_TOKENS'].sub(' ', client))
+    for derive, kind, name, fields in [
+        ('Enum', 'enum', 'DirectMessageStart', 'NewConsumer,Resume,'),
+        ('Enum', 'enum', 'FfiDirectMessageRecoveryState', 'Unavailable,Connecting,CatchingUp,Ready,Gap,Failed,'),
+        ('Record', 'struct', 'FfiDirectMessageRecoveryStatus',
+         'pubstate:FfiDirectMessageRecoveryState,pubgap_id:Option<i64>,'),
+    ]:
+        require(f'#[derive(Debug,Clone,Copy,uniffi::{derive})]pub{kind}{name}{{{fields}}}' in client_code,
+                f'review direct message recovery shape: {name}')
     require('pubusechats::activity::*;' in lib and 'pubusechats::ChannelHistoryScope;' in lib and
             all(f'mod{name};' in chats for name in ('activity', 'local', 'mutations')) and
             '#[path="channel.rs"]modchannel;pubusechannel::ChannelHistoryScope;' in compact(source('chats/mutations')),
@@ -585,6 +603,7 @@ def chat_exports(ffi, ledger):
         require(row['application'] == row['execution'] == 'focused' and row['execution_owner'] == worker
                 and row['application_owner'] == reader, f'review supervised reader: {key}')
     return dict(scope_test=scope_test, delivery_test=delivery, thread_command='MessageThread.sendActivity',
+                direct_messages=['startDirectMessageRecovery', 'subscribeDirectMessageRecovery', 'acceptDirectMessageGap'],
                 delivery_checks=['ChatActivitySubscription.isCurrent', 'ChatOnlineCountSubscription.isCurrent'],
                 local_search='searchLocalMessages', local_thread='MessageThread.localMessages', recents='localRecentReactions',
                 sticker_library='localStickerLibrary', call_lists='localCallLists', daily_tray='localDailyTray',

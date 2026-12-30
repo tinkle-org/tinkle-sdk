@@ -72,6 +72,7 @@ and repeat the query on change. Neither operation requests synchronization.
 | `connect()` alone | Establishes a manual connection. Admitted updates can write SQLite and record repair demand, but connecting alone does not start the repair supervisor. |
 | `start(targets)` | Rechecks hinted dialog removals and scans unfiltered `GetDialogs` on dialog invalidation. Runs pending message repairs even for targets outside `targets` and the dialog list. Does not start account-wide history discovery. |
 | `start_foreground_sync()` | Uses the same supervisor for account-wide discovery and the same message repair queue. Also enables configuration, [boost policy](chat-queries.md#boost-policy) and [room sampling](chat-queries.md#live-activity-and-online-counts). |
+| `start_direct_message_recovery(owner, start)` | Native opt-in alongside the running foreground scan. Uses the same supervisor and a separate incoming-text position. |
 
 Dialog hints can coalesce. Ordinary supervised repair retries failed reads and
 checks for newer demand. During foreground discovery, a changed dialog revision
@@ -163,6 +164,61 @@ In a protected recipient pass, a socket must finish its own initial account
 and profile reads. A later directory, preference or profile invalidation
 can change an already delivered `CaughtUp` to `CatchingUp` without a
 dialog change. An unchanged poll cannot complete those reads.
+
+### Incoming text DMs
+
+The default scan works without recovery support. A trusted native host calls
+`start_direct_message_recovery` on its ACTIVE, SQLite-backed client after
+`start_foreground_sync`. Use `DirectMessageStart::NewConsumer` only with
+independent evidence of first use. Use `Resume` on every restore. A missing
+position on resume requires a gap decision, even if no messages are visible.
+Reconnect resumes recovery if the opt-in is still active. `Client::stop()`
+withdraws it. After stopping, reconnect, restart foreground sync, and call
+`start_direct_message_recovery(owner, DirectMessageStart::Resume)` again.
+
+`subscribe_direct_message_recovery(owner)` observes current status and distinct
+changes without waking the supervisor. `Unavailable` includes no opt-in or no
+supported profile. `Connecting`, `CatchingUp`, `Ready` and `Failed` refer only
+to this stream. `Ready` requires reaching the fixed replay boundary. It says
+nothing about foreground coverage. Only `Gap` carries a positive `gap_id`.
+Report possible missed arrivals before offering `accept_direct_message_gap(owner, gap_id)`.
+Acceptance durably records that decision, not completion. An earlier decision
+cannot reset another gap. Detach individual observers with `stop()`.
+
+The [binding](../crates/tinkle-sdk/src/incoming/wire.rs) negotiates the recovery
+profile on a fresh, initialized Returning connection to the same authenticated
+peer. The interactive connection retains ordinary notifications. The provider
+must explicitly support the application selector `tinkle.v1/incoming-text/1`
+followed by `/resume`, or `/initial/` or `/gap/` plus a nonzero 16-byte setup
+identity. These select one stable stream per recipient. Human consumers are
+bound to the enrollment session ID, bots to the logical bot worker. A version
+match on the transport alone is insufficient. The provider controls retention
+and must reauthorize every disclosure. Local checks do not qualify a deployment.
+
+Each setup attempt is saved before submission. Exact retries must return the
+same cut or report loss. Its single snapshot page is a
+`DirectMessageRecoveryBaseline`, never history. `INITIAL` starts after that cut.
+An accepted `GAP` skips the whole missing interval through the replacement cut.
+Human coverage invalidation and repair requests, or the bot's gap record,
+commit with that cut before confirmation. Resume then captures a new upper
+boundary to cover arrivals during setup. A further loss requires another decision.
+
+Each batch contains one `DirectMessageRecoveryEntry`. Replay and live entries
+share the [same validation](../crates/tinkle-sdk-schema/src/direct_messages.rs).
+Only incoming participant text in history qualifies, including direct
+`StartBot` and delivered scheduled text. `advance` represents a provider-settled
+filtered prefix with no disclosure; it cannot remove a message or mark it read.
+An unresolved position must stop the provider. Unknown entries never confirm.
+SQLite checks the exact predecessor before applying the body or
+[bot work](community.md#headless-bot-runtime) and position together. A lost
+confirmation resumes from that local commit. No other delivery path can move
+this checkpoint. Chat observers reread committed rows; only dialog reads
+establish unread totals. Newer bodies do not create another arrival.
+
+The binding caps checkpoints at 4 KiB, the inbox at 32 entries and 256 KiB,
+and replay at 16 batches and 240 KiB per page, with at most 64 pages or 60 seconds per round.
+Profile calls have a five-second deadline. Local overflow or interruption
+requires another round from durable progress, not a silently replaced cut.
 
 ### Message updates and repair
 

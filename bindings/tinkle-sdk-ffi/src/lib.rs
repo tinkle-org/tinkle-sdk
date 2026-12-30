@@ -118,8 +118,10 @@ pub mod sqlite;
 pub mod store;
 
 pub use client::{
-    FfiCloudSyncStatus, FfiDialogsRequest, FfiHistoryRequest, FfiLoadPolicy, FfiReconcileStatus,
-    FfiSubscribeResponse, FfiSyncEvent, SyncStatusSubscription, TargetSub, TinkleClient,
+    DirectMessageRecoverySubscription, DirectMessageStart, FfiCloudSyncStatus, FfiDialogsRequest,
+    FfiDirectMessageRecoveryState, FfiDirectMessageRecoveryStatus, FfiHistoryRequest,
+    FfiLoadPolicy, FfiReconcileStatus, FfiSubscribeResponse, FfiSyncEvent, SyncStatusSubscription,
+    TargetSub, TinkleClient,
 };
 pub use config::{
     ClientConfigFfi, ClientInfoFfi, ClientOptionsFfi, ServerTrustFfi, TrustSourceFfi,

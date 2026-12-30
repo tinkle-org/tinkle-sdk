@@ -191,7 +191,21 @@ impl Page {
                 }
                 self.applied.refresh = true;
             }
-            MessageAdded(x) => self.disclosure(x.message)?,
+            MessageAdded(x) => {
+                let body = x
+                    .message
+                    .filter(|m| matches!(m.body_revision, Some(1..)))
+                    .ok_or_else(invalid)?;
+                let target = key(body.target)?;
+                let owner = self
+                    .principal
+                    .strip_prefix("user:")
+                    .and_then(|p| p.parse().ok())
+                    .ok_or_else(invalid)?;
+                let ops = crate::cache_projector::project_addition(owner, source, &body)?;
+                self.applied.messages.push((target, ops));
+                self.applied.refresh = true;
+            }
             MessageEdited(x) => self.disclosure(x.message)?,
             MessageReactionsChanged(x) => {
                 self.disclosure(x.message.filter(crate::chats::engagement::valid_engagement))?
