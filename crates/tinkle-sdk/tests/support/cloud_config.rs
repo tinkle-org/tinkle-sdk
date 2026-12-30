@@ -216,6 +216,7 @@ async fn boost_inventory_follows_owner_hints_and_expires_offline() {
 
 #[tokio::test]
 async fn boost_policy_is_observed_after_commit_and_reopens_without_retrieval() {
+    use tinkle_sdk::TinkleError;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -299,20 +300,31 @@ async fn boost_policy_is_observed_after_commit_and_reopens_without_retrieval() {
     client.start_foreground_sync().await.unwrap();
     let wait = Duration::from_secs(4);
     let first = timeout(wait, policies.recv()).await.unwrap().unwrap();
-    assert_eq!(
-        client.local_boost_policy().await.unwrap().extra_shared_pins,
-        None
-    );
+    // Dialog discovery can advance the shared chat revision even with the
+    // policy reply held. Retry only a rejected snapshot, never a wrong value.
+    let pending_policy = async || {
+        timeout(wait, async {
+            loop {
+                match client.local_boost_policy().await {
+                    Err(TinkleError::Sync(reason)) if reason == "read scope changed" => {
+                        changes.next().await.unwrap().unwrap();
+                    }
+                    result => return result.unwrap().extra_shared_pins,
+                }
+            }
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(pending_policy().await, None);
     assert!(policies.is_empty());
     first.send(2).unwrap();
     let observed = async |expected| {
         timeout(wait, async {
             loop {
                 let revision = changes.next().await.unwrap().unwrap().revision;
-                // Inventory can commit between the observation and the final
-                // snapshot check. Wait for its revision, never refetch policy.
                 let local = match client.local_boost_policy().await {
-                    Err(tinkle_sdk::TinkleError::Sync(_)) => continue,
+                    Err(TinkleError::Sync(reason)) if reason == "read scope changed" => continue,
                     result => result.unwrap(),
                 };
                 if local.revision == revision && local.extra_shared_pins == expected {
@@ -343,10 +355,7 @@ async fn boost_policy_is_observed_after_commit_and_reopens_without_retrieval() {
     invalidate().await.unwrap();
     let next = timeout(wait, policies.recv()).await.unwrap().unwrap();
     let _ = held.send(4);
-    assert_eq!(
-        client.local_boost_policy().await.unwrap().extra_shared_pins,
-        None
-    );
+    assert_eq!(pending_policy().await, None);
     next.send(5).unwrap();
     let latest = observed(Some(5)).await;
     changes.stop();
