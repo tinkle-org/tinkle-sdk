@@ -57,11 +57,19 @@ pub(crate) struct Transport {
     parked: bool,
 }
 
-struct Attempt(CancelToken);
-impl Drop for Attempt {
+struct Attempt<'a> {
+    cancel: CancelToken,
+    retire: Option<&'a syntra_net::tcp::ClientHandle>,
+}
+
+impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         // Explicitly signal Syntra on waiter drop. This cannot roll back an effect.
-        self.0.cancel();
+        self.cancel.cancel();
+        if let Some(handle) = self.retire {
+            // Fence abandoned initialization or enrollment without dropping the join owner.
+            handle.suspend();
+        }
     }
 }
 
@@ -136,19 +144,21 @@ impl Transport {
         }
         let handle = self.handle.as_ref().ok_or(BotError::NotAdmitted)?;
         let initialize = !self.initialized;
-        let (path, encoded) = if initialize {
-            let mut init = p::InitConnectRequest {
+        let one_shot = !self.returning || method == auth::ROTATE_ENROLLMENT;
+        let (path, mut encoded) = if initialize {
+            let init = p::InitConnectRequest {
                 client: Some(config.client_info.proto()),
                 method: method.into(),
-                payload: payload.to_vec().into(),
+                payload: bytes::Bytes::from_owner(payload),
             };
-            let bytes = init.encode_to_vec();
-            wipe_bytes(std::mem::take(&mut init.payload));
-            (conn::INIT_CONNECT, bytes)
+            (conn::INIT_CONNECT, Zeroizing::new(init.encode_to_vec()))
         } else {
-            (method, payload.to_vec())
+            (method, payload)
         };
-        let attempt = Attempt(CancelToken::new());
+        let mut attempt = Attempt {
+            cancel: CancelToken::new(),
+            retire: (initialize || one_shot).then_some(handle),
+        };
         let timeout = if matches!(method, conn::KEEP_ALIVE | auth::GET_ENROLLMENT_DISPOSITION) {
             5_000
         } else {
@@ -157,7 +167,13 @@ impl Transport {
         let mut reply = Zeroizing::new(
             handle
                 .conn
-                .call_cancellable(path, encoded, timeout, &attempt.0)
+                // The pinned Syntra API takes Vec ownership. Transfer it only at handoff.
+                .call_cancellable(
+                    path,
+                    std::mem::take(&mut *encoded),
+                    timeout,
+                    &attempt.cancel,
+                )
                 .await
                 .map_err(|error| match error {
                     SyntraError::Rpc {
@@ -179,9 +195,12 @@ impl Transport {
             reply = Zeroizing::new(init.payload.to_vec());
             wipe_bytes(std::mem::take(&mut init.payload));
             result.map_err(|_| BotError::InvalidReply)?;
-            self.initialized = true;
         }
         check_wire(method, &reply)?;
+        if !one_shot {
+            self.initialized = true;
+            attempt.retire = None;
+        }
         Ok(reply)
     }
 }

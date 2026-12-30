@@ -5,6 +5,15 @@ use crate::cloud::Pass;
 use rusqlite::TransactionBehavior::Immediate;
 use StorageError::CacheScopeChanged;
 
+pub(super) fn now() -> Result<i64, StorageError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| CacheScopeChanged)?
+        .as_millis()
+        .try_into()
+        .map_err(|_| CacheScopeChanged)
+}
+
 pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS room_state_v1(
@@ -23,8 +32,9 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
          DROP TRIGGER IF EXISTS room_state_chat;
          DROP TRIGGER IF EXISTS room_state_route;
          DROP TRIGGER IF EXISTS room_state_quarantine;
-         CREATE TRIGGER room_state_change AFTER UPDATE OF value ON room_state_v1
-         WHEN OLD.value IS NOT NEW.value BEGIN
+         CREATE TRIGGER room_state_change AFTER UPDATE OF value,expires ON room_state_v1
+         WHEN OLD.value IS NOT NEW.value
+              OR (NEW.value IS NOT NULL AND OLD.expires IS NOT NEW.expires) BEGIN
            INSERT INTO display_revisions_v1 VALUES(NEW.principal,1)
            ON CONFLICT(principal) DO UPDATE SET revision=revision+1;
          END;
@@ -80,7 +90,7 @@ pub struct Read {
 
 impl Storage {
     /// Offline display can reuse the same basic row as a visible chat list,
-    /// but never the sealed payload or a negative/withdrawn observation.
+    /// but never the sealed payload or an expired, negative or withdrawn observation.
     pub fn basic_room(
         &self,
         principal: &str,
@@ -88,15 +98,17 @@ impl Storage {
         id: i64,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let conn = self.lock()?;
+        let now = now()?;
         Ok(conn
             .query_row(
                 "SELECT substr(c.proto,1,65537) FROM visible_dialog_heads d
              JOIN chats c ON c.principal=d.principal AND c.chat_id=d.peer_id
              JOIN room_state_v1 s ON s.principal=d.principal AND s.room=d.peer_id
              WHERE d.principal=?1 AND d.kind='room' AND d.peer_id=?2 AND s.deployment=?3
-             AND s.value IS NOT NULL AND NOT EXISTS(SELECT 1 FROM stream_state WHERE principal=?1
+             AND s.value IS NOT NULL AND s.expires>?4
+             AND NOT EXISTS(SELECT 1 FROM stream_state WHERE principal=?1
                     AND stream IN (d.origin_stream,d.target) AND valid=0)",
-                params![principal, id, deployment],
+                params![principal, id, deployment, now],
                 |r| r.get(0),
             )
             .optional()?)
@@ -424,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn room_state_display_clock_retires_session_then_expires_offline_metadata() {
+    fn room_state_display_clock_retires_session_but_keeps_basic_metadata() {
         let db = Storage::open_in_memory().unwrap();
         let pass = fixture(&db);
         let revision = || {
@@ -441,7 +453,7 @@ mod tests {
         db.retire_community_session(P, u128::from_be_bytes([1; 16]))
             .unwrap();
         let retired = revision();
-        assert!(retired > before);
+        assert_eq!(retired, before + 1);
         for session in [[1; 16], [0; 16]] {
             assert!(db
                 .room_state(P, "a", pass.incarnation, session, 7, 1)
@@ -452,14 +464,70 @@ mod tests {
             .finish(&db, Some(vec![8; 40]), 0, i64::MAX, || true)
             .is_err());
         assert!(db.basic_room(P, "a", 7).unwrap().is_some());
-        db.lock()
-            .unwrap()
-            .execute("UPDATE room_state_v1 SET expires=1 WHERE room=7", [])
+        db.retire_community_session(P, u128::from_be_bytes([1; 16]))
             .unwrap();
-        let expired = revision();
-        assert!(expired > retired);
+        assert_eq!(revision(), retired);
+        assert_eq!(db.capture_dialog_scope(P).unwrap(), dialog);
+    }
+
+    #[test]
+    fn room_state_display_clock_counts_expiry_changes_only_for_populated_rows() {
+        let db = Storage::open_in_memory().unwrap();
+        let pass = fixture(&db);
+        let revision = || {
+            db.chat_revision(P, pass.incarnation, None)
+                .unwrap()
+                .unwrap()
+        };
+        let finish = |value, expires| {
+            claim(&db, &pass)
+                .finish(&db, value, 0, expires, || true)
+                .unwrap()
+        };
+
+        let before = revision();
+        finish(None, i64::MAX);
+        assert_eq!(revision(), before);
+
+        finish(Some(vec![9; 40]), i64::MAX);
+        assert_eq!(revision(), before + 1);
+        finish(Some(vec![9; 40]), i64::MAX - 1);
+        assert_eq!(revision(), before + 2);
+        finish(Some(vec![9; 40]), i64::MAX - 1);
+        assert_eq!(revision(), before + 2);
+
+        // Changing both fields still describes one new observation.
+        finish(Some(vec![8; 40]), i64::MAX);
+        assert_eq!(revision(), before + 3);
+    }
+
+    #[test]
+    fn room_state_expiry_hides_basic_metadata_before_sweep_and_bumps_once() {
+        let db = Storage::open_in_memory().unwrap();
+        let pass = fixture(&db);
+        let dialog = db.capture_dialog_scope(P).unwrap();
+        claim(&db, &pass)
+            .finish(&db, Some(vec![9; 40]), 0, 2, || true)
+            .unwrap();
+        let held = claim(&db, &pass);
+        let before = {
+            let conn = db.lock().unwrap();
+            crate::chat_queries::observation_revision(&conn, P).unwrap()
+        };
+
         assert!(db.basic_room(P, "a", 7).unwrap().is_none());
-        assert_eq!(revision(), expired);
+        assert_eq!(
+            db.chat_revision(P, pass.incarnation, Some(before)).unwrap(),
+            Some(before + 1)
+        );
+        assert_eq!(
+            db.chat_revision(P, pass.incarnation, Some(before + 1))
+                .unwrap(),
+            None
+        );
+        assert!(held
+            .finish(&db, Some(vec![8; 40]), 0, i64::MAX, || true)
+            .is_err());
         assert_eq!(db.capture_dialog_scope(P).unwrap(), dialog);
     }
 

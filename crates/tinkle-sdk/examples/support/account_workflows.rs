@@ -93,6 +93,7 @@ pub struct Fixture {
     first: Authority,
     second: Authority,
     state: Mutex<State>,
+    channel_transition: tokio::sync::Mutex<()>,
 }
 struct State {
     display: Display,
@@ -133,6 +134,7 @@ impl Default for Fixture {
         Self {
             first: Authority::default(),
             second: Authority::second_device(),
+            channel_transition: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
                 display: Display::Off,
                 boost_room: false,
@@ -356,6 +358,12 @@ impl Fixture {
             return result;
         }
         let (result, gate) = {
+            // A read prompted by a channel notification must see its committed visibility.
+            let _channel_transition = if method.starts_with("/tinkle.v1.ChannelsService/") {
+                Some(self.channel_transition.lock().await)
+            } else {
+                None
+            };
             let mut s = self.state.lock().unwrap();
             let lane = match method {
                 u::GET_USER_COMPLETE => Some("profile"),
@@ -399,6 +407,16 @@ impl Fixture {
             "account_workflows_display" if fields(r, &["op", "id", "step"]) => {
                 use tinkle_sdk_schema::sync::{CALL_UPDATE_URL, DIALOG_UPDATE_URL};
                 use update::Change;
+                let channel_visibility = match r["step"].as_str() {
+                    Some("channel") => Some(true),
+                    Some("remove-channel") => Some(false),
+                    _ => None,
+                };
+                let _channel_transition = if channel_visibility.is_some() {
+                    Some(self.channel_transition.lock().await)
+                } else {
+                    None
+                };
                 let (url, change) = {
                     let mut s = self.state.lock().unwrap();
                     match (&s.display, r["step"].as_str()) {
@@ -407,8 +425,9 @@ impl Fixture {
                             return json!({"ok":true});
                         }
                         (Display::Populated, Some("channel" | "remove-channel")) => {
-                            let add = r["step"] == "channel";
-                            let Some(change) = s.community.channel_change(add) else {
+                            let Some(change) =
+                                channel_visibility.and_then(|v| s.community.channel_change(v))
+                            else {
                                 return denied();
                             };
                             (DIALOG_UPDATE_URL, change)
@@ -467,7 +486,17 @@ impl Fixture {
                 let [host] = live.as_slice() else {
                     return denied();
                 };
-                json!({"ok":host.notify(bytes).await.is_ok()})
+                if host.notify(bytes).await.is_err() {
+                    return json!({"ok":false});
+                }
+                if let Some(visible) = channel_visibility {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .community
+                        .commit_channel_visibility(visible);
+                }
+                json!({"ok":true})
             }
             "account_workflows_boost_room" if fields(r, &["op", "id"]) => {
                 self.state.lock().unwrap().boost_room = true;

@@ -3,17 +3,37 @@ use crate::{
     chats::{ChatId, LocalCoverage, RoomMemberFilter as Members, RoomRole},
     session_review_tests::support,
 };
+use std::sync::OnceLock;
 use syntra_core::{
-    proto::{frame, rpc_result::Outcome, Frame, RpcRequest, RpcResult},
-    secure_channel,
+    proto::{frame, rpc_result::Outcome, Frame, RpcError, RpcRequest, RpcResult},
+    secure_channel, ErrorCode,
 };
-use tinkle_sdk_schema::methods::accountservice;
+use tinkle_sdk_schema::methods::{accountservice, connectionservice};
 use tokio::sync::{mpsc, oneshot};
 
 const USER: &str = "user:42";
 type Replies = mpsc::Receiver<(RpcRequest, oneshot::Sender<Outcome>)>;
 
-async fn start(kind: i32) -> (Client, Client, Pass, syntra_net::tcp::HostHandle, Replies) {
+struct FixtureHost {
+    gateway: syntra_net::tcp::HostHandle,
+    unexpected: Arc<OnceLock<String>>,
+}
+
+impl FixtureHost {
+    async fn close(self, mut calls: Replies) {
+        self.gateway.close().await;
+        assert!(
+            self.unexpected.get().is_none(),
+            "unexpected fixture RPC: {:?}",
+            self.unexpected.get()
+        );
+        if let Ok((req, _)) = calls.try_recv() {
+            panic!("unchecked room fixture RPC: {}", req.method);
+        }
+    }
+}
+
+async fn start(kind: i32) -> (Client, Client, Pass, FixtureHost, Replies) {
     let db = Arc::new(Storage::open_in_memory().unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let c = own_dialog_tests::client(
@@ -31,22 +51,37 @@ async fn start(kind: i32) -> (Client, Client, Pass, syntra_net::tcp::HostHandle,
     let mut security = support::server_security();
     security.mode = secure_channel::Mode::Returning;
     security.store = Some(Arc::new(own_dialog_tests::Keys));
+    let unexpected = Arc::new(OnceLock::new());
+    let unexpected_rpc = unexpected.clone();
     let server = async {
         support::accept_with_security(listener.accept().await.unwrap().0, security, move |r, _| {
             let tx = tx.clone();
+            let unexpected = unexpected_rpc.clone();
             async move {
                 let outcome = match r.method.as_str() {
-                    accountservice::GET_SESSIONS => Outcome::Payload(
-                        p::GetSessionsResponse {
-                            sessions: vec![p::Session {
-                                id: "12345678-1234-4234-8234-123456789abc".into(),
-                                current: true,
-                                active_date: 1,
-                                ..Default::default()
-                            }],
-                        }
-                        .encode_to_vec(),
-                    ),
+                    accountservice::GET_SESSIONS => {
+                        assert!(r.payload.is_empty());
+                        Outcome::Payload(
+                            p::GetSessionsResponse {
+                                sessions: vec![p::Session {
+                                    id: "12345678-1234-4234-8234-123456789abc".into(),
+                                    current: true,
+                                    active_date: 1,
+                                    ..Default::default()
+                                }],
+                            }
+                            .encode_to_vec(),
+                        )
+                    }
+                    connectionservice::KEEP_ALIVE => {
+                        let probe = p::KeepAliveRequest::decode(r.payload.as_slice()).unwrap();
+                        Outcome::Payload(
+                            p::KeepAliveResponse {
+                                sequence: probe.sequence,
+                            }
+                            .encode_to_vec(),
+                        )
+                    }
                     messages::GET_CHATS
                     | messages::GET_CHAT_DETAILS
                     | messages::GET_ROOM_MEMBERS
@@ -58,11 +93,17 @@ async fn start(kind: i32) -> (Client, Client, Pass, syntra_net::tcp::HostHandle,
                     | channels::GET_JOIN_REQUESTS => {
                         let (reply, wait) = oneshot::channel();
                         tx.send((r, reply)).await.unwrap();
-                        wait.await.unwrap_or(Outcome::Payload(vec![]))
+                        wait.await.expect("room fixture dropped an expected reply")
                     }
-                    method => Outcome::Payload(
-                        empty_foreground_reply(method, &r.payload).unwrap_or_default(),
-                    ),
+                    method => {
+                        // A worker panic or a swallowed client error alone need
+                        // not fail the test. Check the first unexpected RPC at teardown.
+                        unexpected.get_or_init(|| method.to_owned());
+                        Outcome::Error(RpcError {
+                            code: ErrorCode::Unimplemented as i32,
+                            message: "unexpected room fixture RPC".into(),
+                        })
+                    }
                 };
                 Frame {
                     body: Some(frame::Body::Result(RpcResult {
@@ -75,7 +116,7 @@ async fn start(kind: i32) -> (Client, Client, Pass, syntra_net::tcp::HostHandle,
         .await
         .unwrap()
     };
-    let (connected, host) = tokio::join!(c.connect(), server);
+    let (connected, gateway) = tokio::join!(c.connect(), server);
     connected.unwrap();
     let startup = c.subscribe_session_state().await.unwrap();
     crate::session_review_tests::review(&startup).await;
@@ -87,16 +128,31 @@ async fn start(kind: i32) -> (Client, Client, Pass, syntra_net::tcp::HostHandle,
         incarnation: db.principal_cache_incarnation(USER).unwrap(),
     };
     pass.begin(&db).unwrap();
+    cache_room(&db, &chat(kind));
+    (
+        c,
+        reader,
+        pass,
+        FixtureHost {
+            gateway,
+            unexpected,
+        },
+        rx,
+    )
+}
+
+fn cache_room(db: &Storage, chat: &p::Chat) {
+    let id = chat.chat_id;
     db.upsert_chat(
         USER,
-        &crate::cache_projector::encode_chat_row(&chat(kind)).unwrap(),
+        &crate::cache_projector::encode_chat_row(chat).unwrap(),
     )
     .unwrap();
     db.upsert_dialog(
         USER,
         &tinkle_sdk_storage::DialogRow {
             peer_kind: "room".into(),
-            peer_id: 7,
+            peer_id: id,
             top_message: 0,
             unread_count: 0,
             read_inbox_max_id: 0,
@@ -104,7 +160,7 @@ async fn start(kind: i32) -> (Client, Client, Pass, syntra_net::tcp::HostHandle,
             pinned: false,
             proto: p::Dialog {
                 target: Some(p::Target {
-                    kind: Some(p::target::Kind::ChatId(7)),
+                    kind: Some(p::target::Kind::ChatId(id)),
                 }),
                 ..Default::default()
             }
@@ -114,7 +170,6 @@ async fn start(kind: i32) -> (Client, Client, Pass, syntra_net::tcp::HostHandle,
         },
     )
     .unwrap();
-    (c, reader, pass, host, rx)
 }
 
 fn chat(chat_type: i32) -> p::Chat {
@@ -142,6 +197,30 @@ async fn request(
 
 fn send(reply: oneshot::Sender<Outcome>, v: impl Message) {
     reply.send(Outcome::Payload(v.encode_to_vec())).unwrap();
+}
+
+#[tokio::test]
+async fn room_state_fixture_rejects_and_records_an_unexpected_rpc() {
+    let (_client, reader, _pass, host, _calls) = start(1).await;
+    let error = reader
+        .update_rpc(
+            messages::GET_HISTORY,
+            &p::GetHistoryRequest {
+                target: Some(p::Target {
+                    kind: Some(p::target::Kind::ChatId(7)),
+                }),
+                limit: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Unimplemented);
+    assert_eq!(
+        host.unexpected.get().map(String::as_str),
+        Some(messages::GET_HISTORY)
+    );
+    host.gateway.close().await;
 }
 
 fn group() -> p::GetChatDetailsResponse {
@@ -172,7 +251,8 @@ async fn room_live_leaves_and_envelopes_withdraw_before_authorized_repair() {
         } else {
             format!("type.googleapis.com/tinkle.v1.{name}")
         };
-        host.host
+        host.gateway
+            .host
             .notify(prost_types::Any { type_url, value }.encode_to_vec())
     };
     let changed = |change| {
@@ -314,7 +394,7 @@ async fn room_live_leaves_and_envelopes_withdraw_before_authorized_repair() {
     assert_eq!(sweep.turn(&reader, &pass).await.unwrap(), Status::CaughtUp);
     assert!(room.local_room_details().await.unwrap().details.is_none());
     assert!(calls.try_recv().is_err());
-    host.close().await;
+    host.close(calls).await;
 }
 
 #[tokio::test]
@@ -324,7 +404,8 @@ async fn room_changed_refreshes_only_the_matching_basic_row_before_private_detai
     let mut sweep = RoomSweep::default();
     let mut renamed = chat(1);
     renamed.title = "Renamed".into();
-    host.host
+    host.gateway
+        .host
         .notify(
             prost_types::Any {
                 type_url: "type.googleapis.com/tinkle.v1.ChatChanged".into(),
@@ -399,26 +480,47 @@ async fn room_changed_refreshes_only_the_matching_basic_row_before_private_detai
     let photo = details.photo.unwrap();
     assert_eq!((photo.photo_id, photo.main_id), (i64::MAX, 15));
     assert!(calls.try_recv().is_err());
-    host.close().await;
+    host.close(calls).await;
 }
 
 #[tokio::test]
 async fn room_state_group_live_pages_past_400_stay_partial_and_queries_are_local() {
     let (c, reader, pass, host, mut rx) = start(1).await;
+    cache_room(
+        &c.sqlite_storage().unwrap(),
+        &p::Chat {
+            chat_id: 8,
+            ..chat(1)
+        },
+    );
     let room = c.chat(ChatId::Room(7)).unwrap();
     let mut sweep = RoomSweep::default();
     assert!(room.local_room_details().await.unwrap().details.is_none());
-    for after in [0, 100, 200, 300, 400, 500] {
+    // Serve the higher room before wrapping to the lower room's next page.
+    for (id, after) in [
+        (7, 0),
+        (8, 0),
+        (7, 100),
+        (7, 200),
+        (7, 300),
+        (7, 400),
+        (7, 500),
+    ] {
         let (status, ()) = tokio::join!(sweep.turn(&reader, &pass), async {
             if after == 0 {
+                let mut details = group();
+                details.chat_details.as_mut().unwrap().chat = Some(p::Chat {
+                    chat_id: id,
+                    ..chat(1)
+                });
                 send(
                     request(
                         &mut rx,
                         messages::GET_CHAT_DETAILS,
-                        p::GetChatDetailsRequest { chat_id: 7 },
+                        p::GetChatDetailsRequest { chat_id: id },
                     )
                     .await,
-                    group(),
+                    details,
                 );
             }
             let reply = request(
@@ -426,13 +528,17 @@ async fn room_state_group_live_pages_past_400_stay_partial_and_queries_are_local
                 messages::GET_ROOM_MEMBERS,
                 p::GetRoomMembersRequest {
                     target: Some(p::RoomQueryTarget {
-                        room: Some(p::room_query_target::Room::ChatId(7)),
+                        room: Some(p::room_query_target::Room::ChatId(id)),
                     }),
                     after_user_id: after,
                     limit: 100,
                 },
             )
             .await;
+            if id == 8 {
+                send(reply, p::GetRoomMembersResponse::default());
+                return;
+            }
             send(
                 reply,
                 p::GetRoomMembersResponse {
@@ -449,6 +555,7 @@ async fn room_state_group_live_pages_past_400_stay_partial_and_queries_are_local
         });
         assert!(matches!(status, Ok(Status::CatchingUp)));
     }
+    assert_eq!(sweep.turn(&reader, &pass).await.unwrap(), Status::CaughtUp);
     let detail = room.local_room_details().await.unwrap().details.unwrap();
     assert_eq!(detail.viewer.unwrap().role, RoomRole::Owner);
     assert_eq!(detail.ttl_seconds, Some(300));
@@ -489,7 +596,7 @@ async fn room_state_group_live_pages_past_400_stay_partial_and_queries_are_local
         .changed(7);
     assert!(room.local_room_details().await.unwrap().details.is_none());
     assert!(rx.try_recv().is_err());
-    host.close().await;
+    host.close(rx).await;
 }
 
 fn user(id: i64) -> Option<p::User> {
@@ -504,6 +611,78 @@ fn user(id: i64) -> Option<p::User> {
 
 #[tokio::test]
 async fn room_state_channel_exact_viewer_restricted_filter_and_join_requests() {
+    async fn channel_pages(rx: &mut Replies, offset: i32) {
+        // Banned finishes in one page. Later turns must not query it again while
+        // continuing the All and join-request selectors independently.
+        let filters: &[_] = if offset == 0 {
+            &[Filter::All, Filter::Banned]
+        } else {
+            &[Filter::All]
+        };
+        for &filter in filters {
+            let (count, row) = if filter == Filter::All {
+                (
+                    2,
+                    p::ChannelParticipant {
+                        user: user(8 + i64::from(offset)),
+                        role: Role::Member as i32,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                (
+                    1,
+                    p::ChannelParticipant {
+                        user: user(10),
+                        role: Role::Banned as i32,
+                        banned_rights: Some(p::ChatBannedRights {
+                            send_media: true,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+            };
+            send(
+                request(
+                    rx,
+                    channels::GET_PARTICIPANTS,
+                    p::GetParticipantsRequest {
+                        channel_id: 7,
+                        filter: filter as i32,
+                        query: None,
+                        offset,
+                        limit: 100,
+                    },
+                )
+                .await,
+                p::GetParticipantsResponse {
+                    participants: vec![row],
+                    count,
+                },
+            );
+        }
+        send(
+            request(
+                rx,
+                channels::GET_JOIN_REQUESTS,
+                p::GetJoinRequestsRequest {
+                    channel_id: 7,
+                    offset,
+                    limit: 100,
+                },
+            )
+            .await,
+            p::GetJoinRequestsResponse {
+                requests: vec![p::ChannelJoinRequest {
+                    user: user(88 + i64::from(offset)),
+                    date: None,
+                }],
+                count: 2,
+            },
+        );
+    }
+
     let (c, reader, pass, host, mut rx) = start(2).await;
     let room = c.chat(ChatId::Room(7)).unwrap();
     let mut sweep = RoomSweep::default();
@@ -583,64 +762,12 @@ async fn room_state_channel_exact_viewer_restricted_filter_and_join_requests() {
                 }),
             },
         );
-        for filter in [Filter::All, Filter::Banned] {
-            let row = if filter == Filter::All {
-                p::ChannelParticipant {
-                    user: user(8),
-                    role: Role::Member as i32,
-                    ..Default::default()
-                }
-            } else {
-                p::ChannelParticipant {
-                    user: user(9),
-                    role: Role::Banned as i32,
-                    banned_rights: Some(p::ChatBannedRights {
-                        send_media: true,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }
-            };
-            send(
-                request(
-                    &mut rx,
-                    channels::GET_PARTICIPANTS,
-                    p::GetParticipantsRequest {
-                        channel_id: 7,
-                        filter: filter as i32,
-                        query: None,
-                        offset: 0,
-                        limit: 100,
-                    },
-                )
-                .await,
-                p::GetParticipantsResponse {
-                    participants: vec![row],
-                    count: 1,
-                },
-            );
-        }
-        send(
-            request(
-                &mut rx,
-                channels::GET_JOIN_REQUESTS,
-                p::GetJoinRequestsRequest {
-                    channel_id: 7,
-                    offset: 0,
-                    limit: 100,
-                },
-            )
-            .await,
-            p::GetJoinRequestsResponse {
-                requests: vec![p::ChannelJoinRequest {
-                    user: user(88),
-                    date: None,
-                }],
-                count: 1,
-            },
-        );
+        channel_pages(&mut rx, 0).await;
     });
     assert!(matches!(result, Ok(Status::CatchingUp)));
+    let (result, ()) = tokio::join!(sweep.turn(&reader, &pass), channel_pages(&mut rx, 1));
+    assert_eq!(result.unwrap(), Status::CatchingUp);
+    assert_eq!(sweep.turn(&reader, &pass).await.unwrap(), Status::CaughtUp);
     let d = room.local_room_details().await.unwrap().details.unwrap();
     assert_eq!(d.about.as_deref(), Some("channel description"));
     assert!(d.viewer.unwrap().admin_rights.unwrap().manage_participants);
@@ -652,11 +779,27 @@ async fn room_state_channel_exact_viewer_restricted_filter_and_join_requests() {
         .local_room_members(Members::Restricted, None, 5)
         .await
         .unwrap();
+    assert_eq!(banned.coverage, LocalCoverage::Complete);
     assert!(banned.members[0].channel_restrictions.unwrap().send_media);
+    let all = room
+        .local_room_members(Members::All, None, 5)
+        .await
+        .unwrap();
+    assert_eq!(all.coverage, LocalCoverage::Partial);
+    assert!(all.next.is_none());
+    assert_eq!(
+        all.members
+            .iter()
+            .map(|row| row.user_id)
+            .collect::<Vec<_>>(),
+        [8, 9]
+    );
     let page = room.local_join_requests(None, 5).await.unwrap();
-    assert_eq!(page.coverage, LocalCoverage::Complete);
-    assert_eq!(page.requests[0].user_id, 88);
-    assert_eq!(page.requests[0].name, None);
+    assert_eq!(page.coverage, LocalCoverage::Partial);
+    assert!(page.next.is_none());
+    let request_ids: Vec<_> = page.requests.iter().map(|row| row.user_id).collect();
+    assert_eq!(request_ids, [88, 89]);
+    assert!(page.requests.iter().all(|row| row.name.is_none()));
     reader
         .call_generation
         .as_ref()
@@ -672,7 +815,7 @@ async fn room_state_channel_exact_viewer_restricted_filter_and_join_requests() {
         LocalCoverage::Unknown
     );
     assert!(rx.try_recv().is_err());
-    host.close().await;
+    host.close(rx).await;
 }
 
 #[tokio::test]
@@ -704,7 +847,7 @@ async fn room_state_rejects_wrong_kind_and_withdrawal_during_read() {
         assert!(result.is_ok());
         assert!(room.local_room_details().await.unwrap().details.is_none());
     }
-    host.close().await;
+    host.close(rx).await;
 }
 
 #[tokio::test]
@@ -762,7 +905,7 @@ async fn room_state_cancelled_claim_and_denied_roster_never_prove_empty() {
         .is_none());
     assert!(room.set_history_ttl(0).await.is_err());
     assert!(rx.try_recv().is_err());
-    host.close().await;
+    host.close(rx).await;
 }
 
 #[tokio::test]
@@ -844,7 +987,7 @@ async fn room_state_ordinary_viewer_skips_both_privileged_channel_reads() {
         LocalCoverage::Unknown
     );
     assert!(rx.try_recv().is_err());
-    host.close().await;
+    host.close(rx).await;
 }
 
 #[tokio::test]
@@ -981,12 +1124,12 @@ async fn channel_denial_malformed_pages_and_conflicting_actor_never_prove_member
         }
         assert!(calls.try_recv().is_err());
     }
-    host.close().await;
+    host.close(calls).await;
 }
 
 #[tokio::test]
 async fn room_state_replacement_retires_a_local_cursor() {
-    let (c, _reader, _pass, host, _rx) = start(1).await;
+    let (c, _reader, _pass, host, rx) = start(1).await;
     let seed = || RoomProjection {
         chat: chat(1),
         ttl: Some(0),
@@ -1037,7 +1180,7 @@ async fn room_state_replacement_retires_a_local_cursor() {
             .coverage,
         LocalCoverage::Unknown
     );
-    host.close().await;
+    host.close(rx).await;
 }
 
 #[tokio::test]
@@ -1119,13 +1262,13 @@ async fn room_state_added_without_dialog_requires_exact_read_and_removal_vetoes_
         Ok(Status::CaughtUp)
     ));
     assert!(rx.try_recv().is_err());
-    host.close().await;
+    host.close(rx).await;
 }
 
 #[tokio::test]
 async fn room_state_committed_withdrawal_fences_selected_row_and_wakes_observer() {
     use crate::client::self_profile::ACCOUNT_SCOPE_HOLD;
-    let (c, _reader, pass, host, _rx) = start(1).await;
+    let (c, _reader, pass, host, rx) = start(1).await;
     let observer = c.subscribe_chat_revisions(42).await.unwrap();
     let before = observer.next().await.unwrap().unwrap().revision;
     RoomProjection {
@@ -1171,7 +1314,7 @@ async fn room_state_committed_withdrawal_fences_selected_row_and_wakes_observer(
     let hidden = room.local_room_details().await.unwrap();
     assert!(next > visible && hidden.revision == next && hidden.details.is_none());
     observer.stop();
-    host.close().await;
+    host.close(rx).await;
 }
 
 #[tokio::test]
@@ -1252,13 +1395,13 @@ async fn room_action_rechecks_the_selected_actor_after_initialization() {
         }
     }
     assert!(rx.try_recv().is_err());
-    host.close().await;
+    host.close(rx).await;
 }
 
 #[tokio::test]
 async fn room_state_pagination_and_held_results_ignore_another_room_commit() {
     use crate::client::self_profile::ACCOUNT_SCOPE_HOLD;
-    let (c, _reader, _pass, host, _rx) = start(1).await;
+    let (c, _reader, _pass, host, rx) = start(1).await;
     let seed = |chat_id| RoomProjection {
         chat: p::Chat { chat_id, ..chat(1) },
         ttl: Some(0),
@@ -1310,7 +1453,54 @@ async fn room_state_pagination_and_held_results_ignore_another_room_commit() {
         .local_room_members(Members::All, Some(next), 1)
         .await
         .is_err());
-    host.close().await;
+    host.close(rx).await;
+}
+
+#[test]
+fn room_state_global_invalidation_drops_stale_reads_but_keeps_routes() {
+    use p::update::Change;
+
+    let hint = |change| p::Update {
+        change: Some(change),
+    };
+    let demand = crate::chats::RoomDemand::default();
+    let subject = |user_id| {
+        hint(Change::ChatMemberPermissionsChanged(
+            p::ChatMemberPermissionsChanged {
+                chat_id: 7,
+                user_id,
+            },
+        ))
+    };
+    demand.hints(&[
+        hint(Change::ChatChanged(p::ChatChanged { chat_id: 7 })),
+        subject(19),
+    ]);
+    assert!(demand.flushed(demand.batch().unwrap().epoch));
+    let old = demand.reads(7).unwrap();
+    assert!(old.basic && old.subjects.contains(&19));
+
+    demand.hints(&[
+        hint(Change::ChatRemoved(p::ChatRemoved { chat_id: 6 })),
+        hint(Change::ChatAdded(p::ChatAdded {
+            chat: Some(p::Chat {
+                chat_id: 8,
+                ..chat(1)
+            }),
+        })),
+    ]);
+    let stale_epoch = demand.batch().unwrap().epoch;
+    demand.invalidate_all();
+    assert!(!demand.flushed(stale_epoch));
+    assert!(demand.visible(7).is_none());
+    demand.hints(&[subject(20)]);
+    let reset = demand.batch().unwrap();
+    assert!(reset.ids().is_none() && !reset.overflow);
+    assert_eq!(reset.routes, [(6, 0), (8, 1)].into_iter().collect());
+    assert!(demand.flushed(reset.epoch));
+    let fresh = demand.reads(7).unwrap();
+    assert!(!fresh.basic);
+    assert_eq!(fresh.subjects.into_iter().collect::<Vec<_>>(), [20]);
 }
 
 #[tokio::test]
@@ -1357,7 +1547,7 @@ async fn room_state_capacity_counts_distinct_changes_and_overflow_starts_discove
         Ok(Status::CaughtUp)
     ));
     assert!(rx.try_recv().is_err());
-    host.close().await;
+    host.close(rx).await;
 }
 
 #[tokio::test]
@@ -1395,5 +1585,5 @@ async fn room_state_rejects_out_of_range_group_ttl_and_invalid_photo_identities(
         assert!(room.local_room_details().await.unwrap().details.is_none());
         assert!(rx.try_recv().is_err());
     }
-    host.close().await;
+    host.close(rx).await;
 }

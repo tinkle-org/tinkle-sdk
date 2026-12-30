@@ -214,6 +214,35 @@ class NativeCoverageTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     audit['source_audit'](ledger)
 
+    def test_community_candidates_must_dispatch_their_ledger_rpc(self):
+        ledger = audit['SDK']['check']()
+        for service, changes in [
+            ('Channels', {'ToggleParticipantsHidden': 'Chat.setPreHistoryHidden',
+                          'TogglePreHistoryHidden': 'Chat.setParticipantsHidden'}),
+            ('Channels', {'EditTitle': 'Chat.setGroupDescription'}),
+            ('Bots', {'SetCommands': 'clearBotCommands', 'ClearCommands': 'setBotCommands'}),
+        ]:
+            methods = '|'.join(changes)
+            with (self.subTest(service=service, methods=methods),
+                  patch.dict(audit['ROOM_COMMANDS'][service], changes),
+                  patch.dict(audit['CANDIDATES'][service], changes),
+                  self.assertRaisesRegex(ValueError, f'wrong community delegate: {service}/(?:{methods}) ->')):
+                audit['source_audit'](ledger)
+
+        # renameRoom still delegates correctly through FFI, but loses its channel dispatch.
+        read = Path.read_text
+        target = ROOT / 'crates/tinkle-sdk/src/chats/room_commands.rs'
+        original = '.edit_title(p::EditTitleRequest {\n                channel_id: id,\n                title,\n            })'
+        self.assertIn(original, read(target))
+
+        def changed(path):
+            text = read(path)
+            return text.replace(original, '.leave_channel(p::LeaveChannelRequest { channel_id: id })', 1) if path == target else text
+
+        with patch.object(Path, 'read_text', changed):
+            with self.assertRaisesRegex(ValueError, 'wrong community delegate: Channels/EditTitle'):
+                audit['source_audit'](ledger)
+
     def test_retired_page_exports_and_historical_graph_are_independent(self):
         read = Path.read_text
         target = ROOT / 'bindings/tinkle-sdk-ffi/src/chats.rs'

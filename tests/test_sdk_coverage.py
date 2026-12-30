@@ -327,9 +327,11 @@ class CoverageTests(unittest.TestCase):
         read = Path.read_text
         for file, guard in [
             ('chats/room_commands', 'latest.viewer != basis.viewer'),
-            ('chats/room/local', 'before != lease()'),
+            ('chats/room/local', 'before != current.as_ref().and_then(|(_, lease)| *lease)'),
             ('updates/room_state', 'self.confirm_route(kind).await?'),
-            ('updates/bots/display', 'scope.local(db, key)'),
+            ('updates/bots/display', 'query_scope.local(db, key)'),
+            ('updates/bots/display', '!same_scope(&scope_for(&caller, user)?, &scope)'),
+            ('updates/bots/display', 'scope_for(&caller, user).is_ok_and(|active| same_scope(&active, &expected))'),
             ('updates/bots/display_tests', 'c.allow_bot_messages(72)'),
         ]:
             target = sdk / f'src/{file}.rs'

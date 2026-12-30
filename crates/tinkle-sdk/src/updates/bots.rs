@@ -272,8 +272,10 @@ pub(super) async fn rebuild(
 
 // Do not expose the old row while SQLite withdrawal waits for its lock. If
 // cancelled or unsuccessful, no exact retirement proof exists for this session.
-struct Withdrawal<'a> {
+pub(super) struct Withdrawal<'a> {
     generation: &'a crate::liveness::LiveGeneration,
+    requests: Requests,
+    invalidate: bool,
     exact: bool,
 }
 
@@ -288,58 +290,73 @@ impl Drop for Withdrawal<'_> {
     }
 }
 
-pub(super) async fn withdraw(
-    client: &Client,
-    pass: &Pass,
-    pos: Position,
-    entries: &[p::Update],
-) -> Result<Position, TinkleError> {
-    let mut requests = Requests::default();
-    let mut invalidate = false;
-    for change in entries.iter().filter_map(|u| u.change.as_ref()) {
-        // Page::project rejects malformed siblings after valid withdrawals.
-        match change {
-            Change::BotCommandsChanged(_)
-            | Change::BotLaunchTargetChanged(_)
-            | Change::BotChanged(_)
-            | Change::BotPermissionsChanged(_) => {
-                invalidate |= requests.add(change, &pass.principal).is_err();
+impl<'a> Withdrawal<'a> {
+    /// Fence a decoded poll batch before signaling display demand or awaiting other domains.
+    pub(super) fn begin(
+        generation: &'a crate::liveness::LiveGeneration,
+        pass: &Pass,
+        entries: &[p::Update],
+    ) -> Option<Self> {
+        let mut requests = Requests::default();
+        let mut invalidate = false;
+        for change in entries.iter().filter_map(|u| u.change.as_ref()) {
+            // Page::project rejects malformed siblings after valid withdrawals.
+            match change {
+                Change::BotCommandsChanged(_)
+                | Change::BotLaunchTargetChanged(_)
+                | Change::BotChanged(_)
+                | Change::BotPermissionsChanged(_) => {
+                    invalidate |= requests.add(change, &pass.principal).is_err();
+                }
+                // Never infer that a blocked peer is a bot or dispatch a lookup.
+                Change::PeerBlockChanged(_) | Change::ReconciliationRequired(_) => {
+                    invalidate = true
+                }
+                _ => {}
             }
-            // Never infer that a blocked peer is a bot or dispatch a lookup.
-            Change::PeerBlockChanged(_) | Change::ReconciliationRequired(_) => invalidate = true,
-            _ => {}
         }
+        if !invalidate && requests.0.is_empty() {
+            return None;
+        }
+        generation.bot_writers.fetch_add(1, Ordering::SeqCst);
+        let withdrawal = Self {
+            generation,
+            requests,
+            invalidate,
+            exact: false,
+        };
+        generation.bot_settings.fetch_add(1, Ordering::SeqCst);
+        generation.bot_demand.hints(entries);
+        Some(withdrawal)
     }
-    if !invalidate && requests.0.is_empty() {
-        return Ok(pos);
+
+    pub(super) async fn apply(
+        mut self,
+        client: &Client,
+        pass: &Pass,
+        pos: Position,
+    ) -> Result<Position, TinkleError> {
+        if self.requests.0.is_empty() {
+            return Ok(pos);
+        }
+        let id = owner(client, pass)?;
+        let deployment = client.recipient_deployment().await?;
+        let keys = Keys::new(client, pass, &deployment).await?;
+        let selectors = self
+            .requests
+            .0
+            .iter()
+            .map(|r| keys.selector(r))
+            .collect::<Result<_, _>>()?;
+        let caller = client.background_clone();
+        let pos = client
+            .cloud_db(move |db| {
+                pos.withdraw_bots(db, selectors, || caller.check_owner_read(Some(id)).is_ok())
+            })
+            .await?;
+        self.exact = !self.invalidate;
+        Ok(pos)
     }
-    let generation = client.call_generation.as_ref().ok_or_else(invalid)?;
-    generation.bot_demand.hints(entries);
-    generation.bot_writers.fetch_add(1, Ordering::SeqCst);
-    let mut withdrawal = Withdrawal {
-        generation,
-        exact: false,
-    };
-    generation.bot_settings.fetch_add(1, Ordering::SeqCst);
-    if requests.0.is_empty() {
-        return Ok(pos);
-    }
-    let id = owner(client, pass)?;
-    let deployment = client.recipient_deployment().await?;
-    let keys = Keys::new(client, pass, &deployment).await?;
-    let selectors = requests
-        .0
-        .iter()
-        .map(|r| keys.selector(r))
-        .collect::<Result<_, _>>()?;
-    let caller = client.background_clone();
-    let pos = client
-        .cloud_db(move |db| {
-            pos.withdraw_bots(db, selectors, || caller.check_owner_read(Some(id)).is_ok())
-        })
-        .await?;
-    withdrawal.exact = !invalidate;
-    Ok(pos)
 }
 
 struct Reader<'a> {

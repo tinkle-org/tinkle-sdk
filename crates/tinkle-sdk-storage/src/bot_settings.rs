@@ -5,29 +5,65 @@ use StorageError::CacheScopeChanged;
 
 pub const MAX_WATCHES: usize = 1024;
 
+const COLUMNS: &str = "principal TEXT NOT NULL, account TEXT NOT NULL, bot INTEGER NOT NULL,
+    recipient INTEGER NOT NULL, selector BLOB NOT NULL CHECK(length(selector)=32),
+    recovery BLOB CHECK(length(recovery)=156), value BLOB CHECK(length(value) BETWEEN 68 AND 131140),
+    session BLOB CHECK(length(session)=16)";
+const COLUMN_NAMES: &str = "principal,account,bot,recipient,selector,recovery,value,session";
+const SCOPED_KEY: &str = "principal,account,bot,recipient,selector";
+const DRAFT_KEY: &str = "principal,account,selector";
+const TRIGGERS: &str = "
+    CREATE TRIGGER IF NOT EXISTS bot_clear_insert AFTER INSERT ON cache_incarnations BEGIN
+        DELETE FROM bot_settings_v1 WHERE principal=NEW.principal;
+    END;
+    CREATE TRIGGER IF NOT EXISTS bot_clear_update AFTER UPDATE OF incarnation ON cache_incarnations BEGIN
+        DELETE FROM bot_settings_v1 WHERE principal=NEW.principal;
+    END;
+    CREATE TRIGGER IF NOT EXISTS bot_display_insert AFTER INSERT ON bot_settings_v1 BEGIN
+        INSERT INTO display_revisions_v1 VALUES(NEW.principal,1)
+        ON CONFLICT(principal) DO UPDATE SET revision=revision+1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS bot_display_update AFTER UPDATE OF value ON bot_settings_v1 BEGIN
+        INSERT INTO display_revisions_v1 VALUES(NEW.principal,1)
+        ON CONFLICT(principal) DO UPDATE SET revision=revision+1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS bot_display_delete AFTER DELETE ON bot_settings_v1
+    WHEN OLD.value IS NOT NULL BEGIN
+        INSERT INTO display_revisions_v1 VALUES(OLD.principal,1)
+        ON CONFLICT(principal) DO UPDATE SET revision=revision+1;
+    END;";
+
 pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS bot_settings_v1(
-            principal TEXT NOT NULL, account TEXT NOT NULL, bot INTEGER NOT NULL,
-            recipient INTEGER NOT NULL, selector BLOB NOT NULL CHECK(length(selector)=32),
-            recovery BLOB CHECK(length(recovery)=156), value BLOB CHECK(length(value) BETWEEN 68 AND 131140),
-            session BLOB CHECK(length(session)=16),
-            PRIMARY KEY(principal,account,selector));
-         CREATE TRIGGER IF NOT EXISTS bot_clear_insert AFTER INSERT ON cache_incarnations BEGIN
-            DELETE FROM bot_settings_v1 WHERE principal=NEW.principal;
-         END;
-         CREATE TRIGGER IF NOT EXISTS bot_clear_update AFTER UPDATE OF incarnation ON cache_incarnations BEGIN
-            DELETE FROM bot_settings_v1 WHERE principal=NEW.principal;
-         END;
-         CREATE TRIGGER IF NOT EXISTS bot_display_insert AFTER INSERT ON bot_settings_v1 BEGIN
-            INSERT INTO display_revisions_v1 VALUES(NEW.principal,1)
-            ON CONFLICT(principal) DO UPDATE SET revision=revision+1;
-         END;
-         CREATE TRIGGER IF NOT EXISTS bot_display_update AFTER UPDATE OF value ON bot_settings_v1 BEGIN
-            INSERT INTO display_revisions_v1 VALUES(NEW.principal,1)
-            ON CONFLICT(principal) DO UPDATE SET revision=revision+1;
-         END;"
+    let (columns, key, count): (Option<String>, Option<String>, i64) = tx.query_row(
+        "SELECT group_concat(name ORDER BY cid),
+                group_concat(CASE WHEN pk>0 THEN name END ORDER BY pk), count(*)
+         FROM pragma_table_info('bot_settings_v1')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
+    match (columns.as_deref(), key.as_deref(), count) {
+        (Some(COLUMN_NAMES), Some(SCOPED_KEY), 8) => {}
+        (Some(COLUMN_NAMES), Some(DRAFT_KEY), 8) => {
+            // Preserve watch ordering, and remove the triggers on the other table
+            // so SQLite can validate the schema during the rename.
+            tx.execute_batch(&format!(
+                "CREATE TABLE bot_settings_v1_upgrade({COLUMNS}, PRIMARY KEY({SCOPED_KEY}));
+                 INSERT INTO bot_settings_v1_upgrade(rowid,{COLUMN_NAMES})
+                 SELECT rowid,{COLUMN_NAMES} FROM bot_settings_v1;
+                 DROP TRIGGER IF EXISTS bot_clear_insert;
+                 DROP TRIGGER IF EXISTS bot_clear_update;
+                 DROP TABLE bot_settings_v1;
+                 ALTER TABLE bot_settings_v1_upgrade RENAME TO bot_settings_v1;"
+            ))?;
+        }
+        (None, None, 0) if !tx.table_exists(None, "bot_settings_v1")? => {
+            tx.execute_batch(&format!(
+                "CREATE TABLE bot_settings_v1({COLUMNS}, PRIMARY KEY({SCOPED_KEY}));"
+            ))?;
+        }
+        _ => return Err(StorageError::Corrupt("invalid bot settings schema".into())),
+    }
+    tx.execute_batch(TRIGGERS)?;
     Ok(())
 }
 
@@ -35,11 +71,7 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn bot_settings_commit_watch_and_wipe_are_scoped() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bots.sqlite");
-        let db = Storage::open(path.to_str().unwrap()).unwrap();
+    fn begin(db: &Storage) -> (Scope, cloud::Pass) {
         let scope = Scope {
             principal: "user:42".into(),
             account: "a".into(),
@@ -51,7 +83,16 @@ mod tests {
             id: 17,
             incarnation: 0,
         };
-        pass.begin(&db).unwrap();
+        pass.begin(db).unwrap();
+        (scope, pass)
+    }
+
+    #[test]
+    fn bot_settings_commit_watch_and_wipe_are_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bots.sqlite");
+        let db = Storage::open(path.to_str().unwrap()).unwrap();
+        let (scope, pass) = begin(&db);
         let key = Selector {
             bot: 72,
             recipient: true,
@@ -108,6 +149,183 @@ mod tests {
             .publish(&db, &pass, vec![(key, vec![5; 69])], None, || true)
             .is_err());
     }
+
+    #[test]
+    fn bot_settings_keep_equal_fingerprints_in_distinct_bots_and_lanes() {
+        let db = Storage::open_in_memory().unwrap();
+        let (scope, pass) = begin(&db);
+        let keys = [(72, false), (73, false), (72, true)].map(|(bot, recipient)| Selector {
+            bot,
+            recipient,
+            fingerprint: [1; 32],
+        });
+        let watches = keys
+            .into_iter()
+            .zip(1..)
+            .map(|(key, marker)| (key, vec![marker; 156]))
+            .collect::<Vec<_>>();
+        scope.remember(&db, watches.clone(), || true).unwrap();
+        let rows = keys
+            .into_iter()
+            .zip(4..)
+            .map(|(key, marker)| (key, vec![marker; 69]))
+            .collect::<Vec<_>>();
+        scope
+            .publish(&db, &pass, rows.clone(), None, || true)
+            .unwrap();
+        for (key, value) in rows {
+            assert_eq!(scope.local(&db, key).unwrap().1, Some(value));
+        }
+        let recovered = scope.withdraw(&db, &pass, vec![], || true).unwrap();
+        assert_eq!(recovered.len(), watches.len());
+        assert!(watches.iter().all(|row| recovered.contains(row)));
+    }
+
+    #[test]
+    fn bot_settings_ownership_prune_advances_revision_only_for_visible_rows() {
+        let db = Storage::open_in_memory().unwrap();
+        let (scope, pass) = begin(&db);
+        let key = Selector {
+            bot: 72,
+            recipient: false,
+            fingerprint: [1; 32],
+        };
+        let hidden = Selector { bot: 73, ..key };
+        scope
+            .remember(&db, vec![(hidden, vec![4; 156])], || true)
+            .unwrap();
+        scope
+            .publish(&db, &pass, vec![(key, vec![5; 69])], None, || true)
+            .unwrap();
+        let visible = scope.local(&db, key).unwrap();
+        assert_eq!(visible.1, Some(vec![5; 69]));
+        scope
+            .publish(&db, &pass, vec![], Some(vec![72]), || true)
+            .unwrap();
+        assert_eq!(scope.local(&db, key).unwrap(), visible);
+        scope
+            .publish(&db, &pass, vec![], Some(vec![]), || true)
+            .unwrap();
+        let (revision, value) = scope.local(&db, key).unwrap();
+        assert!(revision > visible.0);
+        assert!(value.is_none());
+    }
+
+    #[test]
+    fn bot_settings_migrate_draft_v14_without_losing_rows_or_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old-bots.sqlite");
+        let path = path.to_str().unwrap();
+        let db = Storage::open(path).unwrap();
+        let (scope, pass) = begin(&db);
+        let identity = db.authored_cache_identity().unwrap();
+        let key = Selector {
+            bot: 72,
+            recipient: false,
+            fingerprint: [1; 32],
+        };
+        let target = "target:user:7";
+        db.save_checkpoint(&scope.principal, target, 19).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute_batch(&format!(
+                "DROP TABLE bot_settings_v1;
+                 CREATE TABLE bot_settings_v1({COLUMNS}, PRIMARY KEY({DRAFT_KEY}));
+                 {TRIGGERS}
+                 DROP TRIGGER bot_display_delete;
+                 INSERT INTO cache_incarnations VALUES('user:43',1);
+                 CREATE TRIGGER stop_bot_upgrade BEFORE UPDATE ON meta
+                 WHEN NEW.key='schema_version'
+                 BEGIN SELECT RAISE(ABORT,'interrupted bot upgrade'); END;"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_settings_v1(rowid,principal,account,bot,recipient,selector,recovery,value,session)
+                 VALUES(17,?,?,?,?,?,?,?,?)",
+                params![
+                    scope.principal,
+                    scope.account,
+                    key.bot,
+                    key.recipient,
+                    key.fingerprint,
+                    vec![4u8; 156],
+                    vec![5u8; 69],
+                    scope.session.to_be_bytes(),
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_settings_v1
+                 SELECT 'user:43',account,bot,recipient,selector,recovery,value,session
+                 FROM bot_settings_v1 WHERE rowid=17",
+                [],
+            )
+            .unwrap();
+        }
+        let before = scope.local(&db, key).unwrap();
+        drop(db);
+        let reopen = || Storage::open_existing(path, &identity);
+        assert!(matches!(
+            reopen(),
+            Err(StorageError::Unavailable(message)) if message == "interrupted bot upgrade"
+        ));
+        {
+            let conn = Connection::open(path).unwrap();
+            let pk: i64 = conn
+                .query_row(
+                    "SELECT pk FROM pragma_table_info('bot_settings_v1') WHERE name='selector'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pk, 3);
+            assert!(!conn.table_exists(None, "bot_settings_v1_upgrade").unwrap());
+            conn.execute_batch("DROP TRIGGER stop_bot_upgrade").unwrap();
+        }
+
+        let db = reopen().unwrap();
+        assert_eq!(scope.local(&db, key).unwrap(), before);
+        assert_eq!(before.1, Some(vec![5; 69]));
+        assert_eq!(
+            db.load_checkpoint(&scope.principal, target).unwrap(),
+            Some(19)
+        );
+        let recovered = scope.withdraw(&db, &pass, vec![], || true).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered.contains(&(key, vec![4; 156])));
+        let conn = db.lock().unwrap();
+        let rowid: i64 = conn
+            .query_row(
+                "SELECT rowid FROM bot_settings_v1 WHERE principal='user:42'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rowid, 17);
+        conn.execute_batch(
+            "INSERT INTO cache_incarnations VALUES('user:42',1);
+             UPDATE cache_incarnations SET incarnation=2 WHERE principal='user:43';",
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM bot_settings_v1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn bot_settings_install_refuses_unknown_layouts() {
+        for tail in [
+            "PRIMARY KEY(principal,selector)",
+            "extra BLOB, PRIMARY KEY(principal,account,selector)",
+        ] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(&format!("CREATE TABLE bot_settings_v1({COLUMNS}, {tail});"))
+                .unwrap();
+            assert!(matches!(install(&tx), Err(StorageError::Corrupt(_))));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -142,13 +360,13 @@ impl Scope {
         let value = tx
             .query_row(
                 "SELECT value FROM bot_settings_v1 WHERE principal=? AND account=?
-             AND selector=? AND bot=? AND recipient=? AND session=? AND value IS NOT NULL",
+             AND bot=? AND recipient=? AND selector=? AND session=? AND value IS NOT NULL",
                 params![
                     self.principal,
                     self.account,
-                    key.fingerprint,
                     key.bot,
                     key.recipient,
+                    key.fingerprint,
                     self.session.to_be_bytes(),
                 ],
                 |r| r.get(0),
@@ -182,7 +400,8 @@ impl Scope {
         for (s, recovery) in watches {
             tx.execute(
                 "INSERT INTO bot_settings_v1 VALUES(?,?,?,?,?,?,NULL,NULL)
-                ON CONFLICT DO UPDATE SET recovery=excluded.recovery,value=NULL,session=NULL",
+                ON CONFLICT(principal,account,bot,recipient,selector)
+                DO UPDATE SET recovery=excluded.recovery,value=NULL,session=NULL",
                 params![
                     self.principal,
                     self.account,
@@ -288,7 +507,8 @@ impl Scope {
         for (s, value) in rows {
             tx.execute(
                 "INSERT INTO bot_settings_v1 VALUES(?,?,?,?,?,NULL,?,?)
-                ON CONFLICT DO UPDATE SET value=excluded.value,session=excluded.session",
+                ON CONFLICT(principal,account,bot,recipient,selector)
+                DO UPDATE SET value=excluded.value,session=excluded.session",
                 params![
                     self.principal,
                     self.account,

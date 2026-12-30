@@ -206,6 +206,7 @@ impl Reader<'_> {
         };
         let r: p::GetRoomMembersResponse = self.read(messages::GET_ROOM_MEMBERS, &req).await?;
         tinkle_sdk_schema::room_queries::validate_members_page(&req, &r).map_err(|_| invalid())?;
+        // A terminal continuation proves only the end of that live suffix.
         list.complete = list.next == 0 && r.next_after_user_id == 0;
         for v in r.members {
             let mut row = group_row(v, room.chat.owner_id);
@@ -294,6 +295,7 @@ impl Reader<'_> {
         {
             return Err(invalid());
         }
+        // The live count covers this page's cut, not the accumulated prefix.
         list.complete = offset == 0 && end == count;
         list.rows.extend(rows);
         list.rows.truncate(MAX_ROWS);

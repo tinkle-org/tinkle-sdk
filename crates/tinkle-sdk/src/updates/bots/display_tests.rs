@@ -70,6 +70,88 @@ fn hint_bursts_keep_distinct_overrides_and_never_silently_claim_complete_coverag
     assert_eq!(*demand.pending.lock().unwrap(), batch);
 }
 
+#[tokio::test]
+async fn polled_bot_hint_fences_reads_before_a_sibling_waits_for_sqlite() {
+    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (c, mut server) = own_dialog_tests::connected(db.clone()).await;
+    let reader = c.own_dialog_scope(42).await.unwrap();
+    let pass = Pass {
+        principal: "user:42".into(),
+        id: 23,
+        incarnation: db.principal_cache_incarnation("user:42").unwrap(),
+    };
+    pass.begin(&db).unwrap();
+    for transition in [Transition::Cut(b"cut"), Transition::Scanned] {
+        reader
+            .position(&pass)
+            .await
+            .unwrap()
+            .commit(&db, transition, || true)
+            .unwrap();
+    }
+    let g = c.session_generation().unwrap();
+    let serial = g.bot_demand.serial.load(Ordering::SeqCst);
+    let revision = g.bot_settings.load(Ordering::SeqCst);
+    let hint = p::Update {
+        change: Some(Change::BotLaunchTargetChanged(p::BotLaunchTargetChanged {
+            bot_id: 72,
+            user_id: i64::MAX,
+        })),
+    };
+    let (step, ()) = tokio::join!(reader.update_step(&pass, false), async {
+        let reply = server
+            .request(
+                LIST_UPDATES,
+                p::ListUpdatesRequest {
+                    after_checkpoint: b"cut".as_slice().into(),
+                    limit: LIMIT,
+                },
+            )
+            .await;
+        let _gate = c.checkpoint_save.lock().await;
+        reply
+            .send(Outcome::Payload(
+                p::ListUpdatesResponse {
+                    result: Some(p::list_updates_response::Result::Complete(p::UpdateBatch {
+                        updates: vec![
+                            hint.clone(),
+                            p::Update {
+                                change: Some(Change::ConversationAccessChanged(
+                                    p::ConversationAccessChanged {
+                                        target: Some(parse_target_key("target:room:7").unwrap()),
+                                    },
+                                )),
+                            },
+                        ],
+                        // Reject the page after independent withdrawals, without private readback.
+                        next_state: Some(p::UpdateState {
+                            checkpoint: b"cut".as_slice().into(),
+                        }),
+                    })),
+                }
+                .encode_to_vec(),
+            ))
+            .unwrap();
+        timeout(PAGE_TIME, async {
+            while g.bot_demand.serial.load(Ordering::SeqCst) == serial {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(g.bot_writers.load(Ordering::SeqCst), 1);
+        assert_eq!(g.bot_settings.load(Ordering::SeqCst), revision + 1);
+        assert_eq!(*g.bot_demand.pending.lock().unwrap(), [hint]);
+    });
+    assert!(step.is_err());
+    assert_eq!(g.bot_writers.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        reader.position(&pass).await.unwrap().checkpoint(),
+        Some(b"cut".as_slice())
+    );
+    server.close(c).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protected_bot_settings_readback_and_revision_never_replay_grant() {
     timeout(Duration::from_secs(10), async {
@@ -398,6 +480,32 @@ async fn protected_bot_settings_readback_and_revision_never_replay_grant() {
             c.local_bot_settings(permission()).await.unwrap().can_send,
             Some(false)
         );
+        assert!(c.local_owned_bots().await.unwrap().bots.is_none());
+        assert!(c
+            .local_bot_settings(participant())
+            .await
+            .unwrap()
+            .commands
+            .is_none());
+        assert_eq!(sweep.turn(&caller, &pass).await.unwrap(), Status::Failed);
+        // Expedite the next directory turn without resending the exact commands hint.
+        g.bot_demand.invalidate_all();
+        directory!();
+        exchange!(
+            sweep.turn(&caller, &pass),
+            rpc::CAN_MESSAGE_ME,
+            p::CanMessageMeRequest { bot_id: 72 },
+            vec![]
+        )
+        .unwrap();
+        exchange!(sweep.turn(&caller, &pass), rpc::GET_COMMANDS, req, vec![]).unwrap();
+        assert!(c
+            .local_bot_settings(participant())
+            .await
+            .unwrap()
+            .commands
+            .unwrap()
+            .is_empty());
         // A recipient need not own the bot. A localized profile and an
         // override remain separate from the default and the global target.
         let revision = g.bot_settings.load(Ordering::SeqCst);
@@ -537,6 +645,24 @@ async fn protected_bot_settings_readback_and_revision_never_replay_grant() {
             .unwrap()
             .launch
             .is_none());
+        let prior_session = c.session_state.preference_epoch(&g).unwrap().0;
+        let (held, ()) = tokio::join!(sweep.turn(&caller, &pass), async {
+            let (r, reply) = calls.recv().await.unwrap();
+            assert_eq!(r.method, rpc::LIST_OWNED_BOTS);
+            // Keep the transport and cache incarnation while replacing the display lease.
+            c.session_state.network(g.clone(), true);
+            c.session_state.authentication(true);
+            let successor = c.subscribe_session_state().await.unwrap();
+            crate::session_review_tests::review(&successor).await;
+            successor.stop();
+            assert_ne!(
+                c.session_state.preference_epoch(&g).unwrap().0,
+                prior_session
+            );
+            reply.send(Outcome::Payload(list.encode_to_vec())).unwrap();
+        });
+        assert_eq!(held.unwrap(), Status::Failed);
+        assert!(c.local_owned_bots().await.unwrap().bots.is_none());
         assert!(calls.is_empty());
         sub.stop();
         c.close().await;

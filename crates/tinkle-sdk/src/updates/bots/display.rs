@@ -69,6 +69,14 @@ fn scope_for(client: &Client, user: i64) -> Result<Scope, TinkleError> {
     })
 }
 
+/// A successor lease can use the same cache incarnation but cannot finish this read.
+fn same_scope(current: &Scope, expected: &Scope) -> bool {
+    current.principal == expected.principal
+        && current.account == expected.account
+        && current.incarnation == expected.incarnation
+        && current.session == expected.session
+}
+
 fn pass_for(scope: &Scope) -> Pass {
     Pass {
         principal: scope.principal.clone(),
@@ -95,13 +103,8 @@ impl Client {
         let (live, _waiter) = tokio::sync::oneshot::channel::<()>();
         self.cloud_db(move |db| {
             scope.remember(db, vec![(key, recovery)], || {
-                let Ok(active) = scope_for(&caller, user) else {
-                    return false;
-                };
                 if live.is_closed()
-                    || active.session != scope.session
-                    || active.account != scope.account
-                    || active.incarnation != scope.incarnation
+                    || !scope_for(&caller, user).is_ok_and(|active| same_scope(&active, &scope))
                 {
                     return false;
                 }
@@ -141,7 +144,10 @@ impl Client {
             .map(|r| keys.selector(r))
             .transpose()?
             .unwrap_or(DIRECTORY);
-        let (revision, row) = caller.cloud_db(move |db| scope.local(db, key)).await?;
+        let query_scope = scope.clone();
+        let (revision, row) = caller
+            .cloud_db(move |db| query_scope.local(db, key))
+            .await?;
         let data = if serial == g.bot_demand.published.load(Ordering::SeqCst) {
             row.map(|sealed| stamp.open(&keys, key, sealed, decode))
                 .transpose()?
@@ -149,10 +155,10 @@ impl Client {
         } else {
             None
         };
-        if g.bot_demand.serial.load(Ordering::SeqCst) != serial
+        if Stamp::capture(&caller, &pass, rev)? != stamp
+            || !same_scope(&scope_for(&caller, user)?, &scope)
+            || g.bot_demand.serial.load(Ordering::SeqCst) != serial
             || (data.is_some() && g.bot_demand.withdrawals.load(Ordering::SeqCst) != withdrawals)
-            || Stamp::capture(&caller, &pass, rev)? != stamp
-            || scope_for(&caller, user)?.incarnation != pass.incarnation
         {
             return Err(invalid());
         }
@@ -246,7 +252,7 @@ impl Client {
 
 #[derive(Default)]
 pub(in crate::client::cloud) struct BotSweep {
-    loaded: Option<(u64, Stamp)>,
+    loaded: Option<(u64, Scope, Stamp)>,
     pending: VecDeque<Read>,
     delayed: VecDeque<(Instant, Read)>,
     retry: Option<Instant>,
@@ -314,11 +320,10 @@ impl BotSweep {
             return Ok(Status::Failed);
         };
         self.ready(Instant::now());
-        let reload = !self
-            .loaded
-            .as_ref()
-            .is_some_and(|(s, v)| *s == serial && v == &stamp)
-            || self.directory_due.is_some_and(|at| at <= Instant::now());
+        let reload =
+            !self.loaded.as_ref().is_some_and(|(s, prior, v)| {
+                *s == serial && same_scope(&scope, prior) && v == &stamp
+            }) || self.directory_due.is_some_and(|at| at <= Instant::now());
         if !reload && self.pending.is_empty() {
             return Ok(
                 if self.directory_due.is_some() || !self.delayed.is_empty() {
@@ -340,15 +345,16 @@ impl BotSweep {
         };
         let caller = client.background_clone();
         let original = pass.clone();
+        let expected = scope.clone();
         let (live, _waiter) = tokio::sync::oneshot::channel::<()>();
         let current = Arc::new(move || {
-            !live.is_closed()
+            Stamp::capture(&caller, &original, revision).is_ok_and(|s| s == stamp)
+                && scope_for(&caller, user).is_ok_and(|active| same_scope(&active, &expected))
                 && caller
                     .call_generation
                     .as_ref()
                     .is_some_and(|g| g.bot_demand.serial.load(Ordering::SeqCst) == serial)
-                && scope_for(&caller, user).is_ok()
-                && Stamp::capture(&caller, &original, revision).is_ok_and(|s| s == stamp)
+                && !live.is_closed()
         });
         let q = pass.clone();
         let stamp = Stamp::capture(client, pass, revision)?;
@@ -404,21 +410,33 @@ impl BotSweep {
                     queue.clear();
                 }
             }
+            if !current() {
+                return Err(invalid());
+            }
             self.delayed.clear();
-            let Ok(owned) = reader.owned().await else {
+            let owned = reader.owned().await;
+            if !current() {
+                return Err(invalid());
+            }
+            let Ok(owned) = owned else {
                 // A directory failure withholds management state, but cannot
                 // suppress independent readback of a recipient's own consent.
-                if current() {
-                    self.pending = retained
-                        .into_iter()
-                        .filter(|(k, _)| k.recipient)
-                        .map(|(k, v)| keys.recover(k, v, user))
-                        .collect::<Result<_, _>>()?;
-                    g.bot_demand.published.store(serial, Ordering::SeqCst);
-                    self.loaded = Some((serial, stamp));
-                    self.directory_due = Some(Instant::now() + RETRY);
-                    self.retry = None;
+                // Retry reloads nonrecipient watches from storage after reauthorizing.
+                let pending = retained
+                    .into_iter()
+                    .filter(|(k, _)| k.recipient)
+                    .map(|(k, v)| keys.recover(k, v, user))
+                    .collect::<Result<_, _>>()?;
+                if !current() {
+                    return Err(invalid());
                 }
+                // Scope::withdraw cleared DIRECTORY in SQLite and fenced any
+                // in-flight readers before opening the serial for recipient readback.
+                g.bot_demand.published.store(serial, Ordering::SeqCst);
+                self.pending = pending;
+                self.loaded = Some((serial, scope, stamp));
+                self.directory_due = Some(Instant::now() + RETRY);
+                self.retry = None;
                 return Ok(Status::Failed);
             };
             let mut work = Requests::default();
@@ -461,9 +479,10 @@ impl BotSweep {
             };
             let value = stamp.seal(&keys, DIRECTORY, list.encode_to_vec())?;
             let socket = g.clone();
+            let published_scope = scope.clone();
             client
                 .cloud_db(move |db| {
-                    scope.publish(db, &q, vec![(DIRECTORY, value)], Some(ids), || {
+                    published_scope.publish(db, &q, vec![(DIRECTORY, value)], Some(ids), || {
                         // Release only after checking the writer, under the same lock
                         // that keeps observers out until commit or rollback.
                         if !current() {
@@ -475,7 +494,7 @@ impl BotSweep {
                 })
                 .await?;
             self.pending = work.0.into();
-            self.loaded = Some((serial, stamp));
+            self.loaded = Some((serial, scope, stamp));
             self.retry = None;
             self.directory_due = None;
         } else if let Some(read) = self.pending.front().cloned() {

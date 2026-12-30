@@ -688,6 +688,14 @@ async fn channel_rights_are_per_action_and_deletion_counts_are_not_message_ids()
         invite_users: true,
         ..Default::default()
     };
+    // The actor (42) and room owner (17) are distinct for this admin.
+    for subject in [42, 17] {
+        assert!(matches!(
+            chat.set_channel_admin(subject, scope, "Host".into()).await,
+            Err(TinkleError::Codec(_))
+        ));
+    }
+    assert!(calls.is_empty());
     attempt(
         &mut calls,
         chat.set_channel_admin(MEMBER, scope, "Host".into()),
@@ -707,7 +715,11 @@ async fn channel_rights_are_per_action_and_deletion_counts_are_not_message_ids()
     .unwrap();
     display(&client, p::ChatType::Channel, Role::Owner).await;
     assert!(chat.leave_channel().await.is_err());
-    assert!(chat.set_slow_mode(86401).await.is_err());
+    assert!(matches!(
+        chat.set_slow_mode(86401).await,
+        Err(TinkleError::Codec(_))
+    ));
+    assert!(calls.is_empty());
     attempt(
         &mut calls,
         chat.set_channel_restrictions(MEMBER, ChannelRestrictions::default()),

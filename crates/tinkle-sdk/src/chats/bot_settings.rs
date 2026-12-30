@@ -258,7 +258,7 @@ impl Client {
     }
 
     async fn bot_writer(&self, key: BotSettingKey) -> Result<Client, TinkleError> {
-        let owner = self.chat_owner()?;
+        let owner = self.bot_target_owner(key.bot_id)?;
         let caller = self.own_dialog_scope(owner).await?;
         caller.track_bot(owner, key).await?;
         caller.check_owner_read(Some(owner))?;
@@ -319,6 +319,9 @@ impl Client {
         url: Option<String>,
     ) -> Result<bool, TinkleError> {
         use p::bot_launch_target::Target;
+        if user_id < 0 {
+            return Err(invalid());
+        }
         let target = match (kind, label, url) {
             (BotLaunchKind::MiniApp, Some(label), Some(url)) => {
                 Target::MiniApp(p::BotLaunchTargetMiniApp { label, url })
@@ -360,6 +363,9 @@ impl Client {
         profile_summary: Option<String>,
         start_screen_description: Option<String>,
     ) -> Result<bool, TinkleError> {
+        if !settings::language(&language_tag) {
+            return Err(invalid());
+        }
         let key = BotSettingKey {
             language_tag: Some(language_tag.clone()),
             ..BotSettingKey::new(bot_id, BotSettingSection::Profile)
@@ -460,12 +466,62 @@ impl Client {
 
     // Alias readback is the full owner directory, not a localized selector.
     async fn bot_alias_writer(&self, bot_id: i64) -> Result<Client, TinkleError> {
+        let owner = self.bot_target_owner(bot_id)?;
+        let caller = self.own_dialog_scope(owner).await?;
+        caller.check_read_owner(owner)?;
+        Ok(caller)
+    }
+
+    fn bot_target_owner(&self, bot_id: i64) -> Result<i64, TinkleError> {
         let owner = self.chat_owner()?;
         if bot_id <= 0 || bot_id == owner {
             return Err(invalid());
         }
-        let caller = self.own_dialog_scope(owner).await?;
-        caller.check_read_owner(owner)?;
-        Ok(caller)
+        Ok(owner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{session_review_tests::support, Enrollment, InMemoryCursorStore, TrustSource};
+
+    #[tokio::test]
+    async fn invalid_bot_mutation_selectors_fail_before_connection_checks() {
+        let mut enrollment = Enrollment::new([9; 32], [8; 8], 1).unwrap();
+        enrollment.active_user_id = Some(42);
+        let client = Client::new(
+            support::config("127.0.0.1:1".parse().unwrap()),
+            TrustSource::Returning {
+                trust: support::trust(),
+                enrollment,
+            },
+            InMemoryCursorStore::new(),
+        );
+        for bot_id in [-1, 0, 42] {
+            assert!(matches!(
+                client.allow_bot_messages(bot_id).await,
+                Err(TinkleError::Configuration(_))
+            ));
+        }
+        let launch = |user_id| {
+            client.set_bot_launch_target(72, user_id, BotLaunchKind::CommandList, None, None)
+        };
+        let profile = |language: &str| {
+            client.edit_bot_profile(72, language.into(), Some("Bot".into()), None, None)
+        };
+        assert!(matches!(
+            launch(-1).await,
+            Err(TinkleError::Configuration(_))
+        ));
+        assert!(matches!(
+            profile("en_US").await,
+            Err(TinkleError::Configuration(_))
+        ));
+        assert!(matches!(launch(0).await, Err(TinkleError::NotConnected(_))));
+        assert!(matches!(
+            profile("").await,
+            Err(TinkleError::NotConnected(_))
+        ));
     }
 }

@@ -629,27 +629,49 @@ def community_exports(ffi, ledger):
     require(CANDIDATES['Bots'] == ROOM_COMMANDS['Bots'], 'bot command mapping drift')
     exports = {}
     modules = SDK['flow_source']((ffi / 'chats.rs').read_text())
-    for module, services, reads in [
-        ('rooms', ('Messages', 'Channels'), ['Chat.localRoomDetails', 'Chat.localRoomMember',
-                                             'Chat.localRoomMembers', 'Chat.localJoinRequests']),
-        ('bot_settings', ('Bots',), ['localOwnedBots', 'localBotSettings', 'requestBotSettings']),
+    for module, core_module, services, reads in [
+        ('rooms', 'chats/room_commands', ('Messages', 'Channels'), ['Chat.localRoomDetails', 'Chat.localRoomMember',
+                                                                    'Chat.localRoomMembers', 'Chat.localJoinRequests']),
+        ('bot_settings', 'chats/bot_settings', ('Bots',), ['localOwnedBots', 'localBotSettings', 'requestBotSettings']),
     ]:
         code = SDK['flow_source']((ffi / 'chats' / f'{module}.rs').read_text())
+        core = (ROOT / 'crates/tinkle-sdk/src' / f'{core_module}.rs').read_text()
         require(f'pub mod {module};' in modules, f'missing community module: {module}')
         exports[module] = reads
-        names = set(reads)
-        for service in services:
-            for method, name in ROOM_COMMANDS[service].items():
-                row = ledger['rpcs'][f'/tinkle.v1.{service}Service/{method}']
-                require(row['execution'] == row['application'] == 'focused', f'missing community evidence: {method}')
-                names.add(name)
-        for name in names:
+
+        def check_export(name):
             chat = name.startswith('Chat.')
             owner, receiver = ('Chat', 'self.inner') if chat else ('TinkleClient', 'self.core_client()')
             block = code.partition(f'#[uniffi::export(async_runtime = "tokio")]\nimpl {owner} {{')[2].partition('\n}')[0]
             operation = SDK['snake'](name.removeprefix('Chat.'))
             require(f'pub async fn {operation}(' in block, f'missing exported {name}')
             SDK['check_function'](block, operation, f'{receiver}.{operation}(', '.await?', forbidden=('Vec<u8>',))
+            return operation
+
+        for name in reads:
+            check_export(name)
+        for service in services:
+            for method, name in ROOM_COMMANDS[service].items():
+                key = f'{service}/{method}'
+                row = ledger['rpcs'][f'/tinkle.v1.{service}Service/{method}']
+                require(row['execution'] == row['application'] == 'focused', f'missing community evidence: {key}')
+                operation = check_export(name)
+                adapter = row['adapter']
+                if key == 'Channels/CheckUsername':
+                    owner = f'{core_module}::{operation}'
+                    dispatch = f'.call_initialized(channel::{adapter.upper()},'
+                else:
+                    # Shared receipt evidence cannot distinguish RPCs; check each typed call, even for renameRoom.
+                    owner = 'sending/direct::call'
+                    receiver = 'api' if service == 'Channels' and name.startswith('Chat.') else service.lower()
+                    request = row['request'].replace('TTL', 'Ttl')
+                    dispatch = f'.{receiver}().{adapter}(p::{request}{{'
+                require(row['execution_owner'] == row['application_owner'] == owner,
+                        f'wrong community delegate: {key} -> {name}: expected ledger owner {owner}')
+                try:
+                    SDK['check_function'](core, operation, dispatch)
+                except ValueError as error:
+                    raise ValueError(f'wrong community delegate: {key} -> {name}: {error}') from error
     SDK['test_anchor'](ffi.parent, 'src/chats/rooms.rs::room_members_preserve_private_fields_and_full_width_ids',
                        calls=('<LocalRoomMembers as Lift<Tag>>::try_lift(wire)',
                               '<ParticipantHistoryDeletion as Lift<Tag>>::try_lift(wire)'))

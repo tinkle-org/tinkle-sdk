@@ -663,17 +663,12 @@ impl Storage {
 
 // Room list and role expiry is independent of subscriptions and the network.
 fn expire_rooms(tx: &Transaction<'_>, principal: &str) -> Result<(), StorageError> {
-    let now = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| StorageError::CacheScopeChanged)?
-            .as_millis(),
-    )
-    .map_err(|_| StorageError::CacheScopeChanged)?;
+    let now = room_state::now()?;
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM room_state_v1 WHERE principal=? AND value IS NOT NULL AND expires<=?)",
         (principal, now), |r| r.get::<_, bool>(0),
     )? {
+        // Clearing a populated value advances the display clock in room_state_change.
         tx.execute(
             "UPDATE room_state_v1 SET value=NULL,due=0,ticket=randomblob(16)
              WHERE principal=? AND value IS NOT NULL AND expires<=?",

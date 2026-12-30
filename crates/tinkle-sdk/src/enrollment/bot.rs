@@ -208,6 +208,10 @@ impl Slot {
 /// Use `sign_in_bot` → `activate` on first use. After interruption inspect
 /// `checkpoint`: `resume` uncertain delivery, `activate` staged material or
 /// `restore` ACTIVE material. Always `close` before releasing host ownership.
+///
+/// Request staging uses zeroizing owners until handoff to Syntra's owned
+/// `Vec<u8>` RPC API. Syntra's request and serialized frame buffers are
+/// outside this SDK's zeroization guarantee.
 pub struct BotHost {
     config: ClientConfig,
     trust: ServerTrust,
@@ -294,7 +298,11 @@ impl BotHost {
         self.transport
             .open(&self.config, TrustSource::Bootstrap(self.trust.clone()))
             .await?;
-        self.current(version).await
+        let result = self.current(version).await;
+        if result.is_err() {
+            let _ = self.close().await;
+        }
+        result
     }
 
     async fn secret<Q: SecretRequest, R: SecretResponse>(
@@ -481,23 +489,30 @@ impl BotHost {
         self.admitted = None;
         let source = record.returning().map_err(|_| BotError::Invalid)?;
         self.transport.open(&self.config, source).await?;
-        self.current(version).await?;
-        let raw = self
-            .transport
-            .invoke(
-                &self.config,
-                conn::KEEP_ALIVE,
-                Zeroizing::new(proto::KeepAliveRequest { sequence: 1 }.encode_to_vec()),
-            )
-            .await?;
-        if proto::KeepAliveResponse::decode(raw.as_slice())
-            .map_err(|_| BotError::InvalidReply)?
-            .sequence
-            != 1
-        {
-            return Err(BotError::InvalidReply);
+        let proof = async {
+            self.current(version).await?;
+            let raw = self
+                .transport
+                .invoke(
+                    &self.config,
+                    conn::KEEP_ALIVE,
+                    Zeroizing::new(proto::KeepAliveRequest { sequence: 1 }.encode_to_vec()),
+                )
+                .await?;
+            if proto::KeepAliveResponse::decode(raw.as_slice())
+                .map_err(|_| BotError::InvalidReply)?
+                .sequence
+                != 1
+            {
+                return Err(BotError::InvalidReply);
+            }
+            self.current(version).await
         }
-        self.current(version).await
+        .await;
+        if proof.is_err() {
+            let _ = self.close().await;
+        }
+        proof
     }
 
     async fn admit(&mut self, version: u64, record: &Record) -> Result<i64, BotError> {
@@ -646,11 +661,9 @@ impl BotHost {
 }
 
 fn capability(record: &Record) -> Result<bytes::Bytes, BotError> {
-    Ok(record
+    let secret = record
         .capability
         .snapshot()
-        .map_err(|_| BotError::Storage)?
-        .as_slice()
-        .to_vec()
-        .into())
+        .map_err(|_| BotError::Storage)?;
+    Ok(bytes::Bytes::from_owner(secret))
 }

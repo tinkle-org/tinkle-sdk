@@ -190,29 +190,26 @@ impl Chat {
         let source = self.scope.check(client)?;
         let owner = self.scope.owner;
         let account = client.local_collection_account(owner)?;
-        let lease = || {
+        // Choose the socket and its lease together so an offline basic read
+        // cannot select bytes from the private session.
+        let active = || {
             let socket = client.session_generation().ok()?;
-            if socket.profile.get()?.owner != owner
-                || account.as_ref()? != &socket.profile.get()?.account_digest()
-            {
-                return None;
-            }
             let session = client
                 .session_state
                 .preference_epoch(&socket)?
                 .0
                 .to_be_bytes();
-            socket.room_demand.visible(id)?;
-            Some((session, *socket.account_incarnation.get()?))
+            let lease = (|| {
+                let profile = socket.profile.get()?;
+                if profile.owner != owner || account.as_ref()? != &profile.account_digest() {
+                    return None;
+                }
+                socket.room_demand.visible(id)?;
+                Some((session, *socket.account_incarnation.get()?))
+            })();
+            Some((socket, lease))
         };
-        let before = lease();
-        let active = || {
-            client
-                .session_generation()
-                .ok()
-                .filter(|g| client.session_state.active_on(g))
-        };
-        let socket = active();
+        let (socket, before) = active().map_or((None, None), |(g, lease)| (Some(g), lease));
         let deployment = format!(
             "{}:{}",
             client.recipient_deployment().await?,
@@ -381,7 +378,9 @@ impl Chat {
         })
         .await?;
         if !names.is_empty() {
-            if !active().is_some_and(|g| g.profile.get().is_some_and(|p| p.withdrawals.settled())) {
+            if !active()
+                .is_some_and(|(g, _)| g.profile.get().is_some_and(|p| p.withdrawals.settled()))
+            {
                 return Err(closed());
             }
             for r in out
@@ -395,10 +394,13 @@ impl Chat {
                 r.name = names.remove(&r.user_id).flatten();
             }
         }
-        if self.scope.check(client)? != source
-            || before != lease()
+        if self.scope.check(client)? != source {
+            return Err(closed());
+        }
+        let current = active();
+        if before != current.as_ref().and_then(|(_, lease)| *lease)
             || client.local_collection_account(owner)? != account
-            || offline && active().is_some()
+            || offline && current.is_some()
             || expires.is_some_and(|t| !RoomProjection::now().is_ok_and(|now| now < t))
         {
             return Err(closed());

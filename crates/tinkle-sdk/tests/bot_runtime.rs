@@ -51,6 +51,7 @@ struct State {
     advance_revision: bool,
     retired: bool,
     pause: bool,
+    keep_alive_reply: Option<Result<Vec<u8>, ErrorCode>>,
 }
 
 #[derive(Default)]
@@ -303,6 +304,9 @@ impl State {
             }
             KEEP_ALIVE => {
                 assert_eq!(p::KeepAliveRequest::decode(b).unwrap().sequence, 1);
+                if let Some(reply) = self.keep_alive_reply.take() {
+                    return reply;
+                }
                 p::KeepAliveResponse { sequence: 1 }.encode_to_vec()
             }
             bots::GET_COMMANDS => {
@@ -504,6 +508,16 @@ async fn bounded(flow: impl Future<Output = ()>) {
     tokio::time::timeout(Duration::from_secs(20), Box::pin(flow))
         .await
         .unwrap()
+}
+
+async fn wait_closed(host: &HostHandle) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !host.is_closed() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("bot must retire this connection without an explicit close");
 }
 
 #[tokio::test]
@@ -753,9 +767,8 @@ async fn cancelled_delivery_recovers_without_token_and_never_enters_a_human_sess
             bot.checkpoint().await.unwrap(),
             Some(BotCheckpoint::Pending)
         );
-        bot.close().await.unwrap();
-        host.close().await;
-        let mut bot = peer.client();
+        wait_closed(&host).await;
+        // Recover on the same owner without asking the host to close the abandoned RPC.
         for (code, expected) in [
             (ErrorCode::Unavailable, BotError::Unavailable),
             (ErrorCode::Unauthenticated, BotError::Denied),
@@ -769,6 +782,7 @@ async fn cancelled_delivery_recovers_without_token_and_never_enters_a_human_sess
                 Some(BotCheckpoint::Pending)
             );
         }
+        host.close().await;
         peer.state().denial = None;
         peer.state().fail_write = true;
         assert_eq!(peer.bootstrap(bot.resume()).await, Err(BotError::Storage));
@@ -815,6 +829,54 @@ async fn cancelled_delivery_recovers_without_token_and_never_enters_a_human_sess
         .unwrap();
         assert!(peer.state().issued.as_ref().unwrap().operation_id == replacement);
         assert_eq!(bot.checkpoint().await.unwrap(), Some(BotCheckpoint::Staged));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn failed_first_returning_reply_retires_connection_without_admission() {
+    bounded(async {
+        let peer = Peer::new().await;
+        let mut bot = peer.client();
+        peer.bootstrap(bot.sign_in_bot(token())).await.unwrap();
+        let host = peer.activate(&mut bot).await;
+        bot.close().await.unwrap();
+        host.close().await;
+
+        for (reply, expected) in [
+            (
+                Err(ErrorCode::PermissionDenied),
+                BotError::Rejected(ErrorCode::PermissionDenied),
+            ),
+            // A duplicate sequence would still decode to 1, but is invalid inner wire.
+            (Ok(vec![8, 1, 8, 1]), BotError::InvalidReply),
+            (Ok(vec![8, 2]), BotError::InvalidReply),
+        ] {
+            let before = peer.state().calls.len();
+            peer.state().keep_alive_reply = Some(reply);
+            let (result, (bootstrap, returning)) = tokio::join!(bot.restore(), async {
+                (peer.accept(false).await, peer.accept(true).await)
+            });
+            assert_eq!(result, Err(expected));
+            assert_eq!(bot.checkpoint().await.unwrap(), Some(BotCheckpoint::Active));
+            assert_eq!(bot.get_launch_target().await, Err(BotError::NotAdmitted));
+            assert_eq!(
+                &peer.state().calls[before..],
+                [auth::GET_ENROLLMENT_DISPOSITION, KEEP_ALIVE]
+            );
+            wait_closed(&returning).await;
+            returning.close().await;
+            bootstrap.close().await;
+        }
+
+        let (result, (bootstrap, returning)) = tokio::join!(bot.restore(), async {
+            (peer.accept(false).await, peer.accept(true).await)
+        });
+        assert_eq!(result.unwrap(), BOT);
+        assert_eq!(bot.get_launch_target().await.unwrap(), launch());
+        bot.close().await.unwrap();
+        returning.close().await;
+        bootstrap.close().await;
     })
     .await
 }

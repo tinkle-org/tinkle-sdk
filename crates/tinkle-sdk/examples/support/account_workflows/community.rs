@@ -75,11 +75,10 @@ fn command(changed: bool) -> BotCommand {
 }
 
 impl Observations {
-    pub(super) fn channel_change(&mut self, visible: bool) -> Option<update::Change> {
+    pub(super) fn channel_change(&self, visible: bool) -> Option<update::Change> {
         if self.channel_visible == visible {
             return None;
         }
-        self.channel_visible = visible;
         Some(if visible {
             update::Change::ChatAdded(ChatAdded {
                 chat: Some(Chat {
@@ -90,6 +89,10 @@ impl Observations {
         } else {
             update::Change::ChatRemoved(ChatRemoved { chat_id: CHANNEL })
         })
+    }
+
+    pub(super) fn commit_channel_visibility(&mut self, visible: bool) {
+        self.channel_visible = visible;
     }
 
     pub(super) fn reply(&mut self, method: &str, bytes: &[u8]) -> Option<HandlerOutcome> {

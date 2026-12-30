@@ -54,6 +54,8 @@ impl RoomSweep {
         let overflow = batch.overflow;
         let caller = client.background_clone();
         let q = pass.clone();
+        // Storage already wraps among due rooms. No claim means idle, not
+        // that another turn is needed to reset the round-robin cursor.
         let after = self.after;
         let (live, _waiter) = tokio::sync::oneshot::channel::<()>();
         let claim = client

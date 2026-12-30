@@ -901,6 +901,7 @@ impl Client {
             }
             CaughtUp(s) => token(Some(s))?,
             Complete(batch) | Partial(batch) => {
+                let bot_withdrawal = bots::Withdrawal::begin(generation, pass, &batch.updates);
                 generation.activity.withdraw(&batch.updates);
                 generation.room_demand.hints(&batch.updates);
                 let prior = after.to_vec();
@@ -977,7 +978,9 @@ impl Client {
                             };
                         };
                     }
-                    withdraw!(bots::withdraw(self, pass, pos, &batch.updates));
+                    if let Some(withdrawal) = bot_withdrawal {
+                        withdraw!(withdrawal.apply(self, pass, pos));
+                    }
                     withdraw!(rooms::withdraw(self, pass, pos, &batch.updates, &wire));
                     withdraw!(calls::withdraw(self, pass, pos, &batch.updates));
                     withdraw!(self.withdraw_publications(pos, pass, &batch.updates));

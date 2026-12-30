@@ -99,6 +99,8 @@ impl RoomDemand {
             p.epoch = p.epoch.saturating_add(1);
             if id <= 0 {
                 p.all = true;
+                // The reset supersedes queued exact rereads, but not route vetoes or additions.
+                p.reads.clear();
                 return;
             }
             if p.rooms.len() == CAPACITY && !p.rooms.contains(&id) {

@@ -5039,13 +5039,16 @@ def bot_enrollment_evidence(sdk, rows):
                     "bot.bot!=Some(true)||bot.deleted==Some(true)||reply.enrollment.as_ref().is_none_or(|e|e.user_id!=bot.id)",
                     "self.save(version,Some(&slot)).await?;Ok(())")
     owner_operation(sdk, "enrollment/bot::bootstrap",
-                    "self.transport.open(&self.config,TrustSource::Bootstrap(self.trust.clone())).await?;self.current(version).await")
+                    "self.transport.open(&self.config,TrustSource::Bootstrap(self.trust.clone())).await?;",
+                    "letresult=self.current(version).await;")
     owner_operation(sdk, "enrollment/bot::secret", "request.wipe();letresponse=self.transport.invoke(&self.config,path,bytes).await;")
-    owner_operation(sdk, "bot_runtime/transport::open", "Client::dial_pinned(config,&self.port,&budget)",
+    owner_operation(sdk, "bot_runtime/transport::open", "self.close().await?;",
+                    "Client::dial_pinned(config,&self.port,&budget)",
                     "syntra_net::tcp::connect_stream_with_budget(")
     owner_operation(sdk, "bot_runtime/transport::invoke",
                     "if!allowed(self.returning,method){returnErr(BotError::Invalid);}",
-                    "handle.conn.call_cancellable(path,encoded,timeout,&attempt.0)")
+                    "handle.conn.call_cancellable(path,std::mem::take(&mut*encoded),timeout,&attempt.cancel,)",
+                    "check_wire(method,&reply)?;if!one_shot{self.initialized=true;attempt.retire=None;}")
     owner_operation(sdk, "bot_runtime/transport::allowed", "ifreturning{matches!(method,conn::KEEP_ALIVE|auth::ROTATE_ENROLLMENT"
                     "|bots::GET_COMMANDS|bots::SET_COMMANDS|bots::CLEAR_COMMANDS|bots::GET_BOT_PROFILE|bots::UPDATE_BOT_PROFILE"
                     "|bots::GET_LAUNCH_TARGET|bots::SET_LAUNCH_TARGET|bots::SET_REQUESTED_GROUP_SCOPES"
@@ -5758,7 +5761,8 @@ def community_read_evidence(sdk, rows):
                     'latest.viewer!=basis.viewer', '!latest.permits(self.owner,*right)', 'self.started.swap(true,SeqCst)')
     owner_operation(sdk, 'chats/room/local::room_selection', 'selected.bytes(&db)?',
                     'scope.resolve::<usize>(cursor.as_deref(),binding.as_bytes())?',
-                    'before!=lease()', forbidden=('call_raw(', 'update_rpc(', 'request_sync('))
+                    '.preference_epoch(&socket)?', 'before!=current.as_ref().and_then(|(_,lease)|*lease)',
+                    forbidden=('call_raw(', 'update_rpc(', 'request_sync('))
     test_anchor(sdk, cases + 'room_action_rechecks_the_selected_actor_after_initialization',
                 calls=('init.lock().await', 'room.set_history_ttl(60)', '.withdraw_room_state(&pass, Some(&[7])',
                        'assert!(rx.try_recv().is_err())'))
@@ -5776,6 +5780,8 @@ def community_read_evidence(sdk, rows):
                 'LocalCoverage::Unknown', 'room.local_room_member(3)', 'assert!(rx.try_recv().is_err())')
     test_anchor(sdk, cases + 'room_state_ordinary_viewer_skips_both_privileged_channel_reads',
                 'Members::Restricted', 'LocalCoverage::Unknown', 'assert!(rx.try_recv().is_err())')
+    owner_operation(sdk, 'updates/room_state/tests::channel_pages',
+                    'channels::GET_PARTICIPANTS,', 'channels::GET_JOIN_REQUESTS,')
     local = 'chats/room/local::'
     for key, owner, ident, reader, fixture, result in (
         ('Messages/GetChatDetails', sweep + 'details', 'messages::GET_CHAT_DETAILS', 'local_room_details',
@@ -5787,11 +5793,13 @@ def community_read_evidence(sdk, rows):
         ('Channels/GetParticipants', pages + 'offset', 'channels::GET_PARTICIPANTS', 'local_room_members',
          channel, 'banned.members[0].channel_restrictions.unwrap().send_media'),
         ('Channels/GetJoinRequests', pages + 'offset', 'channels::GET_JOIN_REQUESTS', 'local_join_requests',
-         channel, 'page.requests[0].user_id, 88'),
+         channel, 'assert_eq!(request_ids, [88, 89])'),
     ):
         owner_operation(sdk, owner, ident)
         owner_operation(sdk, local + reader, 'room_selection(', forbidden=('call_raw(', 'update_rpc(', 'request_sync('))
-        test = test_anchor(sdk, fixture, result, calls=(ident, 'sweep.turn(&reader, &pass)',
+        fixture_read = 'channel_pages(&mut rx, 0).await' if key in (
+            'Channels/GetParticipants', 'Channels/GetJoinRequests') else ident
+        test = test_anchor(sdk, fixture, result, calls=(fixture_read, 'sweep.turn(&reader, &pass)',
                                                      '.' + reader + '(', 'assert!(rx.try_recv().is_err())'))
         row = rows[key]
         require(not row['response_updates'], f'unexpected response updates: {key}')
@@ -5812,9 +5820,11 @@ def community_read_evidence(sdk, rows):
         rows[key]['repair_owner'] = owner
     owner_operation(sdk, 'updates/bots/display::turn', 'self.maintain(client,pass).await', 'client.check_cloud_generation()?')
     owner_operation(sdk, 'updates/bots/display::maintain', 'reader.owned().await', 'reader.commands(r).await?',
-                    'reader.profile(&req).await?', 'reader.launch(r).await?', 'scope.publish(')
-    owner_operation(sdk, 'updates/bots/display::display_bot', 'scope.local(db,key)',
+                    'reader.profile(&req).await?', 'reader.launch(r).await?', 'scope.publish(',
+                    'scope_for(&caller,user).is_ok_and(|active|same_scope(&active,&expected))')
+    owner_operation(sdk, 'updates/bots/display::display_bot', '.cloud_db(move|db|query_scope.local(db,key))',
                     'g.bot_demand.serial.load(Ordering::SeqCst)!=serial', 'Stamp::capture(&caller,&pass,rev)?!=stamp',
+                    '!same_scope(&scope_for(&caller,user)?,&scope)',
                     forbidden=('track_bot(', 'request_sync(', 'update_rpc('))
     display = test_anchor(sdk, 'src/updates/bots/display_tests.rs::protected_bot_settings_readback_and_revision_never_replay_grant',
                           calls=('c.local_owned_bots()', 'c.local_bot_settings(permission())', 'c.allow_bot_messages(72)',
@@ -6511,7 +6521,9 @@ def domain_page_evidence(sdk, rows, source, body):
     storage = (sdk.parent / 'tinkle-sdk-storage/src/updates.rs').read_text()
     check_function(source, 'update_step', 'withdraw!(self.withdraw_publications(pos,pass,&batch.updates));',
                    'withdraw!(rooms::withdraw(self,pass,pos,&batch.updates,&wire));',
-                   *(f'withdraw!({name}::withdraw(self,pass,pos,&batch.updates));' for name in ('bots', 'calls', 'benefits')),
+                   'bots::Withdrawal::begin(generation,pass,&batch.updates);',
+                   'withdraw!(withdrawal.apply(self,pass,pos));',
+                   *(f'withdraw!({name}::withdraw(self,pass,pos,&batch.updates));' for name in ('calls', 'benefits')),
                    'failure.get_or_insert(error);', 'ifletSome(error)=failure{letmutremovals=page.applied.messages;',
                    'iflive.is_closed()||!benefits.current(){returnfalse;}',
                    'ifphotos.as_ref().is_some_and(|guard|!guard.current()){returnfalse;}')
@@ -6597,7 +6609,12 @@ def domain_page_evidence(sdk, rows, source, body):
             check_function(code, 'withdraw', 'g.billing_hint(updates);',
                            'letpayments=requests.0.keys().any(|s|matches!(s,Selector::Payment(_)|Selector::Refund(_)));',
                            'pos.withdraw_benefit_page(db,minimums,slot,payments,||{caller.check_owner_read(Some(user)).is_ok()})')
-        elif domain in ('rooms', 'calls', 'bots'):
+        elif domain == 'bots':
+            check_function(code, 'begin', 'generation.bot_writers.fetch_add(1,Ordering::SeqCst);',
+                           'generation.bot_settings.fetch_add(1,Ordering::SeqCst);generation.bot_demand.hints(entries);',
+                           sync=True)
+            check_function(code, 'apply', 'pos.withdraw_bots(')
+        elif domain in ('rooms', 'calls'):
             check_function(code, 'withdraw', f'pos.withdraw_{domain}(')
         for tag, name in tags.items():
             row = rows[name]
