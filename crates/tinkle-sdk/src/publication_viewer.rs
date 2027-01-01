@@ -3,15 +3,40 @@
 use super::{Client, Initiator, TinkleError};
 use crate::{publications::Kind, SessionAuthorization};
 use prost::Message;
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+};
 use tinkle_sdk_schema::proto::update::Change;
 use tinkle_sdk_schema::{methods::socialservice, proto as p};
+use tinkle_sdk_storage::updates::publications::Scope;
 use tokio::sync::broadcast;
+
+#[path = "publication_viewer/access.rs"]
+mod access;
+pub(crate) use access::PublicationFile;
 
 #[derive(Clone, Copy)]
 enum Invalidation {
     Item(Kind, i64),
+    Removed(Kind, i64, u64),
     All,
+}
+
+impl Invalidation {
+    fn affects(self, target: Scope) -> bool {
+        match self {
+            Self::Item(kind, id) | Self::Removed(kind, id, _) => scope(kind, id) == target,
+            Self::All => true,
+        }
+    }
+}
+
+fn scope(kind: Kind, id: i64) -> Scope {
+    match kind {
+        Kind::Daily => Scope::Daily(id),
+        Kind::Post => Scope::Post(id),
+    }
 }
 
 // Live hints request a fresh tray; their payloads cannot supply author rows.
@@ -66,6 +91,13 @@ fn invalidation(change: &Change) -> Option<Invalidation> {
         _ => return None,
     };
     Some(match item {
+        Some((kind, id, rev))
+            if id > 0
+                && rev > 0
+                && matches!(change, Change::DailyRemoved(_) | Change::PostRemoved(_)) =>
+        {
+            Invalidation::Removed(kind, id, rev)
+        }
         Some((kind, id, revision)) if id > 0 && revision > 0 => Invalidation::Item(kind, id),
         _ => Invalidation::All,
     })
@@ -104,10 +136,58 @@ fn decode(payload: &[u8]) -> Option<Invalidation> {
         .map_or(Some(Invalidation::All), invalidation)
 }
 
+#[derive(Clone)]
 pub(super) struct Inbox {
     owner: i64,
     epoch: u64,
+    cache: Option<u64>,
+    pending: Arc<Mutex<PendingBatches>>,
     sender: broadcast::WeakSender<Invalidation>,
+}
+
+#[derive(Default)]
+struct PendingBatches {
+    active: Vec<Arc<[Invalidation]>>,
+    failed: bool,
+}
+
+impl Inbox {
+    fn fenced(&self, target: Scope) -> bool {
+        let Ok(pending) = self.pending.lock() else {
+            return true;
+        };
+        pending.failed
+            || pending
+                .active
+                .iter()
+                .any(|batch| batch.iter().any(|hint| hint.affects(target)))
+    }
+}
+
+/// Withhold deliveries until negative evidence commits. On cancellation or failure
+/// revoke existing watches and leave this socket fenced until replacement.
+struct PendingRemoval<'a> {
+    inbox: &'a Inbox,
+    batch: Arc<[Invalidation]>,
+    committed: bool,
+}
+
+impl Drop for PendingRemoval<'_> {
+    fn drop(&mut self) {
+        {
+            let mut pending = self.inbox.pending.lock().unwrap_or_else(|e| e.into_inner());
+            // Identical concurrent replies must each release only their own fence.
+            pending
+                .active
+                .retain(|batch| !Arc::ptr_eq(batch, &self.batch));
+            pending.failed |= !self.committed;
+        }
+        if !self.committed {
+            if let Some(sender) = self.inbox.sender.upgrade() {
+                let _ = sender.send(Invalidation::All);
+            }
+        }
+    }
 }
 
 pub(super) struct Pump {
@@ -123,10 +203,12 @@ impl Pump {
         }
     }
 
-    pub(super) fn inbox(&self, owner: i64, epoch: u64) -> Inbox {
+    pub(super) fn inbox(&self, owner: i64, epoch: u64, cache: Option<u64>) -> Inbox {
         Inbox {
             owner,
             epoch,
+            cache,
+            pending: Arc::default(),
             sender: self.sender.downgrade(),
         }
     }
@@ -152,19 +234,15 @@ impl Pump {
             return payload;
         }
     }
-
-    pub(super) fn watched(&self) -> bool {
-        self.sender.receiver_count() != 0
-    }
-
-    pub(super) fn hint(&self, payload: &[u8]) {
-        if let Some(hint) = decode(payload) {
-            let _ = self.sender.send(hint);
-        }
-    }
 }
 
 impl Client {
+    pub(super) async fn publication_hint(&self, payload: &[u8]) {
+        if let Some(hint) = decode(payload) {
+            self.stop_publication_viewers(std::iter::once(hint)).await;
+        }
+    }
+
     /// Forward only the original typed reply on its still-active Returning scope.
     pub(crate) async fn invalidate_publication_viewers(&self, entries: &[p::Update]) {
         if let Some(g) = self
@@ -191,8 +269,8 @@ impl Client {
         let Some(generation) = &self.call_generation else {
             return;
         };
-        let live = self.live.read().await;
-        let Some(live) = live.as_ref() else { return };
+        let guard = self.live.read().await;
+        let Some(live) = guard.as_ref() else { return };
         let Some(inbox) = &live.publications else {
             return;
         };
@@ -205,31 +283,90 @@ impl Client {
         {
             return;
         }
+        let inbox = inbox.clone();
+        drop(guard);
+        let hints: Arc<[Invalidation]> = std::iter::once(first).chain(hints).collect();
+        // Do not let a gap, a detached observer or a failed send hide a later removal.
+        let pending = if self.sqlite.is_some()
+            && hints.iter().any(|h| matches!(h, Invalidation::Removed(..)))
+        {
+            inbox
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active
+                .push(hints.clone());
+            let mut pending = PendingRemoval {
+                inbox: &inbox,
+                batch: hints.clone(),
+                committed: false,
+            };
+            if self.persist_removals(&inbox, &hints).await.is_err() {
+                return;
+            }
+            pending.committed = true;
+            Some(pending)
+        } else {
+            None
+        };
         if let Some(sender) = inbox.sender.upgrade() {
-            for hint in std::iter::once(first).chain(hints) {
-                if sender.send(hint).is_err() || matches!(hint, Invalidation::All) {
-                    break;
-                }
+            for &hint in hints.iter() {
+                let _ = sender.send(hint);
             }
         }
+        drop(pending);
+    }
+
+    async fn persist_removals(
+        &self,
+        inbox: &Inbox,
+        hints: &[Invalidation],
+    ) -> Result<(), TinkleError> {
+        let owner = inbox.owner;
+        let cache = inbox.cache.ok_or_else(unavailable)?;
+        let deployment = self.recipient_deployment().await?;
+        let caller = self.background_clone();
+        let removals: Vec<_> = hints
+            .iter()
+            .filter_map(|&hint| match hint {
+                Invalidation::Removed(kind, id, revision) => Some((scope(kind, id), revision)),
+                _ => None,
+            })
+            .collect();
+        self.cloud_db(move |db| {
+            db.record_publication_removals(
+                &format!("user:{owner}"),
+                cache,
+                &deployment,
+                &removals,
+                || caller.check_owner_read(Some(owner)).is_ok(),
+            )
+        })
+        .await
     }
 
     /// Arm a one-shot stop signal **before** the exact GetDaily/GetPost and file reads.
     /// Registration is synchronous. Drop the future to detach just this viewer.
     /// On error or completion, withhold pending results, stop using the body and discard
     /// the body's media, previews and file references. Reopen only after fresh checks.
-    /// Silence never proves access or extends the Daily's expiry. This signal does
-    /// not enforce removal revision floors: unwatched pushes are skipped and the
-    /// inbox ends on reconnect. Rejecting stale bodies requires tracking the highest
-    /// removal per viewer, kind and ID across connections and checking every body
-    /// before delivery, not just waking currently armed viewers.
+    /// Silence never proves access or extends the Daily's expiry. Only an exact
+    /// read checked against the durable removal floor can authorize delivery.
     pub fn watch_publication_invalidation(
         &self,
         owner: i64,
         kind: Kind,
         id: i64,
     ) -> Result<impl Future<Output = ()> + Send + 'static, TinkleError> {
-        let unavailable = || TinkleError::Subscription("publication viewer unavailable".into());
+        self.arm_publication(owner, kind, id)
+            .map(|(_, _, watch)| watch)
+    }
+
+    fn arm_publication(
+        &self,
+        owner: i64,
+        kind: Kind,
+        id: i64,
+    ) -> Result<(Client, Inbox, impl Future<Output = ()> + Send + 'static), TinkleError> {
         if owner <= 0 || id <= 0 {
             return Err(unavailable());
         }
@@ -253,7 +390,7 @@ impl Client {
         let mut events = inbox.sender.upgrade().ok_or_else(unavailable)?.subscribe();
         let closed = live.generation.closed.clone();
         let caller = self
-            .for_application_scope(epoch, revision)
+            .for_read_scope(epoch, revision)
             .for_session_generation(live.generation.clone());
         caller.check_call_admission(match kind {
             Kind::Daily => socialservice::GET_DAILY,
@@ -263,7 +400,7 @@ impl Client {
             .check_owner_read(Some(owner))
             .map_err(|_| unavailable())?;
 
-        Ok(async move {
+        Ok((caller, inbox.clone(), async move {
             loop {
                 tokio::select! { biased;
                     _ = source.cancelled() => return,
@@ -275,14 +412,18 @@ impl Client {
                         }
                     }
                     event = events.recv() => match event {
-                        Ok(Invalidation::Item(k, n)) if (k, n) != (kind, id) => continue,
+                        Ok(hint) if !hint.affects(scope(kind, id)) => continue,
                         // Includes lag, sender loss and account-wide reread demand.
                         _ => return,
                     }
                 }
             }
-        })
+        }))
     }
+}
+
+fn unavailable() -> TinkleError {
+    TinkleError::Subscription("publication viewer unavailable".into())
 }
 
 #[cfg(test)]

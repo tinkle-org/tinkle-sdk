@@ -2,6 +2,17 @@
 use super::*;
 use StorageError::CacheScopeChanged;
 
+/// Exact reads and live removals exist even without a recipient checkpoint.
+/// Only equality evidence and revision floors survive, never a file grant.
+pub(crate) const ACCESS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS publication_access_v1(
+    principal TEXT NOT NULL, deployment TEXT NOT NULL, kind INTEGER NOT NULL CHECK(kind IN (1,2)),
+    item INTEGER NOT NULL CHECK(item>0),
+    revision BLOB NOT NULL DEFAULT X'0000000000000000' CHECK(typeof(revision)='blob' AND length(revision)=8),
+    removed BLOB NOT NULL DEFAULT X'0000000000000000' CHECK(typeof(removed)='blob' AND length(removed)=8),
+    digest BLOB CHECK(length(digest)=32), media BLOB CHECK(length(media)=32),
+    PRIMARY KEY(principal,deployment,kind,item));";
+
 // Installed lazily by the experimental writer only. Fixed-width big-endian blobs
 // preserve the entire unsigned revision/count range and SQLite sort order.
 const SCHEMA: &str = "
@@ -87,6 +98,127 @@ pub enum Observation {
 }
 
 impl Storage {
+    /// Commit negative evidence without creating, fencing or moving a recipient cut.
+    #[doc(hidden)]
+    pub fn record_publication_removals(
+        &self,
+        principal: &str,
+        incarnation: u64,
+        deployment: &str,
+        removals: &[(Scope, u64)],
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        check_account_principal(principal)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::cache_incarnation(&tx, principal)? != incarnation || deployment.is_empty() {
+            return Err(CacheScopeChanged);
+        }
+        let recipient = tx.table_exists(None, "publication_views_v1")?;
+        for &(scope, revision) in removals {
+            let (kind, id) = scope.key()?;
+            if revision == 0 || kind == 3 {
+                return Err(CacheScopeChanged);
+            }
+            let key = params![principal, deployment, kind, id, revision.to_be_bytes()];
+            tx.execute(
+                "INSERT INTO publication_access_v1(principal,deployment,kind,item,removed)
+                 VALUES(?,?,?,?,?) ON CONFLICT DO UPDATE SET removed=excluded.removed
+                 WHERE removed<excluded.removed",
+                key,
+            )?;
+            if recipient {
+                tx.execute(
+                    "UPDATE publication_views_v1 SET removed=?5,clock=clock+1
+                     WHERE principal=?1 AND deployment=?2 AND kind=?3 AND item=?4 AND removed<?5",
+                    key,
+                )?;
+            }
+        }
+        if !current() {
+            return Err(CacheScopeChanged);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Check both sources of revision evidence. Only a new exact disclosure
+    /// may establish identity; delivery checks cannot refresh or recreate it.
+    #[doc(hidden)]
+    pub fn check_publication_file(
+        &self,
+        access: &FileAccess,
+        exact: bool,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        let p = &access.principal;
+        let d = &access.deployment;
+        check_account_principal(p)?;
+        let (kind, id) = access.scope.key()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_seconds()?;
+        if Self::cache_incarnation(&tx, p)? != access.incarnation
+            || d.is_empty()
+            || kind == 3
+            || access.revision == 0
+            || access.expires_at.is_some_and(|expires| expires <= now)
+        {
+            return Err(CacheScopeChanged);
+        }
+        let rev = access.revision.to_be_bytes();
+        if tx.table_exists(None, "publication_views_v1")?
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM publication_views_v1 v
+             LEFT JOIN publication_identity_v1 i USING(principal,deployment,kind,item)
+             LEFT JOIN publication_withheld_v1 w USING(principal,deployment,kind,item)
+             LEFT JOIN publication_expired_v1 e USING(principal,deployment,kind,item)
+             WHERE v.principal=?1 AND v.deployment=?2 AND v.kind=?3 AND v.item=?4
+             AND (v.removed>=?5 OR v.revision>?5 OR w.revision>?5
+             OR (i.revision=?5 AND i.digest<>?6 AND i.digest IS NOT ?7)
+             OR (?8 AND e.item IS NOT NULL)
+             OR (v.author IS NOT NULL AND (v.author IS NOT ?9 OR v.published IS NOT ?10))))",
+                params![
+                    p,
+                    d,
+                    kind,
+                    id,
+                    rev,
+                    access.digest,
+                    access.legacy_seen_digest,
+                    access.expires_at.is_some(),
+                    access.author,
+                    access.published,
+                ],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(CacheScopeChanged);
+        }
+        let key = params![p, d, kind, id, rev, access.digest, access.media];
+        if exact {
+            tx.execute(
+                "INSERT INTO publication_access_v1(principal,deployment,kind,item,revision,digest,media)
+                 VALUES(?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
+                 revision=excluded.revision,digest=excluded.digest,media=excluded.media
+                 WHERE excluded.revision>revision AND excluded.revision>removed
+                 AND (media IS NULL OR media=excluded.media)",
+                key,
+            )?;
+        }
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM publication_access_v1 WHERE principal=? AND deployment=?
+             AND kind=? AND item=? AND revision=? AND digest=? AND media=? AND revision>removed)",
+            key,
+            |r| r.get::<_, bool>(0),
+        )? || !current()
+        {
+            return Err(CacheScopeChanged);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The caller must capture and recheck the active Returning owner and session.
     /// This observation grants neither a body nor file access.
     #[doc(hidden)]
@@ -145,6 +277,22 @@ impl Storage {
         tx.commit()?;
         Ok(value)
     }
+}
+
+/// Session-local evidence for an exact file read, not an authorization cache.
+#[derive(Clone)]
+pub struct FileAccess {
+    pub principal: String,
+    pub deployment: String,
+    pub incarnation: u64,
+    pub scope: Scope,
+    pub author: i64,
+    pub published: i64,
+    pub revision: u64,
+    pub digest: [u8; 32],
+    pub legacy_seen_digest: Option<[u8; 32]>,
+    pub media: [u8; 32],
+    pub expires_at: Option<i64>,
 }
 
 /// Only reduced facts from validated disclosures enter a page.
@@ -621,6 +769,19 @@ impl Snapshot {
         }
         let expires = (kind == 1).then_some(self.published + 86400);
         let revision = self.revision.to_be_bytes();
+        let (stale, conflict): (bool, bool) = tx.query_row(
+            "SELECT COALESCE(max(removed>=?5 OR revision>?5),0),
+             COALESCE(max(revision=?5 AND digest<>?6),0) FROM publication_access_v1
+             WHERE principal=?1 AND deployment=?2 AND kind=?3 AND item=?4",
+            params![p, d, kind, id, revision, self.digest],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if conflict || stale && self.exact {
+            return Err(CacheScopeChanged);
+        }
+        if stale {
+            return Ok(());
+        }
         let likes = self.likes.map(|v| v.0.to_be_bytes());
         let liked = self.likes.map(|v| v.1);
         tx.execute(
@@ -719,6 +880,77 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_checks_respect_recipient_floors_and_rollback_without_moving_progress() {
+        let db = Storage::open_in_memory().unwrap();
+        let pass = Pass {
+            principal: "user:42".into(),
+            incarnation: db.principal_cache_incarnation("user:42").unwrap(),
+            id: 1,
+        };
+        pass.begin(&db).unwrap();
+        for t in [Transition::Cut(b"original"), Transition::Scanned] {
+            pass.position(&db, "a")
+                .unwrap()
+                .commit(&db, t, || true)
+                .unwrap();
+        }
+        let mut file = FileAccess {
+            principal: pass.principal.clone(),
+            deployment: "a".into(),
+            incarnation: pass.incarnation,
+            scope: Scope::Post(8),
+            author: 7,
+            published: 1700000000,
+            revision: 5,
+            digest: [1; 32],
+            legacy_seen_digest: None,
+            media: [2; 32],
+            expires_at: None,
+        };
+        let check = |file: &FileAccess| db.check_publication_file(file, true, || true);
+        check(&file).unwrap();
+        pass.position(&db, "a")
+            .unwrap()
+            .fence_publications(&db, 1, || true)
+            .unwrap()
+            .withdraw_publications(&db, &[(file.scope, Some(5))], false, false, || true)
+            .unwrap();
+        assert!(db.check_publication_file(&file, false, || true).is_err());
+        assert!(check(&file).is_err());
+        file.revision = 6;
+        let remove = |current| {
+            db.record_publication_removals(
+                &pass.principal,
+                pass.incarnation,
+                "a",
+                &[(Scope::Post(8), 6)],
+                || current,
+            )
+        };
+        assert!(remove(false).is_err());
+        check(&file).unwrap();
+        file.digest = [3; 32];
+        assert!(check(&file).is_err());
+        file.revision = 7;
+        file.media = [4; 32];
+        assert!(check(&file).is_err());
+        remove(true).unwrap();
+        file.revision = 6;
+        file.digest = [1; 32];
+        file.media = [2; 32];
+        assert!(check(&file).is_err());
+        file.deployment = "b".into();
+        check(&file).unwrap();
+        file.deployment = "a".into();
+        file.principal = "user:43".into();
+        check(&file).unwrap();
+        assert_eq!(
+            pass.position(&db, "a").unwrap().checkpoint(),
+            Some(b"original".as_slice())
+        );
+    }
 
     #[test]
     fn withdrawal_and_recovery_selectors_never_cross_viewers() {

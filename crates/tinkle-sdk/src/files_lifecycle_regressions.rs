@@ -113,6 +113,7 @@ async fn durable_commit_revalidates_inherited_fence() {
         client.for_application_scope(client.reconcile_epoch(), client.retirement.revision());
     client.set_principal_user_id(43).await;
     let scope = TransferScope {
+        incarnation: 0,
         principal: "user:43".into(),
         namespace: "fixture".into(),
         epoch: client.reconcile_epoch(),
@@ -140,6 +141,7 @@ async fn durable_commit_revalidates_inherited_fence() {
 async fn cancelled_retained_prefix_worker_cannot_commit_after_principal_recreation() {
     let (client, storage) = stored_client().await;
     let scope = Arc::new(TransferScope {
+        incarnation: 0,
         principal: "user:42".into(),
         namespace: "fixture".into(),
         epoch: client.reconcile_epoch(),
@@ -213,6 +215,7 @@ async fn cancelled_retained_prefix_worker_cannot_commit_after_principal_recreati
 async fn stalled_transfer_commit_does_not_delay_credential_fence() {
     let client = crate::enrollment::review_tests::client(false);
     let scope = Arc::new(TransferScope {
+        incarnation: 0,
         principal: "user:42".into(),
         namespace: "fixture".into(),
         epoch: client.reconcile_epoch(),
@@ -264,6 +267,7 @@ async fn transfer_caller_preserves_inherited_application_fence() {
         client.for_application_scope(client.reconcile_epoch(), client.retirement.revision());
     client.set_principal_user_id(43).await;
     let scope = TransferScope {
+        incarnation: 0,
         principal: "user:43".into(),
         namespace: "fixture".into(),
         epoch: client.reconcile_epoch(),

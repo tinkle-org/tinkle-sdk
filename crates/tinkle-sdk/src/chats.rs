@@ -38,6 +38,7 @@ pub use room_commands::{ChannelIdentity, ParticipantHistoryDeletion, RoomInvitat
 mod snapshots;
 mod threads;
 mod unread;
+mod writers;
 pub use chat::{Chat, ChatId, MessageThread};
 pub use history_deletion::*;
 pub use list::*;
@@ -47,6 +48,7 @@ pub use mutations::*;
 pub use pagination::LocalCoverage;
 pub(crate) use pagination::LocalPages;
 pub(crate) use remote::{channel_page, history_ops};
+pub(crate) use revisions::ChatScope;
 pub use revisions::{ChatRevision, ChatRevisionSubscription};
 pub use snapshots::*;
 pub use threads::*;
@@ -54,6 +56,7 @@ pub use threads::*;
 pub(crate) use unread::RESERVED;
 pub(crate) use unread::{validate_read_state, visible_unread};
 pub use unread::{LocalReadState, LocalUnreadPage};
+pub use writers::AuthoredLane;
 
 type Peer = (String, i64);
 

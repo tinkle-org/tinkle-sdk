@@ -137,6 +137,29 @@ impl Chat {
 }
 
 impl Client {
+    /// Return an already disclosed message for media access, or `None` for a
+    /// missing or withheld body. The lookup never schedules history work.
+    pub(crate) async fn media_message(
+        &self,
+        owner: i64,
+        chat: ChatId,
+        id: i64,
+    ) -> Result<Option<p::Message>, TinkleError> {
+        let key = chat.key()?;
+        let target = canonical(&key)?;
+        self.chat_snapshot(owner, rpc::GET_MESSAGES, move |cache, _| {
+            let Some(row) =
+                cache
+                    .db
+                    .local_message_candidate(cache.principal, &key, id, cache.remaining)?
+            else {
+                return Ok(None);
+            };
+            cache.visible_message(target, id, row.sender_id, Some(row.accept_seq), &row.proto)
+        })
+        .await
+    }
+
     /// Search SQLite only. Request 1–100 matches; a call examines at most 128
     /// candidates. Global traversal groups chats by key, never by shared rank.
     pub async fn search_local_messages(

@@ -194,6 +194,10 @@ async fn invoke_with_updates<Req: Message, Resp: Message + Default>(
     caller.check_command_cache(cache).await?;
     let entries = updates(&result);
     if !entries.is_empty() {
+        // Settle the validated identity before reconciliation can wait on sibling work.
+        caller
+            .apply_sender_receipts(message_scope.as_ref(), &entries)
+            .await;
         if let Ok(mgr) = caller.live_mgr().await {
             caller
                 .apply_message_updates(message_scope, &entries, &mgr)

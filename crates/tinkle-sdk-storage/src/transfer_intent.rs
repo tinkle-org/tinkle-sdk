@@ -134,7 +134,7 @@ fn terminal(state: &str) -> bool {
 }
 
 /// Read one complete token inside the caller's transaction/connection guard.
-fn read(
+pub(super) fn read(
     conn: &Connection,
     principal: &str,
     id: &str,
@@ -236,7 +236,60 @@ impl Storage {
         initial: &FileTransferJob,
         proof: &str,
     ) -> Result<TransferIntentCheckpoint, TransferIntentError> {
-        self.claim_intent(principal, initial, proof, None)
+        self.claim_intent(principal, initial, proof, None, None)
+    }
+
+    pub fn register_upload(
+        &self,
+        principal: &str,
+        initial: &FileTransferJob,
+        facts: &crate::media_transfers::Measurement,
+    ) -> Result<TransferIntentCheckpoint, TransferIntentError> {
+        if initial.kind != "upload"
+            || initial.file_scope != facts.deployment
+            || !initial.job_id.starts_with("upload:")
+        {
+            return Err(TransferIntentError::Invalid);
+        }
+        self.claim_intent(
+            principal,
+            initial,
+            &initial.session_json,
+            Some(facts.incarnation),
+            Some(facts),
+        )
+    }
+
+    /// Recheck the original claim after waiting for status or part admission.
+    /// A concurrent abort or settlement takes precedence over a held ACTIVE reply.
+    pub fn check_upload_writer(
+        &self,
+        principal: &str,
+        claim: &TransferIntentCheckpoint,
+        upload_id: &str,
+    ) -> Result<(), TransferIntentError> {
+        let db = self.lock()?;
+        let valid: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_transfer_intents_v1 i
+             JOIN file_transfers j USING(principal,job_id)
+             JOIN media_transfers_v1 m USING(principal,job_id)
+             WHERE i.principal=? AND i.job_id=? AND i.incarnation=? AND m.deployment=?
+             AND m.abort_pending=0 AND j.kind='upload' AND j.upload_id=?
+             AND (j.state IN ('active','completing') OR (j.state='complete' AND ?='complete')))",
+            params![
+                principal,
+                claim.job.job_id,
+                claim.incarnation,
+                claim.job.file_scope,
+                upload_id,
+                claim.job.state,
+            ],
+            |row| row.get(0),
+        )?;
+        if !valid {
+            return Err(TransferIntentError::Changed);
+        }
+        Ok(())
     }
 
     /// Preparation publication also compares the pre-work durable principal wipe fence.
@@ -250,7 +303,7 @@ impl Storage {
         if !initial.job_id.starts_with("prepare:") {
             return Err(TransferIntentError::Invalid);
         }
-        self.claim_intent(principal, initial, proof, Some(incarnation))
+        self.claim_intent(principal, initial, proof, Some(incarnation), None)
     }
 
     /// One claim transaction serves ordinary transfers and fenced preparation parents.
@@ -260,6 +313,7 @@ impl Storage {
         initial: &FileTransferJob,
         proof: &str,
         incarnation: Option<u64>,
+        facts: Option<&crate::media_transfers::Measurement>,
     ) -> Result<TransferIntentCheckpoint, TransferIntentError> {
         validate(principal, initial, proof)?;
         let mut conn = self.lock()?;
@@ -289,6 +343,18 @@ impl Storage {
         if retained.proof != proof {
             return Err(TransferIntentError::Conflict);
         }
+        if let Some(facts) = facts {
+            facts.record(&tx, principal, &retained.job)?;
+            if matches!(retained.job.state.as_str(), "expired" | "aborted")
+                || tx.query_row(
+                    "SELECT abort_pending FROM media_transfers_v1 WHERE principal=? AND job_id=?",
+                    params![principal, initial.job_id],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(TransferIntentError::Conflict);
+            }
+        }
         tx.commit()?;
         Ok(retained)
     }
@@ -317,6 +383,16 @@ impl Storage {
         principal: &str,
         expected: &TransferIntentCheckpoint,
         next: &FileTransferJob,
+    ) -> Result<Option<TransferIntentCheckpoint>, TransferIntentError> {
+        self.advance_transfer(principal, expected, next, None)
+    }
+
+    fn advance_transfer(
+        &self,
+        principal: &str,
+        expected: &TransferIntentCheckpoint,
+        next: &FileTransferJob,
+        confirmed: Option<i64>,
     ) -> Result<Option<TransferIntentCheckpoint>, TransferIntentError> {
         validate(principal, next, &expected.proof)?;
         let old = &expected.job;
@@ -357,6 +433,23 @@ impl Storage {
         if changed != 1 {
             return Ok(None);
         }
+        if let Some(bytes) = confirmed {
+            if !tx.query_row(
+                "SELECT ?3 BETWEEN 0 AND total AND abort_pending=0 AND deployment=?4
+                 FROM media_transfers_v1 WHERE principal=?1 AND job_id=?2",
+                params![principal, next.job_id, bytes, next.file_scope],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(TransferIntentError::Conflict);
+            }
+            if !terminal(&next.state) {
+                tx.execute(
+                    "UPDATE media_transfers_v1 SET confirmed=?3,revision=revision+1
+                    WHERE principal=?1 AND job_id=?2 AND confirmed<?3",
+                    params![principal, next.job_id, bytes],
+                )?;
+            }
+        }
         let result = read(&tx, principal, &next.job_id)?;
         tx.commit()?;
         Ok(result)
@@ -371,6 +464,17 @@ impl Storage {
         principal: &str,
         original: &TransferIntentCheckpoint,
         requested: &FileTransferJob,
+    ) -> Result<TransferIntentCheckpoint, TransferIntentError> {
+        self.advance_measured_upload(principal, original, requested, None)
+    }
+
+    /// The part count is diagnostic. Progress is an independent, bounded byte measurement.
+    pub fn advance_measured_upload(
+        &self,
+        principal: &str,
+        original: &TransferIntentCheckpoint,
+        requested: &FileTransferJob,
+        confirmed: Option<i64>,
     ) -> Result<TransferIntentCheckpoint, TransferIntentError> {
         validate(principal, requested, &original.proof)?;
         if requested.kind != "upload"
@@ -404,7 +508,7 @@ impl Storage {
             }
             next.resume_offset = next.resume_offset.max(current.job.resume_offset);
             next.updated_at = next.updated_at.max(current.job.updated_at);
-            if let Some(result) = self.compare_and_swap_file_transfer(principal, &current, &next)? {
+            if let Some(result) = self.advance_transfer(principal, &current, &next, confirmed)? {
                 return Ok(result);
             }
         }

@@ -1,5 +1,6 @@
 //! Recover a profile command under its original ID without granting first dispatch.
 use super::*;
+use tinkle_sdk_schema::methods::stickersservice::{CREATE_STICKER_ASSET, UPDATE_STICKER_ASSET};
 use tinkle_sdk_schema::methods::{
     accountservice::SET_PROFILE_PHOTO, channelsservice::EDIT_PHOTO,
     messagesservice::EDIT_CHAT_PHOTO, UNARY_REQUEST_LIMIT,
@@ -12,6 +13,62 @@ mod tests;
 
 fn channel_key(id: &str) -> String {
     format!("channel-photo:{id}")
+}
+
+fn visual_claim(
+    tx: &Transaction<'_>,
+    principal: &str,
+    job: &OutgoingJob,
+    operation: Option<i64>,
+    inserting: bool,
+    conflicts: impl Fn(&[u8]) -> bool,
+) -> Result<(), StorageError> {
+    // A different unresolved operation in the same protected slot is not an
+    // empty slot, even if its Keychain write never completed.
+    if job.method != SET_PROFILE_PHOTO
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outgoing_jobs WHERE principal=?1 AND source=?2
+         AND job_id<>?3 AND target_key=?4 AND (method=?5 OR (method IN (?6,?7) AND ?5 IN (?6,?7)))
+         AND state NOT IN (?8,?9,?10,?11))",
+            params![
+                principal,
+                job.source,
+                job.job_id,
+                job.target_key,
+                job.method,
+                CREATE_STICKER_ASSET,
+                UPDATE_STICKER_ASSET,
+                S::ActionSucceeded as i64,
+                S::ActionFailed as i64,
+                S::ActionCanceled as i64,
+                S::Rejected as i64
+            ],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(IntentConflict);
+    }
+    if job.method == EDIT_CHAT_PHOTO {
+        let id = operation.filter(|id| *id > 0).ok_or(IntentConflict)?;
+        let key = format!("chat-photo:{id}");
+        let claimed = if inserting {
+            reserve(tx, principal, &job.source, &key)?
+        } else {
+            tombstone(tx, principal, &job.source, &key)?
+        };
+        if !claimed {
+            return Err(IntentConflict);
+        }
+    } else if operation.is_some() {
+        return Err(IntentConflict);
+    }
+    if matches!(
+        job.method.as_str(),
+        CREATE_STICKER_ASSET | UPDATE_STICKER_ASSET
+    ) {
+        return crate::updates::check_assets(tx, principal, &job.source, std::iter::once(job));
+    }
+    check_profile_competitors(tx, principal, job, conflicts)
 }
 
 /// Older writers retained the UUID only in the payload. Reserve it before a
@@ -77,9 +134,12 @@ fn profile_transaction<'a>(
     database: Option<&str>,
 ) -> Result<Transaction<'a>, StorageError> {
     check_account_principal(principal)?;
-    if job.target_key != format!("target:{principal}")
-        || job.method != SET_PROFILE_PHOTO
-        || !tinkle_sdk_schema::sync::session_id(&job.job_id)
+    match job.method.as_str() {
+        CREATE_STICKER_ASSET | UPDATE_STICKER_ASSET
+            if job.target_key == format!("target:{principal}") => {}
+        _ => Storage::check_photo_owner(principal, job)?,
+    }
+    if !tinkle_sdk_schema::sync::session_id(&job.job_id)
         || job.source.len() != 64
         || !job
             .source
@@ -169,6 +229,23 @@ pub(crate) fn check_profile_competitors(
     job: &OutgoingJob,
     conflicts: impl Fn(&[u8]) -> bool,
 ) -> Result<(), StorageError> {
+    if job.method == SET_PROFILE_PHOTO
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outgoing_authored_dismissed WHERE principal=? AND source=?
+         AND job_id GLOB 'profile-photo:*')",
+            params![principal, job.source],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        let ids = tinkle_sdk_schema::wire::profile_photo_keys(&job.payload)
+            .map_err(|_| IntentConflict)?;
+        let [id] = ids.as_slice() else {
+            return Err(IntentConflict);
+        };
+        if tombstone(tx, principal, &job.source, &format!("profile-photo:{id}"))? {
+            return Err(IntentConflict);
+        }
+    }
     if job.method == EDIT_PHOTO {
         let keys = tinkle_sdk_schema::wire::channel_photo_keys(&job.payload)
             .map_err(|_| IntentConflict)?;
@@ -228,6 +305,223 @@ pub struct DirectVisualAction {
 }
 
 impl Storage {
+    /// The provider acknowledged this exact terminal mirror. Release queue capacity
+    /// without releasing the actor's operation selector or the original job ID.
+    pub fn dismiss_visual_job(
+        &self,
+        principal: &str,
+        expected: &OutgoingJob,
+        database: &str,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        check_account_principal(principal)?;
+        if !matches!(
+            expected.method.as_str(),
+            SET_PROFILE_PHOTO
+                | EDIT_PHOTO
+                | EDIT_CHAT_PHOTO
+                | CREATE_STICKER_ASSET
+                | UPDATE_STICKER_ASSET
+        ) || !matches!(
+            expected.state,
+            S::ActionSucceeded | S::ActionFailed | S::ActionCanceled | S::Rejected
+        ) || expected.revision <= 0
+        {
+            return Err(IntentConflict);
+        }
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::cache_incarnation(&tx, principal)? != expected.cache_incarnation
+            || Self::authored_database_id(&tx)? != database
+        {
+            return Err(CacheScopeChanged);
+        }
+        if Self::outgoing_row(&tx, principal, &expected.source, &expected.job_id)?.as_ref()
+            != Some(expected)
+        {
+            return Err(IntentConflict);
+        }
+        if expected.method == SET_PROFILE_PHOTO {
+            let keys = tinkle_sdk_schema::wire::profile_photo_keys(&expected.payload)
+                .map_err(|_| IntentConflict)?;
+            let [key] = keys.as_slice() else {
+                return Err(IntentConflict);
+            };
+            if !reserve(
+                &tx,
+                principal,
+                &expected.source,
+                &format!("profile-photo:{key}"),
+            )? {
+                return Err(IntentConflict);
+            }
+        } else if !tombstone(&tx, principal, &expected.source, &expected.job_id)? {
+            return Err(IntentConflict);
+        }
+        if tx.execute(
+            "DELETE FROM outgoing_jobs WHERE principal=? AND source=? AND job_id=?
+            AND revision=? AND attachment_lane IS NULL",
+            params![
+                principal,
+                expected.source,
+                expected.job_id,
+                expected.revision
+            ],
+        )? != 1
+        {
+            return Err(IntentConflict);
+        }
+        reserve_and_commit(tx, principal, expected, current)
+    }
+
+    /// A missing native item is inconclusive if enqueue committed before its mirror.
+    /// Include unprotected rows, and share one slot across sticker creation and edits.
+    pub fn check_visual_inventory(
+        &self,
+        principal: &str,
+        source: &str,
+        target: &str,
+        method: &str,
+        incarnation: u64,
+        database: &str,
+    ) -> Result<(), StorageError> {
+        check_account_principal(principal)?;
+        let other = match method {
+            SET_PROFILE_PHOTO | EDIT_PHOTO | EDIT_CHAT_PHOTO => method,
+            CREATE_STICKER_ASSET => UPDATE_STICKER_ASSET,
+            _ => return Err(IntentConflict),
+        };
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        if Self::cache_incarnation(&tx, principal)? != incarnation
+            || Self::authored_database_id(&tx)? != database
+        {
+            return Err(CacheScopeChanged);
+        }
+        let occupied: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outgoing_jobs WHERE principal=?1 AND source=?2
+            AND target_key=?3 AND method IN (?4,?5) AND state NOT IN (?6,?7,?8,?9))",
+            params![
+                principal,
+                source,
+                target,
+                method,
+                other,
+                S::ActionSucceeded as i64,
+                S::ActionFailed as i64,
+                S::ActionCanceled as i64,
+                S::Rejected as i64
+            ],
+            |r| r.get(0),
+        )?;
+        if occupied {
+            return Err(IntentConflict);
+        }
+        Ok(())
+    }
+
+    /// One outstanding replacement per room and kind; sticker edits share one slot.
+    pub fn prepare_visual_job(
+        &self,
+        principal: &str,
+        job: &OutgoingJob,
+        database: &str,
+        operation: Option<i64>,
+        conflicts: impl Fn(&[u8]) -> bool,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        if job.method == SET_PROFILE_PHOTO || job.state != S::ActionPrepared {
+            return Err(IntentConflict);
+        }
+        let mut conn = self.lock()?;
+        let tx = profile_transaction(&mut conn, principal, job, Some(database))?;
+        if Self::outgoing_row(&tx, principal, &job.source, &job.job_id)?.is_some() {
+            return Err(IntentConflict);
+        }
+        Self::insert_outgoing_tx(&tx, principal, job, false, None)?;
+        visual_claim(&tx, principal, job, operation, true, conflicts)?;
+        reserve_and_commit(tx, principal, job, current)
+    }
+
+    /// A generic enqueue is not a protected preparation. Check the durable receipt too.
+    pub fn visual_job_evidence(
+        &self,
+        principal: &str,
+        job: &OutgoingJob,
+        database: &str,
+        operation: Option<i64>,
+        conflicts: impl Fn(&[u8]) -> bool,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        if Self::cache_incarnation(&tx, principal)? != job.cache_incarnation
+            || Self::authored_database_id(&tx)? != database
+            || !tombstone(&tx, principal, &job.source, &job.job_id)?
+            || Self::outgoing_row(&tx, principal, &job.source, &job.job_id)?.as_ref() != Some(job)
+        {
+            return Err(IntentConflict);
+        }
+        visual_claim(&tx, principal, job, operation, false, conflicts)?;
+        let evidence = Self::outgoing_evidence_row(&tx, principal, &job.source, &job.job_id)?;
+        if job.state == S::ActionCanceled
+            && job.response.is_empty()
+            && !tombstone(
+                &tx,
+                principal,
+                &job.source,
+                &format!("local-cancel:{}", job.job_id),
+            )?
+        {
+            return Err(IntentConflict);
+        }
+        tx.commit()?;
+        Ok(evidence)
+    }
+
+    /// Cancel a protected preparation locally, never an in-flight action. The marker
+    /// distinguishes this outcome from a lost or corrupt server cancellation receipt.
+    pub fn cancel_prepared_visual(
+        &self,
+        principal: &str,
+        job: &OutgoingJob,
+        database: &str,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        if job.method == SET_PROFILE_PHOTO
+            || job.state != S::ActionPrepared
+            || job.revision != 0
+            || !job.response.is_empty()
+        {
+            return Err(IntentConflict);
+        }
+        let mut conn = self.lock()?;
+        let tx = profile_transaction(&mut conn, principal, job, Some(database))?;
+        if !tombstone(&tx, principal, &job.source, &job.job_id)?
+            || Self::outgoing_row(&tx, principal, &job.source, &job.job_id)?.as_ref() != Some(job)
+            || Self::outgoing_evidence_row(&tx, principal, &job.source, &job.job_id)?.is_some()
+            || !reserve(
+                &tx,
+                principal,
+                &job.source,
+                &format!("local-cancel:{}", job.job_id),
+            )?
+            || tx.execute(
+                "UPDATE outgoing_jobs SET state=?4,revision=1
+                WHERE principal=?1 AND source=?2 AND job_id=?3 AND state=?5 AND revision=0",
+                params![
+                    principal,
+                    job.source,
+                    job.job_id,
+                    S::ActionCanceled as i64,
+                    S::ActionPrepared as i64
+                ],
+            )? != 1
+        {
+            return Err(IntentConflict);
+        }
+        reserve_and_commit(tx, principal, job, current)
+    }
+
     /// Direct selectors cannot bypass a retained job's binding refusal, including
     /// after disposal. Only a validated direct response can open its own selector.
     pub fn direct_channel_photo(
@@ -496,6 +790,9 @@ impl Storage {
         database: &str,
         conflicts: impl Fn(&[u8]) -> bool,
     ) -> Result<OutgoingJob, StorageError> {
+        if candidate.method != SET_PROFILE_PHOTO {
+            return Err(IntentConflict);
+        }
         self.prepare_photo(principal, candidate, Some(database), None, conflicts)
     }
 
@@ -634,6 +931,28 @@ impl Storage {
         compatible: impl FnOnce(&OutgoingJob, Option<&[u8]>) -> bool,
         current: impl FnOnce() -> bool,
     ) -> Result<OutgoingJob, StorageError> {
+        if candidate.method != SET_PROFILE_PHOTO {
+            return Err(IntentConflict);
+        }
+        self.adopt_visual_job(
+            principal, candidate, database, None, evidence, conflicts, compatible, current,
+        )
+    }
+
+    /// Import an independently authenticated original. Reserve the domain key and local
+    /// UUID in the same transaction as the non-dispatchable job and progress evidence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adopt_visual_job(
+        &self,
+        principal: &str,
+        candidate: &OutgoingJob,
+        database: &str,
+        operation: Option<i64>,
+        evidence: Option<&[u8]>,
+        conflicts: impl Fn(&[u8]) -> bool,
+        compatible: impl FnOnce(&OutgoingJob, Option<&[u8]>) -> bool,
+        current: impl FnOnce() -> bool,
+    ) -> Result<OutgoingJob, StorageError> {
         let valid = match (candidate.state, evidence) {
             (S::ActionUnconfirmed, None) => candidate.response.is_empty(),
             (S::ActionPending | S::ActionProcessing, Some(bytes)) => {
@@ -658,7 +977,17 @@ impl Storage {
         if count > 256 || (count == 256 && existing.is_none()) {
             return Err(IntentConflict);
         }
-        check_profile_competitors(&tx, principal, candidate, conflicts)?;
+        if existing.is_none() {
+            claim(&tx, principal, candidate)?;
+        }
+        visual_claim(
+            &tx,
+            principal,
+            candidate,
+            operation,
+            existing.is_none(),
+            conflicts,
+        )?;
         let retained = if let Some(job) = existing {
             let prior = Self::outgoing_evidence_row(&tx, principal, source, id)?;
             if !compatible(&job, prior.as_deref())
@@ -726,11 +1055,28 @@ impl Storage {
         job: &OutgoingJob,
         current: impl FnOnce() -> bool,
     ) -> Result<(), StorageError> {
-        if job.state != S::ActionPrepared || job.revision != 0 || !job.response.is_empty() {
+        if job.method != SET_PROFILE_PHOTO {
+            return Err(IntentConflict);
+        }
+        self.discard_prepared_visual(principal, job, None, current)
+    }
+
+    pub fn discard_prepared_visual(
+        &self,
+        principal: &str,
+        job: &OutgoingJob,
+        database: Option<&str>,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        if job.state != S::ActionPrepared
+            || job.revision != 0
+            || !job.response.is_empty()
+            || (database.is_none() && job.method != SET_PROFILE_PHOTO)
+        {
             return Err(IntentConflict);
         }
         let mut conn = self.lock()?;
-        let tx = profile_transaction(&mut conn, principal, job, None)?;
+        let tx = profile_transaction(&mut conn, principal, job, database)?;
         let deleted = tx.execute(
             "DELETE FROM outgoing_jobs WHERE principal=?1 AND source=?2 AND job_id=?3
              AND state=?4 AND revision=0 AND response=X'' AND cache_generation=?5

@@ -148,6 +148,13 @@ async fn both_directions_seek_past_hidden_rows_and_preserve_lookup_slots() {
             .collect::<Vec<_>>(),
         [Some(3), Some(MAX), None, None, None, Some(MAX)]
     );
+    for id in [8, 1] {
+        assert!(c
+            .media_message(42, ChatId::Room(7), id)
+            .await
+            .unwrap()
+            .is_none());
+    }
     assert!(dm.local_message(MAX).await.unwrap().messages[0].is_none());
     assert!(chat.local_message(0).await.is_err());
     assert!(chat.local_messages_by_id(vec![1; 101]).await.is_err());

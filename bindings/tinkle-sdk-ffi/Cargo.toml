@@ -23,3 +23,7 @@ async-trait.workspace = true
 thiserror.workspace = true
 prost.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+syntra-net = { workspace = true, features = ["tcp"] }
+syntra-runtime.workspace = true

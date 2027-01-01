@@ -671,6 +671,20 @@ fn validate_video_frame(
 mod display_tests {
     use super::*;
 
+    #[test]
+    fn sticker_source_requires_one_complete_bounded_png() {
+        let mut png = encode_png(&DynamicImage::new_rgb8(512, 33)).unwrap();
+        assert_eq!(sticker_dimensions(&png).unwrap(), (512, 33));
+        assert!(sticker_dimensions(&png[..png.len() - 1]).is_err());
+        png.push(0);
+        assert!(sticker_dimensions(&png).is_err());
+        assert!(sticker_dimensions(&encode_png(&DynamicImage::new_rgb8(1, 513)).unwrap()).is_err());
+        assert!(
+            sticker_dimensions(&tiny_jpeg_preview(&DynamicImage::new_rgb8(3, 3)).unwrap()).is_err()
+        );
+        assert!(sticker_dimensions(&vec![0; 1_048_577]).is_err());
+    }
+
     /// Optional host pixels never bypass bounded layout, source dimensions or aspect fitting.
     #[test]
     fn host_frame_limits_reject_malformed_cropped_and_upscaled_frames() {
@@ -1290,6 +1304,25 @@ fn inspect_image(input: &[u8]) -> Result<MediaFacts, MediaError> {
         lossless,
         evidence: MediaEvidence::FullyDecoded,
     })
+}
+
+/// Static sticker dimensions are measured from the final PNG, not an import declaration.
+pub(crate) fn sticker_dimensions(input: &[u8]) -> Result<(u32, u32), MediaError> {
+    if !(1..=1_048_576).contains(&input.len())
+        || !input.starts_with(b"\x89PNG\r\n\x1a\n")
+        || png_chunks(input)?.iter().any(|tag| tag == b"acTL")
+    {
+        return Err(MediaError::Invalid);
+    }
+    let decoder = reader(input, ImageFormat::Png)
+        .into_decoder()
+        .map_err(|_| MediaError::Invalid)?;
+    let (width, height) = decoder.dimensions();
+    if !(1..=512).contains(&width) || !(1..=512).contains(&height) {
+        return Err(MediaError::Budget);
+    }
+    DynamicImage::from_decoder(decoder).map_err(|_| MediaError::Invalid)?;
+    Ok((width, height))
 }
 fn inspect_flac(input: &[u8]) -> Result<MediaFacts, MediaError> {
     let header = input.get(..42).ok_or(MediaError::Invalid)?;

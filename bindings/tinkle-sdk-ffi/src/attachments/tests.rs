@@ -1,6 +1,9 @@
 use super::*;
 use PreparedVisualMedia::{Photo, Video};
 
+#[cfg(tinkle_async_actions)]
+mod connected;
+
 const PHOTO: PreparedVisualMedia = Photo {
     file_id: i64::MAX,
     thumbnail: None,

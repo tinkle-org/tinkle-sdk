@@ -1,9 +1,7 @@
 //! Exact owner reads. Keep lifecycle evidence separate from current message visibility.
 use super::*;
+use crate::sending::schedules::evidence::{Lifecycle, Observation, SCHEDULE_V1};
 use tinkle_sdk_schema::methods::messagesservice::GET_SCHEDULED_MESSAGES;
-
-// Local version marker, interpreted only for a frozen scheduled request.
-const SCHEDULE_V1: &[u8] = b"\0S\x01";
 
 #[derive(Default)]
 pub(super) struct Selectors {
@@ -20,30 +18,6 @@ struct Manifest {
     job: OutgoingJob,
     keys: Vec<i64>,
     prior: Option<Vec<u8>>,
-}
-
-// The enclosing intent owns target and principal. Never persist a lookup
-// body, a file reference, or an inferred sibling state.
-#[derive(prost::Message)]
-struct Lifecycle {
-    #[prost(message, repeated, tag = "1")]
-    rows: Vec<Observation>,
-}
-
-#[derive(Clone, prost::Message)]
-struct Observation {
-    #[prost(int64, tag = "1")]
-    key: i64,
-    #[prost(int64, tag = "2")]
-    id: i64,
-    #[prost(int64, optional, tag = "3")]
-    album: Option<i64>,
-    #[prost(int32, tag = "4")]
-    state: i32,
-    #[prost(message, optional, tag = "5")]
-    due: Option<prost_types::Timestamp>,
-    #[prost(int64, optional, tag = "6")]
-    position: Option<i64>,
 }
 
 struct Member {
@@ -449,11 +423,30 @@ impl Selectors {
                 && rows
                     .iter()
                     .all(|o| o.state == p::ScheduleState::Delivered as i32);
+            let state = if tinkle_sdk_storage::authored_send_lane(&job.job_id) == Some("schedule") {
+                // A matching descriptor confirms submission, not history. Keep any
+                // original pending body; the separate observation owns the lifecycle.
+                let [row] = rows.as_slice() else {
+                    return Err(invalid());
+                };
+                if job.method != SEND_MESSAGE || row.album.is_some() {
+                    return Err(invalid());
+                }
+                crate::sending::schedules::seconds(row.due.ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?;
+                match job.state {
+                    S::Dispatching | S::Unconfirmed | S::Transient => S::Accepted,
+                    _ => job.state,
+                }
+            } else if delivered {
+                S::Accepted
+            } else {
+                job.state
+            };
             let mut evidence = SCHEDULE_V1.to_vec();
             Lifecycle { rows }
                 .encode(&mut evidence)
                 .map_err(|_| invalid())?;
-            let state = if delivered { S::Accepted } else { job.state };
             if state != job.state || prior.as_ref() != Some(&evidence) {
                 page.stage_send(job, state, vec![], evidence)
                     .map_err(|_| invalid())?;

@@ -7,6 +7,8 @@ use tinkle_sdk::chats::{
 use tinkle_sdk::ChatId;
 
 pub mod activity;
+#[cfg(tinkle_async_actions)]
+pub mod attachments;
 pub mod bot_settings;
 pub mod engagement;
 mod history_deletion;
@@ -15,10 +17,12 @@ mod mutations;
 mod participants;
 pub mod rooms;
 mod unread;
+mod writers;
 pub use local::*;
 pub use mutations::*;
 pub use participants::{LocalReactorPage, LocalVoterPage, Reactor};
 pub use unread::{LocalReadState, LocalUnreadPage};
+pub use writers::{AuthoredSubject, PendingText};
 
 /// A local invalidation for the owner's chat snapshots, not a replay cursor.
 #[uniffi::remote(Record)]

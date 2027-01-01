@@ -133,6 +133,40 @@ impl TinkleClient {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl TinkleClient {
+    /// Only the drained native provider can authenticate an old item or attest non-use.
+    pub async fn admit_attachment_writer(
+        &self,
+        origin: crate::authored_sends::ProtectedAuthoredOrigin,
+        target: TargetSub,
+        sticker: bool,
+        record: Option<Vec<u8>>,
+        receipt_only: bool,
+    ) -> Result<(), FfiSendError> {
+        let trust = origin
+            .trust
+            .core()
+            .map_err(|_| FfiSendError::InvalidRequest)?;
+        let original = tinkle_sdk::photo_replacement::ProfilePhotoOrigin {
+            owner: origin.owner,
+            trust: &trust,
+            endpoint: (&origin.host, origin.port),
+            wire_epoch: &origin.wire_epoch,
+            database: &origin.database,
+            incarnation: origin.incarnation,
+        };
+        self.core_client()
+            .sending()
+            .admit_attachment_writer(
+                original,
+                peer(target)?,
+                if sticker { Lane::Sticker } else { Lane::Media },
+                record.as_deref(),
+                receipt_only,
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Import is a local transaction; success permits removing exactly this legacy account.
     pub async fn import_attachment(
         &self,

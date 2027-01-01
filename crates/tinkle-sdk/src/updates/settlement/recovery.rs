@@ -77,6 +77,23 @@ fn fingerprint(request: &[u8], response: &[u8]) -> [u8; 32] {
 }
 
 impl Requests {
+    pub(super) async fn sender_prefix(client: &Client, owner: i64) -> Result<String, TinkleError> {
+        let current = client.trust_source.read().await;
+        let TrustSource::Returning { trust, enrollment } = &*current else {
+            return Err(invalid());
+        };
+        if client.cloud_namespace != trust.outbox_namespace()
+            || enrollment.active_user_id != Some(owner)
+        {
+            return Err(invalid());
+        }
+        let (handle, epoch) = enrollment.binding();
+        let mut hash = Sha256::new();
+        hash.update(handle);
+        hash.update(epoch.to_be_bytes());
+        Ok(format!("{:x}:", hash.finalize()))
+    }
+
     pub(in crate::client::cloud::updates) fn status(
         &mut self,
         hint: p::SendStatusChanged,
@@ -126,20 +143,7 @@ impl Requests {
             return Err(invalid());
         }
         let source = client.cloud_namespace.clone();
-        let prefix = {
-            let current = client.trust_source.read().await;
-            let TrustSource::Returning { trust, enrollment } = &*current else {
-                return Err(invalid());
-            };
-            if source != trust.outbox_namespace() || enrollment.active_user_id != Some(owner) {
-                return Err(invalid());
-            }
-            let (handle, epoch) = enrollment.binding();
-            let mut hash = Sha256::new();
-            hash.update(handle);
-            hash.update(epoch.to_be_bytes());
-            format!("{:x}:", hash.finalize())
-        };
+        let prefix = Self::sender_prefix(client, owner).await?;
         let deployment = client.recipient_deployment().await?;
         let mut page = applied
             .accepted
@@ -149,7 +153,14 @@ impl Requests {
         let (pos, mut page, actions, mut targets) = client
             .cloud_db(move |db| {
                 pos.check_sender_scope(db, &original, &deployment)?;
-                let actions = self.select(db, &original, &source, &prefix, &mut page)?;
+                let actions = self.select(
+                    db,
+                    &original.principal,
+                    original.incarnation,
+                    &source,
+                    &prefix,
+                    &mut page,
+                )?;
                 pos.check_sender_scope(db, &original, &deployment)?;
                 Ok((pos, page, actions, self.targets))
             })
@@ -164,12 +175,6 @@ impl Requests {
             return Err(invalid());
         }
         let mut remaining = 2 * 1024 * 1024;
-        for (target, ids) in page.identities() {
-            let originals = &mut targets.entry(target.clone()).or_default().originals;
-            for (&key, &id) in ids {
-                originals.record(key, id)?;
-            }
-        }
         if !actions.is_empty() || targets.values().any(schedules::Selectors::requested) {
             let scope = Scope::capture(client).await.map_err(|_| invalid())?;
             if scope.cache_incarnation() != pass.incarnation {
@@ -208,15 +213,30 @@ impl Requests {
         Ok((pos, guard))
     }
 
+    /// Check live receipts for collisions without authorizing status lookups or
+    /// schedule progress. Storage matches submitted immediate sends (including
+    /// Dispatching) from the page identities under the settlement write lock.
+    pub(super) fn check_receipts(
+        db: &Storage,
+        user: &str,
+        incarnation: u64,
+        source: &str,
+        prefix: &str,
+        page: &mut Acceptances,
+    ) -> Result<(), StorageError> {
+        Self::default().select(db, user, incarnation, source, prefix, page)?;
+        Ok(())
+    }
+
     fn select(
         &mut self,
         db: &Storage,
-        pass: &Pass,
+        user: &str,
+        incarnation: u64,
         source: &str,
         prefix: &str,
         page: &mut Acceptances,
     ) -> Result<Vec<Lookup>, StorageError> {
-        let user = &pass.principal;
         let mut selected = Vec::new();
         let mut claimed = HashSet::new();
         for row in db.list_outgoing(user, source)? {
@@ -235,7 +255,7 @@ impl Requests {
             let job = db
                 .outgoing(user, source, &row.job_id)?
                 .ok_or(IntentConflict)?;
-            if job.cache_incarnation != pass.incarnation
+            if job.cache_incarnation != incarnation
                 || job.revision != row.revision
                 || job.target_key != *target
                 || job.method != row.method
@@ -313,6 +333,12 @@ impl Requests {
         // Without a retained operation there is no manifest to validate against.
         if self.statuses.values().any(|keys| !keys.is_empty()) {
             return Err(IntentConflict);
+        }
+        for (target, ids) in page.identities() {
+            let originals = &mut self.targets.entry(target.clone()).or_default().originals;
+            for (&key, &id) in ids {
+                originals.record(key, id).map_err(|_| IntentConflict)?;
+            }
         }
         Ok(selected)
     }

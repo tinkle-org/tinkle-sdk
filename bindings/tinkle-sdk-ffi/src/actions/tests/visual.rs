@@ -7,6 +7,9 @@ use crate::photo_replacement::{
 use crate::{FfiOutgoingState, FfiThumbnailSource};
 use tinkle_sdk_schema::proto as p;
 
+mod connected;
+pub(crate) mod peer;
+
 const ID: &str = "abcdefab-1111-4111-8111-111111111111";
 const THUMB: FfiThumbnailSource = FfiThumbnailSource {
     file_id: 8,
@@ -15,7 +18,11 @@ const THUMB: FfiThumbnailSource = FfiThumbnailSource {
 };
 
 async fn enrolled() -> Arc<TinkleClient> {
-    let client = client();
+    returning(1, test_trust()).await
+}
+
+async fn returning(port: u16, trust: tinkle_sdk::ServerTrust) -> Arc<TinkleClient> {
+    let client = sqlite_client(port, &trust);
     let mut active = p::DeviceEnrollmentStatus {
         operation_id: ID.into(),
         session_id: "22222222-2222-4222-8222-222222222222".into(),
@@ -31,11 +38,7 @@ async fn enrolled() -> Arc<TinkleClient> {
     client
         .core_client()
         .replace_trust_source(tinkle_sdk::TrustSource::Returning {
-            trust: tinkle_sdk::ServerTrust {
-                server_public_key: [7; 32],
-                server_key_id: 1,
-                scope: "action-fixture".into(),
-            },
+            trust,
             enrollment: tinkle_sdk::Enrollment::from_active_status([9; 32], &active).unwrap(),
         })
         .await

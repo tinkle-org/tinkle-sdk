@@ -129,6 +129,19 @@ CANDIDATES = {**BASE_CANDIDATES, 'Messages': {**CURRENT_MESSAGES, **CHAT_COMMAND
               'Channels': {**BASE_CANDIDATES['Channels'], **CHANNEL_COMMANDS, **ROOM_COMMANDS['Channels']},
               'Bots': ROOM_COMMANDS['Bots'].copy()}
 
+MEDIA_PATHS = {
+    'Files': {'GetFileInfo': 'openMedia', 'DownloadPart': 'openMedia'},
+    'Account': {'GetProfilePhotoUpdate': 'ProfilePhotoIntent.check', 'CancelProfilePhotoUpdate': 'ProfilePhotoIntent.cancel'},
+    'Channels': {'GetPhotoUpdate': 'VisualJobIntent.check:Channel', 'CancelPhotoUpdate': 'VisualJobIntent.cancel:Channel'},
+    'Social': {'GetDaily': 'openMedia:Daily', 'GetPost': 'openMedia:Post'},
+    'Stickers': {'GetAssetChange': 'VisualJobIntent.check:UpdateSticker', 'CancelAssetChange': 'VisualJobIntent.cancel:UpdateSticker',
+                 'GetStickerAssets': 'Chat.sendSticker'},
+    'Messages': {'GetChatPhotoUpdate': 'VisualJobIntent.check:Room', 'CancelChatPhotoUpdate': 'VisualJobIntent.cancel:Room',
+                 'GetScheduledMessages': 'scheduleLookup', 'CancelScheduledMessages': 'scheduleCancel'},
+}
+for service, paths in MEDIA_PATHS.items():
+    CANDIDATES[service] = CANDIDATES.get(service, {}) | paths
+
 # Only the pair pinned in REVIEW uses these names. Match the entire operation,
 # not a prefix, and pass the original case selectors to the graph unchanged.
 ARCHIVED_NAMES = {
@@ -231,7 +244,7 @@ WORKERS = {
     'Stickers/GetRecentStickers': 'updates/stickers::read',
     'Stickers/GetFavoriteStickers': 'updates/stickers::read',
 }
-MANAGED = ARCHIVED_MANAGED | WORKERS
+MANAGED = ARCHIVED_MANAGED | WORKERS | {'Files/AbortUpload': 'abortFileUpload'}
 
 PROTECTED = {
     'Auth/SignInBot': ('Managed', 'Bot host'), 'Bots/GetBotSessions': ('Managed', 'Bot host'),
@@ -353,10 +366,11 @@ def check_diagnostics(graph):
 
 def managed_paths(rows, *, historical=False):
     managed = ARCHIVED_MANAGED if historical else MANAGED
+    adapters = ADAPTER_ONLY if historical else set()
     keys = {p.removeprefix('/tinkle.v1.').replace('Service/', '/')
             for p, row in rows.items() if row['scope'] == 'Managed'}
-    require(keys == managed.keys() | HOST_MANAGED | ADAPTER_ONLY and
-            len(keys) == len(managed) + len(HOST_MANAGED) + len(ADAPTER_ONLY), 'managed scope drift')
+    require(keys == managed.keys() | HOST_MANAGED | adapters and
+            len(keys) == len(managed) + len(HOST_MANAGED) + len(adapters), 'managed scope drift')
 
 
 CHAT_READS = {
@@ -618,7 +632,8 @@ def chat_exports(ffi, ledger):
 def check_commands(ffi, ledger, service, commands):
     require(not commands.keys() & BASE_CANDIDATES[service].keys(), 'duplicate chat candidate')
     base = {**CURRENT_MESSAGES, 'GetDialogs': 'openPush'} if service == 'Messages' else BASE_CANDIDATES[service]
-    require(CANDIDATES[service] == {**base, **commands, **ROOM_COMMANDS[service]}, f'candidate drift: {service}')
+    require(CANDIDATES[service] == {**base, **commands, **ROOM_COMMANDS[service], **MEDIA_PATHS[service]},
+            f'candidate drift: {service}')
     for method, path in commands.items():
         row = ledger['rpcs'][f'/tinkle.v1.{service}Service/' + method]
         require(row['execution'] == row['application'] == 'focused' and row['execution_owner'] == row['application_owner'],
@@ -702,10 +717,74 @@ def community_exports(ffi, ledger):
 
 def mobile_keys(rpcs):
     # Derive the Mobile complement from the same fixed exclusions as mobile_rows/managed_paths.
-    excluded = MANAGED.keys() | HOST_MANAGED | ADAPTER_ONLY | PROTECTED.keys() | GAPS | {LOCAL}
+    excluded = MANAGED.keys() | HOST_MANAGED | PROTECTED.keys() | GAPS | {LOCAL}
     mobile = rpcs.keys() - excluded
     require(excluded <= rpcs.keys() and len(mobile) == 204, 'review SDK scope inventory')
     return mobile
+
+
+def media_exports(ffi, ledger):
+    for service, paths in MEDIA_PATHS.items():
+        for method, name in paths.items():
+            row = ledger['rpcs'][f'/tinkle.v1.{service}Service/{method}']
+            require(row['application'] == 'focused' and CANDIDATES[service][method] == name,
+                    f'missing media path: {service}/{method}')
+    for module, class_name, methods in [
+        ('transfers/viewer', 'TinkleClient', {'open_media': '.open_media(owner,reference.into(),control.token())',
+                                             'download_media': '.download_media(owner,reference.into(),control.token())'}),
+        ('transfers/progress', 'TinkleClient', {'local_transfers': '.local_transfers(owner)',
+                                               'subscribe_transfers': '.subscribe_transfers(owner)',
+                                               'check_file_upload': '.check_file_upload(owner,id)',
+                                               'abort_file_upload': '.abort_file_upload(owner,id,revision)'}),
+        ('schedules', 'TinkleClient', {f'schedule_{op}': f'.schedule_{op}(owner,target(peer)?,operation_id'
+                                      for op in ('lookup', 'cancel', 'reschedule', 'inspect', 'dismiss')}),
+        ('transfers/upload_origin', 'TinkleClient', {'adopt_upload': '.adopt_upload(origin,checkpoint)'}),
+        ('photo_replacement/operation', 'ProfilePhotoIntent', {'check': 'self.take()?.check()', 'cancel': 'self.take()?.cancel()',
+                                                               'discard': 'self.take()?.discard()', 'dismiss': 'self.take()?.dismiss()'}),
+        ('photo_replacement/visual_job', 'VisualJobIntent', {'check': 'self.take()?.check()', 'cancel': 'self.take()?.cancel()',
+                                                           'attempt': 'self.take()?.attempt()', 'discard': 'self.take()?.discard()',
+                                                           'dismiss': 'self.take()?.dismiss()'}),
+        ('photo_replacement/visual_job', 'TinkleClient', {'verify_empty_visual_slot': '.verify_empty_visual_slot(origin,slot)',
+            'prepare_room_photo': '.prepare_room_photo(owner,room_id,channel,preparation)',
+            'upload_sticker_image': '.upload_sticker_image(owner,key,bytes,control.token())',
+            'prepare_visual_job': '.prepare_visual_job(owner,command.into())',
+            'adopt_visual_job': '.restore_visual_job(record,Some(progress))',
+            'reopen_visual_job': '.restore_visual_job(record,None)'}),
+        ('attachments', 'TinkleClient', {'admit_attachment_writer': '.admit_attachment_writer('}),
+        ('chats/attachments', 'Chat', {'local_attachment': '.local_attachment(lane(sticker))',
+            'send_attachments': '.send_attachments(handles)', 'send_sticker': '.send_sticker(asset_id,version)',
+            **{f'{name}_attachment': f'.attachment_action(lane(sticker),operation_id,revision,Command::{action})'
+               for name, action in [('check', 'Query'), ('retry', 'Retry'), ('cancel', 'Cancel')]}}),
+        ('chats/writers', 'Chat', {'send_text': 'self.inner.send_text(text)', 'send_reply': 'AuthoredSendInput::Reply',
+                                   'pending_text': '.pending_text()', 'resume_text': '.resume_text(operation_id)',
+                                   'send_poll': 'AuthoredSendInput::Poll', 'send_daily_reply': '.send_daily_reply(text,daily_id)'}),
+    ]:
+        source = SDK['flow_source']((ffi / (module + '.rs')).read_text())
+        block = source.partition(f'#[uniffi::export(async_runtime = "tokio")]\nimpl {class_name} {{')[2].partition('\n}')[0]
+        for operation, call in methods.items():
+            SDK['check_function'](block, operation, 'pubasyncfn' + operation, call, '.await')
+    for module, parameters, checks, names in [
+        ('attachments/tests', 'case',
+         ('client.send_album(', 'assert_eq!(item.media,Some(expected.try_into().unwrap()))',
+          'assert!(!keys.contains(&item.idempotency_key))', 'client.cancel_attachment(',
+          'assert_eq!(job.request,held.request)'),
+         ('album_preserves_order_and_settles_commit_or_explicit_cancel',
+          'album_denial_unavailability_and_reordered_receipts_never_confirm_delivery')),
+        ('actions/tests/visual', 'method,command.clone(),case',
+         ('client.sending_dispatch_visual_action(', 'assert_eq!(call.payload,original.request)',
+          'assert_eq!(call.payload,expected.selector)', 'assert_eq!(job.request,original.request)'),
+         ('visual_first_dispatch_and_cancel_settle_the_original_job',
+          'visual_first_dispatch_retains_unconfirmed_failures_without_replay')),
+    ]:
+        require('mod connected;' in SDK['flow_source']((ffi / f'{module}.rs').read_text()),
+                f'missing connected {module} fixtures')
+        tests = (ffi / module / 'connected.rs').read_text()
+        SDK['check_function'](tests, 'exchange', 'peer.hold(&mutattempt)', *checks)
+        for name, cases in zip(names, ['Commit,Case::CancelPending,Case::DropWaiter',
+                                       'Denied,Case::Unavailable,Case::Malformed']):
+            SDK['check_function'](tests, name, f'forcasein[Case::{cases}]', f'bounded(exchange({parameters})).await')
+    return dict(transfers='subscribeTransfers', media='openMedia', schedule='scheduleInspect', attachments='Chat.localAttachment',
+                visual_job='VisualJobIntent.check', authored='Chat.localAuthoredSend')
 
 
 def source_audit(ledger, document=None) -> dict:
@@ -718,6 +797,7 @@ def source_audit(ledger, document=None) -> dict:
     check_commands(ffi, ledger, 'Channels', CHANNEL_COMMANDS)
     check_commands(ffi, ledger, 'Messages', CHAT_COMMANDS)
     exports.update(community_exports(ffi, ledger))
+    exports.update(media_exports(ffi, ledger))
     paths = {f'{s}/{m}': path for s, group in CANDIDATES.items() for m, path in group.items()}
     rpcs = {p.removeprefix('/tinkle.v1.').replace('Service/', '/'): row for p, row in ledger['rpcs'].items()}
     journal = rpcs['Messages/ListMessageChanges']
@@ -753,7 +833,7 @@ def source_audit(ledger, document=None) -> dict:
     remaining = mobile - paths.keys() - mixed
     return dict(mapping='SDK source only', candidates=paths, chat_exports=exports, typed=len(paths), encoded_alternatives=len(mixed),
                  mixed_only=len(mixed - paths.keys()), encoded_reads=ENCODED_READS, typed_with_encoded=len(paths.keys() & mixed),
-                 mobile=len(mobile), managed=len(MANAGED) + len(HOST_MANAGED) + len(ADAPTER_ONLY),
+                 mobile=len(mobile), managed=len(MANAGED) + len(HOST_MANAGED),
                  workers=WORKERS, local=1, local_query=LOCAL, ledger_joined=document is not None, compatibility_only=len(remaining),
                 compatibility_execution=Counter(rpcs[key]['execution'] for key in remaining))
 

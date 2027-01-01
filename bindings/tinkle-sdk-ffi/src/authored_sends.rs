@@ -1,5 +1,7 @@
 //! Owned application inputs and local options; no protobuf status interpretation in hosts.
+mod handoff;
 use crate::{FfiSendError, TargetSub, TinkleClient};
+pub(crate) use handoff::ProtectedAuthoredOrigin;
 use tinkle_sdk::sending::{
     AuthoredSendInput as Input, AuthoredSendSnapshot as Snapshot, AuthoredSendState as State,
 };

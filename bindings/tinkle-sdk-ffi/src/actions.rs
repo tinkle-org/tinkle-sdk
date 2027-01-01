@@ -323,17 +323,29 @@ impl TinkleClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[cfg(tinkle_async_actions)]
-    mod visual;
+    pub(crate) mod visual;
 
     fn client() -> Arc<TinkleClient> {
+        sqlite_client(1, &test_trust())
+    }
+
+    fn test_trust() -> tinkle_sdk::ServerTrust {
+        tinkle_sdk::ServerTrust {
+            server_public_key: [7; 32],
+            server_key_id: 1,
+            scope: "action-fixture".into(),
+        }
+    }
+
+    fn sqlite_client(port: u16, trust: &tinkle_sdk::ServerTrust) -> Arc<TinkleClient> {
         TinkleClient::new_sqlite(
             crate::ClientConfigFfi {
                 host: "127.0.0.1".into(),
-                primary_port: 1,
+                primary_port: port,
                 fallback_port: None,
                 client_info: crate::ClientInfoFfi {
                     device_model: "test".into(),
@@ -352,9 +364,9 @@ mod tests {
                 },
             },
             crate::TrustSourceFfi::bootstrap(crate::ServerTrustFfi {
-                server_public_key: vec![7; 32],
-                server_key_id: 1,
-                scope: "action-fixture".into(),
+                server_public_key: trust.server_public_key.to_vec(),
+                server_key_id: trust.server_key_id,
+                scope: trust.scope.clone(),
             })
             .unwrap(),
             crate::sqlite::SqliteStorage::open_in_memory().unwrap(),

@@ -2,6 +2,8 @@
 use super::*;
 
 mod legacy;
+pub(super) use legacy::check_old_writer;
+pub use legacy::LegacySlot;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthoredSendInput {
@@ -176,6 +178,70 @@ fn snapshot(job: &OutgoingJob) -> Result<AuthoredSendSnapshot, SendError> {
 }
 
 impl Sending<'_> {
+    /// Inspect one lane without taking another lane's pending handoff as evidence.
+    pub(crate) async fn local_authored(
+        &self,
+        owner: i64,
+        target: p::Target,
+        lane: String,
+    ) -> Result<Option<AuthoredSendSnapshot>, SendError> {
+        let scope = self.authored_scope(owner, &target).await?;
+        let key = tinkle_sdk_schema::sync::target_key_for(
+            target.kind.as_ref().ok_or(SendError::InvalidRequest)?,
+        );
+        let id = scope
+            .store(move |s, p, source| {
+                let mut ids = s.list_outgoing(p, source)?.into_iter().filter(|job| {
+                    job.target_key == key
+                        && tinkle_sdk_storage::authored_send_lane(&job.job_id)
+                            == Some(lane.as_str())
+                });
+                let first = ids.next().map(|job| job.job_id);
+                if ids.next().is_some() {
+                    return Err(tinkle_sdk_storage::StorageError::IntentConflict);
+                }
+                Ok(first)
+            })
+            .await?;
+        match id {
+            Some(id) => snapshot(&Self::authored_job(&scope, target, id).await?).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// A new gesture submits its own prepared row once. Never dispatch an earlier gesture.
+    pub(crate) async fn submit_authored(
+        &self,
+        owner: i64,
+        target: p::Target,
+        input: AuthoredSendInput,
+    ) -> Result<AuthoredSendSnapshot, SendError> {
+        let scope = self.authored_scope(owner, &target).await?;
+        let gesture = crate::publications::key().map_err(|_| SendError::Random)?;
+        let pending = self
+            .prepare_authored_send(owner, target, gesture, input)
+            .await?;
+        if pending.state != AuthoredSendState::Prepared || pending.revision != 0 {
+            return Err(SendError::Conflict);
+        }
+        scope.check()?;
+        let id = pending.operation_id;
+        match self
+            .resume_scoped(
+                scope.clone(),
+                id.clone(),
+                SendRetry::Never,
+                None,
+                Some(pending.revision),
+            )
+            .await
+        {
+            Ok(job) => snapshot(&job),
+            Err(SendError::Rpc(_)) => snapshot(&Self::authored_job(&scope, target, id).await?),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn authored_scope(
         &self,
         owner: i64,

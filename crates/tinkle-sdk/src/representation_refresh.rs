@@ -161,7 +161,10 @@ impl Client {
 /// A kindless reference first queries the channel owner; only an authoritative empty result
 /// permits the group query. Errors, malformed projections and photo replacements never fall back.
 /// Both reads share the original lookup budget (including its configured maximum) and room ID.
-async fn current_photo_room(caller: &Client, id: i64) -> Result<p::Chat, crate::SendError> {
+pub(crate) async fn current_photo_room(
+    caller: &Client,
+    id: i64,
+) -> Result<p::Chat, crate::SendError> {
     let budget = caller.call_budget(30_000)?;
     let bytes = caller
         .call_raw(
@@ -173,6 +176,10 @@ async fn current_photo_room(caller: &Client, id: i64) -> Result<p::Chat, crate::
             Client::remaining_timeout_ms(&budget)?,
         )
         .await?;
+    crate::service_catalog::mutation_response::exact_fields(
+        ".tinkle.v1.GetChannelsResponse",
+        &bytes,
+    )?;
     let response = p::GetChannelsResponse::decode(bytes.as_slice())
         .map_err(|_| crate::SendError::InvalidRequest)?;
     if let Some(room) = select_photo_room(response.chats, id, true)? {
@@ -185,6 +192,7 @@ async fn current_photo_room(caller: &Client, id: i64) -> Result<p::Chat, crate::
             Client::remaining_timeout_ms(&budget)?,
         )
         .await?;
+    crate::service_catalog::mutation_response::exact_fields(".tinkle.v1.GetChatsResponse", &bytes)?;
     let response = p::GetChatsResponse::decode(bytes.as_slice())
         .map_err(|_| crate::SendError::InvalidRequest)?;
     select_photo_room(response.chats, id, false)?.ok_or(crate::SendError::NotFound)

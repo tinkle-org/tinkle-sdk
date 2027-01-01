@@ -65,6 +65,12 @@ pub fn channel_photo_keys(bytes: &[u8]) -> Result<Vec<&str>, SyncError> {
     request_keys(bytes, 3)
 }
 
+/// Actor-owned profile keys remain reserved when a completed row is retired.
+pub fn profile_photo_keys(bytes: &[u8]) -> Result<Vec<&str>, SyncError> {
+    validate_message(".tinkle.v1.SetProfilePhotoRequest", bytes)?;
+    request_keys(bytes, 3)
+}
+
 /// A sticker create and update share one actor UUID namespace. Parse the
 /// original method, never infer which field carries the key from its value.
 pub fn asset_change_key(method: &str, bytes: &[u8]) -> Result<String, SyncError> {

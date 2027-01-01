@@ -197,7 +197,7 @@ fn request_id(field: Field<'_>) -> Result<String, SendError> {
     Ok(id.to_owned())
 }
 
-fn room_key() -> Result<i64, SendError> {
+pub(crate) fn room_key() -> Result<i64, SendError> {
     for _ in 0..8 {
         let mut bytes = [0; 8];
         rand::rngs::OsRng

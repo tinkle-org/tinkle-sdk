@@ -133,6 +133,58 @@ async fn profile_write_binds_new_keys_original_scope_and_exact_dispatch() {
 }
 
 #[tokio::test]
+async fn acknowledged_profile_releases_the_slot_but_not_the_original_selector() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::open(dir.path().join("profile.sqlite").to_str().unwrap()).unwrap();
+    let (client, host, mut calls) = connect_fixture(db, |_| {}, true).await;
+    let sending = client.sending();
+    let write = sending
+        .prepare_profile_photo_write(42, &upload(PhotoTarget::Profile), "7")
+        .await
+        .unwrap();
+    let original = p::SetProfilePhotoRequest::decode(write.request()).unwrap();
+    let restore = || {
+        sending.reopen_profile_photo_write(
+            write.origin().unwrap(),
+            write.job_id().into(),
+            write.request(),
+        )
+    };
+    let pending = restore().await.unwrap();
+    assert!(restore().await.unwrap().dismiss().await.is_err());
+    let status = p::ProfilePhotoUpdate {
+        request_id: original.request_id.clone(),
+        gallery_revision: 8,
+        reference_withheld: Some(true),
+        ..terminal(3, 1)
+    };
+    let result = exchange(
+        &mut calls,
+        pending.retry(),
+        SET,
+        write.request(),
+        Outcome::Payload(p::SetProfilePhotoRequest::receipt(status)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, State::Accepted);
+    let displayed = restore().await.unwrap();
+    let stale = restore().await.unwrap();
+    assert!(displayed.revision() > 0);
+    displayed.dismiss().await.unwrap();
+    assert!(stale.dismiss().await.is_err());
+    assert!(restore().await.is_err());
+    assert!(sending
+        .enqueue_profile_photo(OTHER.into(), original)
+        .await
+        .is_err());
+    assert!(sending.jobs().await.unwrap().is_empty());
+    assert!(calls.is_empty());
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
 async fn profile_write_requires_both_installed_enrollment_and_durable_storage() {
     let dir = tempfile::tempdir().unwrap();
     let disk = Storage::open(dir.path().join("profile.sqlite").to_str().unwrap()).unwrap();

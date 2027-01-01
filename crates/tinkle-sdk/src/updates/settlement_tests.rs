@@ -12,6 +12,9 @@ use tokio::sync::{mpsc, oneshot};
 #[path = "settlement/delivery_tests.rs"]
 mod delivery;
 
+#[path = "settlement/sender_tests.rs"]
+mod sender;
+
 const USER: &str = "user:42";
 const ROOM: &str = "target:room:7";
 const KEY: i64 = i64::MIN;
@@ -532,7 +535,10 @@ async fn list_updates_settles_lost_text_reply_without_another_send() {
     host.close().await;
 }
 
-struct Calls(mpsc::Receiver<(RpcRequest, oneshot::Sender<Outcome>)>);
+struct Calls(
+    mpsc::Receiver<(RpcRequest, oneshot::Sender<Outcome>)>,
+    syntra_net::tcp::HostHandle,
+);
 
 impl Calls {
     async fn expect(&mut self, path: &str, request: impl Message) -> oneshot::Sender<Outcome> {
@@ -656,35 +662,40 @@ async fn run(db: Arc<Storage>, check: impl AsyncFnOnce(&Client, &Pass, &mut Call
         db.clone(),
     );
     client.set_principal_user_id(42).await;
-    client.connect().await.unwrap();
-    let host = server.await.unwrap();
-    let g = client.session_generation().unwrap();
-    let reader = client
-        .for_application_scope(client.reconcile_epoch(), g.source_revision)
-        .for_session_generation(g);
+    // A cut retires pre-cut live body admission. Bind the socket afterwards.
+    let deployment = client.recipient_deployment().await.unwrap();
     let pass = Pass {
         principal: USER.into(),
         incarnation: db.principal_cache_incarnation(USER).unwrap(),
         id: 42,
     };
     pass.begin(&db).unwrap();
-    if reader.position(&pass).await.unwrap().checkpoint().is_none() {
+    if pass
+        .position(&db, &deployment)
+        .unwrap()
+        .checkpoint()
+        .is_none()
+    {
         for change in [Transition::Cut(b"cut"), Transition::Scanned] {
-            reader
-                .position(&pass)
-                .await
+            pass.position(&db, &deployment)
                 .unwrap()
                 .commit(&db, change, || true)
                 .unwrap();
         }
     }
-    let mut calls = Calls(rx);
+    client.connect().await.unwrap();
+    let host = server.await.unwrap();
+    let g = client.session_generation().unwrap();
+    let reader = client
+        .for_application_scope(client.reconcile_epoch(), g.source_revision)
+        .for_session_generation(g);
+    let mut calls = Calls(rx, host);
     timeout(Duration::from_secs(15), check(&reader, &pass, &mut calls))
         .await
         .unwrap();
     assert!(calls.0.try_recv().is_err());
     client.close().await;
-    host.close().await;
+    calls.1.close().await;
 }
 
 fn status_hint(k: i64, revision: u64) -> Change {
@@ -917,6 +928,259 @@ fn descriptor(id: i64, key: i64, state: i32) -> p::ScheduledMessage {
 
 fn jobs(messages: Vec<p::ScheduledMessage>) -> Outcome {
     Outcome::Payload(p::GetScheduledMessagesResponse { messages }.encode_to_vec())
+}
+
+fn authored_schedule(db: &Storage) -> OutgoingJob {
+    dispatch(
+        db,
+        USER,
+        OutgoingJob {
+            payload: p::SendMessageRequest {
+                schedule_date: Some(123),
+                ..request(KEY)
+            }
+            .encode_to_vec(),
+            ..job(db, "authored:schedule:later", KEY)
+        },
+    )
+}
+
+#[tokio::test]
+async fn recovered_authored_schedule_confirms_submission_without_history_or_retry_after_reopen() {
+    use crate::sending::{ScheduleJobState::*, SendError};
+    for (initial, state, expected) in [
+        (S::Dispatching, 1, Pending),
+        (S::Transient, 2, Processing),
+        (S::Unconfirmed, 3, Delivered),
+        (S::Unconfirmed, 4, Canceled),
+        (S::Unconfirmed, 5, Failed),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+        let db = open();
+        let sent = authored_schedule(&db);
+        if initial != S::Dispatching {
+            assert!(db.transition_outgoing(USER, &sent, initial, &[]).unwrap());
+        }
+        let before = read(&db, USER, &sent);
+        run(db.clone(), async |reader, pass, calls| {
+            let mut malformed = descriptor(ID, KEY, state);
+            malformed.scheduled_at.as_mut().unwrap().nanos = 1;
+            for rows in [vec![], vec![descriptor(ID, 7, state)], vec![malformed]] {
+                let (step, ()) = tokio::join!(reader.update_step(pass, true), async {
+                    calls.page(vec![scheduled(vec![])]).await;
+                    calls
+                        .scheduled(vec![], vec![KEY])
+                        .await
+                        .send(jobs(rows))
+                        .unwrap();
+                });
+                assert!(step.is_err());
+                assert_eq!(read(&db, USER, &sent), before);
+            }
+            let (step, ()) = tokio::join!(reader.update_step(pass, true), async {
+                calls.page(vec![scheduled(vec![])]).await;
+                calls
+                    .scheduled(vec![], vec![KEY])
+                    .await
+                    .send(jobs(vec![descriptor(ID, KEY, state)]))
+                    .unwrap();
+            });
+            assert!(matches!(step, Ok(Step::Done)));
+        })
+        .await;
+        drop(db);
+
+        let db = open();
+        run(db.clone(), async |reader, _, _| {
+            let sending = reader.sending();
+            let id = sent.job_id.clone();
+            let current = sending
+                .schedule_inspect(42, target(), id.clone())
+                .await
+                .unwrap();
+            assert_eq!(current.state, expected);
+            assert_eq!(current.revision, before.revision + 1);
+            assert!(!current.can_change && !current.can_dismiss);
+            let authored = sending.authored_sends(42, target()).await.unwrap();
+            assert_eq!(authored.len(), 1);
+            assert!(!authored[0].can_retry && !authored[0].can_dismiss);
+            assert!(matches!(
+                Box::pin(sending.retry_authored_send(
+                    42,
+                    target(),
+                    id.clone(),
+                    current.revision,
+                    None
+                ))
+                .await,
+                Err(SendError::Conflict)
+            ));
+            assert!(matches!(
+                sending
+                    .schedule_dismiss(42, target(), id, current.revision)
+                    .await,
+                Err(SendError::Conflict)
+            ));
+            let stored = read(&db, USER, &sent);
+            assert_eq!(stored.payload, sent.payload);
+            assert!(stored.response.is_empty());
+            assert!(db.cached_message_ids(USER, ROOM).unwrap().is_empty());
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn nonpending_recovery_supersedes_lost_schedule_changes_without_granting_dismissal() {
+    use crate::sending::ScheduleJobState::{Canceled, Delivered, Processing};
+    use tinkle_sdk_schema::methods::messagesservice::{CANCEL_SCHEDULED_MESSAGES, EDIT_MESSAGE};
+    for (state, expected) in [(2, Processing), (3, Delivered), (4, Canceled)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+        let db = open();
+        let sent = authored_schedule(&db);
+        let reply = p::SendMessageResponse {
+            message: Some(p::Message {
+                message_id: ID,
+                target: Some(target()),
+                from_id: 42,
+                message: "original".into(),
+                scheduled_state: p::MessageScheduledState::Pending as i32,
+                schedule_date: Some(123),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert!(db
+            .transition_outgoing(USER, &sent, S::AcceptedPending, &reply)
+            .unwrap());
+        let id = sent.job_id.clone();
+        run(db.clone(), async |reader, pass, calls| {
+            let sending = reader.sending();
+            let revision = read(&db, USER, &sent).revision;
+            let (pending, ()) = tokio::join!(
+                Box::pin(sending.schedule_lookup(42, target(), id.clone(), revision)),
+                async {
+                    calls
+                        .scheduled(vec![], vec![KEY])
+                        .await
+                        .send(jobs(vec![descriptor(ID, KEY, 1)]))
+                        .unwrap();
+                }
+            );
+            let pending = pending.unwrap();
+            assert!(pending.can_change);
+            let edit = state == 2;
+            {
+                let mut change = Box::pin(async {
+                    if edit {
+                        sending
+                            .schedule_reschedule(
+                                42,
+                                target(),
+                                id.clone(),
+                                pending.revision,
+                                i32::MAX,
+                            )
+                            .await
+                    } else {
+                        sending
+                            .schedule_cancel(42, target(), id.clone(), pending.revision)
+                            .await
+                    }
+                });
+                let transmitted = async {
+                    if edit {
+                        calls
+                            .expect(
+                                EDIT_MESSAGE,
+                                p::EditMessageRequest {
+                                    target: Some(target()),
+                                    message_id: ID,
+                                    schedule_date: Some(i32::MAX),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                    } else {
+                        calls
+                            .expect(
+                                CANCEL_SCHEDULED_MESSAGES,
+                                p::CancelScheduledMessagesRequest {
+                                    target: Some(target()),
+                                    message_ids: vec![ID],
+                                },
+                            )
+                            .await
+                    }
+                };
+                let held = tokio::select! {
+                    _ = &mut change => panic!("change completed before transmission"),
+                    reply = transmitted => reply,
+                };
+                // Stop polling the caller after the peer saw the exact change.
+                held.send(Outcome::Payload(vec![])).unwrap();
+                drop(change);
+            }
+            let lost = sending
+                .schedule_inspect(42, target(), id.clone())
+                .await
+                .unwrap();
+            assert_eq!(lost.cancel_requested, !edit);
+            assert_eq!(lost.requested_due, edit.then_some(i32::MAX));
+            assert!(!lost.can_change);
+            let (step, ()) = tokio::join!(reader.update_step(pass, true), async {
+                calls.page(vec![scheduled(vec![ID])]).await;
+                calls
+                    .scheduled(vec![ID], vec![])
+                    .await
+                    .send(jobs(vec![descriptor(ID, KEY, state)]))
+                    .unwrap();
+            });
+            assert!(matches!(step, Ok(Step::Done)));
+        })
+        .await;
+        drop(db);
+        let db = open();
+        run(db.clone(), async |reader, pass, calls| {
+            let sending = reader.sending();
+            let current = sending
+                .schedule_inspect(42, target(), id.clone())
+                .await
+                .unwrap();
+            assert_eq!(current.state, expected);
+            assert_eq!(current.requested_due, None);
+            assert!(!current.cancel_requested && !current.can_change && !current.can_dismiss);
+            let stored = read(&db, USER, &sent);
+            assert_eq!(stored.response, reply);
+            assert_eq!(stored.payload, sent.payload);
+            assert!(db.cached_message_ids(USER, ROOM).unwrap().is_empty());
+            let (step, ()) = tokio::join!(reader.update_step(pass, true), async {
+                calls
+                    .advance(b"next", b"bad", vec![scheduled(vec![ID])])
+                    .await;
+                calls
+                    .scheduled(vec![ID], vec![])
+                    .await
+                    .send(jobs(vec![descriptor(ID, KEY, 1)]))
+                    .unwrap();
+            });
+            assert!(step.is_err());
+            assert_eq!(read(&db, USER, &sent), stored);
+            assert_eq!(
+                sending
+                    .schedule_inspect(42, target(), id.clone())
+                    .await
+                    .unwrap(),
+                current
+            );
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

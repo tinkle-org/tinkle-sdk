@@ -21,9 +21,15 @@ mod receipt;
 #[cfg(test)]
 mod receipt_tests;
 mod retained_edit;
+pub(crate) mod schedules;
 mod text;
-pub use authored::{AuthoredSendInput, AuthoredSendSnapshot, AuthoredSendState};
+#[cfg(tinkle_async_actions)]
+mod upload_origin;
+pub use authored::{AuthoredSendInput, AuthoredSendSnapshot, AuthoredSendState, LegacySlot};
+pub use schedules::{ScheduleJobState, ScheduleSnapshot};
 pub use text::{TextOutcome, TextResult};
+#[cfg(tinkle_async_actions)]
+pub use upload_origin::ProtectedUpload;
 #[cfg(tinkle_async_actions)]
 #[path = "actions.rs"]
 pub(crate) mod actions;
@@ -1017,6 +1023,7 @@ impl<'a> Sending<'a> {
                 } else if new_text {
                     s.insert_immediate_text(p, &insert)
                 } else {
+                    authored::check_old_writer(s, p, &insert)?;
                     s.insert_outgoing(p, &insert)
                 }
             })
@@ -1072,7 +1079,13 @@ impl<'a> Sending<'a> {
         #[cfg(tinkle_async_actions)]
         let socket = self.client.session_state.generation();
         let mut job = scope
-            .store(move |s, p, source| s.outgoing(p, source, &job_id))
+            .store(move |s, p, source| {
+                let job = s.outgoing(p, source, &job_id)?;
+                if let Some(job) = &job {
+                    authored::check_old_writer(s, p, job)?;
+                }
+                Ok(job)
+            })
             .await?
             .ok_or(SendError::NotFound)?;
         if tinkle_sdk_storage::authored_send_lane(&job.job_id).is_some()
@@ -1233,6 +1246,24 @@ impl<'a> Sending<'a> {
                     &token,
                 ))
                 .await;
+                if matches!(committed, Err(SendError::Conflict)) && !pending {
+                    let winner = scope.receipt_winner(job).await?;
+                    let identity = receipt::Disclosure::new(&winner, &messages)?
+                        .map_or(response.bytes, |body| body.withheld);
+                    if !identity.is_empty() && identity != winner.response {
+                        return Err(SendError::Conflict);
+                    }
+                    if revoked || messages.is_empty() {
+                        return Ok(winner);
+                    }
+                    // The identity remains terminal. Only this independently
+                    // validated reply can supply a body under its original fence.
+                    let winner = self
+                        .hydrate_bodies(&scope, winner, (messages, vec![], vec![]))
+                        .await?;
+                    scope.check_action()?;
+                    return Ok(winner);
+                }
                 committed?;
                 scope.check_action()?;
                 if pending {
@@ -1244,9 +1275,15 @@ impl<'a> Sending<'a> {
             }
             Err(error) => {
                 let (state, outcome) = failure_outcome(&error);
-                scope
+                let recorded = scope
                     .transition(&mut job, state, vec![], Some(outcome))
-                    .await?;
+                    .await;
+                if state == OutgoingState::Unconfirmed
+                    && matches!(recorded, Err(SendError::Conflict))
+                {
+                    return scope.receipt_winner(job).await;
+                }
+                recorded?;
                 Err(SendError::Rpc(error))
             }
         }
@@ -1256,9 +1293,18 @@ impl<'a> Sending<'a> {
     async fn hydrate(
         &self,
         scope: &Arc<Scope>,
-        mut job: OutgoingJob,
+        job: OutgoingJob,
     ) -> Result<OutgoingJob, SendError> {
-        let (messages, users, chats) = scope.retained_bodies(&job)?;
+        let bodies = scope.retained_bodies(&job)?;
+        self.hydrate_bodies(scope, job, bodies).await
+    }
+
+    async fn hydrate_bodies(
+        &self,
+        scope: &Arc<Scope>,
+        mut job: OutgoingJob,
+        (messages, users, chats): AcceptedBodies,
+    ) -> Result<OutgoingJob, SendError> {
         // Withheld is terminal, not a body to hydrate.
         if messages.is_empty() {
             return Ok(job);

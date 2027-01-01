@@ -62,6 +62,8 @@ pub mod directory;
 pub mod group_membership;
 #[doc(hidden)]
 pub mod incoming;
+#[doc(hidden)]
+pub mod media_transfers;
 pub mod preferences;
 pub mod publications;
 pub mod self_profile;
@@ -75,7 +77,7 @@ mod lifecycle_tests;
 mod transaction_tests;
 
 /// Older readers must not disclose cached bodies without running withdrawal recovery.
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 /// Errors surfaced from storage. Messages are safe for FFI; no SQL text.
 #[derive(Debug, Error, Clone)]
@@ -907,8 +909,12 @@ impl Storage {
                 "file_transfers",
                 "file_transfer_intents_v1",
                 "file_upload_negotiations_v1",
+                "media_transfers_v1",
+                "media_revisions_v1",
+                "publication_access_v1",
                 "background_sync_jobs",
                 "outgoing_jobs",
+                "outgoing_schedule_changes",
                 "community_intent_v1",
                 "boost_origin_v1",
                 "boost_repair_v1",
@@ -1303,8 +1309,11 @@ impl Storage {
                        ('outgoing_action_evidence_v1','file_transfer_intents_v1','file_upload_negotiations_v1','recipient_round_v1'))<>4)
                      OR (?1>=14 AND (SELECT count(*) FROM tables WHERE name IN
                         ('room_state_v1','bot_settings_v1'))<>2)
-                     OR (?1>=15 AND (SELECT count(*) FROM tables WHERE name IN
-                        ('incoming_stream_v1','incoming_arrivals_v1','bot_inbox_v1'))<>3)
+                      OR (?1>=15 AND (SELECT count(*) FROM tables WHERE name IN
+                         ('incoming_stream_v1','incoming_arrivals_v1','bot_inbox_v1'))<>3)
+                      OR (?1>=16 AND (SELECT count(*) FROM tables WHERE name IN
+                         ('file_cache_entries','media_transfers_v1','media_revisions_v1',
+                          'publication_access_v1','outgoing_schedule_changes'))<>5)
                     OR EXISTS(SELECT name FROM required EXCEPT SELECT name FROM tables) FROM logs",
                 [version],
                 |r| r.get(0),
@@ -1431,11 +1440,14 @@ impl Storage {
         }
         attachment_outbox::install(&tx)?;
         tx.execute_batch(authored_outbox::SCHEMA)?;
+        tx.execute_batch(authored_outbox::schedules::SCHEMA)?;
         authored_outbox::reserve_retained_channels(&tx)?;
         authored_outbox::reserve_retained_assets(&tx)?;
         // Previously lazy, so only the new stamp proves these must already exist.
         tx.execute_batch(ACTION_EVIDENCE_SCHEMA)?;
         tx.execute_batch(transfer_intent::SCHEMA)?;
+        tx.execute_batch(media_transfers::SCHEMA)?;
+        tx.execute_batch(updates::publications::ACCESS_SCHEMA)?;
         if !Self::has_column(&tx, "outgoing_jobs", "outcome_code")? {
             tx.execute_batch(
                 "ALTER TABLE outgoing_jobs ADD COLUMN outcome_code INTEGER;
@@ -2235,6 +2247,8 @@ impl Storage {
         "message_files",
         "entity_files",
         "file_transfers",
+        "media_revisions_v1",
+        "publication_access_v1",
         "background_sync_jobs",
         "outgoing_jobs",
         "message_tombstones",
@@ -4968,6 +4982,14 @@ impl Storage {
         principal: &str,
         job: &FileTransferJob,
     ) -> Result<(), StorageError> {
+        Self::write_file_transfer(&*self.lock()?, principal, job)
+    }
+
+    fn write_file_transfer(
+        conn: &Connection,
+        principal: &str,
+        job: &FileTransferJob,
+    ) -> Result<(), StorageError> {
         check_principal(principal)?;
         check_job_id(&job.job_id)?;
         check_transfer_kind(&job.kind)?;
@@ -4978,7 +5000,6 @@ impl Storage {
         if job.resume_offset < 0 || job.updated_at < 0 {
             return Err(StorageError::InvalidInput("bad transfer offsets".into()));
         }
-        let conn = self.lock()?;
         conn.execute(
             "INSERT INTO file_transfers(principal, job_id, kind, file_scope, file_id,
                upload_id, state, session_json, temp_path, resume_offset, updated_at)

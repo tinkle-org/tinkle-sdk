@@ -11,6 +11,9 @@ use tokio::{net::TcpListener, time::timeout};
 #[path = "../tests/support/account_overflow.rs"]
 mod account_overflow;
 
+#[path = "publication_viewer/access_tests.rs"]
+mod access_tests;
+
 const WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 const ID: i64 = i64::MAX - 1;
 
@@ -77,7 +80,9 @@ async fn encrypted_mutation_replies_stop_matching_viewers_without_replay() {
         }
     }
 
-    let (client, listener) = setup(42, 256).await;
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = access_tests::client(&dir, &listener).await;
     let accept = async {
         let mut security = support::server_security();
         security.mode = sc::Mode::Returning;
@@ -153,6 +158,17 @@ async fn encrypted_mutation_replies_stop_matching_viewers_without_replay() {
     assert!(poll!(&mut other).is_pending());
     assert!(poll!(&mut fresh).is_pending());
     assert_eq!(client.target_cursor("target:user:7").await, cursor);
+    let sql = rusqlite::Connection::open(dir.path().join("cache")).unwrap();
+    assert_eq!(
+        sql.query_row(
+            "SELECT count(*) FROM publication_access_v1 WHERE principal='user:42' AND item=?
+             AND ((kind=1 AND removed=X'0000000000000002') OR (kind=2 AND removed=X'0000000000000003'))",
+            [ID],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
     assert!(poll!(Box::pin(client.next_event())).is_pending());
     client.close().await;
     host.close().await;

@@ -19,6 +19,7 @@ fn retained(
     db: &crate::Storage,
     principal: &str,
     source: &str,
+    deployment: &str,
     key: &str,
 ) -> Result<Prepared, StorageError> {
     let id = preparation_job(source, key);
@@ -34,12 +35,7 @@ fn retained(
             .ok_or(StorageError::IntentConflict)
     };
     let parent = completed(&id, source)?;
-    let child = |part| {
-        completed(
-            &format!("upload:{id}:{part}"),
-            crate::files::SHARED_FILE_SCOPE,
-        )
-    };
+    let child = |part| completed(&format!("upload:{id}:{part}"), deployment);
     let manifest = AttachmentManifest::decode(&parent.session_json)
         .map_err(|_| StorageError::IntentConflict)?;
     if parent.temp_path != manifest.artifact_path || child("main")?.file_id != parent.file_id {
@@ -78,6 +74,36 @@ fn retained(
 }
 
 impl Sending<'_> {
+    /// Resolve an ordered selection against the current enrollment without reuploading.
+    pub(super) async fn prepared_sources(
+        scope: &std::sync::Arc<Scope>,
+        keys: Vec<String>,
+    ) -> Result<Vec<p::MediaSource>, super::SendError> {
+        if !(1..=10).contains(&keys.len())
+            || keys
+                .iter()
+                .enumerate()
+                .any(|(index, k)| !(1..=200).contains(&k.len()) || keys[..index].contains(k))
+        {
+            return Err(super::SendError::InvalidRequest);
+        }
+        let namespace = crate::files::transfer_namespace(
+            &*scope.client.trust_source.read().await,
+            &scope.principal,
+        );
+        let sources = scope
+            .store(move |db, p, s| {
+                keys.iter()
+                    .map(|key| retained(db, p, s, &namespace, key).map(|v| v.source))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .await?;
+        for source in &sources {
+            crate::services::validate_media(Some(source))?;
+        }
+        Ok(sources)
+    }
+
     pub(crate) async fn retained_edit_media(
         &self,
         owner: i64,
@@ -93,9 +119,16 @@ impl Sending<'_> {
         if scope.principal != format!("user:{owner}") || scope.cache_incarnation() != incarnation {
             return Err(unavailable());
         }
+        let deployment = crate::files::transfer_namespace(
+            &*scope.client.trust_source.read().await,
+            &scope.principal,
+        );
         let load = || {
             let key = key.clone();
-            scope.store(move |db, principal, source| retained(db, principal, source, &key))
+            let deployment = deployment.clone();
+            scope.store(move |db, principal, source| {
+                retained(db, principal, source, &deployment, &key)
+            })
         };
         let prepared = load().await.map_err(|_| unavailable())?;
         crate::services::validate_media(Some(&prepared.source))?;

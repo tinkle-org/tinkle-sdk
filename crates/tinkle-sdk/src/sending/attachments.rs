@@ -18,6 +18,26 @@ pub enum Command {
     Cancel,
 }
 
+/// Local operation identity and options, never the signed send keys or a message body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentSnapshot {
+    pub operation_id: String,
+    pub revision: i64,
+    pub state: OutgoingState,
+    pub can_retry: bool,
+}
+
+impl From<OutgoingJob> for AttachmentSnapshot {
+    fn from(job: OutgoingJob) -> Self {
+        Self {
+            operation_id: job.job_id,
+            revision: job.revision,
+            state: job.state,
+            can_retry: job.state == OutgoingState::ActionPrepared && job.method != SELECTOR_ONLY,
+        }
+    }
+}
+
 /// Identity imported from the exact protected-store account, not a send request.
 pub struct LegacySelector {
     pub id: String,
@@ -101,6 +121,37 @@ pub(super) async fn enrollment_prefix(scope: &Scope) -> Option<String> {
     Some(format!("{:x}:", hash.finalize()))
 }
 impl Context {
+    async fn adopt(
+        &self,
+        selector: LegacySelector,
+        receipt_only: bool,
+        inventory: Option<Lane>,
+    ) -> Result<(), SendError> {
+        let incarnation = self.scope.incarnation;
+        let target = self.target;
+        let key = self.target_key.clone();
+        let lane = self.lane.clone();
+        self.scope
+            .store(move |db, p, s| {
+                let import = Import {
+                    id: &selector.id,
+                    target: &key,
+                    lane: &lane,
+                    keys: &selector.keys,
+                    asset: selector.asset,
+                    incarnation,
+                };
+                let validate = |m: &str, b: &[u8]| selector.matches(target, m, b);
+                if let Some(lane) = inventory {
+                    db.admit_attachment_import(p, s, import, receipt_only, validate, |m, b| {
+                        inventory_conflicts(lane, m, b)
+                    })
+                } else {
+                    db.commit_attachment(p, s, import, receipt_only, validate)
+                }
+            })
+            .await
+    }
     // An offline album may be prepared locally, but never dispatched on a
     // connection installed during a store wait. Pin online attempts before capture.
     async fn capture_album(
@@ -182,6 +233,24 @@ fn album_generation(client: &Client) -> Result<Option<Arc<LiveGeneration>>, Send
     Ok(generation)
 }
 
+fn inventory_conflicts(lane: Lane, method: &str, bytes: &[u8]) -> bool {
+    match method {
+        ALBUM => lane == Lane::Media,
+        SELECTOR_ONLY => true,
+        MEDIA => p::SendMediaRequest::decode(bytes).map_or(true, |r| {
+            match r.media.and_then(|v| v.media) {
+                Some(p::media_source::Media::Photo(_) | p::media_source::Media::Video(_)) => {
+                    lane == Lane::Media
+                }
+                Some(p::media_source::Media::Sticker(_)) => lane == Lane::Sticker,
+                None => true,
+                _ => false,
+            }
+        }),
+        _ => false,
+    }
+}
+
 pub(super) fn check_album_authority(
     client: &Client,
     generation: Option<&Arc<LiveGeneration>>,
@@ -197,6 +266,133 @@ pub(super) fn check_album_authority(
 }
 
 impl Sending<'_> {
+    /// Native PNG import for a sticker. A retry uses the original upload key and exact bytes.
+    pub async fn upload_sticker_image(
+        &self,
+        owner: i64,
+        key: String,
+        bytes: Vec<u8>,
+        cancel: crate::CancelToken,
+    ) -> Result<(i64, u32, u32), SendError> {
+        if !tinkle_sdk_schema::sync::session_id(&key) {
+            return Err(SendError::InvalidRequest);
+        }
+        let scope = Scope::capture(self.client).await?;
+        if scope.principal != format!("user:{owner}") || enrollment_prefix(&scope).await.is_none() {
+            return Err(SendError::ScopeChanged);
+        }
+        let caller = scope
+            .caller()
+            .for_session_generation(self.client.session_generation()?);
+        caller.check_owner_read(Some(owner))?;
+        let permit = SEND_WORKERS.try_acquire().map_err(|_| SendError::Busy)?;
+        let ((width, height), bytes) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::media::sticker_dimensions(&bytes).map(|size| (size, bytes))
+        })
+        .await
+        .map_err(|_| SendError::Storage)??;
+        let mut params = crate::UploadParams::new(key, bytes.len());
+        params.processing_intent = Some(p::MediaProcessingIntent::Image);
+        params.mime_type = Some("image/png".into());
+        params.sha256 = Some(crate::sha256(&bytes).to_vec());
+        let file = tokio::select! {biased;
+            _=cancel.cancelled()=>return Err(SendError::Media(crate::media::MediaError::Cancelled)),
+            result=Box::pin(caller.upload_bytes(params,bytes))=>result?,
+        };
+        caller.check_owner_read(Some(owner))?;
+        if file
+            .mime_type
+            .as_deref()
+            .is_some_and(|mime| mime != "image/png")
+        {
+            return Err(SendError::InvalidRequest);
+        }
+        Ok((file.file_id, width, height))
+    }
+
+    /// A trusted inventory capture predates handoff. Absence is meaningful only for
+    /// an independently attested unused service and a matching SQLite inventory.
+    pub async fn admit_attachment_writer(
+        &self,
+        origin: crate::photo_replacement::ProfilePhotoOrigin<'_>,
+        target: p::Target,
+        lane: Lane,
+        record: Option<&[u8]>,
+        receipt_only: bool,
+    ) -> Result<(), SendError> {
+        let c = Context::capture(self.client, origin.owner, target, lane).await?;
+        actions::profile_operation::check_writer_origin(&c.scope, &origin).await?;
+        if let Some(bytes) = record {
+            #[derive(prost::Message)]
+            struct Selector {
+                #[prost(string, tag = "1")]
+                id: String,
+                #[prost(int64, repeated, packed = "false", tag = "2")]
+                keys: Vec<i64>,
+                #[prost(int64, optional, tag = "3")]
+                asset: Option<i64>,
+            }
+            if bytes.len() > 256 {
+                return Err(SendError::InvalidRequest);
+            }
+            let held = Selector::decode(bytes).map_err(|_| SendError::InvalidRequest)?;
+            if held.encode_to_vec() != bytes {
+                return Err(SendError::Conflict);
+            }
+            let selector = LegacySelector {
+                id: held.id,
+                keys: held.keys,
+                asset: held.asset,
+            };
+            if !selector.valid(lane) {
+                return Err(SendError::InvalidRequest);
+            }
+            return c.adopt(selector, receipt_only, Some(lane)).await;
+        } else if receipt_only {
+            return Err(SendError::Conflict);
+        }
+        let incarnation = c.scope.incarnation;
+        c.scope
+            .store(move |db, p, s| {
+                db.check_attachment_inventory(p, s, &c.target_key, incarnation, |m, b| {
+                    inventory_conflicts(lane, m, b)
+                })
+            })
+            .await
+    }
+
+    pub async fn local_attachment(
+        &self,
+        owner: i64,
+        target: p::Target,
+        lane: Lane,
+    ) -> Result<Option<AttachmentSnapshot>, SendError> {
+        let context = Context::capture(self.client, owner, target, lane).await?;
+        let current = context.current().await?;
+        context.scope.check()?;
+        Ok(current.map(|(job, _)| job.into()))
+    }
+
+    pub async fn send_prepared_attachments(
+        &self,
+        owner: i64,
+        target: p::Target,
+        keys: Vec<String>,
+    ) -> Result<AttachmentSnapshot, SendError> {
+        let context = Context::capture_album(self.client, owner, target).await?;
+        let sources = Self::prepared_sources(&context.scope, keys).await?;
+        if !sources.iter().all(|source| {
+            matches!(
+                source.media,
+                Some(p::media_source::Media::Photo(_) | p::media_source::Media::Video(_))
+            )
+        }) {
+            return Err(SendError::InvalidRequest);
+        }
+        self.submit_chat_sources(context, sources, true).await
+    }
+
     /// A successful return acknowledges durable ownership, even if an earlier import already settled.
     pub async fn adopt_chat_selector(
         &self,
@@ -209,24 +405,7 @@ impl Sending<'_> {
             return Err(SendError::InvalidRequest);
         }
         let c = Context::capture(self.client, owner, target, lane).await?;
-        let incarnation = c.scope.incarnation;
-        c.scope
-            .store(move |db, p, s| {
-                db.adopt_attachment(
-                    p,
-                    s,
-                    Import {
-                        id: &selector.id,
-                        target: &c.target_key,
-                        lane: &c.lane,
-                        keys: &selector.keys,
-                        asset: selector.asset,
-                        incarnation,
-                    },
-                    |m, b| selector.matches(target, m, b),
-                )
-            })
-            .await
+        c.adopt(selector, false, None).await
     }
 
     /// Submit prepared native photo/video sources, preserving album order.
@@ -251,7 +430,7 @@ impl Sending<'_> {
         } else {
             Context::capture(self.client, owner, target, Lane::Media).await?
         };
-        self.submit_chat_sources(c, sources).await
+        Ok(self.submit_chat_sources(c, sources, false).await?.state)
     }
 
     /// Resolve only the selected catalog version before freezing its request.
@@ -262,13 +441,31 @@ impl Sending<'_> {
         asset: i64,
         version: u64,
     ) -> Result<OutgoingState, SendError> {
+        Ok(self
+            .submit_sticker(owner, target, asset, version, false)
+            .await?
+            .state)
+    }
+
+    pub(crate) async fn submit_sticker(
+        &self,
+        owner: i64,
+        target: p::Target,
+        asset: i64,
+        version: u64,
+        require_new: bool,
+    ) -> Result<AttachmentSnapshot, SendError> {
         if asset <= 0 || version == 0 {
             return Err(SendError::InvalidRequest);
         }
         let c = Context::capture(self.client, owner, target, Lane::Sticker).await?;
         if let Some((job, _)) = c.current().await? {
             if !terminal(job.state) {
-                return Ok(job.state);
+                return if require_new {
+                    Err(SendError::Conflict)
+                } else {
+                    Ok(job.into())
+                };
             }
         }
         let caller = c
@@ -308,8 +505,10 @@ impl Sending<'_> {
                 ..Default::default()
             })),
         };
-        let state = self.submit_chat_sources(c, vec![source]).await?;
-        if state == OutgoingState::ActionSucceeded {
+        let snapshot = self
+            .submit_chat_sources(c, vec![source], require_new)
+            .await?;
+        if snapshot.state == OutgoingState::ActionSucceeded {
             let _ = caller
                 .stickers()
                 .save_recent_sticker(p::SaveRecentStickerRequest {
@@ -318,21 +517,26 @@ impl Sending<'_> {
                 })
                 .await;
         }
-        Ok(state)
+        Ok(snapshot)
     }
 
     async fn submit_chat_sources(
         &self,
         c: Context,
         mut sources: Vec<p::MediaSource>,
-    ) -> Result<OutgoingState, SendError> {
+        require_new: bool,
+    ) -> Result<AttachmentSnapshot, SendError> {
         let current = c.current().await?;
         if sources.len() > 1 {
             check_album_authority(self.client, c.scope.generation.as_ref())?;
         }
         if let Some((job, _)) = current {
             if !terminal(job.state) {
-                return Ok(job.state);
+                return if require_new {
+                    Err(SendError::Conflict)
+                } else {
+                    Ok(job.into())
+                };
             }
         }
         let target = Some(c.target);
@@ -359,7 +563,9 @@ impl Sending<'_> {
         let job = self
             .enqueue_scoped(&c.scope, id, req, false, Some(c.lane))
             .await?;
-        attempt(self, &c.scope, job).await
+        let id = job.job_id.clone();
+        attempt(self, &c.scope, job).await?;
+        Ok(c.scope.read_job(id).await?.into())
     }
 
     /// Inspect is strictly local. Retry dispatches prepared work only; uncertain work requires query/cancel.
@@ -369,6 +575,19 @@ impl Sending<'_> {
         target: p::Target,
         lane: Lane,
         command: Command,
+    ) -> Result<Option<OutgoingState>, SendError> {
+        self.attachment_at(owner, target, lane, command, None).await
+    }
+
+    /// Apply only the action displayed for this exact operation. An old panel
+    /// cannot cancel a new member of the same attachment lane.
+    pub async fn attachment_at(
+        &self,
+        owner: i64,
+        target: p::Target,
+        lane: Lane,
+        command: Command,
+        displayed: Option<(&str, i64)>,
     ) -> Result<Option<OutgoingState>, SendError> {
         // The durable lane can also hold a single send. Only a prepared album
         // consumes this proof, captured before looking up the job.
@@ -383,8 +602,15 @@ impl Sending<'_> {
             .or_else(|| self.client.session_state.generation());
         let mut c = Context::capture(self.client, owner, target, lane).await?;
         let Some((job, keys)) = c.current().await? else {
-            return Ok(None);
+            return if displayed.is_some() {
+                Err(SendError::Conflict)
+            } else {
+                Ok(None)
+            };
         };
+        if displayed.is_some_and(|(id, revision)| id != job.job_id || revision != job.revision) {
+            return Err(SendError::Conflict);
+        }
         if matches!(command, Command::Inspect) || terminal(job.state) {
             return Ok(Some(job.state));
         }

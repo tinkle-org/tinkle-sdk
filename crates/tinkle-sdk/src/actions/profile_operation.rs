@@ -2,6 +2,10 @@
 use super::*;
 use OutgoingState as S;
 
+#[path = "visual_job.rs"]
+mod visual_job;
+pub use visual_job::*;
+
 /// Evidence supplied independently by the protected provider at the original write.
 /// Never substitute the current connection or a newly allocated cache for missing fields.
 pub struct ProfilePhotoOrigin<'a> {
@@ -130,6 +134,22 @@ async fn writer_database(scope: &Arc<Scope>) -> Result<String, SendError> {
         return Err(SendError::Storage);
     }
     Ok(database)
+}
+
+pub(in crate::sending) async fn check_writer_origin(
+    scope: &Arc<Scope>,
+    origin: &ProfilePhotoOrigin<'_>,
+) -> Result<(), SendError> {
+    let config = scope.client.config();
+    if origin.endpoint != (config.host.as_str(), config.primary_port)
+        || origin.wire_epoch != env!("TINKLE_SCHEMA_WIRE_ID")
+        || origin.incarnation != scope.incarnation
+        || origin.trust != &writer(scope, origin.owner)?.trust
+        || origin.database != writer_database(scope).await?
+    {
+        return Err(SendError::ScopeChanged);
+    }
+    Ok(())
 }
 
 fn request(bytes: &[u8]) -> Result<p::SetProfilePhotoRequest, SendError> {
@@ -428,6 +448,18 @@ impl ProfilePhotoOperation {
         self.state
     }
 
+    /// Local compare-and-set revision, not the displayed gallery revision.
+    pub fn revision(&self) -> i64 {
+        self.job.revision
+    }
+
+    /// Release the exact terminal row after native acknowledgement.
+    pub async fn dismiss(self) -> Result<(), SendError> {
+        let database = writer_database(&self.scope).await?;
+        self.check_claim().await?;
+        dismiss_visual(&self.scope, self.job, database, self.state).await
+    }
+
     /// Remove a never-dispatched preparation. This does not send a cancellation.
     pub async fn discard(self) -> Result<(), SendError> {
         if self.state != ProfilePhotoState::Prepared {
@@ -511,4 +543,24 @@ impl ProfilePhotoOperation {
         scope.check_action()?;
         Ok(snapshot.state)
     }
+}
+
+async fn dismiss_visual(
+    scope: &Arc<Scope>,
+    job: OutgoingJob,
+    database: String,
+    state: ProfilePhotoState,
+) -> Result<(), SendError> {
+    use ProfilePhotoState::*;
+    if !matches!(state, Accepted | Failed | Canceled) {
+        return Err(SendError::Conflict);
+    }
+    let owner = actor(scope)?;
+    let _flight = scope.flight(&job.job_id)?;
+    let check = scope.clone();
+    scope
+        .store(move |db, p, _| {
+            db.dismiss_visual_job(p, &job, &database, || writer(&check, owner).is_ok())
+        })
+        .await
 }
