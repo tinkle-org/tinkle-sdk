@@ -130,6 +130,10 @@ impl Lab {
                     status: 1,
                     part_size_bytes: Some(65536),
                     max_parallel_parts: Some(1),
+                    expires_at: Some(prost_types::Timestamp {
+                        seconds: 2_000_000_000,
+                        nanos: 0,
+                    }),
                     ..Default::default()
                 }
                 .encode_to_vec()
@@ -143,6 +147,10 @@ impl Lab {
                     status: if file.is_some() { 2 } else { 1 },
                     size_bytes: start.size_bytes,
                     part_size_bytes: file.is_none().then_some(65536),
+                    expires_at: file.is_none().then_some(prost_types::Timestamp {
+                        seconds: 2_000_000_000,
+                        nanos: 0,
+                    }),
                     received_ranges: if data.is_empty() {
                         vec![]
                     } else {

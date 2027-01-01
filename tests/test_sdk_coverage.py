@@ -271,13 +271,13 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(Counter(row["route"] for row in rows.values()),
                          {"Unary": 164, "Managed": 28, "Durable": 18, "Facade": 73, "Unavailable": 2})
         self.assertEqual(Counter(row["execution"] for row in rows.values()),
-                         {"focused": 240, "dispatch-only": 36, "open": 4, "unavailable": 3, "test-only": 2})
-        self.assertEqual(len({row["execution_test"] for row in rows.values() if row["execution"] == "focused"}), 107)
+                         {"focused": 242, "dispatch-only": 34, "open": 4, "unavailable": 3, "test-only": 2})
+        self.assertEqual(len({row["execution_test"] for row in rows.values() if row["execution"] == "focused"}), 109)
         self.assertEqual(Counter(row["application"] for row in rows.values()),
-                         {"focused": 229, "open": 51, "blocked": 5})
-        self.assertEqual(len({r['application_test'] for r in rows.values() if r['application'] == 'focused'}), 108)
+                          {"focused": 238, "open": 42, "blocked": 5})
+        self.assertEqual(len({r['application_test'] for r in rows.values() if r['application'] == 'focused'}), 113)
         self.assertEqual(Counter(r['execution'] for r in rows.values() if r['application'] == 'open'),
-                          {'focused': 11, 'dispatch-only': 36, 'open': 4})
+                           {'focused': 4, 'dispatch-only': 34, 'open': 4})
         for path, row in rows.items():
             self.assertIn("::", row["route_owner"], path)
             external = path in {'/tinkle.v1.PaymentsService/' + name for name in
@@ -293,7 +293,7 @@ class CoverageTests(unittest.TestCase):
                 self.assertEqual(axis + "_test" in row, focused, path)
                 self.assertNotIn(row.get(axis + "_test"), (coverage["DISPATCH"], coverage["DENIAL"]))
         for key, owner, execution in [
-            ("SocialService/GetDaily", "service_catalog::impl_services!", "dispatch-only"),
+            ("SocialService/GetDaily", "service_catalog::impl_services!", "focused"),
             ("MessagesService/ReadThread", "services::typed_methods!", "focused"),
             ("AuthService/SignInBot", "enrollment/bot::stage", "focused"),
             ("UpdatesService/ListUpdates", "client::call_initialized", "test-only"),
@@ -885,7 +885,12 @@ class CoverageTests(unittest.TestCase):
         self.assertIn(coverage["CALL"], end["supporting_tests"])
         self.assertEqual(ledger["publication_viewer"]["scope"], "live invalidation only")
         self.assertEqual(len(ledger['publication_viewer']['tests']), 4)
-        self.assertEqual(rows["/tinkle.v1.SocialService/GetDaily"]["execution"], "dispatch-only")
+        for method in ('GetDaily', 'GetPost'):
+            row = rows[f"/tinkle.v1.SocialService/{method}"]
+            self.assertEqual((row['execution'], row['application']), ('focused', 'focused'))
+            self.assertEqual(row['application_scope'], 'exact-publication-file')
+            self.assertEqual(row['application_owner'], 'publication_viewer/access::publication_file')
+            self.assertEqual(len(row['supporting_tests']), 2)
         self.assertEqual(ledger['recipient_updates']['DailyRemoved']['recipient'], 'withdrawal')
 
     def test_pinned_ledger(self):
@@ -1160,6 +1165,57 @@ class CoverageTests(unittest.TestCase):
 
             with self.subTest(guard=guard), patch.object(Path, 'read_text', changed), self.assertRaises(ValueError):
                 coverage['profile_operation_evidence'](sdk)
+
+    def test_transfer_evidence_requires_provenance_reservation_and_live_revocation(self):
+        sdk = ROOT / 'crates/tinkle-sdk'
+        read = Path.read_text
+
+        def audit():
+            rows = {path.replace('/tinkle.v1.FilesService/', 'Files/'): dict(row, application='open')
+                    for path, row in self.ledger['rpcs'].items() if path.startswith('/tinkle.v1.FilesService/')}
+            coverage['transfer_evidence'](sdk, rows)
+            self.assertEqual(sum(row['application'] == 'focused' for row in rows.values()), 7)
+
+        audit()
+        for file, guard in [
+            ('sending/upload_origin', 'record.enrollment_scope != deployment'),
+            ('files/transfers', 'attempt.track_handoff(self.handed_off.clone())'),
+            ('files/viewer', 'self.claimed.swap(true, Ordering::AcqRel)'),
+            ('files/viewer', 'tokio::time::sleep_until(deadline).await'),
+            ('files/transfers/tests/viewer', 'assert!(lease.is_current() && path.exists())'),
+        ]:
+            target = sdk / f'src/{file}.rs'
+            self.assertIn(guard, read(target))
+
+            def changed(path):
+                text = read(path)
+                return text.replace(guard, 'other') if path == target else text
+
+            with self.subTest(guard=guard), patch.object(Path, 'read_text', changed), self.assertRaises(ValueError):
+                audit()
+
+    def test_writer_admission_and_recovery_drift(self):
+        sdk = ROOT / 'crates/tinkle-sdk'
+        read = Path.read_text
+        coverage['durable_writer_evidence'](sdk)
+        for file, guard in [
+            ('src/actions/visual_job', 'live.payload != job.payload'),
+            ('src/actions/visual_job', 'check_writer_origin(&scope, &origin)'),
+            ('src/sending/attachments', 'held.encode_to_vec() != bytes'),
+            ('src/sending/schedules', 'schedule.advance(&scope, intent, None)'),
+            ('src/sending/schedules', '!schedule.snapshot()?.can_dismiss'),
+            ('tests/authored_legacy/writers', 'log.calls[0].payload == log.calls[1].payload'),
+            ('src/chats/attachment_tests', 'assert!(!snapshot.can_retry)'),
+        ]:
+            target = sdk / f'{file}.rs'
+            self.assertIn(guard, read(target))
+
+            def changed(path):
+                text = read(path)
+                return text.replace(guard, 'other') if path == target else text
+
+            with self.subTest(guard=guard), patch.object(Path, 'read_text', changed), self.assertRaises(ValueError):
+                coverage['durable_writer_evidence'](sdk)
 
     def test_direct_profile_cancel_drift(self):
         sdk = ROOT / 'crates/tinkle-sdk'

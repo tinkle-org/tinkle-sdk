@@ -167,7 +167,8 @@ pub use enrollment::{
 pub use errors::{RecoveryDecision, TinkleError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use files::{
-    sha256, DownloadManager, FileManager, UploadManager, UploadParams,
+    sha256, DownloadManager, FileManager, FileTransfer, LocalTransfers, MediaLease, MediaReference,
+    TransferPhase, TransferSubscription, UploadManager, UploadParams,
     FALLBACK_MAX_DOWNLOAD_PART_BYTES, SHARED_FILE_SCOPE,
 };
 #[cfg(not(target_arch = "wasm32"))]

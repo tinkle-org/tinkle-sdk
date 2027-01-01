@@ -77,18 +77,18 @@ class NativeCoverageTests(unittest.TestCase):
         ledger = audit['SDK']['check']()
         result = audit['source_audit'](ledger)
         paths = result['candidates']
-        self.assertEqual((result['mobile'], result['managed'], result['local'], result['compatibility_only']), (204, 65, 1, 79))
+        self.assertEqual((result['mobile'], result['managed'], result['local'], result['compatibility_only']), (204, 65, 1, 64))
         self.assertEqual(result['local_query'], 'Messages/Search')
         self.assertFalse(result['ledger_joined'])
-        self.assertEqual(result['compatibility_execution'], {'dispatch-only': 26, 'open': 4, 'focused': 49})
+        self.assertEqual(result['compatibility_execution'], {'dispatch-only': 24, 'open': 4, 'focused': 36})
         self.assertEqual((result['typed'], result['encoded_alternatives'], result['typed_with_encoded'], result['mixed_only']),
-                          (124, 14, 13, 1))
+                          (139, 14, 13, 1))
         self.assertEqual(result['encoded_reads'], {'Messages/GetDialogs': 'loadDialogs', 'Messages/GetHistory': 'loadHistory',
                                                   'Messages/GetMessages': 'getMessages'})
         self.assertNotIn('checksums', result)
         self.assertNotIn('graph', result)
         base = {f'{s}/{m}': path for s, group in audit['BASE_CANDIDATES'].items() for m, path in group.items()}
-        self.assertEqual((len(base), len(paths), len(audit['MIXED'])), (81, 124, 15))
+        self.assertEqual((len(base), len(paths), len(audit['MIXED'])), (81, 139, 15))
         self.assertTrue(audit['MIXED'].keys() <= base.keys())
         self.assertEqual(base.pop('Messages/GetDialogs'), 'loadChats')
         self.assertEqual(base.pop('Messages/GetHistory'), 'Chat.loadMessages')
@@ -97,6 +97,18 @@ class NativeCoverageTests(unittest.TestCase):
         self.assertEqual(paths['Messages/SendAlbum'], 'sendAlbum')
         self.assertEqual(paths['Calls/CreateGroupCall'], 'GroupManagement.confirm:Create')
         self.assertEqual(paths, {**base,
+            'Files/GetFileInfo': 'openMedia', 'Files/DownloadPart': 'openMedia',
+            'Social/GetDaily': 'openMedia:Daily', 'Social/GetPost': 'openMedia:Post',
+            'Stickers/GetStickerAssets': 'Chat.sendSticker',
+            'Account/GetProfilePhotoUpdate': 'ProfilePhotoIntent.check',
+            'Account/CancelProfilePhotoUpdate': 'ProfilePhotoIntent.cancel',
+            'Channels/GetPhotoUpdate': 'VisualJobIntent.check:Channel',
+            'Channels/CancelPhotoUpdate': 'VisualJobIntent.cancel:Channel',
+            'Stickers/GetAssetChange': 'VisualJobIntent.check:UpdateSticker',
+            'Stickers/CancelAssetChange': 'VisualJobIntent.cancel:UpdateSticker',
+            'Messages/GetChatPhotoUpdate': 'VisualJobIntent.check:Room',
+            'Messages/CancelChatPhotoUpdate': 'VisualJobIntent.cancel:Room',
+            'Messages/GetScheduledMessages': 'scheduleLookup', 'Messages/CancelScheduledMessages': 'scheduleCancel',
             'Boosts/ListBoosts': 'Chat.requestBoostContributors',
             'Boosts/GetUserBoosts': 'Chat.requestBoostLookup',
             'Messages/GetDialogs': 'openPush',
@@ -129,6 +141,8 @@ class NativeCoverageTests(unittest.TestCase):
             'Bots/AllowMessagesFrom': 'allowBotMessages',
         })
         self.assertEqual(result['chat_exports'], {
+            'transfers': 'subscribeTransfers', 'media': 'openMedia', 'schedule': 'scheduleInspect',
+            'visual_job': 'VisualJobIntent.check', 'authored': 'Chat.localAuthoredSend', 'attachments': 'Chat.localAttachment',
             'direct_messages': ['startDirectMessageRecovery', 'subscribeDirectMessageRecovery', 'acceptDirectMessageGap'],
             'thread_command': 'MessageThread.sendActivity', 'local_lookup': 'Chat.localMessagesById',
             'observers': ['Chat.observeActivity', 'MessageThread.observeActivity', 'Chat.observeOnlineCount'],
@@ -326,7 +340,9 @@ class NativeCoverageTests(unittest.TestCase):
                         'Channels/GetParticipants', 'Channels/GetJoinRequests', 'Bots/GetCommands',
                         'Bots/GetLaunchTarget', 'Bots/GetBotProfile', 'Bots/ListOwnedBots', 'Bots/CanMessageMe'})
         self.assertEqual(set(audit['WORKERS']), workers)
-        self.assertEqual(set(audit['MANAGED']) - set(audit['ARCHIVED_MANAGED']), workers - {'Channels/GetChannels'})
+        self.assertEqual(set(audit['MANAGED']) - set(audit['ARCHIVED_MANAGED']),
+                         workers - {'Channels/GetChannels'} | {'Files/AbortUpload'})
+        self.assertEqual(audit['MANAGED']['Files/AbortUpload'], 'abortFileUpload')
         self.assertEqual(set(audit['ARCHIVED_MANAGED']) - set(audit['MANAGED']), set())
         self.assertEqual(audit['MANAGED']['Channels/GetChannels'], 'updates/room_state::confirm_route')
         self.assertEqual(audit['ARCHIVED_MANAGED']['Channels/GetChannels'], 'mediaRefreshRepresentation')

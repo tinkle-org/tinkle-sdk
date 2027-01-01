@@ -1,6 +1,9 @@
 use super::*;
 #[path = "../activity/send_tests.rs"]
 mod activity;
+#[cfg(tinkle_async_actions)]
+#[path = "../attachment_tests.rs"]
+mod attachments;
 #[path = "../mutations/channel_tests.rs"]
 mod channel_history;
 #[path = "../mutations/tests.rs"]

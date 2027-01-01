@@ -4,6 +4,8 @@
     reason = "Returning tests do not use the shared Bootstrap accept helper"
 )]
 mod support;
+#[path = "authored_legacy/writers.rs"]
+mod writers;
 use prost::Message as _;
 use std::sync::{Arc, Mutex};
 use syntra_core::secure_channel::{self, Mode, Secret32};
@@ -484,6 +486,17 @@ async fn schedule_requires_the_matching_pending_result_and_never_rekeys_after_du
             .await,
         Err(SendError::Conflict)
     ));
+    assert!(matches!(
+        s.enqueue(ID.into(), OutgoingRequest::Text(request.clone()))
+            .await,
+        Err(SendError::Conflict)
+    ));
+    c.close().await;
+    // The failed handoff keeps its fence. The positive case starts with an existing job.
+    let (_other, db) = disk();
+    let origin = db.authored_cache_identity().unwrap();
+    let c = client(db.clone(), 1).await;
+    let s = c.sending();
     let old = s
         .enqueue(ID.into(), OutgoingRequest::Text(request))
         .await
@@ -723,6 +736,39 @@ async fn daily_import_reconnect_exact_retry_withheld_dismiss_and_reimport() {
         Err(SendError::Conflict)
     ));
     assert!(c.sending().jobs().await.unwrap().is_empty());
+    // Replaying the exact dismissed import cannot resurrect it or block a later
+    // explicit gesture. A never-written claim is still inconsistent with the receipt.
+    assert!(proven!(c, DAILY, origin).verify_fresh().await.is_err());
+    assert!(proven!(c, DAILY, origin)
+        .commit(None, daily().encode_to_vec(), true)
+        .await
+        .unwrap()
+        .0
+        .is_none());
+    let later = c
+        .sending()
+        .prepare_authored_send(
+            42,
+            peer(),
+            "later".into(),
+            Input::DailyReply {
+                author_id: 7,
+                daily_id: 9_007_199_254_740_993,
+                text: "later".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(proven!(c, DAILY, origin)
+        .commit(None, daily().encode_to_vec(), true)
+        .await
+        .unwrap()
+        .0
+        .is_none());
+    assert_eq!(
+        c.sending().authored_sends(42, peer()).await.unwrap(),
+        vec![later]
+    );
     c.close().await;
     db.clear_principal("user:42").unwrap();
     assert_eq!(

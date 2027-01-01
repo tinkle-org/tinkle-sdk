@@ -183,7 +183,10 @@ fn handle_files(id: u64, req: RpcRequest, state: &Shared) -> Frame {
                 upload_id,
                 part_size_bytes: Some(PART_SIZE),
                 max_parallel_parts: Some(4),
-                expires_at: None,
+                expires_at: Some(prost_types::Timestamp {
+                    seconds: 2_000_000_000,
+                    nanos: 0,
+                }),
                 status: UploadStatus::Active as i32,
                 file: None,
             };
@@ -244,7 +247,10 @@ fn handle_files(id: u64, req: RpcRequest, state: &Shared) -> Frame {
                 status,
                 received_ranges: coalesce(&s.parts),
                 next_page_token: None,
-                expires_at: None,
+                expires_at: part_size.map(|_| prost_types::Timestamp {
+                    seconds: 2_000_000_000,
+                    nanos: 0,
+                }),
                 part_size_bytes: part_size,
                 size_bytes: s.size_bytes,
                 file,

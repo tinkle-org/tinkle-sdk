@@ -11,7 +11,7 @@
 //! - [`DownloadManager`]: `GetFileInfo` → shared cache lookup /
 //!   join-in-flight → `DownloadPart` ranges → size + SHA-256 verify →
 //!   native fsynced disk prefixes → streaming verification → reauthorize
-//!   message/Daily/Post delivery per waiter → atomic publish.
+//!   each application reference per waiter → atomic publish.
 //!   Byte APIs are bounded conveniences, never the native path implementation.
 //!
 //! Native cache directories must be host-owned/private and separately namespaced
@@ -39,7 +39,18 @@ use std::sync::atomic::AtomicBool;
 pub use tinkle_sdk_schema::proto::FileAccessContext;
 
 #[cfg(not(target_arch = "wasm32"))]
+use tinkle_sdk_storage::media_transfers::Measurement;
+#[cfg(not(target_arch = "wasm32"))]
 use tinkle_sdk_storage::Storage;
+#[cfg(not(target_arch = "wasm32"))]
+mod transfers;
+pub(crate) use transfers::namespace as transfer_namespace;
+#[cfg(not(target_arch = "wasm32"))]
+mod viewer;
+#[cfg(not(target_arch = "wasm32"))]
+pub use transfers::{FileTransfer, LocalTransfers, TransferPhase, TransferSubscription};
+#[cfg(not(target_arch = "wasm32"))]
+pub use viewer::{MediaLease, MediaReference};
 
 // ---------------------------------------------------------------------------
 // SHA-256: RustCrypto in production; legacy implementation retained as a test oracle.
@@ -161,6 +172,14 @@ fn hex_encode(bytes: &[u8]) -> String {
         s.push(HEX[(b & 0xf) as usize] as char);
     }
     s
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn upload_proof(begin: &BeginUploadRequest, digest: &[u8; 32]) -> String {
+    use prost::Message as _;
+    serde_json::json!({"version": 2, "begin": hex_encode(&begin.encode_to_vec()),
+        "source_sha256": hex_encode(digest), "profile": "exact-bytes-v1"})
+    .to_string()
 }
 
 #[cfg(test)]
@@ -850,6 +869,7 @@ struct TransferScope {
     client: crate::Client,
     principal: String,
     namespace: String,
+    incarnation: u64,
     epoch: u64,
     revision: u64,
     authority: crate::authorization::EnrollmentEpoch,
@@ -865,17 +885,18 @@ impl TransferScope {
         let principal = client.principal().await;
         let namespace = {
             let source = client.trust_source.read().await;
-            let trust = match &*source {
-                crate::TrustSource::Bootstrap(t) | crate::TrustSource::SignedOut(t) => t,
-                crate::TrustSource::Returning { trust, .. } => trust,
-            };
-            let mut hash = Sha256::new();
-            hash.update(trust.server_public_key);
-            hash.update(trust.server_key_id.to_be_bytes());
-            hash.update([trust.scope.len() as u8]);
-            hash.update(trust.scope.as_bytes());
-            hash.update(principal.as_bytes());
-            hex_encode(&hash.finalize())
+            transfers::namespace(&source, &principal)
+        };
+        let incarnation = match client.sqlite_storage() {
+            Some(db) if principal != crate::sync::UNKNOWN_PRINCIPAL => {
+                let owner = principal.clone();
+                disk(move || {
+                    db.cache_principal_incarnation(&owner)
+                        .map_err(|_| transfer_error("transfer cache unavailable"))
+                })
+                .await?
+            }
+            _ => 0,
         };
         let generation = client
             .session_state
@@ -893,6 +914,7 @@ impl TransferScope {
                 .with_transfer_pin(),
             principal,
             namespace,
+            incarnation,
             epoch,
             revision,
             authority,
@@ -968,11 +990,7 @@ impl TransferScope {
         artifact: &DiskArtifact,
         cancel: &crate::CancelToken,
     ) -> Result<(), TinkleError> {
-        use tinkle_sdk_schema::proto::file_access_context::Reference;
-        if matches!(
-            context.and_then(|c| c.reference),
-            Some(Reference::Message(_) | Reference::DailyId(_) | Reference::PostId(_))
-        ) {
+        if context.is_some() {
             let (file, _) = self.download_info(file_id, context, cancel).await?;
             verify_file_proof(&file, artifact.size as i64, &artifact.digest)?;
         }
@@ -1024,6 +1042,8 @@ impl TransferScope {
     async fn save_job(
         self: &Arc<Self>,
         job: tinkle_sdk_storage::FileTransferJob,
+        facts: Measurement,
+        published: Option<String>,
     ) -> Result<(), TinkleError> {
         self.check()?;
         let Some(storage) = self.client.sqlite_storage() else {
@@ -1036,7 +1056,7 @@ impl TransferScope {
         disk(move || {
             scope.commit(|| {
                 storage
-                    .upsert_file_transfer(&scope.principal, &job)
+                    .save_download(&scope.principal, &job, &facts, published.as_deref())
                     .map_err(|_| transfer_error("transfer store write failed"))
             })
         })
@@ -1044,10 +1064,44 @@ impl TransferScope {
         self.check()
     }
 
+    /// Serialize writers across managers and processes. Fixed stripes cap the
+    /// number of empty lock files; process exit releases ownership without a TTL.
+    async fn upload_guard(self: &Arc<Self>, job_id: &str) -> Result<std::fs::File, TinkleError> {
+        if self.principal == crate::sync::UNKNOWN_PRINCIPAL {
+            return Err(transfer_error("durable transfer requires a principal"));
+        }
+        let storage = self
+            .client
+            .sqlite_storage()
+            .ok_or_else(|| transfer_error("managed upload requires SQLite intent storage"))?;
+        let scope = self.clone();
+        let stripe = Sha256::digest(job_id.as_bytes())[0];
+        disk(move || {
+            scope.commit(|| {
+                let root = storage
+                    .preparation_directory(&scope.principal)
+                    .map_err(|_| transfer_error("upload guard unavailable"))?;
+                std::fs::create_dir_all(&root).map_err(io_error)?;
+                let file = std::fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(root.join(format!(".upload-{stripe}.lock")))
+                    .map_err(io_error)?;
+                file.try_lock()
+                    .map_err(|_| transfer_error("upload already in progress"))?;
+                Ok(file)
+            })
+        })
+        .await
+    }
+
     /// Freeze an upload's canonical intent atomically before any remote request.
     async fn claim_upload_job(
         self: &Arc<Self>,
         job: tinkle_sdk_storage::FileTransferJob,
+        facts: Measurement,
     ) -> Result<tinkle_sdk_storage::transfer_intent::TransferIntentCheckpoint, TinkleError> {
         self.check()?;
         let Some(storage) = self.client.sqlite_storage() else {
@@ -1062,11 +1116,7 @@ impl TransferScope {
         let checkpoint = disk(move || {
             scope.commit(|| {
                 storage
-                    .create_or_compare_file_transfer_intent(
-                        &scope.principal,
-                        &job,
-                        &job.session_json,
-                    )
+                    .register_upload(&scope.principal, &job, &facts)
                     .map_err(|_| transfer_error("upload intent conflict or store unavailable"))
             })
         })
@@ -1081,6 +1131,7 @@ impl TransferScope {
         self: &Arc<Self>,
         job: tinkle_sdk_storage::FileTransferJob,
         intent: &mut tinkle_sdk_storage::transfer_intent::TransferIntentCheckpoint,
+        confirmed: i64,
     ) -> Result<(), TinkleError> {
         self.check()?;
         let storage = self
@@ -1092,7 +1143,7 @@ impl TransferScope {
         let checkpoint = disk(move || {
             scope.commit(|| {
                 storage
-                    .advance_upload_intent(&scope.principal, &original, &job)
+                    .advance_measured_upload(&scope.principal, &original, &job, Some(confirmed))
                     .map_err(|_| transfer_error("upload checkpoint changed or store unavailable"))
             })
         })
@@ -1132,11 +1183,26 @@ impl TransferScope {
 struct UploadSnapshot {
     ranges: Vec<(i64, i64)>,
     completed: Option<FileInfo>,
+    terminal: Option<UploadStatus>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl UploadSnapshot {
     fn contains(&self, i: i64) -> bool {
-        self.ranges.iter().any(|&(a, b)| a <= i && i < b)
+        self.ranges
+            .get(self.ranges.partition_point(|&(_, b)| b <= i))
+            .is_some_and(|&(a, _)| a <= i)
+    }
+    fn progress(&self, part_size: i64, size: i64) -> (i64, i64) {
+        self.ranges.iter().fold((0, 0), |(parts, bytes), &(a, b)| {
+            let end = b.saturating_mul(part_size).min(size);
+            (parts + (b - a), bytes + (end - a * part_size))
+        })
+    }
+    fn require_active_or_complete(&self) -> Result<(), TinkleError> {
+        if self.terminal.is_some() {
+            return Err(transfer_error("upload is no longer active"));
+        }
+        Ok(())
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -1149,10 +1215,13 @@ async fn upload_snapshot(
     let mut result = UploadSnapshot {
         ranges: Vec::new(),
         completed: None,
+        terminal: None,
     };
     let count = part_count(size, part_size)?;
     let mut token = None;
     let mut seen = HashSet::new();
+    let mut expiry = None;
+    let mut status = None;
     for _ in 0..1024 {
         let response = client
             .get_upload_status(GetUploadStatusRequest {
@@ -1161,20 +1230,37 @@ async fn upload_snapshot(
                 page_size: Some(256),
             })
             .await?;
-        if response.size_bytes != size {
-            return Err(transfer_error("upload snapshot size changed"));
+        if response.size_bytes != size
+            || response.received_ranges.len() > 256
+            || status.is_some_and(|v| {
+                v != response.status
+                    || expiry != response.expires_at
+                    || result.completed != response.file
+            })
+        {
+            return Err(transfer_error("inconsistent upload snapshot"));
         }
+        status = Some(response.status);
+        expiry = response.expires_at;
         match UploadStatus::try_from(response.status) {
-            Ok(UploadStatus::Completed) if seen.is_empty() => {
-                result.completed = Some(
-                    response
-                        .file
-                        .ok_or_else(|| transfer_error("COMPLETED lacks file"))?,
-                );
-                return Ok(result);
+            Ok(UploadStatus::Completed)
+                if response.file.is_some()
+                    && response.part_size_bytes.is_none()
+                    && expiry.is_none() =>
+            {
+                result.completed = response.file;
             }
             Ok(UploadStatus::Active)
-                if response.part_size_bytes == Some(part_size) && response.file.is_none() => {}
+                if response.part_size_bytes == Some(part_size)
+                    && response.file.is_none()
+                    && expiry.is_some_and(|t| t.seconds > 0) => {}
+            Ok(s @ (UploadStatus::Aborted | UploadStatus::Expired))
+                if response.file.is_none()
+                    && response.part_size_bytes.is_none()
+                    && expiry.is_none() =>
+            {
+                result.terminal = Some(s);
+            }
             _ => {
                 return Err(transfer_error(
                     "upload snapshot terminal/invalid; resume explicitly",
@@ -1188,7 +1274,7 @@ async fn upload_snapshot(
                 || result
                     .ranges
                     .last()
-                    .is_some_and(|&(_, b)| r.start_index < b)
+                    .is_some_and(|&(_, b)| r.start_index <= b)
             {
                 return Err(transfer_error("invalid upload snapshot ranges"));
             }
@@ -1263,6 +1349,16 @@ pub enum BeginDecision {
 pub fn decide_begin_status(resp: &BeginUploadResponse) -> Result<BeginDecision, TinkleError> {
     let status = UploadStatus::try_from(resp.status)
         .map_err(|_| TinkleError::Codec(format!("unknown upload status {}", resp.status)))?;
+    if resp.upload_id.is_empty()
+        || resp.upload_id.len() > 4096
+        || (status != UploadStatus::Active
+            && (resp.part_size_bytes.is_some()
+                || resp.max_parallel_parts.is_some()
+                || resp.expires_at.is_some()
+                || resp.file.is_some() != (status == UploadStatus::Completed)))
+    {
+        return Err(TinkleError::Codec("inconsistent upload session".into()));
+    }
     match status {
         UploadStatus::Active => {
             let part_size = resp.part_size_bytes.ok_or_else(|| {
@@ -1279,10 +1375,10 @@ pub fn decide_begin_status(resp: &BeginUploadResponse) -> Result<BeginDecision, 
                     "unsupported negotiated upload part size".into(),
                 ));
             }
-            if resp.upload_id.is_empty() {
-                return Err(TinkleError::Codec(
-                    "BeginUpload ACTIVE must carry upload_id".to_string(),
-                ));
+            if resp.max_parallel_parts.is_none_or(|n| n <= 0)
+                || resp.expires_at.is_none_or(|t| t.seconds <= 0)
+            {
+                return Err(TinkleError::Codec("incomplete upload geometry".to_string()));
             }
             if resp.file.is_some() {
                 return Err(TinkleError::Codec(
@@ -1481,15 +1577,20 @@ impl UploadSession {
     }
 }
 
-#[allow(dead_code)]
-fn upload_job_id(idempotency_key: &str) -> String {
-    format!("upload:{idempotency_key}")
+pub(crate) fn upload_job_id(idempotency_key: &str) -> String {
+    if idempotency_key.len() <= 249 {
+        format!("upload:{idempotency_key}")
+    } else {
+        format!(
+            "upload:long:{:x}",
+            Sha256::digest(idempotency_key.as_bytes())
+        )
+    }
 }
 
 /// True when `e` leaves the handler outcome ambiguous (timeout / loss /
 /// unknown): callers must status-check instead of blindly retrying a
-/// non-idempotent step. `UploadPart`/`CompleteUpload` retries are idempotent
-/// by content, so the check only decides whether the step already landed.
+/// non-idempotent step. Status can confirm a step, not authorize a replay.
 pub fn is_ambiguous(e: &TinkleError) -> bool {
     e.is_unknown_outcome()
 }
@@ -1511,6 +1612,39 @@ fn is_digest_error(e: &TinkleError) -> bool {
                 && detail_matches(message)
         }
         _ => false,
+    }
+}
+
+/// Reject duplicate local work before either source copying or negotiation.
+#[cfg(not(target_arch = "wasm32"))]
+struct UploadFlight {
+    active: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl UploadFlight {
+    fn enter(scope: &TransferScope, job: &str) -> Result<Self, TinkleError> {
+        let active = scope.client.outgoing_active.clone();
+        let key = format!("upload:{}:{job}", scope.namespace);
+        if !active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone())
+        {
+            return Err(transfer_error("upload already in progress"));
+        }
+        Ok(Self { active, key })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for UploadFlight {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
     }
 }
 
@@ -1564,6 +1698,16 @@ impl UploadManager {
             .map_err(|_| transfer_error("transfer admission full"))?;
         check_cancel(cancel.as_ref())?;
         let scope = TransferScope::capture(&self.client).await?;
+        let job_id = upload_job_id(&params.idempotency_key);
+        let _flight = UploadFlight::enter(&scope, &job_id)?;
+        // Returning sessions share the entire preparation/dispatch slot. Independent
+        // Bootstrap clients can negotiate the same immutable intent, but only one
+        // may consume an ACTIVE session's part and completion budget.
+        let guard = if scope.generation.returning {
+            Some(scope.upload_guard(&job_id).await?)
+        } else {
+            None
+        };
         let storage = scope
             .client
             .sqlite_storage()
@@ -1572,8 +1716,9 @@ impl UploadManager {
         let _cancel_on_drop = CancelOnDrop(crate::CancelToken::new());
         let token = _cancel_on_drop.0.clone();
         let input = path.to_path_buf();
+        let scratch = storage.clone();
         let source = disk(move || {
-            let root = storage
+            let root = scratch
                 .temporary_directory()
                 .map_err(|_| transfer_error("scratch directory unavailable"))?;
             FrozenSource::capture(&input, &root, &token)
@@ -1601,11 +1746,7 @@ impl UploadManager {
         {
             return Err(transfer_error("source digest differs from declared digest"));
         }
-        use prost::Message as _;
-        let proof = serde_json::json!({"version": 2, "begin": hex_encode(&begin.encode_to_vec()),
-            "source_sha256": hex_encode(&source.digest), "profile": "exact-bytes-v1"})
-        .to_string();
-        let job_id = upload_job_id(&begin.idempotency_key);
+        let proof = upload_proof(&begin, &source.digest);
         #[cfg(test)]
         if let Some(barrier) = &self.intent_barrier {
             barrier.wait().await;
@@ -1613,7 +1754,7 @@ impl UploadManager {
         let mut job = tinkle_sdk_storage::FileTransferJob {
             job_id,
             kind: "upload".into(),
-            file_scope: SHARED_FILE_SCOPE.into(),
+            file_scope: scope.namespace.clone(),
             file_id: 0,
             upload_id: String::new(),
             state: "begin".into(),
@@ -1622,36 +1763,46 @@ impl UploadManager {
             resume_offset: 0,
             updated_at: now_secs(),
         };
-        let mut intent = scope.claim_upload_job(job.clone()).await?;
-        let caller = scope.caller();
-        let response = match caller.begin_upload(begin.clone()).await {
-            Err(e) if is_ambiguous(&e) => {
-                scope.check()?;
-                check_cancel(Some(&stopped))?;
-                caller.begin_upload(begin.clone()).await?
-            }
-            r => r?,
+        let facts = Measurement {
+            deployment: scope.namespace.clone(),
+            incarnation: scope.incarnation,
+            total: size,
+            digest: source.digest,
+            representation: None,
         };
+        let mut intent = scope.claim_upload_job(job.clone(), facts).await?;
+        let caller = scope.caller();
+        let response = caller.begin_upload(begin).await?;
         scope.check()?;
+        if !intent.job.upload_id.is_empty() && response.upload_id != intent.job.upload_id {
+            return Err(transfer_error("upload session changed"));
+        }
         let (upload_id, part_size) = match decide_begin_status(&response)? {
             BeginDecision::Completed(file) => {
                 verify_file_proof(&file, size, &source.digest)?;
                 job.state = "complete".into();
                 job.file_id = file.file_id;
-                scope.save_upload_job(job, &mut intent).await?;
+                scope.save_upload_job(job, &mut intent, size).await?;
                 return Ok(file);
             }
             BeginDecision::NeedFreshKey => {
+                job.state = if response.status == UploadStatus::Aborted as i32 {
+                    "aborted"
+                } else {
+                    "expired"
+                }
+                .into();
+                scope.save_upload_job(job, &mut intent, 0).await?;
                 return Err(transfer_error(
                     "upload terminal; fresh idempotency key required",
-                ))
+                ));
             }
             BeginDecision::Active {
                 upload_id,
                 part_size,
             } => (upload_id, part_size),
         };
-        if part_size > MAX_TRANSFER_PART_BYTES as i64 {
+        if size == 0 || part_size > MAX_TRANSFER_PART_BYTES as i64 {
             return Err(transfer_error(
                 "negotiated upload part exceeds local memory budget",
             ));
@@ -1662,19 +1813,53 @@ impl UploadManager {
             .ok_or_else(|| transfer_error("ACTIVE upload lacks positive parallel limit"))?
             .min(MAX_TRANSFER_PARTS as i32) as usize;
         let count = part_count(size, part_size)?;
+        let _writer = match guard {
+            Some(guard) => guard,
+            None => scope.upload_guard(&job.job_id).await?,
+        };
+        let claim = Arc::new(intent.clone());
+        let check_writer = {
+            let principal = scope.principal.clone();
+            let upload_id = upload_id.clone();
+            move || {
+                storage
+                    .check_upload_writer(&principal, &claim, &upload_id)
+                    .map_err(|_| transfer_error("upload no longer writable"))
+            }
+        };
         scope
             .bind_upload_geometry(intent.clone(), upload_id.clone(), part_size)
             .await?;
         job.upload_id = upload_id.clone();
         job.state = "active".into();
-        scope.save_upload_job(job.clone(), &mut intent).await?;
+        scope.save_upload_job(job.clone(), &mut intent, 0).await?;
         let snapshot = upload_snapshot(&caller, &upload_id, size, part_size).await?;
+        if let Some(state) = snapshot.terminal {
+            job.state = if state == UploadStatus::Expired {
+                "expired"
+            } else {
+                "aborted"
+            }
+            .into();
+            scope.save_upload_job(job, &mut intent, 0).await?;
+            return Err(transfer_error("upload session ended"));
+        }
         if let Some(file) = snapshot.completed {
             verify_file_proof(&file, size, &source.digest)?;
             job.state = "complete".into();
             job.file_id = file.file_id;
-            scope.save_upload_job(job, &mut intent).await?;
+            scope.save_upload_job(job, &mut intent, size).await?;
             return Ok(file);
+        }
+        if scope.generation.returning && intent.job.state == "complete" {
+            return Err(transfer_error("active status contradicts completed upload"));
+        }
+        let (confirmed_parts, mut confirmed) = snapshot.progress(part_size, size);
+        job.resume_offset = confirmed_parts;
+        if confirmed != 0 {
+            scope
+                .save_upload_job(job.clone(), &mut intent, confirmed)
+                .await?;
         }
         // Local acknowledgements are diagnostic only. ONLY this complete server
         // snapshot can suppress transmission after restart or an unknown outcome.
@@ -1694,6 +1879,7 @@ impl UploadManager {
                 let caller = caller.clone();
                 let upload_id = upload_id.clone();
                 let token = stopped.clone();
+                let check_writer = check_writer.clone();
                 pending.push(async move {
                     let permit = TRANSFER_PARTS
                         .acquire()
@@ -1701,34 +1887,33 @@ impl UploadManager {
                         .map_err(|_| transfer_error("part admission closed"))?;
                     check_cancel(Some(&token))?;
                     let (offset, len) = part_byte_range(index, part_size, size)?;
-                    let bytes = disk(move || source.read_part(offset as u64, len)).await?;
+                    let bytes = disk(move || {
+                        let bytes = source.read_part(offset as u64, len)?;
+                        check_writer()?;
+                        Ok(bytes)
+                    })
+                    .await?;
+                    check_cancel(Some(&token))?;
                     let request = tinkle_sdk_schema::proto::UploadPartRequest {
-                        upload_id,
+                        upload_id: upload_id.clone(),
                         part_index: index,
                         sha256: Some(sha256(&bytes).to_vec().into()),
                         data: bytes.into(),
                     };
-                    let result = caller.upload_part(request.clone()).await;
+                    let result = caller.upload_part(request).await;
                     let result = match result {
                         Err(e) if is_ambiguous(&e) => {
                             check_cancel(Some(&token))?;
                             let status =
-                                upload_snapshot(&caller, &request.upload_id, size, part_size)
-                                    .await?;
-                            if status.contains(index) || status.completed.is_some() {
+                                upload_snapshot(&caller, &upload_id, size, part_size).await?;
+                            status.require_active_or_complete()?;
+                            if let Some(file) = status.completed {
+                                return Ok((len as i64, Some(file)));
+                            }
+                            if status.contains(index) {
                                 Ok(())
                             } else {
-                                caller
-                                    .upload_part(request)
-                                    .await
-                                    .map(|r| r.part_index)
-                                    .and_then(|i| {
-                                        if i == index {
-                                            Ok(())
-                                        } else {
-                                            Err(transfer_error("UploadPart echo mismatch"))
-                                        }
-                                    })
+                                Err(e)
                             }
                         }
                         Ok(r) if r.part_index == index => Ok(()),
@@ -1736,14 +1921,25 @@ impl UploadManager {
                         Err(e) => Err(e),
                     };
                     drop(permit);
-                    result
+                    result.map(|()| (len as i64, None))
                 });
             }
             match pending.next().await {
                 Some(result) => {
-                    result?;
+                    let (bytes, completed) = result?;
+                    if let Some(file) = completed {
+                        verify_file_proof(&file, size, &source.digest)?;
+                        job.state = "complete".into();
+                        job.file_id = file.file_id;
+                        scope.save_upload_job(job, &mut intent, size).await?;
+                        return Ok(file);
+                    }
+                    confirmed += bytes;
                     job.resume_offset += 1;
-                    scope.save_upload_job(job.clone(), &mut intent).await?;
+                    job.updated_at = now_secs();
+                    scope
+                        .save_upload_job(job.clone(), &mut intent, confirmed)
+                        .await?;
                 }
                 None => break,
             }
@@ -1751,12 +1947,17 @@ impl UploadManager {
         scope.check()?;
         check_cancel(Some(&stopped))?;
         job.state = "completing".into();
-        scope.save_upload_job(job.clone(), &mut intent).await?;
+        scope
+            .save_upload_job(job.clone(), &mut intent, confirmed)
+            .await?;
+        disk(check_writer).await?;
+        scope.check()?;
+        check_cancel(Some(&stopped))?;
         let request = CompleteUploadRequest {
             upload_id: upload_id.clone(),
             sha256: Some(source.digest.to_vec().into()),
         };
-        let result = caller.complete_upload(request.clone()).await;
+        let result = caller.complete_upload(request).await;
         let file = match result {
             Ok(r) => r
                 .file
@@ -1765,13 +1966,10 @@ impl UploadManager {
                 scope.check()?;
                 check_cancel(Some(&stopped))?;
                 let snapshot = upload_snapshot(&caller, &upload_id, size, part_size).await?;
+                snapshot.require_active_or_complete()?;
                 match snapshot.completed {
                     Some(file) => file,
-                    None => caller
-                        .complete_upload(request)
-                        .await?
-                        .file
-                        .ok_or_else(|| transfer_error("CompleteUpload lacks file"))?,
+                    None => return Err(e),
                 }
             }
             Err(e) => return Err(e),
@@ -1779,7 +1977,7 @@ impl UploadManager {
         verify_file_proof(&file, size, &source.digest)?;
         job.state = "complete".into();
         job.file_id = file.file_id;
-        scope.save_upload_job(job, &mut intent).await?;
+        scope.save_upload_job(job, &mut intent, size).await?;
         Ok(file)
     }
 
@@ -2361,6 +2559,7 @@ struct DiskArtifact {
     path: std::path::PathBuf,
     size: u64,
     digest: [u8; 32],
+    _reader: std::fs::File,
     // Uncached artifacts disappear with the final waiter, not before its publish.
     _temporary: Option<tempfile::TempPath>,
 }
@@ -2491,6 +2690,10 @@ pub struct DownloadManager {
     #[cfg(not(target_arch = "wasm32"))]
     cache_dir: Option<std::path::PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
+    representation: Option<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    preview: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     group: Arc<DownloadGroup>,
 }
 
@@ -2609,8 +2812,23 @@ impl DownloadManager {
         if byte_api && file.size_bytes > MAX_CONVENIENCE_BYTES as i64 {
             return Err(transfer_error("byte download exceeds convenience limit"));
         }
+        // A viewer owns its copy. A shared flight's result channel can outlive the
+        // last waiter and must not retain a revoked renderer's temporary file.
+        if self.preview {
+            let _permit = TRANSFER_JOBS
+                .try_acquire()
+                .map_err(|_| transfer_error("viewer admission full"))?;
+            return self
+                .fetch_disk(file, context, limit, scope, token.clone())
+                .await
+                .map(Arc::new);
+        }
         use prost::Message as _;
         let mut context_key = context_bytes(context);
+        context_key.push(self.preview as u8);
+        if let Some(revision) = self.representation {
+            context_key.extend(revision.to_be_bytes());
+        }
         context_key.extend(file.encode_to_vec());
         let key = (
             scope.namespace.clone(),
@@ -2710,17 +2928,56 @@ impl DownloadManager {
         if root.as_ref().is_some_and(|p| p.to_str().is_none()) {
             return Err(transfer_error("durable cache path must be UTF-8"));
         }
+        let mut reference = context_bytes(context);
+        reference.push(self.preview as u8);
+        if let Some(revision) = self.representation {
+            reference.extend(revision.to_be_bytes());
+        }
+        let binding = hex_encode(&sha256(&reference));
         let identity = format!(
             "{}-{file_id}-{}-{}",
             scope.namespace,
             hex_encode(&file.sha256),
-            hex_encode(&sha256(&context_bytes(context)))
+            binding
         );
+        let facts = Measurement {
+            deployment: scope.namespace.clone(),
+            incarnation: scope.incarnation,
+            total: file.size_bytes,
+            digest: file
+                .sha256
+                .as_ref()
+                .try_into()
+                .map_err(|_| transfer_error("invalid file digest"))?,
+            representation: self.representation,
+        };
         let relative = format!("{identity}.bin");
         let temp_prefix = format!("transfer-{identity}-");
         let job_id = format!("download:{identity}");
         let proof = hex_encode(&file.encode_to_vec());
-        let old = scope.load_job(&job_id).await?;
+        let old = if root.is_some() {
+            scope.load_job(&job_id).await?
+        } else {
+            None
+        };
+        let preview = if self.preview {
+            let db = self
+                .client
+                .sqlite_storage()
+                .ok_or_else(|| transfer_error("protected storage required"))?;
+            let principal = scope.principal.clone();
+            let namespace = scope.namespace.clone();
+            let incarnation = scope.incarnation;
+            Some(
+                disk(move || {
+                    db.create_locked_preview(&principal, &namespace, incarnation)
+                        .map_err(|_| transfer_error("protected storage unavailable"))
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
         let setup_root = root.clone();
         let setup_relative = relative.clone();
         let setup_proof = proof.clone();
@@ -2728,6 +2985,11 @@ impl DownloadManager {
         let setup_stop = stop.clone();
         let (mut output, temporary, mut offset, mut hash, path, cache_hit) = disk(move || {
             use std::io::{Read, Seek, SeekFrom};
+            if let Some(preview) = preview {
+                let (output, temp) = preview.into_parts();
+                let path = temp.to_path_buf();
+                return Ok((output, Some(temp), 0, Sha256::new(), path, false));
+            }
             if let Some(root) = setup_root.as_ref() {
                 std::fs::create_dir_all(root).map_err(io_error)?;
                 let final_path = root.join(&setup_relative);
@@ -2740,6 +3002,9 @@ impl DownloadManager {
                         ))
                     }
                 }) {
+                    existing
+                        .try_lock_shared()
+                        .map_err(|_| transfer_error("cache publication in progress"))?;
                     let (size, digest) = hash_reader(&mut existing, Some(&setup_stop))?;
                     if verify_file_proof(&expected, size as i64, &digest).is_ok() {
                         return Ok((existing, None, size as i64, Sha256::new(), final_path, true));
@@ -2819,7 +3084,7 @@ impl DownloadManager {
         let mut job = tinkle_sdk_storage::FileTransferJob {
             job_id,
             kind: "download".into(),
-            file_scope: SHARED_FILE_SCOPE.into(),
+            file_scope: format!("{}:{binding}", scope.namespace),
             file_id,
             upload_id: String::new(),
             state: "active".into(),
@@ -2828,8 +3093,9 @@ impl DownloadManager {
             resume_offset: offset,
             updated_at: now_secs(),
         };
-        if !cache_hit {
-            scope.save_job(job.clone()).await?;
+        // A viewer may record verified reference metadata, never a resumable prefix.
+        if !cache_hit && !self.preview {
+            scope.save_job(job.clone(), facts.clone(), None).await?;
         }
         while !cache_hit && offset < file.size_bytes {
             scope.check()?;
@@ -2871,9 +3137,11 @@ impl DownloadManager {
             offset = next;
             scope.check()?;
             job.resume_offset = offset;
-            job.session_json = format!("{proof}:{}", hex_encode(&hash.clone().finalize()));
-            job.updated_at = now_secs();
-            scope.save_job(job.clone()).await?;
+            if !self.preview {
+                job.session_json = format!("{proof}:{}", hex_encode(&hash.clone().finalize()));
+                job.updated_at = now_secs();
+                scope.save_job(job.clone(), facts.clone(), None).await?;
+            }
         }
         if !cache_hit {
             verify_file_proof(&file, offset, &hash.finalize().into())?;
@@ -2885,7 +3153,7 @@ impl DownloadManager {
         let source_path = path.clone();
         let publish_path = final_path.clone();
         let captured = scope.clone();
-        disk(move || {
+        let reader = disk(move || {
             output.sync_all().map_err(io_error)?;
             captured.commit(|| {
                 if source_path != publish_path {
@@ -2893,44 +3161,22 @@ impl DownloadManager {
                 }
                 sync_directory(publish_path.parent().unwrap_or(std::path::Path::new(".")))
             })?;
-            drop(output);
-            Ok(())
+            Ok(output)
         })
         .await?;
-        if self.cache_dir.is_some() {
-            if let Some(storage) = self.storage() {
-                let captured = scope.clone();
-                let size = file.size_bytes;
-                disk(move || {
-                    captured.commit(|| {
-                        let old = storage
-                            .get_file_cache_entry(&captured.principal, SHARED_FILE_SCOPE, file_id)
-                            .map_err(|_| transfer_error("cache read failed"))?;
-                        storage
-                            .upsert_file_cache_entry(
-                                &captured.principal,
-                                &tinkle_sdk_storage::FileCacheEntry {
-                                    scope: SHARED_FILE_SCOPE.into(),
-                                    file_id,
-                                    relative_path: relative,
-                                    actual_size: size,
-                                    availability: "complete".into(),
-                                    last_access: now_secs(),
-                                    pinned: old.is_some_and(|e| e.pinned),
-                                },
-                            )
-                            .map_err(|_| transfer_error("cache write failed"))
-                    })
-                })
-                .await?;
-            }
-        }
         job.state = "complete".into();
-        job.temp_path = final_path.to_string_lossy().into_owned();
+        if self.preview {
+            job.temp_path.clear();
+        } else {
+            job.temp_path = final_path.to_string_lossy().into_owned();
+        }
         job.session_json = format!("{proof}:{}", hex_encode(&file.sha256));
         job.updated_at = now_secs();
-        scope.save_job(job).await?;
+        scope
+            .save_job(job, facts, self.cache_dir.as_ref().map(|_| relative))
+            .await?;
         Ok(DiskArtifact {
+            _reader: reader,
             path: final_path,
             size: file.size_bytes as u64,
             digest: file
@@ -2946,6 +3192,10 @@ impl DownloadManager {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             group: download_group(&client),
+            #[cfg(not(target_arch = "wasm32"))]
+            representation: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            preview: false,
             client,
             #[cfg(not(target_arch = "wasm32"))]
             cache_dir: None,
@@ -2965,11 +3215,6 @@ impl DownloadManager {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_cache_dir(&mut self, cache_dir: Option<std::path::PathBuf>) {
         self.cache_dir = cache_dir;
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn storage(&self) -> Option<Arc<Storage>> {
-        self.client.sqlite_storage()
     }
 
     /// Download one file to memory, verifying size + SHA-256.
@@ -3432,7 +3677,10 @@ mod tests {
             upload_id: "u1".into(),
             part_size_bytes: Some(65536),
             max_parallel_parts: Some(4),
-            expires_at: None,
+            expires_at: Some(prost_types::Timestamp {
+                seconds: 2_000_000_000,
+                nanos: 0,
+            }),
             status: UploadStatus::Active as i32,
             file: None,
         };
@@ -3505,6 +3753,10 @@ mod tests {
                 status: 1,
                 part_size_bytes: Some(size),
                 max_parallel_parts: Some(1),
+                expires_at: Some(prost_types::Timestamp {
+                    seconds: 2_000_000_000,
+                    nanos: 0
+                }),
                 ..Default::default()
             })
             .is_ok());

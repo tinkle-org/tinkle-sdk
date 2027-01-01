@@ -160,6 +160,10 @@ impl Script {
                     status: UploadStatus::Active as i32,
                     part_size_bytes: Some(PART as i64),
                     max_parallel_parts: Some(1),
+                    expires_at: Some(prost_types::Timestamp {
+                        seconds: 2_000_000_000,
+                        nanos: 0,
+                    }),
                     ..Default::default()
                 }
                 .encode_to_vec(),
@@ -183,6 +187,10 @@ impl Script {
                 GetUploadStatusResponse {
                     status: UploadStatus::Active as i32,
                     size_bytes: SIZE as i64,
+                    expires_at: Some(prost_types::Timestamp {
+                        seconds: 2_000_000_000,
+                        nanos: 0,
+                    }),
                     part_size_bytes: Some(PART as i64),
                     received_ranges: if received == 0 {
                         vec![]

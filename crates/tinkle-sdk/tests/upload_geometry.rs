@@ -94,6 +94,10 @@ async fn all_file_purposes_share_legal_parts_exact_bytes_and_server_parallelism(
                                 status: 1,
                                 size_bytes: session.size,
                                 part_size_bytes: Some(part),
+                                expires_at: Some(prost_types::Timestamp {
+                                    seconds: 2_000_000_000,
+                                    nanos: 0,
+                                }),
                                 ..Default::default()
                             }
                             .encode_to_vec(),

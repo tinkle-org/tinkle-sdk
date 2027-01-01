@@ -51,6 +51,37 @@ fn valid_digest(value: &str) -> bool {
 }
 
 impl Storage {
+    /// A protected service may be empty while a pre-mirror enqueue is still live.
+    pub fn check_attachment_inventory(
+        &self,
+        p: &str,
+        source: &str,
+        target: &str,
+        incarnation: u64,
+        conflicts: impl Fn(&str, &[u8]) -> bool,
+    ) -> Result<(), StorageError> {
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        if Self::cache_incarnation(&tx, p)? != incarnation {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        // Tagged jobs already have exclusive owners. A different enrollment or
+        // the other lane's selector is not an unclaimed enqueue in this lane.
+        let mut stmt = tx.prepare(
+            "SELECT method,payload FROM outgoing_jobs WHERE principal=? AND source=?
+            AND target_key=? AND attachment_lane IS NULL AND state NOT IN (3,4,16,17,18) LIMIT 257",
+        )?;
+        let mut rows = stmt.query(params![p, source, target])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            if count > 256 || conflicts(&row.get::<_, String>(0)?, &row.get::<_, Vec<u8>>(1)?) {
+                return Err(StorageError::IntentConflict);
+            }
+        }
+        Ok(())
+    }
+
     /// Claim and insert the exact prepared request in one transaction.
     pub fn insert_attachment(
         &self,
@@ -67,6 +98,17 @@ impl Storage {
         p: &str,
         s: &str,
         i: Import<'_>,
+        validate: impl FnOnce(&str, &[u8]) -> bool,
+    ) -> Result<(), StorageError> {
+        self.commit_attachment(p, s, i, false, validate)
+    }
+
+    pub fn commit_attachment(
+        &self,
+        p: &str,
+        s: &str,
+        i: Import<'_>,
+        receipt_only: bool,
         validate: impl FnOnce(&str, &[u8]) -> bool,
     ) -> Result<(), StorageError> {
         check_principal(p)?;
@@ -96,6 +138,9 @@ impl Storage {
         let keys: Vec<_> = keys.iter().flat_map(|k| k.to_be_bytes()).collect();
         let args = params![p, s, i.id, i.target, i.lane, keys, i.asset];
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing_attachment_imports WHERE principal=?1 AND source=?2 AND job_id=?3 AND target_key=?4 AND lane=?5 AND keys=?6 AND asset IS ?7)",args,|r|r.get::<_,bool>(0))? { return Ok(()); }
+        if receipt_only {
+            return Err(StorageError::IntentConflict);
+        }
         // A known UUID in another scope is conflicting evidence, not a missing request.
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing_attachment_imports WHERE job_id=?1 UNION ALL SELECT 1 FROM outgoing_jobs WHERE job_id=?1 AND (principal!=?2 OR source!=?3))",params![i.id,p,s],|r|r.get::<_,bool>(0))? {return Err(StorageError::IntentConflict);}
         let row=tx.query_row("SELECT target_key,method,payload,state,attachment_lane FROM outgoing_jobs WHERE principal=?1 AND source=?2 AND job_id=?3",params![p,s,i.id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,i64>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;

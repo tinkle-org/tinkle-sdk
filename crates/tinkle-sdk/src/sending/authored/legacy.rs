@@ -133,6 +133,31 @@ pub(super) async fn verify_job(scope: &Arc<Scope>, job: &OutgoingJob) -> Result<
     let (db, original, state) = scope
         .store(move |s, p, source| s.authored_import_origin(p, source, &lookup))
         .await?;
+    if state == "scheduled" && job.state == OutgoingState::Accepted {
+        use crate::sending::schedules::evidence::{Lifecycle, SCHEDULE_V1};
+        let retained = job.clone();
+        let bytes = scope
+            .store(move |db, p, _| db.schedule_record(p, &retained))
+            .await?
+            .0
+            .ok_or(SendError::Conflict)?;
+        let evidence =
+            Lifecycle::decode(bytes.strip_prefix(SCHEDULE_V1).ok_or(SendError::Conflict)?)
+                .map_err(|_| SendError::Conflict)?;
+        let [row] = evidence.rows.as_slice() else {
+            return Err(SendError::Conflict);
+        };
+        let req = p::SendMessageRequest::decode(&*job.payload).map_err(|_| SendError::Conflict)?;
+        if lane != "schedule"
+            || req.schedule_date.is_none()
+            || row.key != req.idempotency_key
+            || row.id <= 0
+            || row.state != p::ScheduleState::Delivered as i32
+            || row.album.is_some()
+        {
+            return Err(SendError::Conflict);
+        }
+    }
     if job.revision <= 0
         || job.cache_incarnation != scope.incarnation
         || operation(scope, job, &db, &original, &state, lane)? != job.job_id
@@ -148,7 +173,10 @@ pub(super) async fn verify_job(scope: &Arc<Scope>, job: &OutgoingJob) -> Result<
                     | OutgoingState::Accepted
                     | OutgoingState::AcceptedPending
             ) | ("accepted", OutgoingState::Accepted)
-                | ("scheduled", OutgoingState::AcceptedPending)
+                | (
+                    "scheduled",
+                    OutgoingState::AcceptedPending | OutgoingState::Accepted
+                )
                 | ("rejected", OutgoingState::Rejected)
         )
     {
@@ -158,6 +186,11 @@ pub(super) async fn verify_job(scope: &Arc<Scope>, job: &OutgoingJob) -> Result<
 }
 
 impl LegacySlot {
+    /// The two protected services have different record formats and selectors.
+    pub fn is_daily(&self) -> bool {
+        self.lane.starts_with("daily-")
+    }
+
     /// Compare independent protected provenance, never values inferred from this client.
     /// `cache` is the original database identity and principal incarnation, not a new capture.
     pub async fn bind_origin(
@@ -257,6 +290,25 @@ impl LegacySlot {
 }
 
 impl ProvenSlot {
+    /// Only for a provider-authenticated never-written capture, not a missing item.
+    pub async fn verify_fresh(self) -> Result<(), SendError> {
+        let slot = self.slot;
+        binding(&slot.scope)?;
+        let incarnation = slot.scope.incarnation;
+        slot.scope
+            .store(move |s, p, source| {
+                s.verify_authored_inventory(
+                    p,
+                    source,
+                    &slot.target_key,
+                    &slot.lane,
+                    (&self.database, incarnation),
+                    |method, bytes| conflicts(method, bytes, slot.target, Some(&slot.lane), 0),
+                )
+            })
+            .await
+    }
+
     /// Import the strictly decoded RetainedRoomSend fields, including the signed decimal key.
     /// None means the exact receipt already survived dismissal.
     pub async fn adopt_room(
@@ -266,7 +318,9 @@ impl ProvenSlot {
         state: &str,
         request: Vec<u8>,
     ) -> Result<Option<AuthoredSendSnapshot>, SendError> {
-        self.commit(Some((id, key, state)), request).await
+        self.commit(Some((id, key, state)), request, false)
+            .await
+            .map(|(snapshot, _)| snapshot)
     }
 
     /// Import the exact private Daily bytes. There is no native UUID or completion flag.
@@ -274,14 +328,19 @@ impl ProvenSlot {
         self,
         request: Vec<u8>,
     ) -> Result<Option<AuthoredSendSnapshot>, SendError> {
-        self.commit(None, request).await
+        self.commit(None, request, false)
+            .await
+            .map(|(snapshot, _)| snapshot)
     }
 
-    async fn commit(
+    /// Return the current local snapshot and whether this call inserted the receipt.
+    /// A provider replay without a present original must require an existing receipt.
+    pub async fn commit(
         self,
         room: Option<(&str, &str, &str)>,
         payload: Vec<u8>,
-    ) -> Result<Option<AuthoredSendSnapshot>, SendError> {
+        receipt_only: bool,
+    ) -> Result<(Option<AuthoredSendSnapshot>, bool), SendError> {
         let slot = &self.slot;
         let scope = &slot.scope;
         let (method, key) = slot.validate(&payload)?;
@@ -316,23 +375,69 @@ impl ProvenSlot {
         let db = self.database;
         let target = slot.target;
         let lane = slot.lane.clone();
-        let live = scope
+        let (live, inserted) = scope
             .store(move |s, p, _| {
-                s.adopt_authored_send(
+                s.commit_authored_import(
                     p,
                     &job,
                     (&db, &original, key),
-                    &state,
-                    |method, bytes| conflicts(method, bytes, target, &lane, key),
+                    (&state, receipt_only),
+                    |method, bytes, successor| {
+                        conflicts(method, bytes, target, (!successor).then_some(&lane), key)
+                    },
                     |state, bytes| valid_response(&job, state, bytes),
                 )
             })
             .await?;
         if !live {
-            return Ok(None);
+            return Ok((None, false));
         }
-        snapshot(&Sending::authored_job(scope, target, id).await?).map(Some)
+        let snapshot = snapshot(&Sending::authored_job(scope, target, id).await?)?;
+        Ok((Some(snapshot), inserted))
     }
+}
+
+/// Generic SQLite writers share the provider's lane fence. Direct RPC writers
+/// must still be drained by the host before inventory begins.
+pub(in crate::sending) fn check_old_writer(
+    storage: &tinkle_sdk_storage::Storage,
+    principal: &str,
+    job: &OutgoingJob,
+) -> Result<(), tinkle_sdk_storage::StorageError> {
+    use tinkle_sdk_storage::StorageError::IntentConflict;
+    if tinkle_sdk_storage::authored_send_lane(&job.job_id).is_some() {
+        return Ok(());
+    }
+    let check = |lane| storage.check_legacy_writer(principal, job, lane);
+    match job.method.as_str() {
+        SEND_MESSAGE => {
+            let req = p::SendMessageRequest::decode(job.payload.as_slice())
+                .map_err(|_| IntentConflict)?;
+            if req.schedule_date.is_some() {
+                check("schedule")?;
+            }
+            if let Some(reply) = req.reply_to {
+                match reply.daily_id {
+                    Some(id) => {
+                        storage.check_legacy_writer(principal, job, &format!("daily-{id}"))?
+                    }
+                    None => check("reply")?,
+                }
+            }
+        }
+        SEND_MEDIA => {
+            let req =
+                p::SendMediaRequest::decode(job.payload.as_slice()).map_err(|_| IntentConflict)?;
+            if matches!(
+                req.media.and_then(|m| m.media),
+                Some(p::media_source::Media::Poll(_))
+            ) {
+                check("poll")?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// A scheduled acknowledgement needs a matching pending body. Withheld is never pending.
@@ -352,7 +457,7 @@ fn valid_response(job: &OutgoingJob, state: OutgoingState, bytes: &[u8]) -> bool
 }
 
 /// Include orphaned generic jobs (SQLite committed before the Keychain mirror).
-fn conflicts(method: &str, bytes: &[u8], target: p::Target, lane: &str, key: i64) -> bool {
+fn conflicts(method: &str, bytes: &[u8], target: p::Target, lane: Option<&str>, key: i64) -> bool {
     if bytes.len() > 262144 {
         return true;
     }
@@ -360,15 +465,15 @@ fn conflicts(method: &str, bytes: &[u8], target: p::Target, lane: &str, key: i64
         SEND_MESSAGE => p::SendMessageRequest::decode(bytes).map_or(true, |r| {
             r.idempotency_key == key
                 || (r.target == Some(target)
-                    && ((lane == "schedule" && r.schedule_date.is_some())
+                    && ((lane == Some("schedule") && r.schedule_date.is_some())
                         || r.reply_to.is_some_and(|reply| match reply.daily_id {
-                            None => lane == "reply",
-                            Some(id) => lane == format!("daily-{id}"),
+                            None => lane == Some("reply"),
+                            Some(id) => lane.is_some_and(|v| v == format!("daily-{id}")),
                         })))
         }),
         SEND_MEDIA => p::SendMediaRequest::decode(bytes).map_or(true, |r| {
             r.idempotency_key == key
-                || (lane == "poll"
+                || (lane == Some("poll")
                     && r.target == Some(target)
                     && matches!(
                         r.media.and_then(|m| m.media),

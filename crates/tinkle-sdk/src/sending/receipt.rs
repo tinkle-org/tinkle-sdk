@@ -259,6 +259,35 @@ impl Scope {
     }
 
     /// Inspecting or re-enqueuing an old result must not revive a withdrawn body.
+    /// Only the immediately succeeding identity-only commit can win this race.
+    pub(super) async fn receipt_winner(
+        self: &Arc<Self>,
+        mut sent: OutgoingJob,
+    ) -> Result<OutgoingJob, SendError> {
+        let winner = self
+            .store(move |db, principal, source| {
+                let winner = db
+                    .outgoing(principal, source, &sent.job_id)?
+                    .ok_or(tinkle_sdk_storage::StorageError::IntentConflict)?;
+                sent.state = OutgoingState::Accepted;
+                sent.revision = sent
+                    .revision
+                    .checked_add(1)
+                    .ok_or(tinkle_sdk_storage::StorageError::IntentConflict)?;
+                sent.response.clone_from(&winner.response);
+                if winner != sent || winner.response.is_empty() {
+                    return Err(tinkle_sdk_storage::StorageError::IntentConflict);
+                }
+                Ok(winner)
+            })
+            .await?;
+        self.check_action()?;
+        if !self.retained_bodies(&winner)?.0.is_empty() {
+            return Err(SendError::Conflict);
+        }
+        Ok(winner)
+    }
+
     pub(super) async fn read_job(self: &Arc<Self>, id: String) -> Result<OutgoingJob, SendError> {
         let reader = self.clone();
         self.store(move |db, principal, source| {

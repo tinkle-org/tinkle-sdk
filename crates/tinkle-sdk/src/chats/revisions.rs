@@ -9,7 +9,7 @@ use tinkle_sdk_storage::StorageError;
 use tokio::sync::{watch, Mutex};
 
 /// Shared admission for snapshots and their observer, including offline reads.
-pub(super) struct ChatScope {
+pub(crate) struct ChatScope {
     pub(super) principal: String,
     pub(super) owner: i64,
     method: &'static str,
@@ -23,7 +23,7 @@ impl ChatScope {
         (self.authority.generation, self.fence.0, self.fence.1)
     }
 
-    pub(super) fn capture(
+    pub(crate) fn capture(
         client: &Client,
         owner: i64,
         method: &'static str,
@@ -38,7 +38,7 @@ impl ChatScope {
         })
     }
 
-    pub(super) fn check(&self, client: &Client) -> Result<String, TinkleError> {
+    pub(crate) fn check(&self, client: &Client) -> Result<String, TinkleError> {
         if client.session_state.denied() || client.retirement.has_pending_loss() {
             return Err(closed());
         }

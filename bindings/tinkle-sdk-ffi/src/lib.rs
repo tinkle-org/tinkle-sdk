@@ -64,10 +64,12 @@ pub use photo_replacement::{
 pub mod publications;
 pub use publications::PublicationAudience;
 pub mod recent_reactions;
+mod schedules;
 mod sending;
 mod text;
 pub mod thread_messages;
 pub use authored_sends::{AuthoredSendInput, AuthoredSendSnapshot, AuthoredSendState};
+pub use schedules::{ScheduleJobState, ScheduleSnapshot};
 pub use text::{TextSendResult, TextSendState};
 mod chats;
 pub mod local_reads;
@@ -83,14 +85,16 @@ pub use account::{
     SelfProfileSubscription, SensitiveContentOutcome, SensitiveContentPreference,
 };
 pub use chats::activity::*;
+#[cfg(tinkle_async_actions)]
+pub use chats::attachments::{AttachmentSnapshot, AttachmentState};
 pub use chats::bot_settings::*;
 pub use chats::engagement::*;
 pub use chats::rooms::*;
 pub use chats::ChannelHistoryScope;
 pub use chats::{
-    Chat, ChatHistorySnapshot, ChatListSnapshot, ChatOutboxSummary, ChatRevisionSubscription,
-    LocalChatPage, LocalCoverage, LocalMessageLookup, LocalMessagePage, LocalMessageSearch,
-    LocalThreadPage, MessageThread,
+    AuthoredSubject, Chat, ChatHistorySnapshot, ChatListSnapshot, ChatOutboxSummary,
+    ChatRevisionSubscription, LocalChatPage, LocalCoverage, LocalMessageLookup, LocalMessagePage,
+    LocalMessageSearch, LocalThreadPage, MessageThread, PendingText,
 };
 pub use chats::{LocalReactorPage, LocalReadState, LocalUnreadPage, LocalVoterPage, Reactor};
 pub use chats::{MessageContentEdit, MessageEntity, MessageEntityKind};
@@ -101,7 +105,8 @@ pub use sending::{
 };
 pub use transfers::{
     FfiMediaKind, FfiPreparedAttachment, FfiTransferCheckpoint, FfiTransferPhase,
-    FfiTransferProgress, FfiUploadOptions, TransferControl,
+    FfiTransferProgress, FfiUploadOptions, MediaLease, MediaReference, TransferControl,
+    TransferSubscription,
 };
 pub use video::{
     FfiDecodedVideo, FfiDecodedVideoFrame, FfiPlatformVideoDecoder, FfiVideoDecodeLimits,

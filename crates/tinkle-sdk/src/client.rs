@@ -70,7 +70,9 @@ pub(super) mod owner_photos;
 mod profile_command;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "publication_viewer.rs"]
-mod publication_viewer;
+pub(crate) mod publication_viewer;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use publication_viewer::PublicationFile;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[path = "restricted.rs"]
 pub mod restricted;
@@ -1922,7 +1924,13 @@ impl Client {
             )
         });
         let mut viewer_pump = publication_viewer::Pump::new();
-        let publications = active_owner.map(|id| viewer_pump.inbox(id, self.reconcile_epoch()));
+        let publications = active_owner.map(|id| {
+            let cache = message_cache
+                .as_ref()
+                .filter(|(owner, _)| *owner == id)
+                .map(|(_, proof)| proof.incarnation());
+            viewer_pump.inbox(id, self.reconcile_epoch(), cache)
+        });
         let sync_mgr = SyncManager::with_calls(principal.clone(), calls);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sqlite) = self.sqlite.clone() {
@@ -2039,6 +2047,12 @@ impl Client {
                         }) {
                             let hints =
                                 crate::response_updates::hints(std::slice::from_ref(&update));
+                            message_reader
+                                .apply_sender_receipts(
+                                    message_cache.as_ref(),
+                                    std::slice::from_ref(&update),
+                                )
+                                .await;
                             if !hints.targets.is_empty()
                                 || Self::unread_hint(&update).is_some()
                                 || matches!(
@@ -2225,12 +2239,11 @@ impl Client {
                                 .daily_revision
                                 .fetch_add(1, Ordering::SeqCst);
                         }
-                        if viewer_pump.watched()
-                            && current_epoch.load(Ordering::SeqCst) == effect_epoch
+                        if current_epoch.load(Ordering::SeqCst) == effect_epoch
                             && effect_retirement.revision() == pump_generation.source_revision
                             && pump_state.active_on(&pump_generation)
                         {
-                            viewer_pump.hint(&payload);
+                            message_reader.publication_hint(&payload).await;
                         }
                         if hint.is_ok() {
                             pump_mgr.handle_hint(&payload).await;

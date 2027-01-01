@@ -196,7 +196,10 @@ async fn invoke_with_updates<Req: Message, Resp: Message + Default>(
     if !entries.is_empty() {
         if let Ok(mgr) = caller.live_mgr().await {
             caller
-                .apply_message_updates(message_scope, &entries, &mgr)
+                .apply_message_updates(message_scope.clone(), &entries, &mgr)
+                .await;
+            caller
+                .apply_sender_receipts(message_scope.as_ref(), &entries)
                 .await;
         }
     }

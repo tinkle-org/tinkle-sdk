@@ -8,6 +8,54 @@ use tinkle_sdk_storage::{OutgoingJob, StorageError::IntentConflict};
 mod recovery;
 pub(super) use recovery::Requests;
 
+impl Client {
+    /// Only a live notification or a validated command may supply these identities.
+    /// Withdrawal-only fallback paths must never promote a rejected reply.
+    pub(crate) async fn apply_sender_receipts(
+        &self,
+        scope: Option<&(i64, tinkle_sdk_storage::DialogCacheFence)>,
+        entries: &[p::Update],
+    ) {
+        let Some((owner, proof)) = scope else { return };
+        let mut receipts = None;
+        for entry in entries {
+            let Some(p::update::Change::MessageAccepted(a)) = &entry.change else {
+                continue;
+            };
+            let Ok(target) = key(a.target) else { return };
+            if receipts
+                .get_or_insert_with(|| Acceptances::new(self.cloud_namespace.clone(), receipt))
+                .insert(target, a.idempotency_key, a.message_id)
+                .is_err()
+            {
+                // Never pick one of two contradictory siblings.
+                return;
+            }
+        }
+        let Some(mut receipts) = receipts else { return };
+        let Ok(prefix) = Requests::sender_prefix(self, *owner).await else {
+            return;
+        };
+        let caller = self.background_clone();
+        let (owner, proof) = (*owner, proof.clone());
+        let _ = self
+            .cloud_db(move |db| {
+                Requests::check_receipts(
+                    db,
+                    &format!("user:{owner}"),
+                    proof.incarnation(),
+                    &caller.cloud_namespace,
+                    &prefix,
+                    &mut receipts,
+                )?;
+                proof.settle_sender_receipts(db, owner, &receipts, || {
+                    caller.check_owner_read(Some(owner)).is_ok()
+                })
+            })
+            .await;
+    }
+}
+
 /// Pure callback under the page transaction. Never infer the key from a job name,
 /// or synthesize a scheduled result, file status, album mapping or message body.
 pub(super) fn receipt(

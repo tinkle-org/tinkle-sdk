@@ -1,6 +1,11 @@
 //! Native path APIs and explicit one-use cancellation/progress owners. Large files stay on disk.
+mod progress;
+#[cfg(tinkle_async_actions)]
+mod upload_origin;
+mod viewer;
 use crate::sending::{FfiMediaError, FfiSendError};
 use crate::{FfiError, TinkleClient};
+pub use progress::TransferSubscription;
 use prost::Message as _;
 use std::{
     path::Path,
@@ -9,6 +14,7 @@ use std::{
         Arc, Mutex,
     },
 };
+pub use viewer::{MediaLease, MediaReference};
 
 /// Decode exactly the caller's reference. Empty/malformed contexts never become uploader reads.
 fn decode_file_context(bytes: &[u8]) -> Result<tinkle_sdk::FileAccessContext, FfiError> {

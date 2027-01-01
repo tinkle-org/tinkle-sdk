@@ -6,6 +6,7 @@ use prost::Message as _;
 async fn clients(
     path: &std::path::Path,
     hold_first: bool,
+    server: &(syntra_core::secure_channel::Secret32, [u8; 32]),
 ) -> (
     crate::Client,
     crate::Client,
@@ -17,7 +18,8 @@ async fn clients(
         .config()
         .clone();
     config.primary_port = listener.local_addr().unwrap().port();
-    let (key, pin) = syntra_core::secure_channel::generate_server_key().unwrap();
+    let key = syntra_core::secure_channel::Secret32::new(*server.0.expose());
+    let pin = server.1;
     let trust = crate::ServerTrust {
         server_public_key: pin,
         server_key_id: 7,
@@ -74,6 +76,10 @@ async fn clients(
                                         status: UploadStatus::Active as i32,
                                         part_size_bytes: Some(65536),
                                         max_parallel_parts: Some(1),
+                                        expires_at: Some(prost_types::Timestamp {
+                                            seconds: 2_000_000_000,
+                                            nanos: 0,
+                                        }),
                                         ..Default::default()
                                     }
                                     .encode_to_vec()
@@ -154,7 +160,8 @@ async fn clients(
 async fn different_concurrent_intents_never_replace_or_dispatch_the_loser() {
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("cache.sqlite");
-    let (a, b, calls, _) = clients(&db, false).await;
+    let server = syntra_core::secure_channel::generate_server_key().unwrap();
+    let (a, b, calls, _) = clients(&db, false, &server).await;
     let barrier = Arc::new(tokio::sync::Barrier::new(3));
     let mut tasks = Vec::new();
     let mut inputs = Vec::new();
@@ -190,7 +197,7 @@ async fn different_concurrent_intents_never_replace_or_dispatch_the_loser() {
         .unwrap();
     a.close().await;
     b.close().await;
-    let (restart, peer, _, _) = clients(&db, false).await;
+    let (restart, peer, _, _) = clients(&db, false, &server).await;
     let result = UploadManager::new(restart.clone())
         .upload_path(inputs[winner].0.clone(), &inputs[winner].1, None)
         .await
@@ -221,7 +228,8 @@ async fn identical_concurrent_intents_preserve_terminal_checkpoint() {
     let db = directory.path().join("cache.sqlite");
     let path = directory.path().join("input");
     std::fs::write(&path, b"same").unwrap();
-    let (a, b, _, release) = clients(&db, true).await;
+    let server = syntra_core::secure_channel::generate_server_key().unwrap();
+    let (a, b, _, release) = clients(&db, true, &server).await;
     let barrier = Arc::new(tokio::sync::Barrier::new(3));
     let mut tasks = tokio::task::JoinSet::new();
     for client in [a.clone(), b.clone()] {

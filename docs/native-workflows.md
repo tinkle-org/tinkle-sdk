@@ -445,16 +445,32 @@ Online submission checks Active authorization on the captured connection. `publi
 
 ### Attachment sends
 
+The [scoped chat commands](../bindings/tinkle-sdk-ffi/src/chats/attachments.rs)
+consume ordered, completed preparations from the current enrollment. The
+application supplies opaque picker handles; the native provider resolves each
+batch once. `localAttachment` returns the operation, revision, state and retry
+eligibility without a request. Check, retry and cancel compare that exact
+operation and revision. If the lane has changed, reread rather than acting on
+its replacement. [Original selector import](../crates/tinkle-sdk/src/sending/attachments.rs)
+requires a drained writer, independently verified scope and a matching receipt
+before conditional removal. It never constructs a send from keys alone.
+
 [Attachment exports](../bindings/tinkle-sdk-ffi/src/attachments.rs) → [attachment lanes](../crates/tinkle-sdk/src/sending/attachments.rs). Store scope plus matching Returning enrollment, principal, deployment, and target; lane identity includes enrollment handle/epoch. SQLite retains the pointer, job, and keys. [Action dispatch and reduction](../crates/tinkle-sdk/src/actions.rs#L996) record dispatch before sending, bind status to target and ordered keys, and check revision and lifecycle before storing evidence. An RPC failure can leave unconfirmed work. Retry only prepared requests; dropping a waiter is not `CancelSend`.
 
 - `Messages/SendAlbum` — `sendAlbum(owner, target, items)` takes a positive `AlbumTarget.User` or `Room` and 2–10 ordered `PreparedVisualMedia.Photo` or `Video` items. Each declares a positive file ID and optionally a different positive thumbnail ID with dimensions 1–320. Repeated sources keep their positions. No single-item fallback, inline bytes, or upload authorization. The encoded `mixed_path`, `sendMedia`, checks total bytes and exact re-encoding; one descriptor there selects `Messages/SendMedia`.
   - `send_chat_media` returns an existing nonterminal media lane's state without replacing it. Otherwise Rust freezes an immediate job with ordered keys and attempts it once. `FfiOutgoingState` can reflect retained state after an RPC error, not delivery of the supplied items. `retryAttachment:Media` dispatches only prepared non-selector work without new sources; terminal state returns locally, and uncertain work needs query or cancel.
-  - [FFI tests](../bindings/tinkle-sdk-ffi/src/attachments/tests.rs): `album_preserves_targets_order_and_completed_thumbnail`, `album_rejects_invalid_items_before_scope_and_never_falls_back_to_single` (valid bounds reach `NoPrincipal`). [Attachment send fixture](../crates/tinkle-sdk/tests/support/attachment_sends.rs): `reopen_and_explicit_retry_send_the_frozen_album_only_once` checks offline preparation, two retries, and one dispatch. **Open:** connected initial submission through FFI and cancellation during the first dispatch.
+  - [FFI tests](../bindings/tinkle-sdk-ffi/src/attachments/tests.rs) check targets, item order and thumbnails. The [encrypted first dispatch](../bindings/tinkle-sdk-ffi/src/attachments/tests/connected.rs) covers held responses, denied and unavailable outcomes, reordered receipts and a commit winning cancellation. The [attachment fixture](../crates/tinkle-sdk/tests/support/attachment_sends.rs) checks offline preparation, two explicit retries and one dispatch.
 - `Messages/SendMedia` via `sendSticker` requires one matching sticker asset/version with metadata. **Managed** `Stickers/SaveRecentSticker` — [send_chat_sticker](../crates/tinkle-sdk/src/sending/attachments.rs) attempts the [positive sticker ID](../crates/tinkle-sdk/src/services.rs) on the Returning lookup caller only after `ActionSucceeded`. It awaits but ignores the result. No separate durable retry or follow-up from later status recovery; drop may skip the save.
   - [Sticker fixtures](../crates/tinkle-sdk/tests/support/attachment_sends.rs): `save_recent_sticker_follows_committed_send_once` and `save_recent_sticker_denial_preserves_send_success` check committed success during the save and after reopen, even on `PermissionDenied`. `failed_sticker_send_skips_save_recent_sticker` and `sticker_lost_reply_reopens_without_lookup_or_resend` check no save after failed or interrupted submission. **Open:** actual recents readback and cancellation during the save.
 - `Messages/GetSendStatus`, `Messages/CancelSend` — [chat_attachment](../crates/tinkle-sdk/src/sending/attachments.rs#L315) returns terminal state locally; prepared query is local and prepared cancel changes SQLite. Otherwise query or request cancellation using retained selectors. Selector-only imports cannot send. A cancel reply cannot remain pending but may report processing or success. Hint changes can cause one extra full-job read, not another cancellation. [Selector test](../crates/tinkle-sdk/tests/support/attachment_sends.rs#L17): `selector_only_rejects_reordered_receipts_and_accepts_withheld_cancel_decision` ends in success, not cancellation. [Core tests](../crates/tinkle-sdk/tests/domain_actions.rs): `lost_album_and_single_send_recover_current_bodies_and_all_ordered_receipts`, `delayed_action_status_is_fenced_by_account_replacement`. **Open:** interrupted remote cancel and confirmed cancellation through both attachment lanes.
 
 ### Scheduled cancellation
+
+[Schedule inspection](../crates/tinkle-sdk/src/sending/schedules.rs) is local.
+An explicit lookup verifies the original key and target; only a pending result
+can authorize a new change. The [change journal](../crates/tinkle-sdk-storage/src/authored_outbox/schedules.rs)
+consumes the displayed revision before dispatch. [Interrupted change tests](../crates/tinkle-sdk/tests/authored_schedules.rs)
+cover restart, omissions, conflicting evidence, processing and terminal dismissal.
 
 The [named adapters](../bindings/tinkle-sdk-ffi/src/services.rs) preserve the original
 request for Rust validation. `messagesCancelScheduledMessages` accepts explicit job
@@ -518,7 +534,16 @@ edits do not acquire a recovery UUID.
 The [encoded enqueue alternatives](../bindings/tinkle-sdk-ffi/src/actions.rs) take request bytes and a job ID, not a displayed owner. Generic `sendingResume` is separate from the typed compare-and-dispatch step. After interruption inspect retained state; dropping a waiter does not cancel a domain action. Once dispatched, use [status or cancellation](native-adapters.md#durable-status-and-cancellation-8--actionsrun_action), not resubmission. Those eight dependencies remain compatibility-only.
 
 - [FFI tests](../bindings/tinkle-sdk-ffi/src/actions/tests/visual.rs): `five_commands_preserve_keys_targets_and_original_versions` checks all five stored requests, disconnected dispatch, and mismatches. `wrong_owner_bootstrap_and_invalid_commands_do_not_create_work` checks rejection without jobs. [Encoded test](../bindings/tinkle-sdk-ffi/src/actions.rs): `profile_adapter_preserves_request_and_rejects_unknown_fields`.
-- [Typed dispatch](../crates/tinkle-sdk/src/actions/visual_tests.rs): `prepared_dispatch_uses_stored_request_once_even_if_waiter_drops` covers chat photo only: exact bytes, busy overlap, pending versus interrupted dispatch, and no second submission. [Shared action tests](../crates/tinkle-sdk/tests/domain_actions.rs): `all_photo_and_asset_owners_persist_original_keys_and_cancel_claimed_work`, `invalid_domain_inputs_and_unknown_fields_never_create_jobs`, `durable_sticker_update_requires_source_or_fallback_and_validates_present_source`. **Open:** connected typed dispatch through settlement for all five, lost cancel replies, and update consumption.
+- [Typed dispatch](../crates/tinkle-sdk/src/actions/visual_tests.rs) checks exact bytes, busy overlap, pending versus interrupted dispatch, and no second submission. [Connected FFI tests](../bindings/tinkle-sdk-ffi/src/actions/tests/visual/connected.rs) hold initial submissions through settlement for all five commands. [Shared action tests](../crates/tinkle-sdk/tests/domain_actions.rs) cover original keys, cancellation, invalid inputs and replacement metadata.
+
+For protected room and channel photos and sticker asset changes, use
+[VisualJobWrite](../bindings/tinkle-sdk-ffi/src/photo_replacement/visual_job.rs)
+to mirror the exact preparation before consuming its intent. Reopen requires
+the original trust, endpoint, database, incarnation, selector and request.
+Importing an independently authenticated older record permits status or
+cancellation, never first dispatch. The displayed snapshot binds the action
+to a local revision. A successful sticker result may withhold its original
+asset reference; a new catalog head cannot substitute for it.
 
 ### Protected profile photo writes
 
@@ -546,13 +571,51 @@ cover a caller leaving before SQLite commits.
 
 **Managed** `Files/BeginUpload`, `Files/GetUploadStatus`, `Files/UploadPart`, `Files/CompleteUpload` — [filesUploadPath](../bindings/tinkle-sdk-ffi/src/transfers.rs#L477) → [UploadManager](../crates/tinkle-sdk/src/files.rs#L1533). [TransferScope](../crates/tinkle-sdk/src/files.rs#L859) captures lifecycle and live generation; durable claim requires known principal and SQLite, not an explicit displayed owner. `TransferControl` or owner loss interrupts local work. Resume explicitly with identical input; retained disk work may finish.
 
-1. Freeze source, check bounds and declared digest, and compare or create exact Begin and digest proof before network. Retry ambiguous Begin once unchanged. Completed skips parts; terminal key rejection needs a fresh key.
+1. Freeze the source, check bounds and the declared digest, and compare or create the exact Begin and digest proof before network use. Returning clients serialize the original upload across handles. A completed response skips parts.
 2. Bind active ID and geometry. [Status pages](../crates/tinkle-sdk/src/files.rs#L1143) check size, part size, ordered ranges, and token cycles. Server ranges, not local checkpoints, suppress parts. Hash each missing part and check index echo.
-3. Complete with source digest. On ambiguous part or completion, query status before one conditional resend. Check positive file ID, size, and digest before saving completion.
+3. Complete with the source digest. Reconcile ambiguous parts or completion against status. A missing acknowledgement never initiates a second mutation. Check positive file ID, size, and digest before saving completion.
 
-**[Path tests](../crates/tinkle-sdk/tests/file_path_regressions.rs):** `server_snapshot_overrules_durable_local_acks_and_recovers_completion`, `changed_source_and_changed_optional_presence_are_rejected`, `managed_upload_without_intent_storage_sends_no_rpc`. **Open:** each ambiguity branch, malformed status chains, and cancellation during completion through FFI.
+The [path tests](../crates/tinkle-sdk/tests/file_path_regressions.rs) cover
+authoritative ranges, changed sources, option presence and missing storage.
+[Encrypted transfer tests](../crates/tinkle-sdk/src/files/transfers/tests.rs)
+cover competing writers, partial ranges, contradictory pages, interruption,
+refused aborts and ambiguous completion.
 
-**Managed, adapter only** `Files/AbortUpload` — [filesAbortUpload](../bindings/tinkle-sdk-ffi/src/client.rs) decodes bytes; [Files::abort_upload](../crates/tinkle-sdk/src/services.rs) requires nonempty upload ID, uses base admission once, and returns the encoded result via FFI. No local job cleanup, retry, or cancellation link. [Core tests](../crates/tinkle-sdk/tests/files_integration.rs): `files_chunked_upload_download_happy_path` checks a separate abort; `files_validation_rejects_bad_inputs` includes empty ID. **Open:** native abort owner, remote confirmation after loss, and checkpoint reconciliation. The [digest-error abort](../crates/tinkle-sdk/src/files.rs#L2107) is in the WASM path.
+An upload without an enrollment scope is quarantined. The native-only
+[adoption operation](../bindings/tinkle-sdk-ffi/src/transfers/upload_origin.rs)
+requires independent evidence of the original deployment, owner, enrollment
+namespace, wire epoch, database, incarnation, Begin options, source digest and
+known session/file identifiers. It rotates the checkpoint token and retains
+negotiated geometry. It does not transmit a request. Without that evidence
+leave the original untouched; never derive ownership from the current login.
+
+**Managed** `Files/AbortUpload` — [abortFileUpload](../bindings/tinkle-sdk-ffi/src/transfers/progress.rs)
+reserves the displayed transfer and revision before one abort. A canceled
+waiter never implies server abort. `checkFileUpload` can reconcile a lost
+acknowledgement, including completion winning the race. Only proven
+non-dispatch or a definitive refusal releases an unsuccessful reservation. The
+[local snapshot and subscription](../crates/tinkle-sdk/src/files/transfers.rs)
+report confirmed bytes, total bytes and artifact availability separately.
+Only confirmed upload ranges or durable download prefixes count as progress.
+
+### Protected downloads and viewing
+
+[MediaReference](../crates/tinkle-sdk/src/files/viewer.rs) binds a message,
+profile or room photo, exact sticker version, Daily or Post to its authorized
+source. Only an explicit command can start a transfer. Final delivery checks
+the reference again after the last range. A local copy is not an access grant.
+The native renderer owns a private copy and a single-use lease. Claim checks
+the URI, 30-second deadline, size, digest and current scope. One invalidation
+wait spans presentation; stop, waiter loss or runtime shutdown revokes it.
+After claim, the issuing runtime keeps watching for withdrawal and publication
+expiry even when the renderer cannot poll its waiter.
+Never forward the private path to application code.
+
+[Publication access](../crates/tinkle-sdk/src/publication_viewer/access.rs)
+arms invalidation before reading the exact item. Viewer, kind and item
+removal floors survive reopen, independent of recipient progress. A gap
+requires another authorized read. See [held reads and playback](../crates/tinkle-sdk/src/files/transfers/tests/viewer.rs)
+and [expiry and removal](../crates/tinkle-sdk/src/publication_viewer/access_tests.rs).
 
 ## Foreground refresh and reconciliation
 

@@ -4,8 +4,10 @@
 
 Rust stores replies, polls, scheduled text, and private Daily replies in
 `outgoing_jobs`. The [authoring API](../crates/tinkle-sdk/src/sending/authored.rs)
-separates offline preparation from explicit dispatch. The mobile app still uses
-the Swift room and private Daily writers and their protected journals.
+separates offline preparation from explicit dispatch. An admitted
+[Chat](../crates/tinkle-sdk/src/chats/writers.rs) can submit an initial command,
+inspect its lane, and select the original operation for a later action. These
+commands do not start a synchronization worker or reconnect a session.
 
 ## Additive native contract
 
@@ -53,27 +55,38 @@ snapshot contains no protobuf status, request body or fabricated message ID.
 
 `ScheduledText` requires a future due time on first preparation. An accepted
 pending job does not populate history. Success, even with a withheld result,
-does not establish a terminal schedule. The authored API does not provide
-schedule lookup, rescheduling, cancellation, or dismissal of a successful schedule.
+does not establish a terminal schedule. Use the separate
+[schedule operations](../bindings/tinkle-sdk-ffi/src/schedules.rs) for that job.
+
+`schedule_inspect` is local. `schedule_lookup` asks for the original target and
+signed key. One matching pending descriptor grants an explicit reschedule or
+cancel at its displayed revision. Rust commits that choice before the RPC.
+A lost response consumes the revision. Inspect again, then look up the same job;
+do not reconstruct a send or replay the change. A missing or mismatched
+descriptor is not a successful cancellation. Processing cannot be edited,
+canceled or dismissed. `schedule_dismiss` requires terminal lookup evidence;
+even a confirmed cancellation needs that readback. Delivery alone does not
+disclose a message body.
 
 For `DailyReply`, target the author directly, never the owner or a room. Supply
 a positive Daily ID without a message, quote, thread, or schedule selector. The
 server checks visibility and direct-message permission. This writer is separate
 from [publishing a Daily or Post](../crates/tinkle-sdk/src/publications.rs).
 
-The mobile package's `scripts/authored_send_projection.py` generates TypeScript
-types and Swift conversion only. It checks source drift, not binary compatibility.
-Generate and verify forwarding against matched bindings before switching callers.
+The [typed chat exports](../bindings/tinkle-sdk-ffi/src/chats/writers.rs) keep
+gesture and protocol keys in Rust. `pending_text` and `resume_text` cover only
+ordinary text; an explicit new text is not a retry of an authored reply.
 Neither a [chat snapshot](chat-queries.md#scoped-chat-references) nor a media URI
 authorizes a send. Keep file uploads, album status, and original publication
 recovery in their own workflows.
 
-## Protected handoff: Rust host slice only
+## Protected handoff
 
 **Do not enable production dispatch or delete a shipping journal.** The
 [Rust import path](../crates/tinkle-sdk/src/sending/authored/legacy.rs) is for
-a trusted provider, not an application method or UniFFI export. The mobile
-package's `ios/` sources define the records to reconcile:
+a trusted provider. The [native handoff](../bindings/tinkle-sdk-ffi/src/authored_sends/handoff.rs)
+captures a one-use fence and accepts independent write-time evidence. Neither
+the fence nor the original payload belongs in the application API.
 
 - `TinkleSession.swift` scopes `PaymentJournal` by app and a hash of the encoded
   host, port, scope, key ID and pin, then journal family and owner. The item account
@@ -91,7 +104,7 @@ package's `ios/` sources define the records to reconcile:
   current `meta.media_encoding`, a successful decode, current provisioning, and
   a fresh database cannot supply missing provenance. A missing Keychain item
   does not prove the SQLite outbox is empty. Host tests supply independent
-  synthetic evidence; the native provider handoff remains open.
+  synthetic evidence; those proofs do not establish the origin of installed records.
 
 Stop and drain all competing writers. Serialize protected reads through conditional
 cleanup. Use the original file-backed cache, fixed deployment endpoint, and ACTIVE
@@ -125,6 +138,9 @@ Returning owner:
    unchanged native item. A lost acknowledgement requires repeating the same
    handoff, not dispatch. The existing explicit retry uses the displayed revision
    and retained bytes. Import, inspection and reconnect never initiate a send.
+   A dismissed import remains tombstoned. A later, separate gesture can use
+   the lane after the provider confirms cleanup and Rust matches the receipt.
+   Redelivery of the old native item is not itself a new gesture.
 
 ## Rust fixture scope
 
@@ -145,9 +161,13 @@ never reconstruct retry requests from the text fields. Count denied attempts too
    schedule is absent from history. Terminal dismissal CAS rejects an old revision;
    dismissed gestures cannot be reinserted after SQLite reopen.
 
-The [authoring tests](../crates/tinkle-sdk/tests/authored_sends.rs) and
-[import tests](../crates/tinkle-sdk/tests/authored_legacy.rs) cover Rust host
-behavior. They do not qualify schedule management, native storage migration,
-peer delivery or deployed behavior. Changing production writers requires
+The [authoring tests](../crates/tinkle-sdk/tests/authored_sends.rs),
+[import tests](../crates/tinkle-sdk/tests/authored_legacy.rs),
+[encrypted writer fixture](../crates/tinkle-sdk/tests/authored_legacy/writers.rs) and
+[schedule fixture](../crates/tinkle-sdk/tests/authored_schedules.rs) exercise
+these limits. The writer fixture counts attempts before denial, loses a reply,
+reopens SQLite and compares the exact retry bytes and modeled remote effect.
+These tests do not qualify installed storage, peer delivery or deployed behavior.
+Changing production writers requires
 independent [consumer qualification](platform-ios-android-wasm.md#consumer-qualification)
 on both platforms, including crash recovery at each storage boundary.

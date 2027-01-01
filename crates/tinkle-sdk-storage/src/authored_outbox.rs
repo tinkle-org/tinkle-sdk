@@ -1,7 +1,9 @@
 //! Authoring lanes and terminal tombstones share outgoing_jobs, not a second dispatch queue.
 use super::*;
 
+mod inventory;
 mod profile_photo;
+pub(crate) mod schedules;
 pub(super) use profile_photo::{check_profile_competitors, reserve_retained_channels};
 
 // Save the original database identity before account migration rotates the snapshot fence.
@@ -267,6 +269,29 @@ impl Storage {
         conflicts: impl Fn(&str, &[u8]) -> bool,
         valid_response: impl FnOnce(OutgoingState, &[u8]) -> bool,
     ) -> Result<bool, StorageError> {
+        self.commit_authored_import(
+            p,
+            job,
+            origin,
+            (retained_state, false),
+            |method, bytes, _| conflicts(method, bytes),
+            valid_response,
+        )
+        .map(|(live, _)| live)
+    }
+
+    /// Return (live, newly imported). Receipt-only recovery cannot create an import,
+    /// even when the original protected payload is still available independently.
+    pub fn commit_authored_import(
+        &self,
+        p: &str,
+        job: &OutgoingJob,
+        origin: (&str, &str, i64),
+        evidence: (&str, bool),
+        conflicts: impl Fn(&str, &[u8], bool) -> bool,
+        valid_response: impl FnOnce(OutgoingState, &[u8]) -> bool,
+    ) -> Result<(bool, bool), StorageError> {
+        let (retained_state, receipt_only) = evidence;
         let (database_id, original, key) = origin;
         check_principal(p)?;
         check_target_key(&job.target_key)?;
@@ -332,10 +357,19 @@ impl Storage {
                 (false, Some(true)) => true,
                 _ => return Err(StorageError::IntentConflict),
             };
+            // Once the original has been dismissed, a later explicit gesture can
+            // own this slot. It still must not reuse the imported operation key.
+            inventory::check(&tx, p, &job.source, Some(&job.job_id), |id, target, method, bytes| {
+                let successor = dismissed && target == job.target_key
+                    && method == job.method && authored_send_lane(id) == Some(lane)
+                    && !id.contains(":legacy.");
+                conflicts(method, bytes, successor)
+            })?;
             tx.commit()?;
-            return Ok(result);
+            return Ok((result, false));
         }
-        if fenced != 1 || tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing_authored_imports WHERE
+        if receipt_only || fenced != 1 || tombstone(&tx, p, &job.source, &format!("fresh:{slot}"))?
+            || tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing_authored_imports WHERE
             principal=?1 AND source=?2 AND (original=?3 OR operation=?4 OR send_key=?5 OR slot=?6)
             UNION ALL SELECT 1 FROM outgoing_attachment_imports WHERE job_id=?3
             UNION ALL SELECT 1 FROM outgoing_jobs WHERE job_id=?3 AND (principal!=?1 OR source!=?2))",
@@ -346,29 +380,13 @@ impl Storage {
             return Err(StorageError::IntentConflict);
         }
         check_lane(&tx, p, job, lane)?;
-        {
-            let mut stmt = tx.prepare(
-                "SELECT method,payload FROM outgoing_jobs
-                 WHERE principal=?1 AND source=?2 AND (job_id!=?3 OR ?4) LIMIT 257",
-            )?;
-            let mut rows = stmt.query(params![p, job.source, original, daily])?;
-            let mut count = 0;
-            while let Some(row) = rows.next()? {
-                count += 1;
-                if count > 256
-                    || conflicts(
-                        row.get_ref(0)?
-                            .as_str()
-                            .map_err(|_| StorageError::IntentConflict)?,
-                        row.get_ref(1)?
-                            .as_blob()
-                            .map_err(|_| StorageError::IntentConflict)?,
-                    )
-                {
-                    return Err(StorageError::IntentConflict);
-                }
-            }
-        }
+        inventory::check(
+            &tx,
+            p,
+            &job.source,
+            (!daily).then_some(original),
+            |_, _, method, bytes| conflicts(method, bytes, false),
+        )?;
         if daily {
             if tx.query_row(
                 "SELECT count(*) FROM outgoing_jobs WHERE principal=?1",
@@ -408,7 +426,7 @@ impl Storage {
             args,
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok((true, true))
     }
 
     /// Dismiss only exact terminal evidence and atomically prevent resurrection of the gesture.

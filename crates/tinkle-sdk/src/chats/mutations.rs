@@ -491,9 +491,11 @@ impl Chat {
                 _ = socket.closed.cancelled() => Vec::new(),
             };
             if !updates.is_empty() {
+                let scope = (owner, proof);
                 worker
-                    .apply_message_updates(Some((owner, proof)), &updates, &mgr)
+                    .apply_message_updates(Some(scope.clone()), &updates, &mgr)
                     .await;
+                worker.apply_sender_receipts(Some(&scope), &updates).await;
             }
             repair.rearm().await?;
             if channel {

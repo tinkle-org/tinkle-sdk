@@ -124,6 +124,15 @@ impl ProfilePhotoIntent {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl ProfilePhotoIntent {
+    pub fn revision(&self) -> Result<i64, FfiSendError> {
+        self.0
+            .lock()
+            .map_err(|_| FfiSendError::Storage)?
+            .as_ref()
+            .map(ProfilePhotoOperation::revision)
+            .ok_or(FfiSendError::Conflict)
+    }
+
     pub fn state(&self) -> Result<PhotoOperationState, FfiSendError> {
         self.0
             .lock()
@@ -147,6 +156,10 @@ impl ProfilePhotoIntent {
 
     pub async fn discard(&self) -> Result<(), FfiSendError> {
         Ok(self.take()?.discard().await?)
+    }
+
+    pub async fn dismiss(&self) -> Result<(), FfiSendError> {
+        Ok(self.take()?.dismiss().await?)
     }
 }
 

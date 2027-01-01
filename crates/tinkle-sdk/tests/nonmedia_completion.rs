@@ -74,6 +74,7 @@ async fn optional_thumbnail_unknown_outcome_has_separate_exact_restart_retry() {
                     } else {
                         syntra_core::proto::rpc_result::Outcome::Payload(
                             p::BeginUploadResponse {
+                                upload_id: r.idempotency_key,
                                 status: p::UploadStatus::Completed as i32,
                                 file: Some(p::FileInfo {
                                     file_id: if thumbnail { 8 } else { 7 },
@@ -133,6 +134,9 @@ async fn optional_thumbnail_unknown_outcome_has_separate_exact_restart_retry() {
         .unwrap()
         .unwrap();
     let png = std::fs::read(&before.thumbnail.as_ref().unwrap().artifact_path).unwrap();
+    // Only the main and one thumbnail Begin crossed the connection. A lost
+    // reply must not start another mutation on this or the replacement client.
+    assert_eq!(requests.lock().unwrap().len(), 2);
     client.close().await;
     drop((client, storage));
     std::fs::remove_file(&input).unwrap();
@@ -140,6 +144,7 @@ async fn optional_thumbnail_unknown_outcome_has_separate_exact_restart_retry() {
     let client = Client::new_sqlite(config, support::source(), storage);
     client.set_principal_user_id(42).await;
     client.connect().await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 2);
     let file = client
         .sending()
         .upload_attachment_thumbnail("two-files".into(), None)
@@ -162,13 +167,18 @@ async fn optional_thumbnail_unknown_outcome_has_separate_exact_restart_retry() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     {
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 3);
         assert!(p::BeginUploadRequest::decode(requests[0].as_slice())
             .unwrap()
             .idempotency_key
             .ends_with(":main"));
+        let thumbnail = p::BeginUploadRequest::decode(requests[1].as_slice()).unwrap();
+        assert!(thumbnail.idempotency_key.ends_with(":thumbnail"));
+        assert_eq!(
+            thumbnail.sha256.as_deref(),
+            Some(tinkle_sdk::sha256(&png).as_slice())
+        );
         assert_eq!(requests[1], requests[2]);
-        assert_eq!(requests[2], requests[3]);
     }
     client.close().await;
     server.await.unwrap();
@@ -283,6 +293,7 @@ async fn preparation_manifest_survives_restart_without_reencoding_and_logout_cle
                         } else {
                             syntra_core::proto::rpc_result::Outcome::Payload(
                                 p::BeginUploadResponse {
+                                    upload_id: request.idempotency_key.clone(),
                                     status: p::UploadStatus::Completed as i32,
                                     file: Some(p::FileInfo {
                                         file_id: if request.idempotency_key.ends_with(":thumbnail")

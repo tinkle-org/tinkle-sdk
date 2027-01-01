@@ -320,6 +320,15 @@ impl Acceptances {
     }
 
     pub(super) fn settle(&self, tx: &Transaction<'_>, pass: &Pass) -> Result<(), StorageError> {
+        self.settle_scoped(tx, &pass.principal, pass.incarnation)
+    }
+
+    fn settle_scoped(
+        &self,
+        tx: &Transaction<'_>,
+        principal: &str,
+        incarnation: u64,
+    ) -> Result<(), StorageError> {
         use OutgoingState as S;
         if self.source.len() != 64 || !self.source.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StorageError::CacheScopeChanged);
@@ -334,12 +343,12 @@ impl Acceptances {
             for observation in &self.observed {
                 let row = &observation.row;
                 let mut rows = lookup.query(params![
-                    pass.principal,
+                    principal,
                     self.source,
                     row.job_id,
                     row.revision,
                     row.state as i64,
-                    i64::try_from(pass.incarnation).map_err(|_| StorageError::CacheScopeChanged)?,
+                    i64::try_from(incarnation).map_err(|_| StorageError::CacheScopeChanged)?,
                     row.method,
                     row.target_key,
                     i64::try_from(observation.generation)
@@ -359,12 +368,8 @@ impl Acceptances {
                 }
                 drop(rows);
                 if let Some(expected) = observation.confirmed {
-                    let evidence = Storage::outgoing_evidence_row(
-                        tx,
-                        &pass.principal,
-                        &self.source,
-                        &row.job_id,
-                    )?;
+                    let evidence =
+                        Storage::outgoing_evidence_row(tx, principal, &self.source, &row.job_id)?;
                     if (observation.fingerprint)(&[], evidence.as_deref().unwrap_or_default())
                         != expected
                     {
@@ -374,13 +379,12 @@ impl Acceptances {
                 if let Some((state, evidence)) = &observation.schedule {
                     // Reload one validated intent at a time under the same write
                     // lock. Never retain a page of potentially 4 MiB responses.
-                    let job =
-                        Storage::outgoing_row(tx, &pass.principal, &self.source, &row.job_id)?
-                            .ok_or(StorageError::IntentConflict)?;
+                    let job = Storage::outgoing_row(tx, principal, &self.source, &row.job_id)?
+                        .ok_or(StorageError::IntentConflict)?;
                     let unchanged = *state == job.state;
                     if !Storage::write_outgoing(
                         tx,
-                        &pass.principal,
+                        principal,
                         &job,
                         *state,
                         if unchanged { &job.response } else { &[] },
@@ -397,16 +401,16 @@ impl Acceptances {
             }
         }
         for action in &self.actions {
-            if action.job.cache_incarnation != pass.incarnation {
+            if action.job.cache_incarnation != incarnation {
                 return Err(StorageError::IntentConflict);
             }
             if action.job.state == S::Accepted {
-                remember_status(tx, &pass.principal, &action.job, &action.evidence)?;
+                remember_status(tx, principal, &action.job, &action.evidence)?;
                 continue;
             }
             if !Storage::write_outgoing(
                 tx,
-                &pass.principal,
+                principal,
                 &action.job,
                 action.state,
                 &action.response,
@@ -428,10 +432,10 @@ impl Acceptances {
         )?;
         for (target, ids) in &self.targets {
             let mut rows = stmt.query(params![
-                pass.principal,
+                principal,
                 self.source,
                 target,
-                i64::try_from(pass.incarnation).map_err(|_| StorageError::CacheScopeChanged)?,
+                i64::try_from(incarnation).map_err(|_| StorageError::CacheScopeChanged)?,
                 S::Dispatching as i64,
                 S::Unconfirmed as i64,
                 S::Transient as i64,
@@ -456,7 +460,7 @@ impl Acceptances {
                     revision: row.get(5)?,
                     cache_generation: u64::try_from(row.get::<_, i64>(6)?)
                         .map_err(|_| StorageError::CacheScopeChanged)?,
-                    cache_incarnation: pass.incarnation,
+                    cache_incarnation: incarnation,
                     last_outcome: None,
                 };
                 let Some((key, receipt)) = (self.receipt)(&job, ids)? else {
@@ -467,7 +471,7 @@ impl Acceptances {
                     return Err(StorageError::IntentConflict);
                 }
                 if job.state == S::Accepted {
-                    remember_identity(tx, &pass.principal, &job, id)?;
+                    remember_identity(tx, principal, &job, id)?;
                 } else {
                     if !job.response.is_empty()
                         || !(1..i64::MAX).contains(&job.revision)
@@ -480,19 +484,43 @@ impl Acceptances {
             }
             drop(rows);
             for (job, receipt) in writes {
-                if !Storage::write_outgoing(
-                    tx,
-                    &pass.principal,
-                    &job,
-                    S::Accepted,
-                    &receipt,
-                    None,
-                    None,
-                )? {
+                if !Storage::write_outgoing(tx, principal, &job, S::Accepted, &receipt, None, None)?
+                {
                     return Err(StorageError::IntentConflict);
                 }
             }
         }
+        Ok(())
+    }
+}
+
+impl DialogCacheFence {
+    /// Live and command receipts own no cursor, body, schedule or action status.
+    pub fn settle_sender_receipts(
+        &self,
+        db: &Storage,
+        owner: i64,
+        receipts: &Acceptances,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        let principal = &self.snapshot.principal;
+        check_account_principal(principal)?;
+        let mut conn = db.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let scope = Storage::dialog_scope_tx(&tx, principal)?;
+        if scope.incarnation != self.incarnation
+            || scope.snapshot.database_id != self.snapshot.database_id
+            || *principal != format!("user:{owner}")
+            || !receipts.actions.is_empty()
+            || receipts.observed.iter().any(|row| row.schedule.is_some())
+        {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        receipts.settle_scoped(&tx, principal, self.incarnation)?;
+        if !current() {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        tx.commit()?;
         Ok(())
     }
 }

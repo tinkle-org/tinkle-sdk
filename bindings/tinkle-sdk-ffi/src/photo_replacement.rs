@@ -8,6 +8,8 @@ mod operation;
 pub use operation::*;
 mod visual;
 pub use visual::*;
+mod visual_job;
+pub use visual_job::*;
 
 /// Target of the existing native journal and photo RPC routes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]

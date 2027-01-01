@@ -34,14 +34,18 @@ exposure. `open` means the audit lacks evidence for that claim.
 
 ## Native source coverage
 
-`--source-only` checks **124 typed candidates** in the Rust FFI delegates,
+`--source-only` checks **139 typed candidates** in the Rust FFI delegates,
 including `openPush`, [chat commands](native-workflows.md#chat-commands-and-repair),
 and [room and bot commands](community.md). With 204 Mobile
-triggers, that leaves 79 compatibility-only (49 focused execution, 26 dispatch-only,
+triggers, that leaves 64 compatibility-only (36 focused execution, 24 dispatch-only,
 four open) and one mixed-only (`GetMessages`). Of 14 Mobile encoded examples,
 13 overlap typed rows. These are source mappings, not generated binding or
 runtime checks. A managed trigger can use a Facade or Unary route without
 adding a typed application RPC.
+
+`openMedia` covers `GetDaily` and `GetPost` only for exact, explicit file
+authorization. `Chat.sendSticker` resolves one exact asset version. Those paths
+do not expose a network query for feeds or catalogs.
 
 `Messages/Search` is the Local replacement (`searchLocalMessages`). Its local
 fixture does not qualify the remote RPC. `workers` records Rust retrieval owners for
@@ -74,7 +78,9 @@ have conditional effects:
   invitation. `directSignalLane` can restart on repair. Group restart goes through
   the membership endpoint; its raw adapter refuses dispatch.
 - `mediaRefreshRepresentation` checks the channel for a chat photo. Upload status,
-  missing parts and completion belong to `filesUploadPath`. `startForegroundSync`
+  missing parts and completion belong to `filesUploadPath`. `abortFileUpload`
+  reserves an explicit abort; `openMedia` checks one application reference.
+  `scheduleLookup` and `scheduleCancel` operate only on retained jobs. `startForegroundSync`
   enables configuration and eligible [self-profile](#self-profile) refresh,
   `reconcileNow` uses tracked conversations, and successful sticker submission
   can update recents.
@@ -92,24 +98,24 @@ reviewed handler, not untested workflows. Mobile and Typed paths use source scop
 
 | Service | RPCs | Exec | App | Open | Cache | Blocked | Replies | Reply gaps | Mobile | Typed paths |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Account | 26 | 26 | 24 | 2 | 0 | 0 | 14 | 0 | 26 | 22 |
+| Account | 26 | 26 | 24 | 2 | 0 | 0 | 14 | 0 | 26 | 24 |
 | Analytics | 8 | 0 | 0 | 8 | 0 | 0 | 0 | 0 | 8 | 0 |
 | Auth | 7 | 7 | 7 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |
 | Boosts | 6 | 6 | 6 | 0 | 0 | 0 | 1 | 0 | 3 | 3 |
 | Bots | 16 | 16 | 16 | 0 | 0 | 0 | 9 | 0 | 9 | 9 |
 | Calls | 47 | 32 | 31 | 16 | 0 | 0 | 28 | 0 | 31 | 13 |
-| Channels | 30 | 30 | 30 | 0 | 0 | 0 | 22 | 0 | 22 | 20 |
+| Channels | 30 | 30 | 30 | 0 | 0 | 0 | 22 | 0 | 22 | 22 |
 | Connection | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | Contacts | 10 | 10 | 10 | 0 | 0 | 0 | 7 | 0 | 10 | 10 |
-| Files | 7 | 7 | 0 | 7 | 0 | 0 | 0 | 0 | 2 | 0 |
+| Files | 7 | 7 | 7 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |
 | Help | 12 | 5 | 5 | 7 | 0 | 0 | 1 | 0 | 6 | 0 |
-| Messages | 52 | 52 | 51 | 1 | 0 | 0 | 31 | 0 | 37 | 32 |
+| Messages | 52 | 52 | 51 | 1 | 0 | 0 | 31 | 0 | 37 | 36 |
 | Payments | 13 | 10 | 10 | 0 | 0 | 3 | 5 | 0 | 7 | 0 |
-| Social | 17 | 11 | 11 | 6 | 0 | 0 | 9 | 0 | 15 | 9 |
-| Stickers | 28 | 24 | 24 | 4 | 0 | 0 | 18 | 0 | 24 | 2 |
+| Social | 17 | 13 | 13 | 4 | 0 | 0 | 9 | 0 | 15 | 11 |
+| Stickers | 28 | 24 | 24 | 4 | 0 | 0 | 18 | 0 | 24 | 5 |
 | Updates | 2 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |
 | Users | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |
-| **Total** | 285 | 240 | 229 | 51 | 0 | 5 | 145 | 0 | 204 | 124 |
+| **Total** | 285 | 242 | 238 | 42 | 0 | 5 | 145 | 0 | 204 | 139 |
 
 ## RPC ownership and execution
 
@@ -132,10 +138,10 @@ type's method, lookup and cancellation bindings. `client::call_initialized` owns
 the two unavailable routes. Three additional named payment methods refuse
 before dispatch without an authorized provider. A refusal is not a successful call.
 
-Execution: **240 focused** (107 distinct primary fixtures), 36 dispatch-only,
-four open, two test-only, and three unavailable. Application: **229 focused** (108 distinct
-primary fixtures), 51 open, and five blocked. Of the open applications, 11 have
-focused execution, 36 have dispatch only and four lack both. Several rows can
+Execution: **242 focused** (109 distinct primary fixtures), 34 dispatch-only,
+four open, two test-only, and three unavailable. Application: **238 focused** (113 distinct
+primary fixtures), 42 open, and five blocked. Of the open applications, four have
+focused execution, 34 have dispatch only and four lack both. Several rows can
 share an `execution_test`, and `execution_owner` may be
 a trigger such as `connect` for the heartbeat fixture. Raw denial and dispatch
 tests alone do not qualify a row as focused.
@@ -162,13 +168,18 @@ tests alone do not qualify a row as focused.
 
 ### Storage and restart
 
-[Schema 14 opening](rpc-inventory.md#opening-sqlite-storage) distinguishes
+[Schema 16 opening](rpc-inventory.md#opening-sqlite-storage) distinguishes
 creation from retained reopen. [`Storage::check_database`](../crates/tinkle-sdk-storage/src/lib.rs)
 checks the version, media encoding, identities, and version-specific table
 inventory before migration. Compatible older stores can acquire recovery tables
 in the schema transaction. A partial pair of crash logs or transfer tables is
 not an intact upgrade source.
 
+- Schema 16 requires protected file associations, scoped transfer measurements
+  and revisions, publication access floors, and pending schedule changes. The
+  [transfer tests](../crates/tinkle-sdk-storage/src/media_transfers.rs) exercise
+  rollback, reopen and cleanup. A completed upload is not a local download.
+- Schema 15 requires the incoming stream, arrival and bot inbox tables.
 - Schema 14 adds `room_state_v1` and `bot_settings_v1` in one transaction.
   An interrupted upgrade leaves both tables absent, the original version
   intact and outstanding work available for retry. Neither table stores bot

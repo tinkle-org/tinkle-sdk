@@ -36,7 +36,7 @@ launch store UI, and the calling methods do not implement media capture or ICE.
 
 ### Opening SQLite storage
 
-[Rust storage](../crates/tinkle-sdk-storage/src/lib.rs) owns schema **15**.
+[Rust storage](../crates/tinkle-sdk-storage/src/lib.rs) owns schema **16**.
 Choose the opener according to whether the host expects an existing allocation:
 
 | Purpose | Rust | [UniFFI source](../bindings/tinkle-sdk-ffi/src/sqlite.rs) |
@@ -52,7 +52,7 @@ database can carry the same identity, and a principal wipe preserves it. It
 does not establish ownership, enrollment, or the current cache incarnation.
 
 Retained reopen requires a matching, nonempty file database with compatible
-media encoding and schema 11–15. Both openers check metadata and required
+media encoding and schema 11–16. Both openers check metadata and required
 tables before switching journal mode and again under the write lock. Migration
 and the version stamp commit together. Missing required state is an error, not
 evidence of an empty outbox. See [storage checks](sdk-coverage.md#storage-and-restart).

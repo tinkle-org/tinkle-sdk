@@ -620,7 +620,8 @@ def trace_routes(sdk, rows):
                     'if!negatives.is_empty()&&check_domain(&caller,&generation).is_ok(){generation.activity.withdraw(&negatives);',
                     '.apply_message_updates(message_scope,&negatives,&mgr).await;}}returnErr(error);',
                     'caller.check_command_cache(cache).await?;letentries=updates(&result);',
-                    '.apply_message_updates(message_scope,&entries,&mgr).await;',
+                    '.apply_message_updates(message_scope.clone(),&entries,&mgr).await;',
+                    '.apply_sender_receipts(message_scope.as_ref(),&entries).await;',
                     'route_hints(&caller,&generation,Reply::Ordinary(path),&entries).await?;drop(entries);'
                     'caller.check_command_cache(cache).await?;caller.transfer_application_fence()?;'
                     'if!Arc::ptr_eq(&client.session_generation()?,&generation)', 'Ok(result)')
@@ -2090,7 +2091,9 @@ def durable_reply_evidence(sdk, rows):
                     'letaccount=crate::preferences::reply_account_hints(caller,owner,&entries);',
                     'check_domain(caller,generation)?;caller.apply_message_updates(Some((owner,proof)),&entries,&manager).await;',
                     'tokio::join!(biased;Box::pin(account),Box::pin(messages));check_domain(caller,generation)}')
-    owner_operation(sdk, 'sending/attachments::chat_attachment', 'letcancel=matches!(command,Command::Cancel);'
+    owner_operation(sdk, 'sending/attachments::chat_attachment', 'self.attachment_at(owner,target,lane,command,None)')
+    owner_operation(sdk, 'sending/attachments::attachment_at', 'id!=job.job_id||revision!=job.revision',
+                    'letcancel=matches!(command,Command::Cancel);'
                     'ifjob.method==SELECTOR_ONLY{query_selector(&c,job,&keys,cancel).await?}')
     owner_operation(sdk, 'sending/attachments::query_selector', 'letidempotency_key=*keys.first().ok_or(SendError::Storage)?;',
                     'let(status,delivery)=ifcancel{'
@@ -3371,7 +3374,8 @@ def channel_evidence(sdk, rows, record):
     owner_operation(sdk, 'chats/mutations::mutate', 'generation.channel_dispatch.clone().read_owned()',
                     'repair.channel_reads.clone_from(&channel_reads)', 'let_keep=(permit,producer,dispatch);',
                     'fence.reserve_channel_work(&store,&deployment,&key,&reads,true,current)',
-                    '.apply_message_updates(Some((owner,proof)),&updates,&mgr)', 'repair.rearm().await?;',
+                    'letscope=(owner,proof);worker.apply_message_updates(Some(scope.clone()),&updates,&mgr).await;'
+                    'worker.apply_sender_receipts(Some(&scope),&updates).await;', 'repair.rearm().await?;',
                     'ifvalue.is_err(){usep::update::Change;updates.retain(|u|{',
                     'Some(Change::MessagesRemoved(_)|Change::ConversationAccessChanged(_))',
                     'route_message_hints(&worker,&socket,&updates)')
@@ -3830,6 +3834,226 @@ def managed_application(sdk, rows, key, owner, scope, anchor, *checks, calls, su
     owner_operation(sdk, owner)
     row.update(application='focused', application_owner=owner, application_scope=scope,
                application_test=test_anchor(sdk, anchor, *checks, calls=calls), supporting_tests=list(support))
+
+
+def durable_writer_evidence(sdk):
+    for name, call in [('send_text', '.send_text(self.writer_target()?,text)'),
+                       ('send_authored', '.submit_authored(self.scope.owner,target,input)'),
+                       ('send_daily_reply', 'p::target::Kind::UserId(author_id)'),
+                       ('send_attachments', '.send_prepared_attachments(self.scope.owner,target,keys)'),
+                       ('attachment_action', 'Some((&operation_id,revision))')]:
+        owner_operation(sdk, 'chats/writers::' + name, call, 'self.writer_target()?')
+    owner_operation(sdk, 'sending/attachments::admit_attachment_writer',
+                    'check_writer_origin(&c.scope,&origin)', 'held.encode_to_vec()!=bytes',
+                    'c.adopt(selector,receipt_only).await?', 'db.check_attachment_inventory(',
+                    forbidden=('attempt(', 'enqueue_', 'query_selector('))
+    owner_operation(sdk, 'sending/retained_edit::prepared_sources', 'crate::files::transfer_namespace(',
+                    'keys[..index].contains(k)', 'retained(db,p,s,&namespace,key)', forbidden=('upload_',))
+    owner_operation(sdk, 'sending/schedules::schedule_inspect', '.schedule(&scope,owner,target,id)',
+                    forbidden=('.messages()', '.advance(', 'resume_scoped('))
+    owner_operation(sdk, 'sending/schedules::schedule_command', 'snapshot.revision!=revision',
+                    '!snapshot.can_change', 'schedule.advance(&scope,intent,None).await?;scope.check_action()?;',
+                    'idempotency_keys:vec![schedule.key]', 'api.cancel_scheduled_messages(',
+                    '.edit_message(', 'let[descriptor]=messages.as_slice()else', 'schedule.validate(&row)?;',
+                    forbidden=('resume_scoped(', '.send_message('))
+    owner_operation(sdk, 'sending/schedules::schedule_dismiss', '!schedule.snapshot()?.can_dismiss',
+                    's.dismiss_schedule(p,&schedule.job,&bytes)', forbidden=('.messages()',))
+    owner_operation(sdk, 'actions/visual_job::restore_visual_job', 'check_writer_origin(&scope,&origin)',
+                    'import.map_or(Load::Reopen,Load::Adopt)', forbidden=('Load::Prepare', 'run_action'))
+    owner_operation(sdk, 'actions/visual_job::install', 'db.prepare_visual_job(', 'live.payload!=job.payload',
+                    'db.adopt_visual_job(', 'new.follows(old)', 'self.confirm(&request).await?',
+                    forbidden=('run_action', '.attempt('))
+    owner_operation(sdk, 'actions/visual_job::execute', 'self.confirm(&request).await?;', 'self.scope.check_action()?',
+                    'Box::pin(self.scope.client.sending().run_action::<A>(&self.scope,self.job,query,cancel,Some(token),))')
+    owner_operation(sdk, 'actions/visual_job::cancel', 'db.cancel_prepared_visual(', 'self.run(true,true).await')
+    require('mod writers;' in flow_source((sdk / 'tests/authored_legacy.rs').read_text()) and
+            '../attachment_tests.rs' in (sdk / 'src/chats/remote/tests.rs').read_text(), 'missing writer fixtures')
+    fixture = (sdk / 'tests/authored_legacy/writers.rs').read_text()
+    check_function(fixture, 'connect', 'security.mode=Mode::Returning', 'log.calls.push(call)',
+                   'writer.check_wire(', 'Response::Deny(code)', 'log.effects.insert(key)')
+    check_function(fixture, 'exercise', 'assert!(log.effects.is_empty())', 'writer.submit(&chat,true)',
+                   'State::AcceptedWithheld', 'chat.resume_text(', 'log.calls[0].payload==log.calls[1].payload',
+                   'assert_eq!(log.effects.len(),1)')
+    check_function(fixture, 'chat_commands_count_denials_and_retry_only_the_original_after_loss',
+                   'Writer::Reply(Some(ROOT))', 'Writer::Poll', 'Writer::Daily', 'Response::Lose',
+                   'Response::Deny(', 'exercise(writer,response)')
+    test_anchor(sdk, 'tests/authored_legacy/writers.rs::invalid_daily_destinations_never_dispatch_and_signed_text_resumes_exactly',
+                calls=('chat.send_daily_reply(', 'ledger.lock().unwrap().calls.is_empty()', 'chat.resume_text(id)', 'i64::MIN'))
+    test_anchor(sdk, 'tests/authored_schedules.rs::lost_change_reopens_lookup_only_and_terminal_readback_fences_dismissal',
+                calls=('send.schedule_reschedule(', 'current.requested_due, Some(DUE + 1)', 'send.schedule_cancel(',
+                       'current.cancel_requested && !current.can_change', 'send.schedule_dismiss('))
+    test_anchor(sdk, 'tests/authored_schedules.rs::pending_edit_preserves_original_and_processing_cannot_regress_or_dismiss',
+                calls=('send.schedule_lookup(', '!processing.can_change && !processing.can_dismiss',
+                       'delivered.state, State::Delivered', '.get_messages('))
+    test_anchor(sdk, 'src/updates/settlement_tests.rs::recovered_authored_schedule_confirms_submission_without_history_or_retry_after_reopen',
+                calls=('reader.update_step(pass, true)', 'sending.retry_authored_send(',
+                       '!authored[0].can_retry && !authored[0].can_dismiss', 'db.cached_message_ids(USER, ROOM)'))
+    test_anchor(sdk, 'src/updates/settlement_tests.rs::nonpending_recovery_supersedes_lost_schedule_changes_without_granting_dismissal',
+                calls=('reader.update_step(pass, true)', 'current.requested_due, None',
+                       '!current.cancel_requested && !current.can_change && !current.can_dismiss'))
+    test_anchor(sdk, 'src/chats/attachment_tests.rs::completed_photos_keep_selection_order_and_fence_replaced_attachment_actions',
+                calls=('chat.send_attachments(selection())', 'rpc::SEND_ALBUM', 'accepted(&keys)',
+                       'chat.attachment_action(Lane::Media, id, revision, Command::Cancel)'))
+    test_anchor(sdk, 'src/chats/attachment_tests.rs::attachment_writer_requires_exact_origin_and_receipt_without_selector_dispatch',
+                calls=('admit(Some(&record), true)', 'assert!(!snapshot.can_retry)', 'rpc::GET_SEND_STATUS',
+                       'settled.state, State::ActionSucceeded'))
+    test_anchor(sdk, 'src/actions/visual_job_tests.rs::prepared_cancellation_survives_mirror_cleanup_without_a_remote_receipt',
+                calls=('stale.cancel()', 'retained.snapshot()', 'retained.check()', 'stale.dismiss()'))
+    test_anchor(sdk, 'src/chats/attachment_tests.rs::visual_preparations_reuse_exact_uploads_and_never_submit_on_inspection',
+                calls=('prepare_photo(', '.prepare_room_photo(', '.restore_visual_job(', '.upload_sticker_image(',
+                       'begin.sha256.as_deref()', 'assert!(calls.try_recv().is_err())'))
+
+
+def transfer_evidence(sdk, rows):
+    durable_writer_evidence(sdk)
+    fixtures = 'src/files/transfers/tests.rs::'
+    require('mod transfers;' in flow_source((sdk / 'src/files.rs').read_text()) and
+            'mod tests;' in flow_source((sdk / 'src/files/transfers.rs').read_text()), 'missing transfer fixture module')
+    tests = (sdk / 'src/files/transfers/tests.rs').read_text()
+    check_function(tests, 'begin', 'request::<p::BeginUploadRequest>(rpc::BEGIN_UPLOAD)', 'q.size_bytes,SOURCE.len()asi64')
+    check_function(tests, 'started', 'self.begin().await', 'rpc::UPLOAD_PART', 'part.upload_id,SESSION',
+                   'part.data.as_ref(),&SOURCE[..65536]', 'token.cancel()', 'self.client.local_transfers(OWNER)')
+    check_function(tests, 'file', 'self.hold_delivery(reference).await', 'ifdeny_last', 'Outcome::Error(',
+                   'answer(tx,file_info())')
+    check_function(tests, 'file_request', 'rpc::GET_FILE_INFO', 'q.file_access_context,context', 'q.file_id,77')
+    check_function(tests, 'hold_delivery', 'answer(self.file_request(context).await,file_info())', 'rpc::DOWNLOAD_PART',
+                   'part.file_access_context,context', 'part.offset,offsetasi64', 'self.file_request(context).await}')
+    owner_operation(sdk, 'files::upload_path_run', 'scope.claim_upload_job(', 'caller.begin_upload(',
+                    'caller.upload_part(', 'caller.complete_upload(', 'verify_file_proof(&file,size,&source.digest)?')
+    owner_operation(sdk, 'files::upload_snapshot', '.get_upload_status(', 'response.size_bytes!=size',
+                    'expiry!=response.expires_at', '!seen.insert(t.clone())')
+    owner_operation(sdk, 'sending/upload_origin::adopt_upload', 'check_writer_origin(&scope,&origin)',
+                    'record.enrollment_scope!=deployment', 'upload_proof(&begin,&record.source_sha256)',
+                    'db.adopt_upload(', forbidden=('.begin_upload(', '.upload_part(', '.complete_upload('))
+    test_anchor(sdk, 'src/chats/attachment_tests.rs::unscoped_upload_requires_the_exact_protected_origin_before_explicit_status',
+                'include_str!("../../tests/fixtures/retained-upload.json").trim()',
+                calls=('assert_eq!( proof, include_str!(', 'sending.adopt_upload(', 'assert!(calls.try_recv().is_err())', 'files::GET_UPLOAD_STATUS',
+                       'window.transfers[0].confirmed_bytes, 0'))
+    owner_operation(sdk, 'files/transfers::select', 'proof.commit(', 'db.select_upload(')
+    owner_operation(sdk, 'files/transfers::dispatch', 'caller.message_read_scope(rpc::ABORT_UPLOAD)',
+                    'attempt.track_handoff(self.handed_off.clone())', 'AbortUploadRequest{upload_id}.encode_to_vec()',
+                    '.channel_attempt(payload,30_000,&CancelToken::new())',
+                    'mutation_response::validate(rpc::ABORT_UPLOAD,&bytes)', 'AbortUploadResponse::decode(',
+                    '!self.handed_off.load(Ordering::SeqCst)||refused')
+    owner_operation(sdk, 'files/transfers::upload_action', 'AbortReservation::select(', '.dispatch(&caller,owner,job.upload_id.clone())',
+                    'upload_snapshot(&caller,&job.upload_id,upload.total,upload.part_size)', 'scope.save_upload_job(',
+                    forbidden=('.upload_part(', '.complete_upload(', '.begin_upload('))
+    owner_operation(sdk, 'files/viewer::fetch', '.download_artifact(', '.authorize_delivery(', 'self.check().await?')
+    owner_operation(sdk, 'files/viewer::open_media', 'self.watch_publication_invalidation(owner,Kind::Daily,daily_id)',
+                    'self.watch_publication_invalidation(owner,Kind::Post,post_id)', '_=&mutinvalidated=>',
+                    'Access::capture(self,owner,reference)', 'access.fetch(true,&cancel)', 'Duration::from_secs(30)',
+                    'RuntimeLease(Arc::downgrade(&lease))', 'tokio::time::sleep_until(deadline).await',
+                    '_=&mutinvalidated=>{},_=expiry=>{}', 'drop(guard)')
+    owner_operation(sdk, 'files/viewer::claim', 'self.uri!=uri', 'self.claimed.swap(true,Ordering::AcqRel)',
+                    'digest!=file.digest', 'access.check().await?', 'Instant::now()>=self.expires')
+    owner_operation(sdk, 'files/viewer::wait_for_invalidation', 'self.waiting.swap(true,Ordering::AcqRel)',
+                    'RevokeOnDrop(Some(self))', 'result=access.check()=>ifresult.is_err()', 'file.invalidated().await')
+    require('mod viewer;' in flow_source(tests), 'missing viewer lifetime fixtures')
+    viewers = 'src/files/transfers/tests/viewer.rs::'
+    lifetime = [
+        test_anchor(sdk, viewers + 'cancelled_preview_never_checkpoints_or_replaces_verified_metadata',
+                    calls=('cancel.cancel()', 'assert!(!path.exists())', 'during.transfers, before.transfers',
+                           'after.transfers, before.transfers')),
+        test_anchor(sdk, viewers + 'same_item_leases_are_not_interchangeable_and_expiry_purges_unclaimed_bytes',
+                    calls=('first.claim(second.uri()).await.is_err()', 'assert!(!other.exists())',
+                           'advance(Duration::from_secs(31))', 'first.claim(first.uri()).await.is_err()')),
+        test_anchor(sdk, viewers + 'runtime_shutdown_releases_an_unclaimed_preview_even_with_retained_handles',
+                    calls=('runtime.shutdown_timeout(BUDGET)', 'assert!(!path.exists())')),
+        test_anchor(sdk, viewers + 'post_withdrawal_purges_playback_after_claim_deadline_with_a_parked_waiter',
+                    calls=('lease.wait_for_invalidation()', 'advance(Duration::from_secs(31))',
+                           'assert!(lease.is_current() && path.exists())', 'caller.stop_publication_viewer(Kind::Post, 12)',
+                           'while path.exists()', 'assert!(!lease.is_current())', 'timeout(BUDGET, wait)')),
+        test_anchor(sdk, viewers + 'session_denial_interrupts_held_file_authorization_without_a_peer_reply',
+                    calls=('peer.hold_delivery(', 'c.session_state.denial(', 'assert!(!path.exists())')),
+        test_anchor(sdk, viewers + 'held_file_authorization_cannot_outlive_message_or_cache_replacement',
+                    calls=('peer.hold_delivery(', 'db.clear_principal(', 'seed(&db, 2)', 'assert!(!path.exists())')),
+        test_anchor(sdk, viewers + 'images_bind_exact_identity_version_and_preserve_frozen_representations',
+                    calls=('lease.claim(lease.uri())', 'transfers.transfers[0].representation_revision, revision',
+                           'assert!(opened.is_err())')),
+    ]
+    owner_operation(sdk, 'files::fetch_disk', 'caller.download_part(', 'validate_download_part(',
+                    'verify_file_proof(&file,offset,', '.save_job(job,facts,')
+    progress = fixtures + 'progress_survives_offline_reopen_and_only_explicit_abort_reaches_server'
+    interrupted = test_anchor(sdk, fixtures + 'lost_abort_is_reserved_before_dispatch_and_completion_can_win',
+                              calls=('TransferPhase::AbortUnconfirmed', 'client.check_file_upload(OWNER, row.id)',
+                                     'result.phase, TransferPhase::Complete'))
+    refused = test_anchor(sdk, fixtures + 'refused_abort_requires_a_fresh_explicit_command_after_reopen',
+                          calls=('client.abort_file_upload(', 'ErrorCode::FailedPrecondition',
+                                 'current.can_abort && current.revision > row.revision', 'TransferPhase::Aborted'))
+    malformed = test_anchor(sdk, fixtures + 'contradictory_status_pages_never_suppress_a_part_or_advance_progress',
+                            calls=('peer.begin().await', 'result.await.unwrap().is_err()', 'peer.calls.try_recv().is_err()'))
+    for method in ('BeginUpload', 'UploadPart', 'GetUploadStatus'):
+        managed_application(sdk, rows, 'Files/' + method,
+                            'files::upload_snapshot' if method == 'GetUploadStatus' else 'files::upload_path_run',
+                            'committed-transfer-progress', progress, 'row.total_bytes, 65537', 'row.confirmed_bytes, 1',
+                            calls=('peer.started().await', 'peer.client.local_transfers(OWNER)', 'watch.stop()'),
+                            support=(malformed,))
+    managed_application(sdk, rows, 'Files/CompleteUpload', 'files::upload_path_run', 'verified-upload',
+                        fixtures + 'unknown_completion_checks_original_snapshot_without_a_second_commit',
+                        'q.upload_id, SESSION', 'q.sha256.unwrap().as_ref(), crate::sha256(SOURCE)',
+                        calls=('rpc::COMPLETE_UPLOAD', 'tx.send(unavailable())', 'peer.status(None).await',
+                               'result.await.unwrap().unwrap(), complete()', 'TransferPhase::Complete'))
+    managed_application(sdk, rows, 'Files/AbortUpload', 'files/transfers::upload_action', 'remote-abort',
+                        progress, 'aborted: true', calls=('client.abort_file_upload(', 'rpc::ABORT_UPLOAD', 'q.upload_id, SESSION',
+                                         'result.phase, TransferPhase::Aborted', 'assert!(!result.can_abort)'),
+                        support=(interrupted, refused))
+    denied = test_anchor(sdk, fixtures + 'profile_room_and_sticker_have_independent_last_range_rechecks',
+                         calls=('client.open_media(', 'peer.file(expected, true).await', 'assert!(result.is_err())'))
+    for method, owner in [('GetFileInfo', 'files::download_info'), ('DownloadPart', 'files::fetch_disk')]:
+        managed_application(sdk, rows, 'Files/' + method, owner, 'reference-bound-download',
+                            fixtures + 'explicit_download_and_offline_trim_never_confuse_completion_with_access',
+                            'row.representation_revision, Some(1)',
+                            calls=('c.download_media(', 'peer.message()', 'assert!(row.available)',
+                                   'c.trim_media_cache(OWNER, 0)', 'assert!(!row.available)'), support=(denied, *lifetime))
+    owner_operation(sdk, 'updates/settlement::apply_sender_receipts', 'Requests::check_receipts(',
+                    'proof.settle_sender_receipts(', forbidden=('.update_step(', '.resume_scoped('))
+    for case, calls in [
+        ('live_acceptance_before_or_after_reply_preserves_counters_and_exact_preview',
+         ('accept(c, calls, KEY, ID)', 'projection(c, S::Dispatching, None)', 'db.load_journal(USER, ROOM)')),
+        ('command_receipt_after_uncertainty_survives_restart_and_recipient_replay',
+         ('projection(c, S::Unconfirmed, None)', 'sending.resume_text(', 'c.update_step(pass, true)')),
+    ]:
+        test_anchor(sdk, 'src/updates/settlement/sender_tests.rs::' + case, calls=calls)
+
+
+def publication_access_evidence(sdk, rows, record):
+    owner = 'publication_viewer/access::publication_file'
+    owner_operation(sdk, owner, 'self.arm_publication(owner,kind,item)?', 'caller.call_initialized_tracked(',
+                    'disclosure(&wire,owner,kind,item,file_id)', 'file.verify(true).await?',
+                    'caller.stop_publication_viewer(kind,item).await')
+    owner_operation(sdk, 'publication_viewer/access::verify', 'db.check_publication_file(&evidence,exact,',
+                    'self.inbox.fenced(self.evidence.scope)', 'tokio::time::Instant::now()>=t')
+    owner_operation(sdk, 'publication_viewer::fenced', 'pending.failed', 'hint.affects(target)', sync=True)
+    owner_operation(sdk, 'publication_viewer/access::disclosure', 'v.daily_id==item', 'v.post_id==item',
+                    'validate_media(&entry)?', 'entry.file_id==file_id', 'Some(_)ifauthor==owner=>None', sync=True)
+    require('mod access_tests;' in flow_source((sdk / 'src/publication_viewer_tests.rs').read_text()),
+            'missing publication access fixtures')
+    tests = 'src/publication_viewer/access_tests.rs'
+    source = (sdk / tests).read_text()
+    test_anchor(sdk, tests + '::held_removals_fence_only_the_matching_kind_and_item',
+                calls=('poll!(&mut removal).is_pending()', 'held.check().await.unwrap()',
+                       'fresh.check().await.unwrap()', 'assert!(replies.try_recv().is_err())'))
+    check_function(source, 'open', 'support::accept_with_security(', 'security.mode=sc::Mode::Returning',
+                   'r.payload,p::GetPostRequest{post_id:ID}.encode_to_vec()',
+                   'r.payload,p::GetDailyRequest{daily_id:ID}.encode_to_vec()')
+    check_function(source, 'read', 'client.publication_file(42,kind,ID,file)', 'socialservice::GET_DAILY',
+                   'socialservice::GET_POST', 'reply.send(outcome)')
+    floors = test_anchor(sdk, tests + '::unwatched_removal_and_reply_floor_survive_reopen_without_a_recipient_cut',
+                         calls=('host.host.notify(removed(ID))', 'client.close().await', 'open(&dir).await',
+                                'daily(42, revision, 1700000000)', 'post(ID, u64::MAX - 1)', 'thumb.revision, u64::MAX'))
+    expiry = test_anchor(sdk, tests + '::daily_deadline_survives_a_detached_wait_and_needs_no_live_hint',
+                         calls=('active.invalidated()', 'tokio::time::advance(', 'active.check().await.is_err()'))
+    playing = test_anchor(sdk, 'src/files/transfers/tests/viewer.rs::post_withdrawal_interrupts_held_authorization_and_purges_before_or_during_playback',
+                          calls=('peer.hold_delivery(Reference::PostId(12))', 'caller.stop_publication_viewer(Kind::Post, 12)',
+                                 'lease.wait_for_invalidation()', 'assert!(!path.exists())'))
+    record('Social/GetDaily', owner, tests + '::a_gap_retires_active_daily_delivery_and_requires_a_new_exact_read',
+           'Kind::Daily', 'assert!(active.check().await.is_err())', 'assert!(!fresh.video)', app=True,
+           trigger='read(', calls=('daily(7, 1, published)', 'client.set_principal_user_id(43)', 'fresh.check().await.is_err()'))
+    record('Social/GetPost', owner, tests + '::held_read_denial_and_changed_identity_cannot_release_files',
+           'Kind::Post', 'assert!(held.is_err())', 'PermissionDenied', app=True,
+           calls=('post(ID - 1, 2)', 'post(ID, 3)', 'main.check().await.is_err()'))
+    for key, extra in [('Social/GetDaily', expiry), ('Social/GetPost', playing)]:
+        rows[key].update(application_scope='exact-publication-file', supporting_tests=[floors, extra])
 
 
 def session_evidence(sdk, rows, reopen):
@@ -4837,6 +5061,7 @@ def workflow_evidence(sdk, rows):
             require(row["application"] == "open", f"duplicate application: {key}")
             row.update(application="focused", application_owner=owner, application_test=anchor)
 
+    publication_access_evidence(sdk, rows, record)
     scoped_command_evidence(sdk, rows, record)
     boost_receipt_evidence(sdk, rows, record)
     room_command_evidence(sdk, rows, record)
@@ -4986,8 +5211,10 @@ def workflow_evidence(sdk, rows):
     owner_operation(sdk, 'chats/history_deletion::apply', 'ifreply.operation_id!=self.operation_id{returnErr(SendError::Conflict);}',
                     'letcompleted=reply.completed.ok_or(SendError::Conflict)?;'
                     'ifself.processed_count.is_some_and(|n|n>reply.processed_count){returnErr(SendError::Conflict);}', sync=True)
-    owner_operation(sdk, "sending/attachments::send_chat_sticker", ".get_sticker_assets(", '.save_recent_sticker(')
-    owner_operation(sdk, "sending/attachments::chat_attachment", "query_selector(&c,job,&keys,cancel)")
+    owner_operation(sdk, "sending/attachments::send_chat_sticker", ".submit_sticker(owner,target,asset,version,false)")
+    owner_operation(sdk, "sending/attachments::submit_sticker", ".get_sticker_assets(", '.save_recent_sticker(',
+                    'v.asset_version==version', 'snapshot.state==OutgoingState::ActionSucceeded')
+    owner_operation(sdk, "sending/attachments::attachment_at", "query_selector(&c,job,&keys,cancel)")
 
     gallery = "tests/support/owner_photos.rs"
     fixture = (sdk / gallery).read_text()
@@ -5887,6 +6114,7 @@ def rpc_rows(sdk, rows):
         test_anchor(sdk, SNAPSHOT, calls=(f".{operation}(",))
         rows["Messages/" + method].update(application="cache-only", application_owner=owner, application_test=SNAPSHOT)
     workflow_evidence(sdk, rows)
+    transfer_evidence(sdk, rows)
     profile_application_evidence(sdk, rows)
     chat_photo_evidence(sdk, rows)
     send_application_evidence(sdk, rows)

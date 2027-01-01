@@ -138,6 +138,10 @@ async fn fixture(storage: Option<Arc<tinkle_sdk::Storage>>) -> (Client, Arc<Mute
                             upload_id: "upload".into(),
                             part_size_bytes: Some(65536),
                             max_parallel_parts: Some(3),
+                            expires_at: Some(prost_types::Timestamp {
+                                seconds: 2_000_000_000,
+                                nanos: 0,
+                            }),
                             status: UploadStatus::Active as i32,
                             ..Default::default()
                         }
@@ -157,14 +161,26 @@ async fn fixture(storage: Option<Arc<tinkle_sdk::Storage>>) -> (Client, Arc<Mute
                                 status: UploadStatus::Active as i32,
                                 size_bytes: s.begin.as_ref().unwrap().size_bytes,
                                 part_size_bytes: Some(65536),
-                                received_ranges: s
-                                    .parts
-                                    .keys()
-                                    .map(|i| PartIndexRange {
-                                        start_index: *i,
-                                        end_index: i + 1,
-                                    })
-                                    .collect(),
+                                expires_at: Some(prost_types::Timestamp {
+                                    seconds: 2_000_000_000,
+                                    nanos: 0,
+                                }),
+                                received_ranges: s.parts.keys().fold(
+                                    Vec::<PartIndexRange>::new(),
+                                    |mut ranges, &i| {
+                                        if let Some(last) =
+                                            ranges.last_mut().filter(|r| r.end_index == i)
+                                        {
+                                            last.end_index += 1;
+                                        } else {
+                                            ranges.push(PartIndexRange {
+                                                start_index: i,
+                                                end_index: i + 1,
+                                            });
+                                        }
+                                        ranges
+                                    },
+                                ),
                                 ..Default::default()
                             }
                             .encode_to_vec()

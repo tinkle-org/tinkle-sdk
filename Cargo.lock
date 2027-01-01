@@ -1830,6 +1830,8 @@ dependencies = [
  "async-trait",
  "prost",
  "syntra-core",
+ "syntra-net",
+ "syntra-runtime",
  "thiserror",
  "tinkle-sdk",
  "tinkle-sdk-schema",

@@ -330,9 +330,16 @@ fn split_updates<'a>(
 /// Check conversation evidence on ordinary replies. Only the explicit routes
 /// below additionally opt in to full receipt validation.
 pub(crate) fn validate(method: &str, bytes: &[u8]) -> Result<(), TinkleError> {
-    use tinkle_sdk_schema::methods::callsservice as calls;
+    use tinkle_sdk_schema::methods::{callsservice as calls, filesservice as files};
     match method {
-        calls::GET_GROUP_CALL
+        files::BEGIN_UPLOAD
+        | files::UPLOAD_PART
+        | files::GET_UPLOAD_STATUS
+        | files::COMPLETE_UPLOAD
+        | files::ABORT_UPLOAD
+        | files::GET_FILE_INFO
+        | files::DOWNLOAD_PART
+        | calls::GET_GROUP_CALL
         | calls::GET_GROUP_CALL_CONNECTION
         | calls::GET_GROUP_CALL_PARTICIPANTS
         | calls::LIST_GROUP_CALL_PARTICIPANTS
