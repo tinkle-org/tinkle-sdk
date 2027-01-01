@@ -450,7 +450,9 @@ impl Client {
                     .pop()
                     .ok_or_else(closed)?;
                 if snapshot.phase == TransferPhase::AbortUnconfirmed {
-                    // An active snapshot can predate the held abort. Do not re-enable dispatch.
+                    // Active status can predate an uncertain abort. It also contradicts
+                    // a validated `aborted: false`, which means completed or expired.
+                    // Neither case authorizes renewed dispatch.
                     return Ok(snapshot);
                 }
             }

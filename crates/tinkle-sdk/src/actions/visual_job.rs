@@ -224,11 +224,11 @@ impl Sending<'_> {
                 (VisualJobTarget::Channel(r.channel_id), r.encode_to_vec())
             }
             VisualAction::CreateStickerAsset(mut r) if r.request_id.is_empty() => {
-                r.request_id = key()?;
+                r.request_id = id.clone();
                 (VisualJobTarget::CreateSticker, r.encode_to_vec())
             }
             VisualAction::UpdateStickerAsset(mut r) if r.request_id.is_empty() => {
-                r.request_id = key()?;
+                r.request_id = id.clone();
                 (
                     VisualJobTarget::UpdateSticker {
                         asset_id: r.asset_id,

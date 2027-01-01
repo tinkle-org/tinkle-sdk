@@ -65,6 +65,16 @@ impl Storage {
         if Self::cache_incarnation(&tx, p)? != incarnation {
             return Err(StorageError::CacheScopeChanged);
         }
+        Self::check_unclaimed_attachments(&tx, p, source, target, conflicts)
+    }
+
+    fn check_unclaimed_attachments(
+        tx: &Transaction<'_>,
+        p: &str,
+        source: &str,
+        target: &str,
+        conflicts: impl Fn(&str, &[u8]) -> bool,
+    ) -> Result<(), StorageError> {
         // Tagged jobs already have exclusive owners. A different enrollment or
         // the other lane's selector is not an unclaimed enqueue in this lane.
         let mut stmt = tx.prepare(
@@ -103,6 +113,7 @@ impl Storage {
         self.commit_attachment(p, s, i, false, validate)
     }
 
+    /// Commit the exact import or match an existing receipt without altering it.
     pub fn commit_attachment(
         &self,
         p: &str,
@@ -110,6 +121,34 @@ impl Storage {
         i: Import<'_>,
         receipt_only: bool,
         validate: impl FnOnce(&str, &[u8]) -> bool,
+    ) -> Result<(), StorageError> {
+        self.commit_attachment_inner(p, s, i, receipt_only, validate, |_, _| Ok(()))
+    }
+
+    /// Claim the exact selector and check the remaining inventory in one transaction.
+    /// An inventory conflict leaves both the lane and its import receipt unchanged.
+    pub fn admit_attachment_import(
+        &self,
+        p: &str,
+        s: &str,
+        i: Import<'_>,
+        receipt_only: bool,
+        validate: impl FnOnce(&str, &[u8]) -> bool,
+        conflicts: impl Fn(&str, &[u8]) -> bool,
+    ) -> Result<(), StorageError> {
+        self.commit_attachment_inner(p, s, i, receipt_only, validate, |tx, target| {
+            Self::check_unclaimed_attachments(tx, p, s, target, conflicts)
+        })
+    }
+
+    fn commit_attachment_inner(
+        &self,
+        p: &str,
+        s: &str,
+        i: Import<'_>,
+        receipt_only: bool,
+        validate: impl FnOnce(&str, &[u8]) -> bool,
+        check_inventory: impl FnOnce(&Transaction<'_>, &str) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         check_principal(p)?;
         check_target_key(i.target)?;
@@ -137,7 +176,9 @@ impl Storage {
         }
         let keys: Vec<_> = keys.iter().flat_map(|k| k.to_be_bytes()).collect();
         let args = params![p, s, i.id, i.target, i.lane, keys, i.asset];
-        if tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing_attachment_imports WHERE principal=?1 AND source=?2 AND job_id=?3 AND target_key=?4 AND lane=?5 AND keys=?6 AND asset IS ?7)",args,|r|r.get::<_,bool>(0))? { return Ok(()); }
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM outgoing_attachment_imports WHERE principal=?1 AND source=?2 AND job_id=?3 AND target_key=?4 AND lane=?5 AND keys=?6 AND asset IS ?7)",args,|r|r.get::<_,bool>(0))? {
+            return check_inventory(&tx, i.target);
+        }
         if receipt_only {
             return Err(StorageError::IntentConflict);
         }
@@ -169,6 +210,9 @@ impl Storage {
             tx.execute("INSERT INTO outgoing_jobs(principal,source,job_id,target_key,attachment_lane,method,payload,state,cache_incarnation) VALUES(?1,?2,?3,?4,?5,?6,X'',21,?7)",params![p,s,i.id,i.target,i.lane,SELECTOR_ONLY,incarnation])?;
         }
         tx.execute("INSERT INTO outgoing_attachment_imports(principal,source,job_id,target_key,lane,keys,asset) VALUES(?1,?2,?3,?4,?5,?6,?7)",args)?;
+        // A matching retained job is already tagged in this transaction, so
+        // only the remaining unclaimed inventory can block admission.
+        check_inventory(&tx, i.target)?;
         tx.commit()?;
         Ok(())
     }

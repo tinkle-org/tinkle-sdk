@@ -604,12 +604,16 @@ Only confirmed upload ranges or durable download prefixes count as progress.
 profile or room photo, exact sticker version, Daily or Post to its authorized
 source. Only an explicit command can start a transfer. Final delivery checks
 the reference again after the last range. A local copy is not an access grant.
+On success, `openMedia` and `downloadMedia` record the verified size in
+`TransferControl.progress()`. They do not count bytes before final delivery.
 The native renderer owns a private copy and a single-use lease. Claim checks
 the URI, 30-second deadline, size, digest and current scope. One invalidation
 wait spans presentation; stop, waiter loss or runtime shutdown revokes it.
 After claim, the issuing runtime keeps watching for withdrawal and publication
 expiry even when the renderer cannot poll its waiter.
-Never forward the private path to application code.
+The generated native `claim` method assumes that lease holders are trusted
+native code. The renderer bridge must keep both the lease and its private path
+out of the application-facing API.
 
 [Publication access](../crates/tinkle-sdk/src/publication_viewer/access.rs)
 arms invalidation before reading the exact item. Viewer, kind and item

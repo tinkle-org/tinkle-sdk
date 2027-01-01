@@ -1274,7 +1274,7 @@ async fn upload_snapshot(
                 || result
                     .ranges
                     .last()
-                    .is_some_and(|&(_, b)| r.start_index <= b)
+                    .is_some_and(|&(_, b)| r.start_index < b)
             {
                 return Err(transfer_error("invalid upload snapshot ranges"));
             }
@@ -1751,7 +1751,7 @@ impl UploadManager {
         if let Some(barrier) = &self.intent_barrier {
             barrier.wait().await;
         }
-        let mut job = tinkle_sdk_storage::FileTransferJob {
+        let initial = tinkle_sdk_storage::FileTransferJob {
             job_id,
             kind: "upload".into(),
             file_scope: scope.namespace.clone(),
@@ -1770,11 +1770,13 @@ impl UploadManager {
             digest: source.digest,
             representation: None,
         };
-        let mut intent = scope.claim_upload_job(job.clone(), facts).await?;
+        let mut intent = scope.claim_upload_job(initial, facts).await?;
+        let mut job = intent.job.clone();
+        job.updated_at = now_secs();
         let caller = scope.caller();
         let response = caller.begin_upload(begin).await?;
         scope.check()?;
-        if !intent.job.upload_id.is_empty() && response.upload_id != intent.job.upload_id {
+        if !job.upload_id.is_empty() && response.upload_id != job.upload_id {
             return Err(transfer_error("upload session changed"));
         }
         let (upload_id, part_size) = match decide_begin_status(&response)? {
@@ -1802,7 +1804,10 @@ impl UploadManager {
                 part_size,
             } => (upload_id, part_size),
         };
-        if size == 0 || part_size > MAX_TRANSFER_PART_BYTES as i64 {
+        if size == 0 {
+            return Err(transfer_error("zero-byte BeginUpload must be completed"));
+        }
+        if part_size > MAX_TRANSFER_PART_BYTES as i64 {
             return Err(transfer_error(
                 "negotiated upload part exceeds local memory budget",
             ));

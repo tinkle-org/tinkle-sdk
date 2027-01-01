@@ -121,27 +121,34 @@ pub(super) async fn enrollment_prefix(scope: &Scope) -> Option<String> {
     Some(format!("{:x}:", hash.finalize()))
 }
 impl Context {
-    async fn adopt(&self, selector: LegacySelector, receipt_only: bool) -> Result<(), SendError> {
+    async fn adopt(
+        &self,
+        selector: LegacySelector,
+        receipt_only: bool,
+        inventory: Option<Lane>,
+    ) -> Result<(), SendError> {
         let incarnation = self.scope.incarnation;
         let target = self.target;
         let key = self.target_key.clone();
         let lane = self.lane.clone();
         self.scope
             .store(move |db, p, s| {
-                db.commit_attachment(
-                    p,
-                    s,
-                    Import {
-                        id: &selector.id,
-                        target: &key,
-                        lane: &lane,
-                        keys: &selector.keys,
-                        asset: selector.asset,
-                        incarnation,
-                    },
-                    receipt_only,
-                    |m, b| selector.matches(target, m, b),
-                )
+                let import = Import {
+                    id: &selector.id,
+                    target: &key,
+                    lane: &lane,
+                    keys: &selector.keys,
+                    asset: selector.asset,
+                    incarnation,
+                };
+                let validate = |m: &str, b: &[u8]| selector.matches(target, m, b);
+                if let Some(lane) = inventory {
+                    db.admit_attachment_import(p, s, import, receipt_only, validate, |m, b| {
+                        inventory_conflicts(lane, m, b)
+                    })
+                } else {
+                    db.commit_attachment(p, s, import, receipt_only, validate)
+                }
             })
             .await
     }
@@ -224,6 +231,24 @@ fn album_generation(client: &Client) -> Result<Option<Arc<LiveGeneration>>, Send
     });
     check_album_authority(client, generation.as_ref())?;
     Ok(generation)
+}
+
+fn inventory_conflicts(lane: Lane, method: &str, bytes: &[u8]) -> bool {
+    match method {
+        ALBUM => lane == Lane::Media,
+        SELECTOR_ONLY => true,
+        MEDIA => p::SendMediaRequest::decode(bytes).map_or(true, |r| {
+            match r.media.and_then(|v| v.media) {
+                Some(p::media_source::Media::Photo(_) | p::media_source::Media::Video(_)) => {
+                    lane == Lane::Media
+                }
+                Some(p::media_source::Media::Sticker(_)) => lane == Lane::Sticker,
+                None => true,
+                _ => false,
+            }
+        }),
+        _ => false,
+    }
 }
 
 pub(super) fn check_album_authority(
@@ -323,30 +348,15 @@ impl Sending<'_> {
             if !selector.valid(lane) {
                 return Err(SendError::InvalidRequest);
             }
-            c.adopt(selector, receipt_only).await?;
+            return c.adopt(selector, receipt_only, Some(lane)).await;
         } else if receipt_only {
             return Err(SendError::Conflict);
         }
         let incarnation = c.scope.incarnation;
         c.scope
             .store(move |db, p, s| {
-                db.check_attachment_inventory(p, s, &c.target_key, incarnation, |method, bytes| {
-                    match method {
-                        ALBUM => lane == Lane::Media,
-                        SELECTOR_ONLY => true,
-                        MEDIA => p::SendMediaRequest::decode(bytes).map_or(true, |r| {
-                            match r.media.and_then(|v| v.media) {
-                                Some(
-                                    p::media_source::Media::Photo(_)
-                                    | p::media_source::Media::Video(_),
-                                ) => lane == Lane::Media,
-                                Some(p::media_source::Media::Sticker(_)) => lane == Lane::Sticker,
-                                None => true,
-                                _ => false,
-                            }
-                        }),
-                        _ => false,
-                    }
+                db.check_attachment_inventory(p, s, &c.target_key, incarnation, |m, b| {
+                    inventory_conflicts(lane, m, b)
                 })
             })
             .await
@@ -395,7 +405,7 @@ impl Sending<'_> {
             return Err(SendError::InvalidRequest);
         }
         let c = Context::capture(self.client, owner, target, lane).await?;
-        c.adopt(selector, false).await
+        c.adopt(selector, false, None).await
     }
 
     /// Submit prepared native photo/video sources, preserving album order.

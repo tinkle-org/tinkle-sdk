@@ -14,6 +14,7 @@ impl Storage {
     /// Move an exact unscoped upload into its independently authenticated namespace.
     /// Rotate the checkpoint token so an earlier worker cannot publish after handoff.
     pub fn adopt_upload(&self, principal: &str, old: RetainedUpload<'_>) -> Result<(), Error> {
+        crate::check_file_scope(&old.facts.deployment)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check(&tx, principal, old.facts.incarnation)?;
@@ -97,5 +98,68 @@ impl Storage {
         }
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adoption_rejects_nul_without_rotating_the_checkpoint() {
+        let db = Storage::open_in_memory().unwrap();
+        let principal = "user:42";
+        let database = db.authored_cache_identity().unwrap();
+        let job = FileTransferJob {
+            job_id: "upload:work".into(),
+            kind: "upload".into(),
+            file_scope: String::new(),
+            file_id: 0,
+            upload_id: String::new(),
+            state: "begin".into(),
+            session_json: "original".into(),
+            temp_path: String::new(),
+            resume_offset: 0,
+            updated_at: 1,
+        };
+        let original = db
+            .create_or_compare_file_transfer_intent(principal, &job, &job.session_json)
+            .unwrap();
+        let mut facts = Measurement {
+            deployment: "east\0west".into(),
+            incarnation: 0,
+            total: 7,
+            digest: [1; 32],
+            representation: None,
+        };
+        let adopt = |facts: &Measurement| {
+            db.adopt_upload(
+                principal,
+                RetainedUpload {
+                    database: &database,
+                    job_id: &job.job_id,
+                    proof: &job.session_json,
+                    upload_id: None,
+                    file_id: None,
+                    facts,
+                },
+            )
+        };
+        assert!(matches!(adopt(&facts), Err(Error::InvalidInput(_))));
+        let unchanged = db
+            .file_transfer_intent(principal, &job.job_id)
+            .unwrap()
+            .unwrap();
+        assert!(unchanged.job.file_scope.is_empty());
+        assert_eq!(unchanged.revision, original.revision);
+
+        facts.deployment = "east".into();
+        adopt(&facts).unwrap();
+        let adopted = db
+            .file_transfer_intent(principal, &job.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(adopted.job.file_scope, facts.deployment);
+        assert_eq!(adopted.revision, original.revision + 1);
     }
 }

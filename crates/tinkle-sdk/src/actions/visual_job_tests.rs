@@ -92,6 +92,21 @@ async fn visual_job_mirrors_require_exact_scope_bytes_and_revision() {
         assert!(matches!(inventory().await, Err(SendError::Conflict)));
         let id = write.job_id().to_owned();
         let bytes = write.request().to_owned();
+        match target {
+            VisualJobTarget::CreateSticker => assert_eq!(
+                p::CreateStickerAssetRequest::decode(bytes.as_slice())
+                    .unwrap()
+                    .request_id,
+                id
+            ),
+            VisualJobTarget::UpdateSticker { .. } => assert_eq!(
+                p::UpdateStickerAssetRequest::decode(bytes.as_slice())
+                    .unwrap()
+                    .request_id,
+                id
+            ),
+            _ => {}
+        }
         let restore = |mode| {
             sending.restore_visual_job(
                 ProfilePhotoOrigin { ..origin },
@@ -256,6 +271,7 @@ async fn visual_job_interrupted_write_stays_exclusive_and_wrong_version_cannot_a
     let sending = client.sending();
     let edit = || commands().into_iter().last().unwrap();
     let write = sending.prepare_visual_job(42, edit()).await.unwrap();
+    let id = write.job_id().to_owned();
     let bytes = write.request().to_vec();
     let r = p::UpdateStickerAssetRequest::decode(bytes.as_slice()).unwrap();
     assert!(uuid(&r.request_id));
@@ -313,8 +329,8 @@ async fn visual_job_interrupted_write_stays_exclusive_and_wrong_version_cannot_a
             Some(ProfilePhotoProgress::Unconfirmed),
         )
     };
-    assert!(adopt(changed, r.request_id.clone()).await.is_err());
-    let restored = adopt(target, r.request_id).await.unwrap();
+    assert!(adopt(changed, id.clone()).await.is_err());
+    let restored = adopt(target, id).await.unwrap();
     assert_eq!(restored.state(), ProfilePhotoState::Unconfirmed);
     assert!(matches!(restored.discard().await, Err(SendError::Conflict)));
     assert!(adopt(target, "aaaa1111-1111-4111-8111-111111111111".into())

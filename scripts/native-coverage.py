@@ -740,7 +740,7 @@ def media_exports(ffi, ledger):
                                       for op in ('lookup', 'cancel', 'reschedule', 'inspect', 'dismiss')}),
         ('transfers/upload_origin', 'TinkleClient', {'adopt_upload': '.adopt_upload(origin,checkpoint)'}),
         ('photo_replacement/operation', 'ProfilePhotoIntent', {'check': 'self.take()?.check()', 'cancel': 'self.take()?.cancel()',
-                                                             'dismiss': 'self.take()?.dismiss()'}),
+                                                               'discard': 'self.take()?.discard()', 'dismiss': 'self.take()?.dismiss()'}),
         ('photo_replacement/visual_job', 'VisualJobIntent', {'check': 'self.take()?.check()', 'cancel': 'self.take()?.cancel()',
                                                            'attempt': 'self.take()?.attempt()', 'discard': 'self.take()?.discard()',
                                                            'dismiss': 'self.take()?.dismiss()'}),

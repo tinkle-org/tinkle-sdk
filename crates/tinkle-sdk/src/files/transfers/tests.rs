@@ -333,10 +333,11 @@ async fn explicit_viewer_rechecks_local_message_and_releases_copy_on_replacement
         let db = Arc::new(Storage::open(dir.path().join("db").to_str().unwrap()).unwrap());
         let mut peer = Peer::new(db.clone(), true).await;
         let c = peer.client.clone();
-        assert!(c
-            .open_media(OWNER, message_reference(), CancelToken::new())
-            .await
-            .is_err());
+        assert!(matches!(
+            c.open_media(OWNER, message_reference(), CancelToken::new())
+                .await,
+            Err(TinkleError::Sync(message)) if message == "media is unavailable"
+        ));
         assert!(peer.calls.try_recv().is_err());
         seed(&db, 1);
         let (opened, ()) = tokio::join!(
@@ -344,6 +345,7 @@ async fn explicit_viewer_rechecks_local_message_and_releases_copy_on_replacement
             peer.message()
         );
         let lease = opened.unwrap();
+        assert_eq!(lease.size(), SOURCE.len() as u64);
         assert!(!lease.video());
         assert!(lease.uri().starts_with("tinkle-media://"));
         assert!(lease.claim("file:///foreign").await.is_err());
@@ -377,7 +379,7 @@ async fn explicit_download_and_offline_trim_never_confuse_completion_with_access
             Box::pin(c.download_media(OWNER, message_reference(), CancelToken::new())),
             peer.message()
         );
-        downloaded.unwrap();
+        assert_eq!(downloaded.unwrap(), SOURCE.len() as u64);
         let row = &c.local_transfers(OWNER).await.unwrap().transfers[0];
         assert!(row.available);
         assert_eq!(row.representation_revision, Some(1));
@@ -675,6 +677,51 @@ async fn refused_abort_requires_a_fresh_explicit_command_after_reopen() {
             }
         );
         assert_eq!(result.unwrap().phase, TransferPhase::Aborted);
+        client.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn abort_false_with_active_status_stays_fenced_until_terminal_status() {
+    timeout(BUDGET, async {
+        let mut peer = Peer::new(Arc::new(Storage::open_in_memory().unwrap()), true).await;
+        let row = peer.started().await;
+        let client = peer.client.clone();
+        let (result, ()) = tokio::join!(
+            client.abort_file_upload(OWNER, row.id.clone(), row.revision),
+            async {
+                let (q, tx) = peer
+                    .request::<p::AbortUploadRequest>(rpc::ABORT_UPLOAD)
+                    .await;
+                assert_eq!(q.upload_id, SESSION);
+                answer(tx, p::AbortUploadResponse { aborted: false });
+                answer(peer.status(None).await, active());
+            }
+        );
+        let pending = result.unwrap();
+        assert_eq!(pending.phase, TransferPhase::AbortUnconfirmed);
+        assert!(!pending.can_abort);
+        assert!(client
+            .abort_file_upload(OWNER, row.id.clone(), pending.revision)
+            .await
+            .is_err());
+
+        let (result, ()) = tokio::join!(client.check_file_upload(OWNER, row.id), async {
+            answer(
+                peer.status(None).await,
+                p::GetUploadStatusResponse {
+                    status: UploadStatus::Expired as i32,
+                    size_bytes: SOURCE.len() as i64,
+                    ..Default::default()
+                },
+            );
+        });
+        let expired = result.unwrap();
+        assert_eq!(expired.phase, TransferPhase::Expired);
+        assert!(!expired.can_abort);
+        assert!(peer.calls.try_recv().is_err());
         client.close().await;
     })
     .await

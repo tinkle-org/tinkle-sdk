@@ -620,8 +620,8 @@ def trace_routes(sdk, rows):
                     'if!negatives.is_empty()&&check_domain(&caller,&generation).is_ok(){generation.activity.withdraw(&negatives);',
                     '.apply_message_updates(message_scope,&negatives,&mgr).await;}}returnErr(error);',
                     'caller.check_command_cache(cache).await?;letentries=updates(&result);',
-                    '.apply_message_updates(message_scope.clone(),&entries,&mgr).await;',
-                    '.apply_sender_receipts(message_scope.as_ref(),&entries).await;',
+                     '.apply_sender_receipts(message_scope.as_ref(),&entries).await;'
+                     'ifletOk(mgr)=caller.live_mgr().await{caller.apply_message_updates(message_scope,&entries,&mgr).await;',
                     'route_hints(&caller,&generation,Reply::Ordinary(path),&entries).await?;drop(entries);'
                     'caller.check_command_cache(cache).await?;caller.transfer_application_fence()?;'
                     'if!Arc::ptr_eq(&client.session_generation()?,&generation)', 'Ok(result)')
@@ -3845,8 +3845,10 @@ def durable_writer_evidence(sdk):
         owner_operation(sdk, 'chats/writers::' + name, call, 'self.writer_target()?')
     owner_operation(sdk, 'sending/attachments::admit_attachment_writer',
                     'check_writer_origin(&c.scope,&origin)', 'held.encode_to_vec()!=bytes',
-                    'c.adopt(selector,receipt_only).await?', 'db.check_attachment_inventory(',
+                    'returnc.adopt(selector,receipt_only,Some(lane)).await;', 'db.check_attachment_inventory(',
                     forbidden=('attempt(', 'enqueue_', 'query_selector('))
+    owner_operation(sdk, 'sending/attachments::adopt',
+                    'db.admit_attachment_import(p,s,import,receipt_only,validate,|m,b|{inventory_conflicts(lane,m,b)})')
     owner_operation(sdk, 'sending/retained_edit::prepared_sources', 'crate::files::transfer_namespace(',
                     'keys[..index].contains(k)', 'retained(db,p,s,&namespace,key)', forbidden=('upload_',))
     owner_operation(sdk, 'sending/schedules::schedule_inspect', '.schedule(&scope,owner,target,id)',

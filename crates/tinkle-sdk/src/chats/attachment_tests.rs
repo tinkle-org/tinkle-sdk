@@ -778,6 +778,54 @@ async fn attachment_writer_requires_exact_origin_and_receipt_without_selector_di
         Err(SendError::Conflict)
     ));
     assert_eq!(chat.local_attachment(Lane::Media).await.unwrap(), None);
+
+    let media = p::MediaSource {
+        media: Some(p::media_source::Media::Photo(p::PhotoSource {
+            file_id: 1,
+            ..Default::default()
+        })),
+    };
+    let enqueue = |id: &str, keys: &[i64]| {
+        sending.enqueue(
+            id.into(),
+            crate::OutgoingRequest::Album(p::SendAlbumRequest {
+                target: Some(target),
+                items: keys
+                    .iter()
+                    .map(|&idempotency_key| p::AlbumItem {
+                        media: Some(media.clone()),
+                        idempotency_key,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+        )
+    };
+    let other = enqueue("unclaimed-album", &[11, 13]).await.unwrap();
+    assert!(matches!(
+        admit(Some(&record), false).await,
+        Err(SendError::Conflict)
+    ));
+    assert!(matches!(
+        sending.get(id.into()).await,
+        Err(SendError::NotFound)
+    ));
+    let matching = enqueue(id, &[7, 9]).await.unwrap();
+    assert!(matches!(
+        admit(Some(&record), false).await,
+        Err(SendError::Conflict)
+    ));
+    assert_eq!(sending.get(id.into()).await.unwrap(), matching);
+    assert_eq!(chat.local_attachment(Lane::Media).await.unwrap(), None);
+    assert!(sending.discard(id.into()).await.unwrap());
+    assert!(sending.discard(other.job_id).await.unwrap());
+    // A failed admission left neither a selector nor a receipt.
+    assert!(matches!(
+        admit(Some(&record), true).await,
+        Err(SendError::Conflict)
+    ));
+
     admit(Some(&record), false).await.unwrap();
     admit(Some(&record), true).await.unwrap();
     // A selector-only album cannot occupy or authorize the independent sticker lane.
@@ -833,6 +881,16 @@ async fn attachment_writer_requires_exact_origin_and_receipt_without_selector_di
         chat.local_attachment(Lane::Media).await.unwrap(),
         Some(settled)
     );
+    // The retained original is not a conflict once its lane claim and inventory
+    // check are part of the same transaction.
+    let retained_id = "BBBBBBBB-2222-4222-8222-222222222222";
+    let retained_record = format!("\x0a\x24{retained_id}\x10\x0b\x10\x0d").into_bytes();
+    let retained = enqueue(retained_id, &[11, 13]).await.unwrap();
+    admit(Some(&retained_record), false).await.unwrap();
+    let attached = chat.local_attachment(Lane::Media).await.unwrap().unwrap();
+    assert_eq!(attached.operation_id, retained_id);
+    assert_eq!(attached.revision, retained.revision + 1);
+    assert!(attached.can_retry);
     assert!(calls.try_recv().is_err());
     client.close().await;
     host.close().await;

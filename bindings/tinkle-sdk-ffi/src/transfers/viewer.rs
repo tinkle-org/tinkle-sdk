@@ -81,7 +81,10 @@ impl TinkleClient {
             .core_client()
             .open_media(owner, reference.into(), control.token())
             .await;
-        wait.finish(result.is_ok(), None);
+        wait.finish(
+            result.is_ok(),
+            result.as_ref().ok().map(|lease| lease.size()),
+        );
         Ok(Arc::new(MediaLease {
             inner: result.map_err(transfer_failure)?,
         }))
@@ -98,8 +101,8 @@ impl TinkleClient {
             .core_client()
             .download_media(owner, reference.into(), control.token())
             .await;
-        wait.finish(result.is_ok(), None);
-        result.map_err(transfer_failure)
+        wait.finish(result.is_ok(), result.as_ref().ok().copied());
+        result.map(|_| ()).map_err(transfer_failure)
     }
 
     pub async fn trim_media_cache(&self, owner: i64, max_bytes: u64) -> Result<u64, FfiError> {

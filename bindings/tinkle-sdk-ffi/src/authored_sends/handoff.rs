@@ -56,15 +56,44 @@ impl TinkleClient {
         account: String,
         daily: bool,
     ) -> Result<Arc<AuthoredHandoff>, FfiSendError> {
+        // Room accounts are <kind>.<target>; Daily accounts are reply.<author>.<id>.
+        // Core validates the exact account, but a service mismatch must never fence it.
+        let components = if daily { 3 } else { 2 };
+        if account.split('.').take(4).count() != components {
+            return Err(FfiSendError::InvalidRequest);
+        }
         let slot = self
             .core_client()
             .sending()
             .legacy_authored_slot(owner, target(peer)?, &account)
             .await?;
-        if slot.is_daily() != daily {
-            return Err(FfiSendError::InvalidRequest);
-        }
         Ok(Arc::new(AuthoredHandoff(Mutex::new(Some(slot)))))
+    }
+}
+
+#[tokio::test]
+async fn authored_handoff_rejects_service_mismatch_before_capture() {
+    let client = crate::client::disconnected_test_client();
+    let begin = |account: &str, daily| {
+        client.begin_authored_handoff(
+            42,
+            TargetSub {
+                target_kind: "user".into(),
+                target_id: 7,
+            },
+            account.into(),
+            daily,
+        )
+    };
+    for (account, daily) in [("reply.user:7", false), ("reply.7.1", true)] {
+        assert!(matches!(
+            begin(account, !daily).await,
+            Err(FfiSendError::InvalidRequest)
+        ));
+        assert!(matches!(
+            begin(account, daily).await,
+            Err(FfiSendError::NoPrincipal)
+        ));
     }
 }
 

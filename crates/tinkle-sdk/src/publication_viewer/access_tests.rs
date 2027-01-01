@@ -462,10 +462,22 @@ async fn held_read_denial_and_changed_identity_cannot_release_files() {
         .is_err());
     assert!(main.check().await.is_err());
     assert!(main.check().await.is_err());
-    assert!(client
-        .publication_file(42, Kind::Post, ID, 123)
-        .await
-        .is_err());
+    let mut retry = Box::pin(client.publication_file(42, Kind::Post, ID, 123));
+    let result = timeout(WAIT, async {
+        tokio::select! {
+            biased;
+            result = &mut retry => result,
+            call = replies.recv() => {
+                let (method, reply) = call.unwrap();
+                assert_eq!(method, socialservice::GET_POST);
+                reply.send(post(ID, 2)).unwrap();
+                retry.await
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
     assert!(replies.try_recv().is_err());
     client.close().await;
     host.close().await;

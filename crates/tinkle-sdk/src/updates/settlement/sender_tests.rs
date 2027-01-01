@@ -1,5 +1,5 @@
 use super::*;
-use tinkle_sdk_schema::methods::messagesservice::EDIT_MESSAGE;
+use tinkle_sdk_schema::methods::messagesservice::{EDIT_MESSAGE, SET_DIALOG_PIN};
 
 async fn notify(c: &Client, calls: &Calls, name: &str, value: impl Message) {
     let generation = c.session_generation().unwrap();
@@ -111,9 +111,22 @@ async fn live_acceptance_before_or_after_reply_preserves_counters_and_exact_prev
                 async {
                     let held = calls.expect(SEND_MESSAGE, request(KEY)).await;
                     projection(c, S::Dispatching, None).await;
+                    let dispatching = sending.get(id.clone()).await.unwrap();
                     if first {
                         accept(c, calls, KEY, ID).await;
                         projection(c, S::Accepted, None).await;
+                        let settled = sending.get(id.clone()).await.unwrap();
+                        assert_eq!(settled.revision, dispatching.revision + 1);
+                        assert_eq!(settled.payload, dispatching.payload);
+                        assert_eq!(
+                            p::SendMessageResponse::decode(settled.response.as_slice()).unwrap(),
+                            p::SendMessageResponse {
+                                updates: vec![p::Update {
+                                    change: Some(accepted(KEY, ID)),
+                                }],
+                                ..Default::default()
+                            }
+                        );
                         assert!(sending.pending_text(target()).await.unwrap().is_empty());
                     }
                     held.send(reply(ID)).unwrap();
@@ -142,6 +155,68 @@ async fn live_acceptance_before_or_after_reply_preserves_counters_and_exact_prev
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn catalog_reply_settles_sender_before_publishing_sibling_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache");
+    let db = Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    // Record the outbox state at the first manager-dependent write, without
+    // relying on scheduling or delays between the two transactions.
+    sql.execute_batch(
+        "CREATE TABLE observed_sender_state(state INTEGER NOT NULL);
+         CREATE TRIGGER observe_sender_before_repair BEFORE INSERT ON message_repairs_v1
+         WHEN NEW.principal='user:42' AND NEW.target='target:room:7'
+         BEGIN
+             INSERT INTO observed_sender_state
+             SELECT state FROM outgoing_jobs WHERE principal=NEW.principal AND job_id='original';
+         END;",
+    )
+    .unwrap();
+    run(db.clone(), async |c, pass, calls| {
+        let original = dispatch(&db, USER, job(&db, "original", KEY));
+        let req = p::SetDialogPinRequest {
+            target: Some(target()),
+            pinned: true,
+        };
+        let response = p::SetDialogPinResponse {
+            updates: [
+                accepted(KEY, ID),
+                Change::HistoryChanged(p::HistoryChanged { target: req.target }),
+            ]
+            .map(|change| p::Update {
+                change: Some(change),
+            })
+            .into(),
+        };
+        let messages = c.messages();
+        let (result, ()) = tokio::join!(Box::pin(messages.set_dialog_pin(req)), async {
+            calls
+                .expect(SET_DIALOG_PIN, req)
+                .await
+                .send(Outcome::Payload(response.encode_to_vec()))
+                .unwrap();
+        });
+        assert_eq!(result.unwrap(), response);
+        assert_eq!(read(&db, USER, &original).state, S::Accepted);
+        assert_eq!(
+            c.position(pass).await.unwrap().checkpoint(),
+            Some(&b"cut"[..])
+        );
+        assert_eq!(db.load_journal(USER, ROOM).unwrap(), None);
+    })
+    .await;
+    assert_eq!(
+        sql.query_row(
+            "SELECT state FROM observed_sender_state ORDER BY rowid LIMIT 1",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        S::Accepted as i64
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

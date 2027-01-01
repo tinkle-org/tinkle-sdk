@@ -1,6 +1,9 @@
 //! Every file purpose uses the same bounded uploader and authoritative negotiated geometry.
 #![cfg(tinkle_async_actions)]
+#[path = "upload_geometry/edge_cases.rs"]
+mod edge_cases;
 mod support;
+
 use prost::Message;
 use std::{
     collections::BTreeMap,

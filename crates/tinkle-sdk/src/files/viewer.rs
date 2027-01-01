@@ -73,7 +73,9 @@ impl Source {
         message_id: i64,
     ) -> Result<Self, TinkleError> {
         use p::{media::Media, media_attribute::Kind};
-        let message = caller.media_message(owner, chat, message_id).await?;
+        let Some(message) = caller.media_message(owner, chat, message_id).await? else {
+            return Err(unavailable());
+        };
         if message.call_summary.is_some() {
             return Err(unavailable());
         }
@@ -370,6 +372,7 @@ impl Access {
 pub struct MediaLease {
     uri: String,
     video: bool,
+    size: u64,
     expires: Instant,
     publication_deadline: Option<Instant>,
     file: Mutex<Option<Arc<DiskArtifact>>>,
@@ -385,6 +388,10 @@ impl MediaLease {
     }
     pub fn video(&self) -> bool {
         self.video
+    }
+    /// Verified size of the private copy created for this lease.
+    pub fn size(&self) -> u64 {
+        self.size
     }
     pub fn is_current(&self) -> bool {
         !self.retired.is_cancelled()
@@ -493,13 +500,14 @@ impl Drop for RuntimeLease {
 }
 
 impl Client {
-    /// Download a verified copy into protected storage. A local copy cannot authorize another read.
+    /// Download a verified copy into protected storage and return its size in bytes.
+    /// A local copy cannot authorize another read.
     pub async fn download_media(
         &self,
         owner: i64,
         reference: MediaReference,
         cancel: CancelToken,
-    ) -> Result<(), TinkleError> {
+    ) -> Result<u64, TinkleError> {
         if matches!(
             reference,
             MediaReference::Daily { .. } | MediaReference::Post { .. }
@@ -510,8 +518,7 @@ impl Client {
             _=cancel.cancelled()=>Err(unavailable()),
             result=async {
                 let mut access=Access::capture(self,owner,reference).await?;
-                access.fetch(false,&cancel).await?;
-                Ok(())
+                Ok(access.fetch(false,&cancel).await?.size)
             }=>result,
         }
     }
@@ -573,6 +580,7 @@ impl Client {
         let lease = Arc::new(MediaLease {
             uri: format!("tinkle-media://{}", super::hex_encode(&nonce)),
             video: access.source.video,
+            size: file.size,
             expires,
             publication_deadline,
             file: Mutex::new(Some(file)),

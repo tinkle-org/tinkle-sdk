@@ -57,7 +57,7 @@ fn sweep_previews(
                     Err(e) if e.kind() == ErrorKind::NotFound => continue,
                     Err(e) => return Err(inaccessible(e)),
                 }
-                freed = freed.saturating_add(remove(&path)?.unwrap_or_default());
+                freed = freed.saturating_add(remove(&path)?);
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -120,21 +120,41 @@ fn inaccessible(_: std::io::Error) -> Error {
     Error::Unavailable("media cache unavailable".into())
 }
 
-// SQLite serializes publishers; the file lock protects readers, including other processes.
-fn remove(path: &Path) -> Result<Option<u64>, Error> {
+enum EvictionLease {
+    Missing,
+    Busy,
+    Locked(fs::File),
+}
+
+fn eviction_lease(path: &Path) -> Result<EvictionLease, Error> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(0)),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(EvictionLease::Missing),
         Err(e) => return Err(inaccessible(e)),
     };
     if file.try_lock().is_err() {
-        return Ok(None);
+        return Ok(EvictionLease::Busy);
     }
+    Ok(EvictionLease::Locked(file))
+}
+
+fn remove(path: &Path) -> Result<u64, Error> {
+    let EvictionLease::Locked(file) = eviction_lease(path)? else {
+        return Ok(0);
+    };
     let size = file.metadata().map_err(inaccessible)?.len();
     match fs::remove_file(path) {
-        Ok(()) => Ok(Some(size)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some(0)),
+        Ok(()) => Ok(size),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
         Err(e) => Err(inaccessible(e)),
+    }
+}
+
+fn check_download_root(root: &Path) -> Result<(), Error> {
+    match fs::symlink_metadata(root) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(m) if m.is_dir() => Ok(()),
+        _ => Err(Error::CacheScopeChanged),
     }
 }
 
@@ -179,104 +199,231 @@ impl Storage {
         let mut db = self.lock()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         check(&tx, principal, incarnation)?;
+        preview_root(&base, namespace)?;
+        check_download_root(root)?;
+        trim_cache_entries(&tx, principal, namespace, root, max_bytes)?;
+        tx.commit()?;
+
+        // Unlink only after availability is committed. A fresh writer lock and
+        // snapshot protect copies published or checkpointed by another connection.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check(&tx, principal, incarnation)?;
         let previews = preview_root(&base, namespace)?;
-        match fs::symlink_metadata(root) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Ok(m) if m.is_dir() => {}
-            _ => return Err(Error::CacheScopeChanged),
-        }
-        let mut retained = HashSet::new();
-        let mut eligible = Vec::new();
-        let mut total = 0u64;
-        let mut freed = sweep_previews(&tx, principal, namespace, &previews)?;
-        {
-            let mut stmt=tx.prepare(
-                "SELECT j.file_scope,j.file_id,j.temp_path,j.state,c.relative_path,c.pinned,c.actual_size
-                 FROM media_transfers_v1 m JOIN file_transfers j USING(principal,job_id)
-                 LEFT JOIN file_cache_entries c ON c.principal=j.principal AND c.scope=j.file_scope
-                    AND c.file_id=j.file_id AND c.relative_path=substr(j.job_id,10)||'.bin'
-                 WHERE m.principal=? AND m.deployment=? AND j.kind='download'
-                 ORDER BY c.last_access ASC,m.rowid ASC")?;
-            let mut rows = stmt.query(params![principal, namespace])?;
-            while let Some(row) = rows.next()? {
-                let path = std::path::PathBuf::from(row.get::<_, String>(2)?);
-                if path.parent() != Some(root) {
-                    continue;
-                }
-                if row.get::<_, String>(3)? != "complete" {
-                    retained.insert(path);
-                    continue;
-                }
-                let Some(name) = row.get::<_, Option<String>>(4)? else {
-                    continue;
-                };
-                if path != root.join(&name) || !owned(&name, namespace) {
-                    continue;
-                }
-                let current = match fs::symlink_metadata(&path) {
-                    Ok(m) if m.is_file() => Some(m.len()),
-                    Ok(_) => None,
-                    Err(e) if e.kind() == ErrorKind::NotFound => None,
-                    Err(e) => return Err(inaccessible(e)),
-                };
-                let valid = current == Some(row.get::<_, u64>(6)?);
-                if valid {
-                    total = total.saturating_add(current.unwrap_or_default());
-                    retained.insert(path.clone());
-                }
-                if !valid || !row.get::<_, bool>(5)? {
-                    eligible.push((
-                        path,
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        current.filter(|_| valid),
-                    ));
-                }
-            }
-        }
-        for (path, scope, id, size) in eligible {
-            if let Some(size) = size {
-                if total <= max_bytes {
-                    continue;
-                }
-                let Some(removed) = remove(&path)? else {
-                    continue;
-                };
-                total -= size;
-                freed = freed.saturating_add(removed);
-            }
-            tx.execute(
-                "DELETE FROM file_cache_entries WHERE principal=? AND scope=? AND file_id=?",
-                params![principal, scope, id],
-            )?;
-        }
-        match fs::read_dir(root) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry.map_err(inaccessible)?;
-                    let path = entry.path();
-                    if !retained.contains(&path)
-                        && entry
-                            .file_name()
-                            .to_str()
-                            .is_some_and(|s| owned(s, namespace))
-                        && entry.file_type().map_err(inaccessible)?.is_file()
-                    {
-                        freed = freed.saturating_add(remove(&path)?.unwrap_or_default());
-                    }
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(inaccessible(e)),
-        }
+        check_download_root(root)?;
+        let freed = sweep_downloads(&tx, principal, namespace, root)?
+            .saturating_add(sweep_previews(&tx, principal, namespace, &previews)?);
         tx.commit()?;
         Ok(freed)
     }
 }
 
+fn trim_cache_entries(
+    tx: &Connection,
+    principal: &str,
+    namespace: &str,
+    root: &Path,
+    max_bytes: u64,
+) -> Result<(), Error> {
+    let mut eligible = Vec::new();
+    let mut total = 0u64;
+    {
+        let mut stmt = tx.prepare(
+            "SELECT j.file_scope,j.file_id,j.temp_path,c.relative_path,c.pinned,c.actual_size
+             FROM media_transfers_v1 m JOIN file_transfers j USING(principal,job_id)
+             JOIN file_cache_entries c ON c.principal=j.principal AND c.scope=j.file_scope
+                AND c.file_id=j.file_id AND c.relative_path=substr(j.job_id,10)||'.bin'
+             WHERE m.principal=? AND m.deployment=? AND j.kind='download' AND j.state='complete'
+             ORDER BY c.last_access ASC,m.rowid ASC",
+        )?;
+        let mut rows = stmt.query(params![principal, namespace])?;
+        while let Some(row) = rows.next()? {
+            let path = PathBuf::from(row.get::<_, String>(2)?);
+            let name: String = row.get(3)?;
+            if path != root.join(&name) || !owned(&name, namespace) {
+                continue;
+            }
+            let current = match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() => Some(m.len()),
+                Ok(_) => None,
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(inaccessible(e)),
+            };
+            let valid = current == Some(row.get::<_, u64>(5)?);
+            if valid {
+                total = total.saturating_add(current.unwrap_or_default());
+            }
+            if !valid || !row.get::<_, bool>(4)? {
+                eligible.push((
+                    path,
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    current.filter(|_| valid),
+                ));
+            }
+        }
+    }
+    for (path, scope, id, size) in eligible {
+        let _lease = if let Some(size) = size {
+            if total <= max_bytes {
+                continue;
+            }
+            let lease = eviction_lease(&path)?;
+            if matches!(lease, EvictionLease::Busy) {
+                continue;
+            }
+            total -= size;
+            Some(lease)
+        } else {
+            None
+        };
+        tx.execute(
+            "DELETE FROM file_cache_entries WHERE principal=? AND scope=? AND file_id=?",
+            params![principal, scope, id],
+        )?;
+    }
+    Ok(())
+}
+
+// Only paths unreferenced by the current checkpoint/publication snapshot are
+// eligible. The exclusive file lock also protects readers and in-flight writers.
+fn sweep_downloads(
+    tx: &Connection,
+    principal: &str,
+    namespace: &str,
+    root: &Path,
+) -> Result<u64, Error> {
+    let mut stmt = tx.prepare(
+        "SELECT j.temp_path,c.relative_path
+         FROM media_transfers_v1 m JOIN file_transfers j USING(principal,job_id)
+         LEFT JOIN file_cache_entries c ON c.principal=j.principal AND c.scope=j.file_scope
+            AND c.file_id=j.file_id AND c.relative_path=substr(j.job_id,10)||'.bin'
+            AND j.state='complete'
+         WHERE m.principal=? AND m.deployment=? AND j.kind='download'
+            AND (j.state<>'complete' OR c.relative_path IS NOT NULL)",
+    )?;
+    let mut rows = stmt.query(params![principal, namespace])?;
+    let mut retained = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let path = PathBuf::from(row.get::<_, String>(0)?);
+        let name: Option<String> = row.get(1)?;
+        if path.parent() == Some(root) && name.is_none_or(|name| path == root.join(name)) {
+            retained.insert(path);
+        }
+    }
+    let mut freed = 0u64;
+    match fs::read_dir(root) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(inaccessible)?;
+                let path = entry.path();
+                if !retained.contains(&path)
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|s| owned(s, namespace))
+                    && entry.file_type().map_err(inaccessible)?.is_file()
+                {
+                    freed = freed.saturating_add(remove(&path)?);
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(inaccessible(e)),
+    }
+    Ok(freed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn published_copy(
+        db: &Storage,
+        principal: &str,
+        scope: &str,
+        root: &Path,
+        id: i64,
+    ) -> (FileTransferJob, Measurement, String) {
+        let key = format!("{scope}-{id}-{scope}-{scope}");
+        let name = format!("{key}.bin");
+        let path = root.join(&name);
+        fs::write(&path, [1; 7]).unwrap();
+        let job = FileTransferJob {
+            job_id: format!("download:{key}"),
+            kind: "download".into(),
+            file_scope: scope.into(),
+            file_id: id,
+            upload_id: String::new(),
+            state: "complete".into(),
+            session_json: "proof".into(),
+            temp_path: path.to_str().unwrap().into(),
+            resume_offset: 7,
+            updated_at: id,
+        };
+        let facts = Measurement {
+            deployment: scope.into(),
+            incarnation: 0,
+            total: 7,
+            digest: [1; 32],
+            representation: None,
+        };
+        db.save_download(principal, &job, &facts, Some(&name))
+            .unwrap();
+        (job, facts, name)
+    }
+
+    #[test]
+    fn trim_rollback_preserves_bytes_for_all_available_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let db = Storage::open_in_memory().unwrap();
+        let p = "user:42";
+        let scope = "a".repeat(64);
+        let (_, _, first) = published_copy(&db, p, &scope, root, 1);
+        let (_, _, second) = published_copy(&db, p, &scope, root, 2);
+        let before = db.transfer_progress(p, &scope, 0, None).unwrap();
+        assert!(before.1.iter().all(|row| row.available));
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER stop_trim BEFORE DELETE ON file_cache_entries WHEN OLD.file_id=2
+                 BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+            )
+            .unwrap();
+
+        assert!(db.trim_downloads(p, &scope, 0, root, 0).is_err());
+        assert_eq!(db.transfer_progress(p, &scope, 0, None).unwrap(), before);
+        assert_eq!(fs::read(root.join(first)).unwrap(), [1; 7]);
+        assert_eq!(fs::read(root.join(second)).unwrap(), [1; 7]);
+    }
+
+    #[test]
+    fn sweep_uses_current_rows_after_another_connection_republishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("cache");
+        let open = || Storage::open(path.to_str().unwrap()).unwrap();
+        let db = open();
+        let p = "user:42";
+        let scope = "a".repeat(64);
+        let (job, facts, name) = published_copy(&db, p, &scope, root, 1);
+        let (_, _, evicted) = published_copy(&db, p, &scope, root, 2);
+        let mut conn = db.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        trim_cache_entries(&tx, p, &scope, root, 0).unwrap();
+        tx.commit().unwrap();
+        open().save_download(p, &job, &facts, Some(&name)).unwrap();
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert_eq!(sweep_downloads(&tx, p, &scope, root).unwrap(), 7);
+        tx.commit().unwrap();
+        assert!(!root.join(evicted).exists());
+        assert_eq!(fs::read(root.join(name)).unwrap(), [1; 7]);
+    }
 
     #[test]
     fn reopened_cache_sweeps_only_unlocked_viewer_copies_and_stale_prefixes() {
@@ -347,6 +494,11 @@ mod tests {
         let name = |n| format!("{scope}-{n}-{scope}-{scope}");
         let write = |path: &Path| fs::write(path, [1; 7]).unwrap();
         let path = |n| root.join(format!("{}.bin", name(n)));
+        for n in 1..=2 {
+            published_copy(&db, p, &scope, root, n);
+        }
+        let partial = root.join(format!("transfer-{}-abc123.part", name(3)));
+        write(&partial);
         let facts = Measurement {
             deployment: scope.clone(),
             incarnation: 0,
@@ -354,34 +506,19 @@ mod tests {
             digest: [1; 32],
             representation: None,
         };
-        for n in 1..=3 {
-            let active = n == 3;
-            let file = if active {
-                root.join(format!("transfer-{}-abc123.part", name(n)))
-            } else {
-                path(n)
-            };
-            write(&file);
-            let job = FileTransferJob {
-                job_id: format!("download:{}", name(n)),
-                kind: "download".into(),
-                file_scope: scope.clone(),
-                file_id: n,
-                upload_id: String::new(),
-                state: if active { "active" } else { "complete" }.into(),
-                session_json: "proof".into(),
-                temp_path: file.to_str().unwrap().into(),
-                resume_offset: 7,
-                updated_at: n,
-            };
-            db.save_download(
-                p,
-                &job,
-                &facts,
-                (!active).then_some(file.file_name().unwrap().to_str().unwrap()),
-            )
-            .unwrap();
-        }
+        let job = FileTransferJob {
+            job_id: format!("download:{}", name(3)),
+            kind: "download".into(),
+            file_scope: scope.clone(),
+            file_id: 3,
+            upload_id: String::new(),
+            state: "active".into(),
+            session_json: "proof".into(),
+            temp_path: partial.to_str().unwrap().into(),
+            resume_offset: 7,
+            updated_at: 3,
+        };
+        db.save_download(p, &job, &facts, None).unwrap();
         let held = fs::File::open(path(1)).unwrap();
         held.try_lock_shared().unwrap();
         let orphan = root.join(format!("transfer-{}-def234.part", name(4)));
@@ -392,9 +529,7 @@ mod tests {
         assert_eq!(db.trim_downloads(p, &scope, 0, root, 7).unwrap(), 21);
         assert!(!path(2).exists() && !path(5).exists() && !orphan.exists());
         assert!(path(1).exists() && foreign.exists());
-        assert!(root
-            .join(format!("transfer-{}-abc123.part", name(3)))
-            .exists());
+        assert!(partial.exists());
         drop(held);
         assert_eq!(db.trim_downloads(p, &scope, 0, root, 0).unwrap(), 7);
         assert!(db

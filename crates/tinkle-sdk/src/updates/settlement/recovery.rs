@@ -213,8 +213,9 @@ impl Requests {
         Ok((pos, guard))
     }
 
-    /// Live receipts use the same collision checks, but cannot initiate status
-    /// lookups, advance a schedule or claim a recipient pass.
+    /// Check live receipts for collisions without authorizing status lookups or
+    /// schedule progress. Storage matches submitted immediate sends (including
+    /// Dispatching) from the page identities under the settlement write lock.
     pub(super) fn check_receipts(
         db: &Storage,
         user: &str,
