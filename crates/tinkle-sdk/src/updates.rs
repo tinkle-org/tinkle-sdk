@@ -22,6 +22,7 @@ pub(super) use bots::BotSweep;
 #[path = "updates/calls.rs"]
 mod calls;
 pub(super) use calls::CallListSweep;
+pub(super) use calls::GroupSweep;
 #[cfg(test)]
 #[path = "updates/calls_tests.rs"]
 mod calls_tests;
@@ -1217,6 +1218,7 @@ impl Client {
             // The just-committed order may have introduced packs without
             // details. The sweep that ran before this poll cannot attest it.
             generation.sticker_pending.store(true, Ordering::SeqCst);
+            generation.sticker_viewers.send_replace(());
         }
         if config {
             // A successful page advances the checked local revision exactly once.

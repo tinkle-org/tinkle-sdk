@@ -114,6 +114,10 @@ impl Client {
         let body = result.and_then(|wire| disclosure(&wire, owner, kind, item, file_id));
         let Ok(body) = body else {
             // A denial is not a versioned removal, but it ends outstanding uses.
+            if let Some(g) = caller.bound_transfer_generation() {
+                g.daily_revision
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             caller.stop_publication_viewer(kind, item).await;
             return Err(unavailable());
         };
@@ -290,7 +294,7 @@ fn disclosure(
     })
 }
 
-fn validate_media(entry: &p::SocialMedia) -> Result<bool, TinkleError> {
+pub(in crate::client) fn validate_media(entry: &p::SocialMedia) -> Result<bool, TinkleError> {
     use p::social_media::Kind;
     if entry.file_id <= 0 {
         return Err(unavailable());

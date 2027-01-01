@@ -6,6 +6,7 @@ use std::sync::{atomic::Ordering::SeqCst, Arc, Mutex};
 
 #[derive(Default)]
 pub(crate) struct Supply {
+    pub(super) operation: Arc<tokio::sync::Mutex<()>>,
     latest: Mutex<Option<Arc<Coverage>>>,
     published: std::sync::atomic::AtomicU64,
     pub(crate) unavailable: std::sync::atomic::AtomicBool,

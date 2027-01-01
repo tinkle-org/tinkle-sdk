@@ -121,6 +121,23 @@ impl Fixture {
         self.held_read(LIST_UPDATES).await.send(terminal()).unwrap();
     }
 
+    async fn finish_terminal(&self, reply: Reply) {
+        // A provisional poll can commit the token while local discovery is
+        // still busy. Only the held reply may advance it. A subsequent
+        // confirmation must start at that exact token and merely echo it.
+        let count = {
+            let mut plan = self.plan.lock().unwrap();
+            assert!(plan.hold_poll && plan.page.is_none());
+            assert_eq!(plan.polls.last().unwrap(), b"cut");
+            plan.hold_poll = false;
+            plan.polls.len()
+        };
+        reply.send(terminal()).unwrap();
+        self.wait(b"filtered", 0, Status::CaughtUp).await;
+        let plan = self.plan.lock().unwrap();
+        assert!(plan.polls[count..].iter().all(|after| after == b"filtered"));
+    }
+
     fn present(&self, query: &str) -> bool {
         self.sql.query_row(query, [], |r| r.get(0)).unwrap()
     }
@@ -134,8 +151,9 @@ impl Fixture {
         })
         .await
         .unwrap();
-        self.terminal_poll().await;
-        self.wait(b"filtered", 0, Status::CaughtUp).await;
+        self.client.request_sync(42).await.unwrap();
+        let current = self.held_read(LIST_UPDATES).await;
+        self.finish_terminal(current).await;
         assert_eq!(self.plan.lock().unwrap().cuts, 1);
     }
 }
@@ -742,8 +760,8 @@ async fn held_account_commit(change: Option<Change>) {
     stale.send(terminal()).unwrap();
     f.blocked(b"cut", 0).await;
     f.client.request_sync(42).await.unwrap();
-    f.held_read(LIST_UPDATES).await.send(terminal()).unwrap();
-    f.wait(b"filtered", 0, Status::CaughtUp).await;
+    let current = f.held_read(LIST_UPDATES).await;
+    f.finish_terminal(current).await;
     assert_eq!(f.plan.lock().unwrap().cuts, 1);
     f.stop().await;
 }
@@ -816,8 +834,7 @@ async fn newer_action_hint_fences_a_held_terminal_poll() {
     drop(gate);
     f.blocked(b"cut", 0).await;
     let retry = f.held_read(LIST_UPDATES).await;
-    retry.send(terminal()).unwrap();
-    f.wait(b"filtered", 0, Status::CaughtUp).await;
+    f.finish_terminal(retry).await;
     f.stop().await;
 }
 
@@ -986,7 +1003,6 @@ async fn non_broad_terminal_requires_current_session_and_help_evidence() {
     f.client.request_sync(42).await.unwrap();
     let current = f.held_read(LIST_UPDATES).await;
     assert_eq!(f.row().1, service(311));
-    current.send(terminal()).unwrap();
-    f.wait(b"filtered", 0, Status::CaughtUp).await;
+    f.finish_terminal(current).await;
     f.stop().await;
 }

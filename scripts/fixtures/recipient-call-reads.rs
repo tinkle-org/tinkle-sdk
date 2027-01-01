@@ -75,6 +75,25 @@ mod call_reads {
                 }
                 .encode_to_vec()
             }
+            calls::LIST_GROUP_CALLS => {
+                // The visible dialog is room 7. The independently disclosed
+                // scheduled call with ID 7 belongs to room 3.
+                check(
+                    p::ListGroupCallsRequest {
+                        target: Some(p::RoomQueryTarget {
+                            room: Some(p::room_query_target::Room::ChatId(7)),
+                        }),
+                        page_size: 100,
+                        page_token: String::new(),
+                    }
+                    .encode_to_vec(),
+                );
+                p::ListGroupCallsResponse {
+                    revision: 1,
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            }
             calls::LIST_GROUP_CALL_PARTICIPANTS => {
                 check(
                     p::ListGroupCallParticipantsRequest {
@@ -158,7 +177,7 @@ mod call_reads {
     }
 
     pub(super) async fn verify(client: &Client, db: &rusqlite::Connection, reads: &[String]) {
-        let allowed = [
+        let mut allowed = vec![
             calls::GET_CALL,
             calls::GET_GROUP_CALL,
             calls::LIST_GROUP_CALL_PARTICIPANTS,
@@ -167,6 +186,19 @@ mod call_reads {
             calls::LIST_CALL_HISTORY,
             calls::LIST_ACTIVE_CALLS,
         ];
+        let dialog: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM visible_dialog_heads
+                 WHERE principal='user:42' AND kind='room' AND peer_id=7)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if dialog {
+            allowed.push(calls::LIST_GROUP_CALLS);
+            let directory = client.local_room_calls(7, false).await.unwrap();
+            assert!(directory.calls.unwrap().is_empty());
+        }
         assert!(reads
             .iter()
             .filter(|m| m.starts_with("/tinkle.v1.CallsService/"))

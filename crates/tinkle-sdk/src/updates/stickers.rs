@@ -3,7 +3,13 @@ use super::*;
 use crate::service_catalog::mutation_response::exact_fields;
 use p::update::Change;
 use tinkle_sdk_schema::methods::stickersservice as rpc;
+use tinkle_sdk_storage::updates::StickerCollectionRead;
 use tinkle_sdk_storage::updates::{StickerDiscovery, StickerRefresh};
+
+#[path = "stickers/lists.rs"]
+mod lists;
+#[path = "stickers/requests.rs"]
+mod requests;
 
 #[derive(Default, PartialEq)]
 pub(super) struct Requests {
@@ -185,7 +191,14 @@ impl Requests {
                     count,
                 )
                 .await?;
+            let missing_pin = response.assets.len() < query.references.len();
             match_assets(views, query, response.assets)?;
+            if missing_pin {
+                // A missing head does not withdraw an independently granted pin.
+                if let Some(generation) = client.bound_transfer_generation() {
+                    generation.sticker_viewers.send_replace(());
+                }
+            }
         }
         if self.recent {
             let response: p::GetRecentStickersResponse = reader
@@ -224,6 +237,9 @@ pub(in crate::client::cloud) struct StickerSweep {
     serial: i64,
     after_pack: i64,
     after_asset: (i64, u64),
+    after_head: i64,
+    lists: lists::PackLists,
+    settled: bool,
 }
 
 impl StickerSweep {
@@ -236,6 +252,9 @@ impl StickerSweep {
             serial: 0,
             after_pack: 0,
             after_asset: (0, 0),
+            after_head: 0,
+            lists: Default::default(),
+            settled: false,
         }
     }
 
@@ -269,22 +288,52 @@ impl StickerSweep {
         let serial = self.serial;
         let mut pack = self.after_pack;
         let mut asset = self.after_asset;
+        let mut head = self.after_head;
+        let mut unsupported = 0;
         let read = async {
             let pos = client.position(pass).await?;
             if refresh || hints != self.hints || pos.sticker_serial() != serial {
                 pack = 0;
                 asset = (0, 0);
+                self.lists = lists::PackLists::default();
+                self.settled = false;
+                head = 0;
+            } else if self.settled && !generation.sticker_pending.load(Ordering::SeqCst) {
+                // An explicit lookup already validated its own result. Do not use an
+                // idle turn to fetch the result again or expand search previews.
+                return Ok((serial, true));
             }
             let cursor = (pack, asset);
-            let (pos, views, next) = client
+            let heads_after = head;
+            let (pos, mut views, next) = client
                 .cloud_db(move |db| {
                     let (views, next) =
                         pos.sticker_discovery_after(db, account, refresh, cursor.0, cursor.1)?;
+                    let next = if matches!(next, StickerDiscovery::Complete) {
+                        let ids = views.owned_heads_after(db, heads_after)?;
+                        if ids.is_empty() {
+                            next
+                        } else {
+                            StickerDiscovery::Heads(ids)
+                        }
+                    } else {
+                        next
+                    };
                     Ok((pos, views, next))
                 })
                 .await?;
+            // Finish discovery before hydrating detail and exact pins. Otherwise each
+            // new collection would force a second read of previously visited assets.
+            let blocked = generation.unavailable_pack_lists.load(Ordering::SeqCst);
+            let collection = self.lists.next(blocked);
+            let next = if collection.is_some() && !matches!(next, StickerDiscovery::Collections) {
+                StickerDiscovery::Complete
+            } else {
+                next
+            };
             let query = match next {
                 StickerDiscovery::Collections => {
+                    head = 0;
                     pack = 0;
                     asset = (0, 0);
                     Requests {
@@ -312,7 +361,39 @@ impl StickerSweep {
                         ..Default::default()
                     }
                 }
-                StickerDiscovery::Complete => return Ok((pos.sticker_serial(), true)),
+                StickerDiscovery::Heads(heads) => {
+                    head = *heads.last().ok_or_else(invalid)?;
+                    Requests {
+                        heads,
+                        ..Default::default()
+                    }
+                }
+                StickerDiscovery::Complete => {
+                    let Some(collection) = collection else {
+                        return Ok((pos.sticker_serial(), true));
+                    };
+                    match self.lists.page(client, collection).await {
+                        Ok(Some(list)) => {
+                            views.collection = Some(list);
+                        }
+                        Ok(None) => return Ok((serial, false)),
+                        Err(error) if error.code() == crate::ErrorCode::Unimplemented => {
+                            unsupported = lists::bit(collection);
+                            views.collection = Some(StickerCollectionRead::Unavailable(collection));
+                        }
+                        Err(error) => {
+                            if client.session_state.denied() {
+                                client
+                                    .withdraw_denied_read(owner, move |db, current| {
+                                        views.withdraw_catalog(db, current)
+                                    })
+                                    .await?;
+                            }
+                            return Err(error);
+                        }
+                    }
+                    Requests::default()
+                }
             };
             let views = query.fetch(client, owner, views).await?;
             let caller = client.background_clone();
@@ -337,9 +418,15 @@ impl StickerSweep {
         };
         match timeout(PAGE_TIME, read).await {
             Ok(Ok((serial, complete))) => {
+                if unsupported != 0 {
+                    generation
+                        .unavailable_pack_lists
+                        .fetch_or(unsupported, Ordering::SeqCst);
+                }
                 self.serial = serial;
                 self.after_pack = pack;
                 self.after_asset = asset;
+                self.after_head = head;
                 self.epoch = epoch;
                 self.hints = hints;
                 self.refresh = false;
@@ -348,8 +435,16 @@ impl StickerSweep {
                     && generation.sticker_catalog.load(Ordering::SeqCst) == epoch
                     && manager.action_hint_revision() == hints
                 {
+                    if self
+                        .lists
+                        .next(generation.unavailable_pack_lists.load(Ordering::SeqCst))
+                        .is_some()
+                    {
+                        return Ok(Status::CatchingUp);
+                    }
                     generation.sticker_confirmed.store(epoch, Ordering::SeqCst);
                     generation.sticker_pending.store(false, Ordering::SeqCst);
+                    self.settled = true;
                     return Ok(Status::CaughtUp);
                 }
                 Ok(Status::CatchingUp)

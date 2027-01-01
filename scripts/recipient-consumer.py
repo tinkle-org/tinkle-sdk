@@ -116,7 +116,7 @@ pub(super) async fn probe_raw() {
         ("calls_tests", "callsservice as rpc", "empty_lists"),
         ("stickers_tests", "stickersservice as rpc", "empty_library"),
         ("configuration_tests/daily_tray", "socialservice as rpc", "empty_tray"),
-        ("configuration_tests", None, "empty_foreground_reply"),
+        ("configuration_tests", "helpservice as h", "empty_foreground_reply"),
     ]:
         path = src / f"updates/{module}.rs"
         name = "tray_fixture" if module == "configuration_tests/daily_tray" else path.stem

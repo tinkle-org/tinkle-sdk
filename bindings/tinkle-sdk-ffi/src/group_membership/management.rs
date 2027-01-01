@@ -1,5 +1,5 @@
 //! Typed confirmation boundary. Foreign callers neither generate keys nor resupply retry args.
-use super::GroupMembershipCoordinator;
+use super::{worker, GroupMembershipCoordinator};
 use crate::FfiError;
 use std::sync::Arc;
 use tinkle_sdk::group_membership::management::{Command, LegacyCheck, Management, Outcome};
@@ -60,7 +60,7 @@ impl From<Outcome> for GroupManagementOutcome {
 }
 /// Confirmation is bound to the version inspected through this handle.
 #[derive(uniffi::Object)]
-pub struct GroupManagement(Management);
+pub struct GroupManagement(Arc<Management>);
 
 #[uniffi::export(async_runtime = "tokio")]
 impl GroupMembershipCoordinator {
@@ -81,13 +81,38 @@ impl GroupMembershipCoordinator {
                 }
             }
         };
-        Ok(Arc::new(GroupManagement(
+        Ok(Arc::new(GroupManagement(Arc::new(
             self.0.management(room_id, channel, check).await?,
-        )))
+        ))))
     }
 }
 #[uniffi::export(async_runtime = "tokio")]
 impl GroupManagement {
+    pub async fn invite_batch(
+        &self,
+        call_id: i64,
+        revision: u64,
+        slots: Vec<GroupLegacyCheck>,
+    ) -> Result<Vec<i64>, FfiError> {
+        let checks = slots
+            .into_iter()
+            .map(|v| match v {
+                GroupLegacyCheck::RoomAndInviteSlotsEmpty { call_id, user_id } => {
+                    LegacyCheck::RoomAndInviteSlotsEmpty {
+                        call: call_id,
+                        user: user_id,
+                    }
+                }
+                _ => LegacyCheck::Unknown,
+            })
+            .collect();
+        let sheet = self.0.clone();
+        worker(async move { sheet.invite_batch(call_id, revision, checks).await }).await
+    }
+    pub async fn recover_invitations(&self) -> Result<Vec<i64>, FfiError> {
+        let sheet = self.0.clone();
+        worker(async move { sheet.recover_invitations().await }).await
+    }
     pub fn has_pending_request(&self) -> bool {
         self.0.pending()
     }
@@ -120,12 +145,16 @@ impl GroupManagement {
                 revision,
             },
         };
-        Ok(self.0.confirm(cmd).await?.into())
+        let sheet = self.0.clone();
+        Ok(worker(async move { sheet.confirm(cmd).await })
+            .await?
+            .into())
     }
     /// Explicit recovery only, never an automatic retry.
     /// A pending End only queries its original call. Until a matching newer Ended
     /// snapshot is read, evidence stays pending and no second End is permitted.
     pub async fn recover_request(&self) -> Result<GroupManagementOutcome, FfiError> {
-        Ok(self.0.recover().await?.into())
+        let sheet = self.0.clone();
+        Ok(worker(async move { sheet.recover().await }).await?.into())
     }
 }

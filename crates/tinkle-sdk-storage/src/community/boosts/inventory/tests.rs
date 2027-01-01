@@ -337,7 +337,8 @@ fn migration_never_infers_inventory_from_a_pending_command_or_repairs_lost_floor
              DROP TRIGGER boost_inventory_clear_update;
              DROP TRIGGER boost_inventory_reset_insert;
              DROP TRIGGER boost_inventory_reset_update;
-             DROP TABLE boost_inventory_v1;",
+             DROP TABLE boost_inventory_v1;
+             UPDATE meta SET value='16' WHERE key='schema_version';",
         )
         .unwrap();
     drop(db);

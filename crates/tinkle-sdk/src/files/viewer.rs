@@ -375,6 +375,7 @@ pub struct MediaLease {
     size: u64,
     expires: Instant,
     publication_deadline: Option<Instant>,
+    sticker_access: Option<tokio::sync::watch::Receiver<()>>,
     file: Mutex<Option<Arc<DiskArtifact>>>,
     access: tokio::sync::Mutex<Access>,
     claimed: AtomicBool,
@@ -395,6 +396,10 @@ impl MediaLease {
     }
     pub fn is_current(&self) -> bool {
         !self.retired.is_cancelled()
+            && self
+                .sticker_access
+                .as_ref()
+                .is_none_or(|w| !w.has_changed().unwrap_or(true))
             && self.publication_deadline.is_none_or(|t| Instant::now() < t)
             && (self.waiting.load(Ordering::Acquire) || Instant::now() < self.expires)
     }
@@ -410,7 +415,7 @@ impl MediaLease {
     /// Only a protected renderer may receive this path. Never forward it to application code.
     pub async fn claim(&self, uri: &str) -> Result<PathBuf, TinkleError> {
         if self.uri != uri
-            || self.retired.is_cancelled()
+            || !self.is_current()
             || Instant::now() >= self.expires
             || self.claimed.swap(true, Ordering::AcqRel)
         {
@@ -434,7 +439,7 @@ impl MediaLease {
         })
         .await?;
         access.check().await?;
-        if self.retired.is_cancelled() || Instant::now() >= self.expires {
+        if !self.is_current() || Instant::now() >= self.expires {
             return Err(unavailable());
         }
         guard.0 = None;
@@ -457,6 +462,26 @@ impl MediaLease {
         let mut wake = db.chat_wakes();
         let mut closed = caller.read_scope_closed.subscribe();
         let generation = access.scope.generation.clone();
+        let revoked = access.scope.authority.revoked();
+        let replaced = caller.retirement.source_changed();
+        // Non-message images also depend on read demand that can change
+        // before a database commit. Arm every signal before checking its floor.
+        let image = matches!(
+            access.reference,
+            MediaReference::ProfilePhoto { .. }
+                | MediaReference::RoomPhoto { .. }
+                | MediaReference::Sticker { .. }
+        );
+        let [mut directory, mut settings] = generation.account_updates.read_wakes();
+        let mut catalog = generation.sticker_viewers.subscribe();
+        let mut actions = tokio::select! {
+            _ = self.retired.cancelled() => return Ok(()),
+            _ = generation.closed.cancelled() => return Ok(()),
+            result = caller.live_mgr() => match result {
+                Ok(manager) => manager.action_wakes(),
+                Err(_) => return Ok(()),
+            }
+        };
         loop {
             wake.borrow_and_update();
             tokio::select! {biased;
@@ -466,6 +491,8 @@ impl MediaLease {
             tokio::select! {
                 _=self.retired.cancelled()=>return Ok(()),
                 _=gone.cancelled()=>return Ok(()),
+                _=revoked.cancelled()=>return Ok(()),
+                _=replaced.cancelled()=>return Ok(()),
                 _=generation.closed.cancelled()=>return Ok(()),
                 _=closed.changed()=>return Ok(()),
                 _=async {match access.publication.as_mut(){
@@ -473,7 +500,10 @@ impl MediaLease {
                     None=>std::future::pending().await,
                 }}=>return Ok(()),
                 _=wake.changed()=>{},
-                _=tokio::time::sleep(Duration::from_millis(250))=>{},
+                _=directory.changed(), if image=>{},
+                _=settings.changed(), if image=>{},
+                _=catalog.changed(), if image=>{},
+                _=actions.changed(), if image=>{},
             }
         }
     }
@@ -533,7 +563,11 @@ impl Client {
         // Arm before even capturing the transfer scope. The item's exact proof
         // checks delivery; this signal also interrupts held ranges and protects
         // the interval before the renderer registers its waiter.
-        let closed = self.session_generation()?.closed.clone();
+        let generation = self.session_generation()?;
+        let closed = generation.closed.clone();
+        let sticker_access = matches!(reference, MediaReference::Sticker { .. })
+            .then(|| generation.sticker_viewers.subscribe());
+        let changes = sticker_access.clone();
         let watch = match reference {
             MediaReference::Daily { daily_id, .. } => {
                 Some(self.watch_publication_invalidation(owner, Kind::Daily, daily_id)?)
@@ -548,10 +582,20 @@ impl Client {
             if let Some(signal) = watch {
                 signal.await;
             } else if let Some(auth) = auth {
-                while let Some(state) = auth.next().await {
-                    if state.authorization != crate::SessionAuthorization::Active {
-                        break;
+                let retired = async {
+                    while let Some(state) = auth.next().await {
+                        if state.authorization != crate::SessionAuthorization::Active {
+                            break;
+                        }
                     }
+                };
+                if let Some(mut changes) = changes {
+                    tokio::select! {
+                        _ = retired => {},
+                        _ = changes.changed() => {},
+                    }
+                } else {
+                    retired.await;
                 }
             }
         });
@@ -583,6 +627,7 @@ impl Client {
             size: file.size,
             expires,
             publication_deadline,
+            sticker_access,
             file: Mutex::new(Some(file)),
             access: tokio::sync::Mutex::new(access),
             retired: CancelToken::new(),

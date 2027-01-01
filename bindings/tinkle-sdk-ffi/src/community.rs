@@ -19,6 +19,13 @@ pub enum BoostSelection {
     Release,
 }
 #[derive(uniffi::Record)]
+pub struct LocalBoostChange {
+    pub revision: i64,
+    pub owner_revision: Option<u64>,
+    pub group_id: Option<i64>,
+    pub channel_id: Option<i64>,
+}
+#[derive(uniffi::Record)]
 pub struct PublicationPolicy {
     pub mode: i32,
     pub user_ids: Vec<i64>,
@@ -71,6 +78,41 @@ impl TinkleClient {
             .await?;
         Ok(CreatedGroup { id, title, missing })
     }
+    pub async fn local_boost_change(&self) -> Result<LocalBoostChange, crate::FfiError> {
+        use tinkle_sdk::chats::BoostRoom;
+        let change = self.core_client().local_boost_change().await?;
+        let (group_id, channel_id) = match change.pending.and_then(|item| item.destination) {
+            Some(BoostRoom::Group(id)) => (Some(id), None),
+            Some(BoostRoom::Channel(id)) => (None, Some(id)),
+            None => (None, None),
+        };
+        Ok(LocalBoostChange {
+            revision: change.revision,
+            owner_revision: change.pending.map(|item| item.owner_revision),
+            group_id,
+            channel_id,
+        })
+    }
+
+    pub async fn submit_boost_assignment(
+        &self,
+        owner: i64,
+        owner_revision: u64,
+        selection: BoostSelection,
+        retry: bool,
+    ) -> Result<(), FfiSendError> {
+        use tinkle_sdk::chats::BoostRoom;
+        let destination = match selection {
+            BoostSelection::Group { id } => Some(BoostRoom::Group(id)),
+            BoostSelection::Channel { id } => Some(BoostRoom::Channel(id)),
+            BoostSelection::Release => None,
+        };
+        Ok(self
+            .core_client()
+            .submit_boost_assignment(owner, owner_revision, destination, retry)
+            .await?)
+    }
+
     pub async fn change_boost_assignment(
         &self,
         owner: i64,

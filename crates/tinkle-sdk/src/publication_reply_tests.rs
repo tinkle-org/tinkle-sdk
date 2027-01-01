@@ -349,6 +349,26 @@ async fn exercise(kind: Kind, case: Case) {
     assert!(calls.is_empty());
     client.close().await;
     host.close().await;
+    if case == Case::WriteFailed {
+        drop(db);
+        drop(client);
+        let (client, host, calls) = scripted(&dir).await;
+        let draft = client.local_publication_draft(42, kind).await.unwrap();
+        assert!(draft.snapshot.pending && draft.snapshot.receipt.is_none());
+        assert_eq!(draft.snapshot.items, slot.items);
+        assert_eq!(
+            client
+                .sqlite_storage()
+                .unwrap()
+                .publication_slot("user:42", &namespace, kind as i32)
+                .unwrap()
+                .unwrap(),
+            before_reply
+        );
+        assert!(calls.is_empty());
+        client.close().await;
+        host.close().await;
+    }
 }
 
 #[tokio::test]
@@ -544,6 +564,21 @@ async fn failed_freeze_keeps_the_draft_without_dispatch() {
             .into_iter()
             .map(|i| i.source.unwrap())
             .eq(prepared_media(kind, media).unwrap()));
+    }
+    assert!(calls.is_empty());
+    client.close().await;
+    host.close().await;
+    drop(client);
+    let (client, host, calls) = scripted(&dir).await;
+    for kind in [Kind::Daily, Kind::Post] {
+        let draft = client.local_publication_draft(42, kind).await.unwrap();
+        assert!(!draft.snapshot.pending && draft.snapshot.receipt.is_none());
+        assert!(matches!(
+            client
+                .change_publication_draft(42, kind, draft.basis, DraftChange::Retry)
+                .await,
+            Err(E::NotFound)
+        ));
     }
     assert!(calls.is_empty());
     client.close().await;

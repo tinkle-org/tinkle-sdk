@@ -8,8 +8,7 @@ use syntra_core::{
 use tinkle_sdk_schema::methods::{accountservice, authservice, connectionservice, helpservice};
 use tokio::{net::TcpListener, sync::oneshot};
 
-#[path = "../tests/support/push_enrollment.rs"]
-mod enrollment;
+use crate::push_enrollment as enrollment;
 
 struct Keys;
 impl secure_channel::KeyStore for Keys {
@@ -41,14 +40,26 @@ async fn disposition(listener: &TcpListener) -> syntra_net::tcp::HostHandle {
 }
 
 async fn accept(listener: &TcpListener, reads: Reads) -> syntra_net::tcp::HostHandle {
+    accept_with_catalog(listener, reads, None).await
+}
+
+async fn accept_with_catalog(
+    listener: &TcpListener,
+    reads: Reads,
+    catalog: Option<Reads>,
+) -> syntra_net::tcp::HostHandle {
     let mut security = support::server_security();
     security.mode = secure_channel::Mode::Returning;
     security.store = Some(Arc::new(Keys));
     support::accept_with_security(listener.accept().await.unwrap().0, security, move |r, _| {
         let reads = reads.clone();
+        let catalog = catalog.clone();
         async move {
             use tinkle_sdk_schema::methods::{contactsservice, stickersservice, usersservice};
             let outcome = match r.method.as_str() {
+                tinkle_sdk_schema::methods::socialservice::LIST_DAILY_ARCHIVE
+                | tinkle_sdk_schema::methods::socialservice::LIST_POST_FEED
+                | tinkle_sdk_schema::methods::socialservice::LIST_POSTS => Outcome::Payload(vec![]),
                 tinkle_sdk_schema::methods::socialservice::LIST_DAILY_FEED => {
                     let request = p::ListDailyFeedRequest::decode(&*r.payload).unwrap();
                     assert_eq!((request.page_size, request.page_token), (Some(100), None));
@@ -73,6 +84,16 @@ async fn accept(listener: &TcpListener, reads: Reads) -> syntra_net::tcp::HostHa
                     reads.try_send(answer).unwrap();
                     let _ = held.await;
                     Outcome::Payload(vec![])
+                }
+                stickersservice::GET_OWNED_PACKS => {
+                    let empty = crate::client::cloud::empty_foreground_reply(&r.method, &r.payload)
+                        .expect("owned pack discovery");
+                    if let Some(gate) = catalog {
+                        let (answer, held) = oneshot::channel();
+                        gate.try_send(answer).unwrap();
+                        let _ = held.await;
+                    }
+                    Outcome::Payload(empty)
                 }
                 accountservice::GET_SESSIONS
                 | accountservice::GET_PRIVACY
@@ -170,12 +191,20 @@ async fn sync_status_survives_delayed_loss_observation_but_not_denial() {
             c.retirement.observation(),
             crate::EnrollmentObservation::Unknown
         );
-        let resumed = accept(&listener, tx).await;
+        let (catalog, mut packs) = mpsc::channel(1);
+        let resumed = accept_with_catalog(&listener, tx, Some(catalog)).await;
         let page = reads.recv().await.unwrap();
         assert_eq!(pending.await.unwrap(), Some(Status::Scanning));
         assert_eq!(id, c.sup_state.lock().await.handle.as_ref().unwrap().id());
         page.send(()).unwrap();
+        // Dialog completion alone cannot attest the resumed catalog. Keep
+        // the page pending through delivery of the intermediate status.
+        let owned = packs.recv().await.unwrap();
+        assert_eq!(status.next().await.unwrap(), Some(Status::CatchingUp));
+        assert_eq!(c.cloud_sync_status().await, Status::CatchingUp);
+        owned.send(()).unwrap();
         assert_eq!(status.next().await.unwrap(), Some(Status::CaughtUp));
+        assert!(reads.is_empty() && packs.is_empty());
 
         let delay = c.retirement.hold_observation().await;
         let error = c

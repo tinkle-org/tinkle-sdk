@@ -1,5 +1,5 @@
-//! Direct commands capture verified Returning authority and one live socket. Durable state
-//! contains only a canonical StartCall request OR a selected id, never TURN/SDP/ICE.
+//! Direct commands capture verified Returning authority and one live socket. SQLite retains
+//! dial or selection and unresolved terminal observations, never TURN/SDP/ICE.
 use crate::{sending::Scope, Client, TinkleError};
 use prost::Message;
 use std::{
@@ -18,6 +18,7 @@ pub(crate) enum EndpointState {
     Dial { peer: i64, media: i32 },
     Answer(p::Call, p::CallSession),
     Installed(p::Call, p::CallSession),
+    Restarting(p::Call, u64, Option<p::CallSession>),
     Ended,
 }
 
@@ -222,8 +223,20 @@ impl Commands {
     /// Accept a current incoming invitation once. A shared active snapshot alone
     /// cannot identify the winning device after an ambiguous reply.
     pub async fn answer(&self, id: i64) -> Result<(), TinkleError> {
+        self.check_active()?;
+        self.answer_invitation(id).await?;
+        self.check_active()
+    }
+    async fn answer_invitation(&self, id: i64) -> Result<(), TinkleError> {
         if id <= 0 {
             return Err(invalid());
+        }
+        let socket = self.client.bound_send_generation().ok_or_else(conflict)?;
+        let _guard = socket.direct_terminal.lock().await;
+        let initial = self.row().await?;
+        self.check_active()?;
+        if initial.dial.is_some() || initial.selected.is_some_and(|other| other != id) {
+            return Err(conflict());
         }
         let api = self.client.calls();
         let get = || {
@@ -231,7 +244,7 @@ impl Commands {
                 selector: Some(p::get_call_request::Selector::CallId(id)),
             })
         };
-        let call = get().await?.call.ok_or_else(invalid)?;
+        let call = self.while_active(get()).await?.call.ok_or_else(invalid)?;
         if !valid_call_identity(&call, self.owner)
             || call.call_id != id
             || call.callee_id != self.owner
@@ -239,16 +252,32 @@ impl Commands {
         {
             return Err(invalid());
         }
-        self.check_mode(call.requested_media).await?;
-        if !control::live_invitation(&call)? {
-            return Err(invalid());
-        }
-        api.acknowledge_incoming_call(p::AcknowledgeIncomingCallRequest { call_id: id })
+        self.while_active(self.check_mode(call.requested_media))
             .await?;
         if !control::live_invitation(&call)? {
             return Err(invalid());
         }
-        let revision = self.select_revision(id).await?;
+        self.while_active(
+            api.acknowledge_incoming_call(p::AcknowledgeIncomingCallRequest { call_id: id }),
+        )
+        .await?;
+        if !control::live_invitation(&call)? {
+            return Err(invalid());
+        }
+        let revision = if initial.selected.is_some() {
+            if self.row().await?.revision != initial.revision {
+                return Err(conflict());
+            }
+            initial.revision
+        } else {
+            self.replace(initial.revision, None, Some(id)).await?;
+            initial.revision.checked_add(1).ok_or_else(conflict)?
+        };
+        if !control::live_invitation(&call)? {
+            self.release_revision(revision).await?;
+            return Err(invalid());
+        }
+        self.check_active()?;
         let session = match api
             .accept_call(p::AcceptCallRequest {
                 call_id: id,
@@ -257,8 +286,19 @@ impl Commands {
             .await
         {
             Ok(r) => r.session.ok_or_else(invalid)?,
+            Err(e)
+                if matches!(
+                    e.code(),
+                    ErrorCode::PermissionDenied | ErrorCode::Unauthenticated
+                ) =>
+            {
+                // A denial withdraws authorization. Clear only this selection, never
+                // issue another read on the denied generation.
+                self.release_revision(revision).await?;
+                return Err(e);
+            }
             Err(e) => {
-                let row = get().await?.call.ok_or_else(invalid)?;
+                let row = self.while_active(get()).await?.call.ok_or_else(invalid)?;
                 if !valid_call_identity(&row, self.owner) || !follows(&call, &row) {
                     return Err(invalid());
                 }
@@ -266,7 +306,7 @@ impl Commands {
                     row.state,
                     Some(p::call::State::Connecting(_) | p::call::State::Active(_))
                 ) {
-                    self.replace(revision, None, None).await?;
+                    self.release_revision(revision).await?;
                     return Err(e);
                 }
                 if matches!(
@@ -274,13 +314,26 @@ impl Commands {
                     TinkleError::Syntra(syntra_core::SyntraError::Rpc { .. })
                 ) && !e.is_unknown_outcome()
                 {
+                    self.release_revision(revision).await?;
                     return Err(e);
                 }
                 // Only the private read can distinguish a winning accept from a sibling win.
                 control::check_endpoint_lifetime(&row)?;
-                let r = api
+                let r = match api
                     .get_call_connection(p::GetCallConnectionRequest { call_id: id })
-                    .await?;
+                    .await
+                {
+                    Err(error)
+                        if matches!(
+                            error.code(),
+                            ErrorCode::PermissionDenied | ErrorCode::NotFound
+                        ) =>
+                    {
+                        self.release_revision(revision).await?;
+                        return Err(error);
+                    }
+                    result => result?,
+                };
                 let connection = r.connection.ok_or_else(invalid)?;
                 control::check_endpoint_lifetime(&row)?;
                 check_relays(&connection)?;
@@ -377,9 +430,10 @@ impl Commands {
         self.store
             .store(move |db, p, d| {
                 db.replace_direct_intent(p, d, revision, None, None)?;
-                socket
+                let prior = socket
                     .direct_peer
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                socket.call_visibility.retire_direct_peer(prior);
                 if let Ok(mut fresh) = socket.fresh_direct_call.lock() {
                     if fresh.as_ref().is_some_and(|(_, r, _)| *r <= revision) {
                         *fresh = None;
@@ -435,6 +489,9 @@ impl Commands {
     }
     /// Persist a new dial before dispatch. A pending dial permits lookup, not reissue.
     pub async fn start(&self, peer: i64, video: bool) -> Result<i64, TinkleError> {
+        self.while_active(self.dial(peer, video)).await
+    }
+    async fn dial(&self, peer: i64, video: bool) -> Result<i64, TinkleError> {
         let row = self.row().await?;
         let mode = if video { 2 } else { 1 };
         if peer <= 0 || peer == self.owner || row.selected.is_some() {

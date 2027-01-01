@@ -254,6 +254,13 @@ impl LiveAccess {
         if Storage::cache_incarnation(&tx, principal)? != incarnation {
             return Err(CacheScopeChanged);
         }
+        if batch.all {
+            crate::call_lists::groups::withdraw(&tx, principal, deployment)?;
+        } else {
+            for &id in &batch.groups {
+                crate::call_lists::groups::withdraw_call(&tx, principal, deployment, id)?;
+            }
+        }
         if (batch.all || !batch.groups.is_empty()) && tx.table_exists(None, "recipient_calls_v1")? {
             let chunks = tx.table_exists(None, "recipient_call_chunks_v1")?;
             if batch.all {
@@ -411,6 +418,13 @@ impl Position {
         let p = &self.pass.principal;
         let d = &self.deployment;
         let unchanged = Storage::dialog_scope_tx(&tx, p)? == self.proof;
+        for scope in &scopes {
+            match scope {
+                Scope::Group(id) => crate::call_lists::groups::withdraw_call(&tx, p, d, *id)?,
+                Scope::Inbox => crate::call_lists::groups::withdraw_call(&tx, p, d, 0)?,
+                _ => {}
+            }
+        }
         let original = display_version(&tx, p, d)?;
         crate::call_lists::withdraw_tx(
             &tx,
@@ -824,7 +838,7 @@ impl Position {
             .ok_or(CacheScopeChanged)?;
         let mut seen = std::collections::HashSet::new();
         if batch.history_ends.is_some()
-            || ids.len() > 1000
+            || ids.len() > 3100
             || ids.len() > history.value as usize
             || ids.iter().any(|&id| id <= 0 || !seen.insert(id))
         {
@@ -907,6 +921,14 @@ impl Batch {
         }
         let (family, parent) = f.scope.key()?;
         let (kind, item) = f.resource.key(family)?;
+        if family == 2 {
+            crate::call_lists::groups::observe_recipient(
+                tx,
+                &pos.pass.principal,
+                &pos.deployment,
+                f,
+            )?;
+        }
         if family == 1 && kind == 1 {
             crate::call_lists::floors::observe_recipient(
                 tx,

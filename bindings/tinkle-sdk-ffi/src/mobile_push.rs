@@ -44,6 +44,10 @@ pub struct PushRoute {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl TinkleClient {
+    pub async fn check_push_owner(&self, owner: i64) -> Result<(), FfiError> {
+        Ok(self.core_client().check_push_owner(owner).await?)
+    }
+
     pub async fn capture_push(
         &self,
         payload: Vec<u8>,
@@ -77,6 +81,18 @@ impl TinkleClient {
                 title: r.title,
             }))
     }
+    pub async fn take_push_notice(
+        &self,
+        owner: i64,
+        hint: Arc<PushHint>,
+        platform: Arc<dyn PushPlatform>,
+    ) -> Result<bool, FfiError> {
+        Ok(self
+            .core_client()
+            .take_push_notice(owner, &hint.0, &Platform(platform))
+            .await?)
+    }
+
     pub async fn wake_push(
         &self,
         owner: i64,

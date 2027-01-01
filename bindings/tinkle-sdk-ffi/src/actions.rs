@@ -342,6 +342,18 @@ pub(crate) mod tests {
     }
 
     fn sqlite_client(port: u16, trust: &tinkle_sdk::ServerTrust) -> Arc<TinkleClient> {
+        stored_client(
+            port,
+            trust,
+            crate::sqlite::SqliteStorage::open_in_memory().unwrap(),
+        )
+    }
+
+    fn stored_client(
+        port: u16,
+        trust: &tinkle_sdk::ServerTrust,
+        storage: Arc<crate::sqlite::SqliteStorage>,
+    ) -> Arc<TinkleClient> {
         TinkleClient::new_sqlite(
             crate::ClientConfigFfi {
                 host: "127.0.0.1".into(),
@@ -369,7 +381,7 @@ pub(crate) mod tests {
                 scope: trust.scope.clone(),
             })
             .unwrap(),
-            crate::sqlite::SqliteStorage::open_in_memory().unwrap(),
+            storage,
         )
         .unwrap()
     }

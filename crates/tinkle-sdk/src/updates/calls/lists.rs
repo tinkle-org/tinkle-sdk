@@ -16,9 +16,17 @@ impl Reader<'_> {
         &mut self,
         mut page: p::ListCallHistoryResponse,
     ) -> Result<p::ListCallHistoryResponse, TinkleError> {
+        let watch = self
+            .client
+            .call_generation
+            .as_ref()
+            .ok_or_else(invalid)?
+            .call_visibility
+            .watch(Interest::History);
         let mut seen = BTreeSet::new();
         let mut entries = Vec::new();
         loop {
+            watch.check()?;
             if page.entries.len() > 100 || page.next_page_token.is_some() && page.entries.is_empty()
             {
                 return Err(invalid());
@@ -27,9 +35,18 @@ impl Reader<'_> {
             let Some(token) = page.next_page_token else {
                 break;
             };
-            if seen.len() >= 9 || !(1..=1024).contains(&token.len()) || !seen.insert(token.clone())
-            {
+            // Reserve one of the 32 reads for active invitations. Never
+            // publish a prefix as a complete authorized traversal.
+            if !(1..=1024).contains(&token.len()) || !seen.insert(token.clone()) {
                 return Err(invalid());
+            }
+            if seen.len() > 30 {
+                // The recipient validator rejects any remaining continuation.
+                // The display reader can still refresh the independent active list.
+                return Ok(p::ListCallHistoryResponse {
+                    entries: Vec::new(),
+                    next_page_token: Some(token),
+                });
             }
             page = self
                 .read(
@@ -82,14 +99,19 @@ impl Reader<'_> {
             None
         };
         let history = match first {
-            Some(page) => Some(
-                self.history_pages(page)
-                    .await?
-                    .entries
-                    .into_iter()
-                    .map(history_row)
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
+            Some(page) => {
+                let all = self.history_pages(page).await?;
+                if all.next_page_token.is_some() {
+                    None
+                } else {
+                    Some(
+                        all.entries
+                            .into_iter()
+                            .map(history_row)
+                            .collect::<Result<Vec<_>, _>>()?,
+                    )
+                }
+            }
             None => None,
         };
         guard.check()?;
@@ -180,7 +202,10 @@ fn history_row(row: p::CallHistoryEntry) -> Result<LocalCallHistoryEntry, Tinkle
 }
 
 impl Client {
-    async fn display_call_scope(&self, owner: i64) -> Result<CallListScope, TinkleError> {
+    pub(super) async fn display_call_scope(
+        &self,
+        owner: i64,
+    ) -> Result<CallListScope, TinkleError> {
         let socket = self.bound_transfer_generation().ok_or_else(invalid)?;
         let profile = socket.profile.get().ok_or_else(invalid)?;
         let incarnation = *socket.account_incarnation.get().ok_or_else(invalid)?;
@@ -205,15 +230,17 @@ impl Client {
         }
         let owner = self.check_owner_read(None)?;
         let reply = p::DeleteCallHistoryResponse::decode(bytes).map_err(|_| invalid())?;
-        let deleted = reply
-            .deleted
-            .into_iter()
-            .map(|r| match r.kind {
-                Some(Kind::CallId(n)) => Ok((false, n)),
-                Some(Kind::GroupCallId(n)) => Ok((true, n)),
-                None => Err(invalid()),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let references = |rows: Vec<p::CallReference>| {
+            rows.into_iter()
+                .map(|r| match r.kind {
+                    Some(Kind::CallId(n)) => Ok((false, n)),
+                    Some(Kind::GroupCallId(n)) => Ok((true, n)),
+                    None => Err(invalid()),
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let deleted = references(reply.deleted)?;
+        let unavailable = references(reply.unavailable)?;
         let caller = self.background_clone();
         tokio::spawn(async move {
             let scope = caller.display_call_scope(owner).await?;
@@ -221,13 +248,13 @@ impl Client {
             caller
                 .cloud_db(move |db| {
                     let current = || check.check_owner_read(Some(owner)).is_ok();
-                    scope.remove(db, &deleted, current)?;
-                    if !reply.unavailable.is_empty() {
-                        scope.withdraw(db, true, false, current)?;
-                    }
+                    scope.partition(db, &deleted, &unavailable, current)?;
                     // A concurrent sweep may have consumed the pre-write
                     // wake. Only fresh reads can replace withheld history.
                     if let Some(generation) = check.bound_transfer_generation() {
+                        for &key in deleted.iter().chain(&unavailable) {
+                            generation.call_visibility.quality.discard(key);
+                        }
                         generation.call_visibility.refresh_lists();
                     }
                     Ok(())
@@ -242,6 +269,7 @@ impl Client {
 #[derive(Default)]
 pub(in crate::client::cloud) struct CallListSweep {
     loaded: bool,
+    pub(in crate::client::cloud) truncated: bool,
     retry: Option<Instant>,
 }
 
@@ -307,6 +335,8 @@ impl CallListSweep {
                 }
                 result => result?,
             };
+            self.truncated =
+                display.history.is_none() && socket.call_visibility.list_available(true);
             let caller = client.background_clone();
             let original = socket.clone();
             let (live, _waiter) = tokio::sync::oneshot::channel::<()>();

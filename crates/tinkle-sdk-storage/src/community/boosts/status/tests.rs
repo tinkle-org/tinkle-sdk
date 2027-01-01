@@ -32,10 +32,15 @@ fn clock(db: &Storage) -> i64 {
 }
 
 fn queue_repair(db: &Storage, uuid: &str) {
+    let dialog = db.capture_dialog_scope(P).unwrap();
+    let before = clock(db);
     db.begin_boost(P, S, 0, uuid, b"move", None, 100, || true)
         .unwrap();
+    assert_eq!(clock(db), before + 1);
     db.accept_boost(P, S, 0, uuid, b"move", Some(GROUP), true, None, || true)
         .unwrap();
+    assert_eq!(clock(db), before + 2);
+    assert_eq!(db.capture_dialog_scope(P).unwrap(), dialog);
 }
 
 #[test]
@@ -76,8 +81,8 @@ fn competing_repairs_fence_held_reads_and_never_authorize_display() {
     };
     assert!(matches!(publish(&db, conflict, A), Err(IntentConflict)));
     publish(&db, VALUE, A).unwrap();
-    let seen = clock(&db);
     queue_repair(&db, "same");
+    let seen = clock(&db);
     next(3)
         .finish_observed(&db, [3; 32], Some(observed), || true)
         .unwrap();
@@ -85,6 +90,7 @@ fn competing_repairs_fence_held_reads_and_never_authorize_display() {
     assert_eq!(clock(&db), seen);
     let held = capture(&db);
     queue_repair(&db, "newer");
+    let seen = clock(&db);
     next(4)
         .finish_observed(&db, [3; 32], Some((u64::MAX, [5; 32], 0, 1)), || true)
         .unwrap();
@@ -476,7 +482,8 @@ fn additive_migration_preserves_inventory_and_rejects_lost_status_floors() {
              DROP TRIGGER boost_status_reset_insert;
              DROP TRIGGER boost_status_reset_update;
              DROP TABLE boost_status_v1;
-             DROP TABLE boost_status_epoch_v1;",
+             DROP TABLE boost_status_epoch_v1;
+             UPDATE meta SET value='16' WHERE key='schema_version';",
         )
         .unwrap();
     drop(db);

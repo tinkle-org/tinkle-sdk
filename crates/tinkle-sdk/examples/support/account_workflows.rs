@@ -33,15 +33,23 @@ use syntra_runtime::{connection::CancelToken, HandlerOutcome, Host};
 use tinkle_sdk_schema::{
     methods::{
         accountservice as a, authservice, botsservice as bots, channelsservice as channels,
-        connectionservice as conn, contactsservice as c, messagesservice as m,
+        connectionservice as conn, contactsservice as c, helpservice as h, messagesservice as m,
         socialservice as social, stickersservice as stickers, usersservice as u,
     },
     proto::*,
 };
 use tokio_util::sync::CancellationToken;
 
+#[path = "account_workflows/analytics.rs"]
+mod analytics;
+#[path = "account_workflows/checkout.rs"]
+mod checkout;
 #[path = "account_workflows/community.rs"]
 mod community;
+#[path = "account_workflows/direct.rs"]
+mod direct;
+#[path = "account_workflows/group_calls.rs"]
+mod group_calls;
 
 const OWNER: i64 = 42;
 pub(super) const PEER_COUNT: i64 = 205;
@@ -96,9 +104,15 @@ pub struct Fixture {
     channel_transition: tokio::sync::Mutex<()>,
 }
 struct State {
+    post_attempt: Option<Vec<u8>>,
+    checkout: Option<checkout::Store>,
+    direct: direct::Peer,
     display: Display,
+    sticker_favorite: bool,
     boost_room: bool,
+    boost_request: Option<Vec<u8>>,
     community: community::Observations,
+    room_calls: group_calls::Observations,
     replacement: bool,
     revision: u8,
     withheld: bool,
@@ -136,9 +150,15 @@ impl Default for Fixture {
             second: Authority::second_device(),
             channel_transition: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
+                post_attempt: None,
+                checkout: None,
+                direct: Default::default(),
                 display: Display::Off,
+                sticker_favorite: false,
                 boost_room: false,
+                boost_request: None,
                 community: community::Observations::default(),
+                room_calls: Default::default(),
                 replacement: false,
                 revision: 1,
                 withheld: false,
@@ -420,6 +440,16 @@ impl Fixture {
                 let (url, change) = {
                     let mut s = self.state.lock().unwrap();
                     match (&s.display, r["step"].as_str()) {
+                        (Display::Off, Some("checkout")) if s.checkout.is_none() => {
+                            s.checkout = Some(checkout::Store::default());
+                            return json!({"ok":true});
+                        }
+                        (Display::Off, Some("assignment"))
+                            if s.boost_room && s.boost_request.is_none() =>
+                        {
+                            s.boost_request = Some(Vec::new());
+                            return json!({"ok":true});
+                        }
                         (Display::Off, Some("populate")) if s.boost_room => {
                             s.display = Display::Populated;
                             return json!({"ok":true});
@@ -650,6 +680,17 @@ fn profile(id: i64, s: &State) -> GetUserCompleteResponse {
     }
 }
 fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<HandlerOutcome> {
+    if let Some(store) = &mut s.checkout {
+        if method.starts_with("/tinkle.v1.PaymentsService/") {
+            return store.reply(method, bytes);
+        }
+    }
+    if method.starts_with("/tinkle.v1.AnalyticsService/") {
+        return analytics::read(method, bytes);
+    }
+    if let Some(reply) = s.direct.reply(method, bytes) {
+        return Some(reply);
+    }
     let payment = || Payment {
         payment_id: "renewal".into(),
         product_id: "monthly".into(),
@@ -665,14 +706,61 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
         }),
         ..Default::default()
     };
+    static END: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let end = *END.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 3600
+    });
     let badge = || DailyAvailability {
         user_id: i64::MAX,
         has_active_dailies: true,
         has_unseen_dailies: true,
         next_expiry_at: Some(prost_types::Timestamp {
-            seconds: 4_000_000_000,
+            seconds: end,
             nanos: 123_000_000,
         }),
+    };
+    let photo = || SocialMedia {
+        file_id: 83,
+        kind: Some(social_media::Kind::Photo(ImageMetadata {
+            width: 12,
+            height: 8,
+            format: 1,
+            validation: Some(MediaValidation {
+                profile: 2,
+                version: 1,
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let daily = || Daily {
+        daily_id: 81,
+        author_id: i64::MAX,
+        revision: 1,
+        media: Some(photo()),
+        published_at: Some(prost_types::Timestamp {
+            seconds: end - 86400,
+            nanos: 123_000_000,
+        }),
+        expires_at: badge().next_expiry_at,
+        ..Default::default()
+    };
+    let post = || Post {
+        post_id: 81,
+        author_id: i64::MAX,
+        revision: u64::MAX,
+        media: vec![photo()],
+        like_count: u64::MAX,
+        liked_by_me: true,
+        published_at: Some(prost_types::Timestamp {
+            seconds: 1700000000,
+            nanos: 0,
+        }),
+        ..Default::default()
     };
     let sticker = || StickerView {
         id: 61,
@@ -682,7 +770,106 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
         asset_version: u64::MAX,
         ..Default::default()
     };
+    let waves = || StickerPackDetail {
+        id: 91,
+        name: "Waves".into(),
+        short_name: "waves".into(),
+        kind: 1,
+        owner_id: 71,
+        pack_revision: u64::MAX,
+        published: true,
+        sticker_count: 1,
+        is_installed: true,
+        stickers: vec![sticker()],
+    };
     Some(match method {
+        social::PUBLISH_DAILY if s.boost_room => {
+            let r = PublishDailyRequest::decode(bytes).ok()?;
+            if !r.also_publish_post
+                || r.post_audience.is_some()
+                || !r.caption?.text.is_empty()
+                || r.audience?.user_ids != [i64::MAX, 7]
+                || r.media.is_none()
+            {
+                return None;
+            }
+            payload(PublishDailyResponse {
+                daily_id: 101,
+                post_id: Some(102),
+                updates: vec![],
+            })
+        }
+        social::PUBLISH_POST if s.boost_room => {
+            let r = PublishPostRequest::decode(bytes).ok()?;
+            if r.caption.is_some()
+                || r.audience?.mode != 1
+                || r.media.len() != 2
+                || !matches!(r.media[0].media, Some(social_media_source::Media::Video(_)))
+                || !matches!(r.media[1].media, Some(social_media_source::Media::Photo(_)))
+            {
+                return None;
+            }
+            match &s.post_attempt {
+                None => {
+                    s.post_attempt = Some(bytes.to_vec());
+                    HandlerOutcome::Payload(vec![8, 103, 8, 103])
+                }
+                Some(original) if original == bytes => payload(PublishPostResponse {
+                    post_id: 103,
+                    updates: vec![],
+                }),
+                _ => return None,
+            }
+        }
+        social::LIST_DAILIES => {
+            let r = ListDailiesRequest::decode(bytes).ok()?;
+            if r.user_id != i64::MAX || r.page_size != Some(100) || r.page_token.is_some() {
+                return None;
+            }
+            payload(ListDailiesResponse {
+                dailies: vec![daily()],
+                next_page_token: None,
+            })
+        }
+        social::GET_DAILY if GetDailyRequest::decode(bytes).ok()?.daily_id == 81 => {
+            payload(GetDailyResponse {
+                daily: Some(daily()),
+            })
+        }
+        social::GET_POST if GetPostRequest::decode(bytes).ok()?.post_id == 81 => {
+            payload(GetPostResponse { post: Some(post()) })
+        }
+        social::LIST_POSTS => {
+            let r = ListPostsRequest::decode(bytes).ok()?;
+            if r.user_id <= 0 || r.page_size != Some(100) || r.page_token.is_some() {
+                return None;
+            }
+            payload(ListPostsResponse {
+                posts: if r.user_id == i64::MAX {
+                    vec![post()]
+                } else {
+                    vec![]
+                },
+                next_page_token: None,
+            })
+        }
+        social::LIST_POST_FEED => {
+            let r = ListPostFeedRequest::decode(bytes).ok()?;
+            if r.page_size != Some(100) || r.page_token.is_some() {
+                return None;
+            }
+            payload(ListPostFeedResponse {
+                posts: vec![post()],
+                next_page_token: None,
+            })
+        }
+        social::LIST_DAILY_ARCHIVE => {
+            let r = ListDailyArchiveRequest::decode(bytes).ok()?;
+            if r.page_size != Some(100) || r.page_token.is_some() {
+                return None;
+            }
+            payload(ListDailyArchiveResponse::default())
+        }
         social::LIST_DAILY_FEED => {
             let req = ListDailyFeedRequest::decode(bytes).ok()?;
             if req.page_size != Some(100) || req.page_token.is_some() {
@@ -709,6 +896,53 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
                 availability: vec![badge()],
             })
         }
+        stickers::GET_OWNED_PACKS
+            if bytes
+                == (GetOwnedPacksRequest {
+                    limit: 50,
+                    ..Default::default()
+                })
+                .encode_to_vec() =>
+        {
+            payload(GetOwnedPacksResponse {
+                packs: [94, 93]
+                    .map(|id| StickerPackPreview {
+                        id,
+                        name: format!("Drawing {id}"),
+                        short_name: format!("draft{id}"),
+                        kind: if id == 94 { 2 } else { 1 },
+                        owner_id: OWNER,
+                        pack_revision: u64::MAX,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                next_cursor: None,
+            })
+        }
+        stickers::GET_ARCHIVED_PACKS
+            if bytes
+                == (GetArchivedPacksRequest {
+                    limit: 50,
+                    ..Default::default()
+                })
+                .encode_to_vec() =>
+        {
+            payload(GetArchivedPacksResponse::default())
+        }
+        stickers::GET_PACK if matches!(GetPackRequest::decode(bytes).ok()?.pack_id, 93 | 94) => {
+            let id = GetPackRequest::decode(bytes).ok()?.pack_id;
+            payload(GetPackResponse {
+                pack: Some(StickerPackDetail {
+                    id,
+                    name: format!("Drawing {id}"),
+                    short_name: format!("draft{id}"),
+                    kind: if id == 94 { 2 } else { 1 },
+                    owner_id: OWNER,
+                    pack_revision: u64::MAX,
+                    ..Default::default()
+                }),
+            })
+        }
         stickers::GET_INSTALLED_PACKS if bytes.is_empty() => payload(GetInstalledPacksResponse {
             packs: vec![InstalledPackEntry {
                 pack: Some(StickerPackPreview {
@@ -727,40 +961,113 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
         }),
         stickers::GET_PACK if GetPackRequest::decode(bytes).ok()?.pack_id == 91 => {
             payload(GetPackResponse {
-                pack: Some(StickerPackDetail {
-                    id: 91,
-                    name: "Waves".into(),
-                    short_name: "waves".into(),
-                    kind: 1,
-                    owner_id: 71,
-                    pack_revision: u64::MAX,
-                    published: true,
-                    sticker_count: 1,
-                    is_installed: true,
-                    stickers: vec![sticker()],
-                }),
+                pack: Some(waves()),
+            })
+        }
+        stickers::GET_PACK_BY_SHORT_NAME
+            if GetPackByShortNameRequest::decode(bytes).ok()?.short_name == "Waves" =>
+        {
+            payload(GetPackByShortNameResponse {
+                pack: Some(waves()),
+            })
+        }
+        stickers::SEARCH_PACKS => {
+            let request = SearchPacksRequest::decode(bytes).ok()?;
+            if (
+                request.query.as_str(),
+                request.offset,
+                request.limit,
+                request.kind,
+            ) != ("waves", 0, 50, 1)
+            {
+                return None;
+            }
+            let v = waves();
+            payload(SearchPacksResponse {
+                packs: vec![StickerPackPreview {
+                    id: v.id,
+                    kind: v.kind,
+                    owner_id: v.owner_id,
+                    name: v.name,
+                    short_name: v.short_name,
+                    pack_revision: v.pack_revision,
+                    sticker_count: v.sticker_count,
+                    published: v.published,
+                    covers: v.stickers,
+                }],
+                total_count: 1,
             })
         }
         stickers::GET_RECENT_STICKERS if bytes.is_empty() => payload(GetRecentStickersResponse {
             stickers: vec![sticker()],
         }),
+        stickers::TOGGLE_FAVORITE_STICKER => {
+            let selected = ToggleFavoriteStickerRequest {
+                sticker_id: 61,
+                is_favorite: true,
+            };
+            if bytes != selected.encode_to_vec() || s.sticker_favorite {
+                return None;
+            }
+            s.sticker_favorite = true;
+            payload(ToggleFavoriteStickerResponse {
+                success: true,
+                is_favorited: true,
+                updates: vec![],
+            })
+        }
         stickers::GET_FAVORITE_STICKERS if bytes.is_empty() => {
-            payload(GetFavoriteStickersResponse::default())
+            payload(GetFavoriteStickersResponse {
+                stickers: s.sticker_favorite.then(sticker).into_iter().collect(),
+            })
         }
         stickers::GET_STICKER_ASSETS => {
+            let owned = StickerView {
+                id: 63,
+                owner_id: OWNER,
+                file_id: 85,
+                representation_revision: Some(3),
+                ..sticker()
+            };
+            if bytes
+                == (GetStickerAssetsRequest {
+                    asset_ids: vec![63],
+                    ..Default::default()
+                })
+                .encode_to_vec()
+                || bytes
+                    == (GetStickerAssetsRequest {
+                        references: vec![AssetReference {
+                            asset_id: 63,
+                            asset_version: u64::MAX,
+                        }],
+                        ..Default::default()
+                    })
+                    .encode_to_vec()
+            {
+                return Some(payload(GetStickerAssetsResponse {
+                    assets: vec![owned],
+                }));
+            }
+            // The owned pin joins the installed pin on the next catalog sweep.
+            let mut assets = vec![sticker()];
+            if s.sticker_favorite {
+                assets.push(owned);
+            }
             let exact = GetStickerAssetsRequest {
-                references: vec![AssetReference {
-                    asset_id: 61,
-                    asset_version: u64::MAX,
-                }],
+                references: assets
+                    .iter()
+                    .map(|v| AssetReference {
+                        asset_id: v.id,
+                        asset_version: v.asset_version,
+                    })
+                    .collect(),
                 ..Default::default()
             };
             if bytes != exact.encode_to_vec() {
                 return None;
             }
-            payload(GetStickerAssetsResponse {
-                assets: vec![sticker()],
-            })
+            payload(GetStickerAssetsResponse { assets })
         }
         u::GET_USER_COMPLETE => {
             let id = GetUserCompleteRequest::decode(bytes).ok()?.user_id;
@@ -1012,6 +1319,43 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
             GetRecentReactionsRequest::decode(bytes).ok()?;
             payload(GetRecentReactionsResponse::default())
         }
+        tinkle_sdk_schema::methods::callsservice::SET_CALL_RATING
+            if matches!(s.display, Display::Populated) =>
+        {
+            let rating = SetCallRatingRequest::decode(bytes).ok()?;
+            if rating.stars != 4
+                || rating.call?.kind != Some(call_reference::Kind::CallId(i64::MAX))
+            {
+                return None;
+            }
+            payload(SetCallRatingResponse {})
+        }
+        tinkle_sdk_schema::methods::callsservice::LIST_GROUP_CALL_INVITATIONS if !s.boost_room => {
+            let request = ListGroupCallInvitationsRequest::decode(bytes).ok()?;
+            if request.page_size != 100 || !request.page_token.is_empty() {
+                return None;
+            }
+            payload(ListGroupCallInvitationsResponse {
+                revision: 1,
+                ..Default::default()
+            })
+        }
+        tinkle_sdk_schema::methods::callsservice::LIST_GROUP_CALLS
+        | tinkle_sdk_schema::methods::callsservice::LIST_GROUP_CALL_INVITATIONS
+        | tinkle_sdk_schema::methods::callsservice::SET_GROUP_CALL_START_REMINDER
+        | tinkle_sdk_schema::methods::callsservice::DECLINE_GROUP_CALL_INVITATION
+        | tinkle_sdk_schema::methods::callsservice::JOIN_GROUP_CALL
+        | tinkle_sdk_schema::methods::callsservice::LIST_GROUP_CALL_PARTICIPANTS
+        | tinkle_sdk_schema::methods::callsservice::GET_GROUP_CALL_CONNECTION
+        | tinkle_sdk_schema::methods::callsservice::LIST_CALL_PRESENTATIONS
+        | tinkle_sdk_schema::methods::callsservice::NEGOTIATE_GROUP_CALL_CONNECTION
+        | tinkle_sdk_schema::methods::callsservice::SET_GROUP_CALL_MEDIA_STATE
+        | tinkle_sdk_schema::methods::callsservice::LEAVE_GROUP_CALL
+        | tinkle_sdk_schema::methods::callsservice::GET_GROUP_CALL
+            if s.boost_room =>
+        {
+            s.room_calls.reply(method, bytes)?
+        }
         tinkle_sdk_schema::methods::callsservice::LIST_CALL_HISTORY => {
             let req = ListCallHistoryRequest::decode(bytes).ok()?;
             if req.page_token.is_some() || req.page_size != Some(100) {
@@ -1072,6 +1416,24 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
             }
             payload(response)
         }
+        tinkle_sdk_schema::methods::paymentsservice::GET_INVOICE => {
+            if GetInvoiceRequest::decode(bytes).ok()?.invoice_id != "delivery" {
+                return None;
+            }
+            payload(GetInvoiceResponse {
+                invoice: Some(Invoice {
+                    invoice_id: "delivery".into(),
+                    product_id: "parcel".into(),
+                    environment: PaymentEnvironment::Lab as i32,
+                    origin: PaymentOrigin::OtherInvoice as i32,
+                    expires_at: 4_102_444_800,
+                    amount: Some(PaymentAmount {
+                        currency: "USD".into(),
+                        minor_units: i64::MAX,
+                    }),
+                }),
+            })
+        }
         tinkle_sdk_schema::methods::paymentsservice::LIST_PAYMENTS => {
             let q = ListPaymentsRequest::decode(bytes).ok()?;
             if q.limit != 100 || !q.cursor.is_empty() {
@@ -1096,6 +1458,15 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
             payload(GetPaymentResponse {
                 outcome: Some(get_payment_response::Outcome::Payment(payment())),
                 ..Default::default()
+            })
+        }
+        tinkle_sdk_schema::methods::paymentsservice::GET_PAYMENT_RECEIPT => {
+            if GetPaymentReceiptRequest::decode(bytes).ok()?.payment_id != "renewal" {
+                return None;
+            }
+            payload(GetPaymentReceiptResponse {
+                payment: Some(payment()),
+                settled_at: 123,
             })
         }
         tinkle_sdk_schema::methods::paymentsservice::GET_REFUND => {
@@ -1149,8 +1520,33 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
                 ..Default::default()
             })
         }
+        tinkle_sdk_schema::methods::boostsservice::APPLY_BOOSTS if s.boost_room => {
+            let original = s.boost_request.as_mut()?;
+            let request = ApplyBoostsRequest::decode(bytes).ok()?;
+            let target = RoomQueryTarget {
+                room: Some(room_query_target::Room::ChannelId(7)),
+            };
+            if request.expected_revision != 6
+                || request.request_id.is_empty()
+                || request.assignment != Some(apply_boosts_request::Assignment::Target(target))
+                || (!original.is_empty() && original != bytes)
+            {
+                return None;
+            }
+            *original = bytes.to_vec();
+            HandlerOutcome::error(ErrorCode::Aborted, "inventory revision changed")
+        }
         tinkle_sdk_schema::methods::boostsservice::GET_MY_BOOSTS if bytes.is_empty() => {
             let (revision, slot) = match s.display {
+                Display::Off if s.boost_request.as_ref().is_some_and(Vec::is_empty) => (
+                    6,
+                    Some(BoostSlot {
+                        expires_at: 4_102_444_800,
+                        target: Some(RoomQueryTarget {
+                            room: Some(room_query_target::Room::ChatId(7)),
+                        }),
+                    }),
+                ),
                 Display::Covered(expires_at, _) => (
                     8,
                     Some(BoostSlot {
@@ -1170,6 +1566,12 @@ fn read(s: &mut State, current: &str, method: &str, bytes: &[u8]) -> Option<Hand
                 extra_shared_pins: 3,
             })
         }
+        h::GET_UPDATE_INFO
+        | h::GET_SUPPORT
+        | h::GET_INVITE_TEXT
+        | h::GET_TERMS_OF_SERVICE_UPDATE
+        | h::GET_COUNTRY_LIST
+        | h::GET_TIMEZONE_LIST => return super::mobile_acceptance::help_reference(method, bytes),
         tinkle_sdk_schema::methods::helpservice::GET_CONFIG => {
             GetConfigRequest::decode(bytes).ok()?;
             payload(GetConfigResponse {

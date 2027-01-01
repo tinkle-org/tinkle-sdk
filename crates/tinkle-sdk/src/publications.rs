@@ -10,7 +10,9 @@ use tinkle_sdk_schema::{
 };
 
 mod direct;
+mod draft;
 pub(crate) use direct::{owns, Direct};
+pub use draft::{Draft, DraftChange};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -543,7 +545,7 @@ impl Slot {
         owner: i64,
         kind: Kind,
         require_active: bool,
-        resolve: impl FnOnce(&Slot) -> Result<Command, E>,
+        resolve: impl FnOnce(&Slot, u64, i64) -> Result<Command, E>,
     ) -> Result<Snapshot, E> {
         let inherited = client.bound_transfer_generation();
         let client = client.own_dialog_scope(owner).await?;
@@ -600,7 +602,11 @@ impl Slot {
                 Ok((next, bytes))
             })
         };
-        let command = resolve(&slot)?;
+        let command = resolve(
+            &slot,
+            scope.cache_incarnation(),
+            row.as_ref().map_or(0, |r| r.0),
+        )?;
         let first = matches!(command, Command::Submit { .. });
         let dispatch = matches!(command, Command::Retry | Command::Submit { .. });
         match command {
@@ -736,7 +742,7 @@ impl Client {
         command: Command,
     ) -> Result<Snapshot, E> {
         let dispatch = matches!(command, Command::Submit { .. } | Command::Retry);
-        Slot::publication(self, owner, kind, dispatch, |_| Ok(command)).await
+        Slot::publication(self, owner, kind, dispatch, |_, _, _| Ok(command)).await
     }
 
     /// Stage one complete native selection locally. Never append to a different draft.
@@ -747,7 +753,7 @@ impl Client {
         sources: Vec<p::MediaSource>,
     ) -> Result<(), E> {
         let media = prepared_media(kind, sources)?;
-        Slot::publication(self, owner, kind, true, move |slot| {
+        Slot::publication(self, owner, kind, true, move |slot, _, _| {
             if slot.original.is_some() {
                 return Err(E::Conflict);
             }
@@ -797,7 +803,7 @@ impl Client {
         {
             return Err(E::InvalidRequest);
         }
-        Slot::publication(self, owner, kind, true, move |slot| {
+        Slot::publication(self, owner, kind, true, move |slot, _, _| {
             Ok(Command::Submit {
                 order: slot.media_order(&media).map_err(|_| E::Conflict)?,
                 caption,

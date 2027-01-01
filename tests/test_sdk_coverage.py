@@ -252,7 +252,10 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual((row['route'], row['application'], row['application_owner']), ('Managed', 'focused', owner))
             self.assertTrue(row['application_test'].endswith('::' + fixture))
             self.assertTrue(row['application_scope'])
-        self.assertEqual(self.ledger['rpcs']['/tinkle.v1.AccountService/RegisterPush']['application'], 'open')
+        for method in ('RegisterPush', 'UnregisterPush'):
+            row = self.ledger['rpcs']['/tinkle.v1.AccountService/' + method]
+            self.assertEqual((row['application'], row['application_owner'], row['application_test']),
+                             ('focused', 'mobile_push::mobile_apns', coverage['TOKEN']))
 
     def test_extractor_drift_independent_of_catalog_hash(self):
         catalog = (ROOT / "crates/tinkle-sdk-schema/src/rpc_catalog.rs").read_text()
@@ -271,13 +274,13 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(Counter(row["route"] for row in rows.values()),
                          {"Unary": 164, "Managed": 28, "Durable": 18, "Facade": 73, "Unavailable": 2})
         self.assertEqual(Counter(row["execution"] for row in rows.values()),
-                         {"focused": 242, "dispatch-only": 34, "open": 4, "unavailable": 3, "test-only": 2})
-        self.assertEqual(len({row["execution_test"] for row in rows.values() if row["execution"] == "focused"}), 109)
+                         {"focused": 279, "dispatch-only": 1, "unavailable": 3, "test-only": 2})
+        self.assertEqual(len({row["execution_test"] for row in rows.values() if row["execution"] == "focused"}), 121)
         self.assertEqual(Counter(row["application"] for row in rows.values()),
-                          {"focused": 238, "open": 42, "blocked": 5})
-        self.assertEqual(len({r['application_test'] for r in rows.values() if r['application'] == 'focused'}), 113)
+                          {"focused": 278, "open": 2, "blocked": 5})
+        self.assertEqual(len({r['application_test'] for r in rows.values() if r['application'] == 'focused'}), 127)
         self.assertEqual(Counter(r['execution'] for r in rows.values() if r['application'] == 'open'),
-                           {'focused': 4, 'dispatch-only': 34, 'open': 4})
+                           {'focused': 1, 'dispatch-only': 1})
         for path, row in rows.items():
             self.assertIn("::", row["route_owner"], path)
             external = path in {'/tinkle.v1.PaymentsService/' + name for name in
@@ -486,7 +489,7 @@ class CoverageTests(unittest.TestCase):
                   'protected_ledger_preserves_order_and_checkout_uncertainty_through_repair_and_reopen')
         self.assertEqual((history['execution'], history['application']), ('focused', 'focused'))
         self.assertEqual((history['execution_owner'], history['repair_owner']), ('updates/ledger::collect',) * 2)
-        self.assertEqual(history['application_owner'], 'chats/snapshots::local_billing_summary')
+        self.assertEqual(history['application_owner'], 'chats/snapshots::local_billing_details')
         self.assertEqual((history['execution_test'], history['application_test']), (anchor, anchor))
         self.assertTrue(any('repeated_or_cross_partition_ledger' in t for t in history['supporting_tests']))
         self.assertTrue(any('recipient_and_display_reject' in t for t in history['supporting_tests']))
@@ -721,6 +724,18 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(search['local_snapshot']['owner'], 'chats/messages::search_local_messages')
         self.assertEqual((search['application'], search['execution']), ('open', 'focused'))
         self.assertNotEqual(search['execution_test'], search['local_snapshot']['test'])
+        lookup = rows['/tinkle.v1.MessagesService/GetMessages']
+        self.assertEqual(lookup['local_snapshot'], dict(owner='chats/messages::local_messages_by_id',
+                                                        test=search['local_snapshot']['test']))
+        self.assertNotIn(lookup['local_snapshot']['test'], [lookup['execution_test'], lookup['application_test']])
+
+    def test_local_lookup_and_protected_file_authorization_are_distinct(self):
+        self.check_chat_drift([
+            ('chats/messages', 'self.local_messages_by_id(vec![id]).await'),
+            ('chats/messages/tests', 'assert!(batch.messages[0].is_none())'),
+            ('files/viewer', 'caller.media_message(owner, chat, message_id).await?'),
+            ('files/viewer', '.authorize_delivery(self.source.file_id, context, &file, cancel)'),
+        ])
 
     def test_live_activity_anchored_separately_from_recipient_rejection(self):
         for tag, name, observer, fixture in [
@@ -916,7 +931,7 @@ class CoverageTests(unittest.TestCase):
             else:
                 self.assertEqual(row['repair_owner'], 'updates/engagement::refresh_engagement')
                 self.assertIn('::dropped_or_lost_engagement_replies_rearm_exact_reads_without_replay', row['application_test'])
-        self.assertEqual(rpcs['/tinkle.v1.MessagesService/GetDialogs']['push_test'], coverage['TOKEN'])
+        self.assertEqual(rpcs['/tinkle.v1.MessagesService/GetDialogs']['local_push_test'], coverage['TOKEN'])
         self.assertEqual(rpcs['/tinkle.v1.MessagesService/GetHistory']['repair_owner'], 'cloud::cloud_history')
         for method in ("GetUpdateState", "ListUpdates"):
             row = rpcs[f"/tinkle.v1.UpdatesService/{method}"]
@@ -984,6 +999,49 @@ class CoverageTests(unittest.TestCase):
         access = ledger["recipient_updates"]["ConversationAccessChanged"]
         self.assertEqual((access["recipient"], access["evidence"]), ("quarantine", "test-only"))
         self.assertEqual(len(access["storage_tests"]), 2)
+
+    def test_pending_reads_require_commit_and_authorization_signals(self):
+        sdk = ROOT / 'crates/tinkle-sdk'
+        read = Path.read_text
+        for file, old in [
+            ('src/self_profile/local.rs', 'authorization.changed()'),
+            ('src/files/transfers.rs', 'wake.changed()'),
+            ('src/sync_status.rs', 'cache.changed()'),
+            ('src/incoming.rs', 'commits.changed()'),
+            ('tests/support/self_profile.rs', 'assert!(reader_wakes.has_changed().unwrap())'),
+            ('src/files/transfers/tests.rs', 'external.clear_principal('),
+        ]:
+            target = sdk / file
+            self.assertIn(old, read(target))
+
+            def without_signal(path):
+                text = read(path)
+                return text.replace(old, 'sleep(Duration::from_secs(1))') if path == target else text
+
+            with self.subTest(file=file), patch.object(Path, 'read_text', without_signal), self.assertRaises(ValueError):
+                coverage['chat_revisions'](sdk)
+
+    def test_account_retrieval_requires_workers_and_independent_local_reads(self):
+        sdk = ROOT / 'crates/tinkle-sdk'
+        read = Path.read_text
+        for module, anchor in [
+            ('account_sync', 'directory::sync(client, owner, &mut directory)'),
+            ('directory/refresh', 'caller.load_contacts(owner)'),
+            ('directory/refresh', 'caller.load_saved_contacts(owner)'),
+            ('directory/refresh', 'caller.load_blocked_peers(scope.owner, offset, 100)'),
+            ('directory/refresh', 'caller.load_users(scope.owner, ids.to_vec())'),
+            ('directory/refresh', 'caller.load_user_profile(scope.owner, id)'),
+            ('preferences', '.load_sensitive_content(self.owner)'),
+            ('session', 'account.get_sessions()'),
+            ('directory', 'db.directory_lists(key)?.saved'),
+        ]:
+            target = sdk / f'src/{module}.rs'
+            def omit(path):
+                text = read(path)
+                return text.replace(anchor, '') if path == target else text
+            with self.subTest(anchor=anchor), patch.object(Path, 'read_text', omit), self.assertRaises(ValueError):
+                coverage['account_read_workers'](sdk, {path.removeprefix('/tinkle.v1.').replace('Service/', '/'): {}
+                                                       for path in self.ledger['rpcs']}, 'reopen')
 
     def test_secondary_readers_preserve_primary_scope(self):
         rows = self.ledger["rpcs"]
@@ -1182,6 +1240,8 @@ class CoverageTests(unittest.TestCase):
             ('files/transfers', 'attempt.track_handoff(self.handed_off.clone())'),
             ('files/viewer', 'self.claimed.swap(true, Ordering::AcqRel)'),
             ('files/viewer', 'tokio::time::sleep_until(deadline).await'),
+            ('files/viewer', 'generation.account_updates.read_wakes()'),
+            ('files/viewer', 'manager.action_wakes()'),
             ('files/transfers/tests/viewer', 'assert!(lease.is_current() && path.exists())'),
         ]:
             target = sdk / f'src/{file}.rs'
@@ -1728,7 +1788,9 @@ class CoverageTests(unittest.TestCase):
             ('updates/unread_tests', 'list_page(&mut f.calls, DM, None, listed(DM))'),
             ('chats/unread', 'state.read_inbox_max_id = summary.inbox'),
             ('../tests/chat_pages', 'assert_eq!(snapshot.revision, initial.revision)'),
-            ('../tests/chat_pages', 'c.load_history_page(req)'), ('mobile_push', 'client.load_dialogs_network_only(scan.request(100))'),
+            ('../tests/chat_pages', 'c.load_history_page(req)'), ('mobile_push', 'let current = chat.local_summary().await?'),
+            ('push', 'let fetch_fut = client.get_messages(target, ids)'),
+            ('mobile_push', 'platform.token(owner)?.as_ref() != Some(&old)'),
             ('cloud', '.history_users(p::GetHistoryRequest'), ('chats/remote/tests', 'worker.cloud_history(&pass, &work, 0)'),
             ('cloud', 'self.wait_foreground_sync() => continue'), ('cloud', '.for_application_scope(epoch, revision)'),
             ('service_catalog', 'response_entries!($resp, _r)'), ('service_catalog', 'Cow::Borrowed(updates(r))'),
@@ -1837,13 +1899,24 @@ class CoverageTests(unittest.TestCase):
 
     def test_sticker_library_and_denial_writes_require_live_callers_and_committed_results(self):
         self.check_chat_drift([
-            ('cloud', 'stickers.turn(self, &pass).await?'),
+            ('cloud', 'stickers.turn(&caller, &pass).await?'),
+            ('cloud', 'match page.join_next().await'),
+            ('updates/stickers_tests/foreground', 'timeout(PAGE_TIME, reader.cloud_db(|_| Ok(())))'),
+            ('cloud', 'timeout(Duration::from_millis(25), &mut catalog).await'),
             ('updates/stickers', 'query.fetch(client, owner, views).await?'),
             ('updates/stickers', 'pos.sticker_serial() != serial'),
             ('updates/stickers', 'pos.commit_sticker_turn(db, &views,'),
             ('updates/stickers', 'socket.sticker_catalog.load(Ordering::SeqCst) == epoch'),
             ('updates/stickers', 'views.withdraw_catalog(db, current)'),
             ('updates/stickers', 'views.favorite = Some(response.stickers)'),
+            ('updates/stickers/lists', 'client.update_rpc(rpc::GET_OWNED_PACKS, &request)'),
+            ('updates/stickers/lists', 'client.update_rpc(rpc::GET_ARCHIVED_PACKS, &request)'),
+            ('updates/stickers/lists', 'page.has_more && page.packs.is_empty()'),
+            ('updates/stickers/requests', '.update_rpc(rpc::SEARCH_PACKS, &request)'),
+            ('updates/stickers/requests', 'p.short_name.eq_ignore_ascii_case(&short_name)'),
+            ('updates/stickers/requests', 'ticket.upgrade().is_some_and(|tx| !tx.is_closed())'),
+            ('chats/sticker_packs', 'cache.pages.resolve(cursor.as_deref(), binding.as_bytes())'),
+            ('updates/configuration_tests/pack_lists', 'assert_eq!(attempts(&f, rpc::GET_OWNED_PACKS), 2)'),
             ('updates/stickers', 'self.client.update_rpc(method, request)'),
             ('updates/stickers_tests', 'mod catalog;'),
             ('updates/stickers_tests/catalog', 'assert_eq!(saved, client.local_sticker_library().await.unwrap())'),
@@ -1921,6 +1994,7 @@ class CoverageTests(unittest.TestCase):
             (fixture, '.any(|m| m == rpc::GET_PAYMENT)', '.any(|m| false)'),
             (fixture, 'assert!(!plan.reads.iter().any(|m| m == rpc::GET_REFUND))', 'assert!(true)'),
             (fixture, 'f.wait(b"next", 0, Status::Failed)', 'f.wait(b"next", 0, Status::CaughtUp)'),
+            (fixture, 'row.summary.payments.is_none() && row.receipts.is_empty()', 'row.summary.payments.is_none()'),
             ('tinkle-sdk/src/updates/benefits_tests/payments.rs', 'assert_eq!(step.is_ok(), reciprocal)', 'assert!(step.is_err())'),
         ])
 
@@ -1989,7 +2063,9 @@ class CoverageTests(unittest.TestCase):
             ('updates/ledger', 'stage.verify('),
             ('updates/ledger', 'refund.payment_id'),
             ('updates/ledger', 'self.detached.push(row)'),
-            ('updates/ledger', 'stage.scope.commit_with_detached('),
+            ('updates/ledger', 'stage.scope.commit_details('),
+            ('updates/ledger', 'receipt.payment.as_ref() != Some(&row)'),
+            ('updates/ledger', 'client.update_rpc(GET_PAYMENT_RECEIPT, &q)'),
             ('updates/ledger', 'db.billing_summary_present('),
             ('updates/ledger', '!basis.current(g) || !eligible(basis)'),
             ('updates/ledger', '!cursors.insert(cursor.clone())'),
@@ -2005,6 +2081,10 @@ class CoverageTests(unittest.TestCase):
             ('updates/configuration_tests/ledger', 'wrong_link:'),
             ('updates/configuration_tests/ledger', 'omit_second: true'),
             ('updates/configuration_tests/ledger', 'assert_eq!(current.payments, Some(rows))'),
+            ('updates/configuration_tests/ledger', 'hold_account = Some(rpc::GET_PAYMENT_RECEIPT)'),
+            ('billing/workflow', 's.settlement(&id).await? != local'),
+            ('billing/workflow', 'db.refund_settlement(&principal, &deployment, &expected, cache, lease, &id)'),
+            ('../../tinkle-sdk-storage/src/billing_summary', 'self.billing_view(p, deployment, account, session, Some(revision))'),
             ('chats/snapshots', '.map(|basis| (session, basis.serial))'),
             ('../../tinkle-sdk-storage/src/billing_summary', 'self.compare(&tx, coverage_key, coverage.revision, &keys)?'),
             ('../../tinkle-sdk-storage/src/billing_summary', 'if !scope.pending(&tx)?'),
@@ -2015,7 +2095,12 @@ class CoverageTests(unittest.TestCase):
     def test_daily_tray_requires_full_feed_recheck_and_session_fenced_delivery(self):
         self.check_chat_drift([
             ('cloud', 'dailies.turn(self, &pass).await?'),
-            ('updates/daily_tray', 'timeout(PAGE_TIME, reader.collect())'),
+            ('updates/daily_tray', 'let rows = reader.collect().await?'),
+            ('updates/social', 'rpc::LIST_DAILIES,'),
+            ('updates/social', 'rpc::LIST_DAILY_ARCHIVE,'),
+            ('updates/social', 'rpc::LIST_POSTS,'),
+            ('updates/social', 'rpc::LIST_POST_FEED,'),
+            ('chats/social', 'cache.db.social_rows('),
             ('updates/daily_tray', '!authors.insert(value.user_id)'),
             ('updates/daily_tray', '!tokens.insert(next.clone())'),
             ('updates/daily_tray', 'chunk.iter().map(|r| r.user_id).collect()'),
@@ -2066,7 +2151,9 @@ class CoverageTests(unittest.TestCase):
             ('liveness', 'db.retire_call_session(&principal, session)'),
             ('updates/configuration_tests/call_lists', 'SELECT history_count=2 AND active_count IS NULL AND session IS NULL FROM call_lists_v1'),
             ('updates/calls/lists', 'original.call_visibility.list_epoch() == epoch'),
-            ('updates/calls/lists', 'scope.remove(db, &deleted, current)'),
+            ('updates/calls/lists', 'scope.partition(db, &deleted, &unavailable, current)'),
+            ('call_history', 'client.visible_terminal(call).await?;'),
+            ('updates/configuration_tests/call_lists', 'c.share_call_quality(42, group, true).await.unwrap()'),
             ('updates/configuration_tests', 'mod call_lists;'),
             ('updates/configuration_tests/call_lists', 'past[0].group'),
             ('updates/configuration_tests/call_lists', 'active[0].relay_supported'),
@@ -2085,6 +2172,11 @@ class CoverageTests(unittest.TestCase):
             ('tinkle-sdk/src/updates/calls', 'Kind::GroupCallId(_) => None'),
             ('tinkle-sdk/src/updates/calls', 'pos.bind_call_access(socket.call_visibility.access.clone())'),
             ('tinkle-sdk/src/call_updates', '.revoke(v.group_call_id)'),
+            ('tinkle-sdk/src/call_updates', 'if eligible && !floors.terminal(id)'),
+            ('tinkle-sdk/src/updates/calls_tests', 'server.notify_call(&entry).await'),
+            ('tinkle-sdk/src/updates/calls_tests', 'reply(&mut server, rpc::END_CALL, request, response)'),
+            ('tinkle-sdk/src/updates/calls_tests', 'assert_eq!(tags, [57, 60, 61, 62, 63, 64, 65, 66])'),
+            ('tinkle-sdk/tests/support/direct_calls', 'assert!(refresh.status && !refresh.signals)'),
             ('tinkle-sdk/src/updates', 'self.flush_call_access().await?;'),
             ('tinkle-sdk-storage/src/updates', '!batch.live_current()'),
             ('tinkle-sdk-storage/src/updates/calls', 'pending.groups.len() > 128'),
@@ -2683,6 +2775,7 @@ class CoverageTests(unittest.TestCase):
             ('updates/configuration_barrier_tests', 'held_account_commit(None).await'),
             ('updates/configuration_barrier_tests', 'assert!(f.client.checkpoint_save.try_lock().is_err())'),
             ('updates/configuration_barrier_tests', 'stale.send(terminal()).unwrap()'),
+            ('updates/configuration_barrier_tests', 'plan.polls[count..].iter().all(|after| after == b"filtered")'),
             ('updates/configuration_barrier_tests', 'second.send(Plan::default().answer(&req).unwrap())'),
             ('account_sync', 'demand.completed.store(revision, Ordering::SeqCst)'),
             ('self_profile/local', 'self.refreshed.load(std::sync::atomic::Ordering::Acquire) == revision'),
@@ -2703,6 +2796,8 @@ class CoverageTests(unittest.TestCase):
             ('updates/calls_tests', 'for wake in [signal(), refresh()]'), ('updates/calls_tests', 'vec![access(), access()]'),
             ('updates/calls_tests', 'for reopened in [false, true]'), ('updates/calls_tests', 'signal(), refresh(), update(foreign)'),
             ('updates/configuration_tests', 'denied_pair(hint, method).await'),
+            ('cloud', 'pos.checkpoint().is_some() && !pos.partial() && pos.demand().config'),
+            ('updates/configuration_tests', 'assert!(!retry.has_changed().unwrap())'),
             ('updates/configuration_tests', 'own_dialog_tests::deny(refused.0)'),
             ('updates/configuration_tests', 'for replay in 0..2'),
             ('updates/configuration', 'g.dialogs.revision() == dialogs'),

@@ -571,3 +571,22 @@ fn conflicting_nested_oneofs_bool_coercion_and_invalid_receipt_enums_are_rejecte
     )
     .is_err());
 }
+#[test]
+fn group_call_track_uses_the_message_scoped_source_enum() {
+    for source in [1, 2, 3, 4, 5, -1] {
+        let track = tinkle_sdk_schema::proto::GroupCallTrack {
+            mid: "sound".into(),
+            participant_id: 7,
+            source,
+            presentation_id: String::new(),
+        };
+        assert_eq!(
+            super::exact_fields(
+                ".tinkle.v1.GroupCallTrack",
+                &prost::Message::encode_to_vec(&track)
+            )
+            .is_ok(),
+            (1..=4).contains(&source),
+        );
+    }
+}

@@ -104,6 +104,23 @@ def host_counts(text):
                 f'expected host count: {expected}')
 
 
+def caller_counts(text):
+    """Reconcile manual caller review without inferring device acceptance."""
+    reviewed = []
+    for name, scope, *_, candidate, caller, _ios, _android in table(text, 'methods'):
+        if scope == 'Mobile':
+            require(caller in ('[ ]', '[x]'), f'invalid caller review: {name}')
+            require(caller != '[x]' or candidate.startswith('[x] `'), f'caller lacks a typed path: {name}')
+            reviewed.append(caller)
+        else:
+            require(caller == ('[ ]' if scope == 'Gap' else 'N/A'), f'wrong caller scope: {name}')
+    label = 'Mobile caller paths reviewed in the restricted integration (source and injected checks only)'
+    expected = f'| {label} | {len(reviewed)} | {reviewed.count("[x]")} | {reviewed.count("[ ]")} |'
+    metrics = text.split('<!-- counts:start -->')[1].split('<!-- counts:end -->')[0].splitlines()
+    require([row for row in metrics if row.startswith(f'| {label} |')] == [expected],
+            f'expected caller count: {expected}')
+
+
 def check(text, mobile, proto):
     ledger = native['SDK']['check']()
     joined = native['mobile_rows'](ledger['rpcs'], mobile)
@@ -140,6 +157,7 @@ def check(text, mobile, proto):
                 f'update evidence drift: {variant}')
     require(seen == updates.keys(), f'missing update tags: {updates.keys() - seen}')
     host_counts(text)
+    caller_counts(text)
     return counts, checklist(text)
 
 

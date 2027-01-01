@@ -11,10 +11,45 @@ marks messages as read.
 | Committed chat lists and history | [Scoped snapshots](#scoped-chat-references) or [smaller one-shot queries](#one-shot-local-queries) | None |
 | Changes to the local cache | [Revision subscription](#local-revision-subscription), then repeat the local query | None |
 | Typing, recording, uploads, or a room's online count | [Live activity and online counts](#live-activity-and-online-counts) | Requires an active connection; observing does not fetch |
+| Analytics for a room, room message, poll, Daily or Post | [Pull-only reports](#pull-only-reports) | Local observation never fetches. Request and Resume require a connection. |
 
 For read markers, edits, pins, [channel history](#channel-history-commands),
 deletion, reactions, and polls, see
 [Rust message queries and commands](#rust-message-queries-and-commands).
+
+## Pull-only reports
+
+Use [`ReportQuery`](../crates/tinkle-sdk/src/chats/analytics.rs) with 1–90 whole
+UTC days, expressed as inclusive start and exclusive end in Unix seconds.
+For a message or poll, supply the containing room ID and kind and the message
+ID, not a poll ID. The service checks current membership, visibility and
+entitlement on every request. `request_analytics_access` discovers eligible
+metrics; an empty set discloses nothing about existence. Both
+`request_analytics_summary` and `request_analytics_series` recheck access.
+They never imply a request for another metric's chart.
+
+Read `local_analytics(owner, query, None)` for the initial observation. A
+missing access result means unknown. Repeat with `Some(revision)` to wait for
+change, expiry or withdrawal without polling. Each waiter can be dropped independently. A
+queued populated result must still pass `analytics_current` at delivery.
+On failure discard the display. The query does not start a connection, move
+a checkpoint, or authorize another request.
+
+One selection per admitted connection is held in memory against its SQLite
+owner, cache incarnation and chat revision. A new request replaces the old
+selection. Final results expire within one minute; access changes, source
+updates, reset or replacement can retire them earlier. No report or grant
+survives reconnect or process restart. There is no durable permission lease,
+so offline reads cannot establish visibility. No schema migration or journal
+replay is involved.
+
+`None` in a returned count means withheld, not zero. Use actual coverage,
+generation time and source watermark separately. A pending chart contains
+no measurements. Only `resume_analytics_series` with the same query and metric
+can consume its continuation after the minimum delay and before expiry.
+The opaque token stays in Rust. Pending has no watermark: Rust rejects a
+final watermark after initial deferral, while exact cutoff preservation and
+subject binding depend on the issuer. A cancelled request is not replayed.
 
 ## Scoped chat references
 
@@ -109,6 +144,13 @@ revision. The [foreground reader](../crates/tinkle-sdk/src/boost_inventory.rs)
 does not retry commands. Matching inventory cannot settle an uncertain write.
 Offline reads and pending chat revision subscriptions retire expired slots
 locally, without asking the network for a replacement.
+
+`client.local_boost_change().await?` returns the unresolved `BoostChange`,
+if any, with the local observation revision. Its `destination` is a group,
+a channel or `None` for release. Neither a pending change nor a successful
+command replaces an authorized inventory read. For an [explicit retry](native-workflows.md#boost-assignment),
+pass the original `owner_revision` and `destination` to `submit_boost_assignment`
+with `retry` set to `true`.
 
 ### Room boost status
 
@@ -593,7 +635,7 @@ discard it on owner change.
 Call [`subscribe_chat_revisions(owner)`](../crates/tinkle-sdk/src/chats/revisions.rs)
 (UniFFI `subscribeChatRevisions`) before the first snapshot. The resulting
 `ChatRevisionSubscription` reports changes to the owner's chat list, histories,
-outbox, boost policy, owner inventory, room totals and contributor windows
+outbox, boost policy, owner inventory, pending boost changes, room totals and contributor windows
 without connecting or starting synchronization. Its first `next()`
 returns a `ChatRevision` with the current SQLite revision, including zero, not
 the rows themselves. Later pulls can coalesce several commits.
@@ -615,11 +657,19 @@ revision. A [metadata change](../crates/tinkle-sdk/src/chats/snapshots/tests/rev
 can advance a body revision without marking the message edited. Live activity
 and online counts use [separate observers](#live-activity-and-online-counts).
 
-The observer detects changes from independent SQLite writers with a
-250 ms probe while waiting. Only one pull can wait per subscription. Cancelling
-a pending pull consumes no revision. `stop()`, owner replacement, wipe, or close
-ends the stream. Never use the revision as a
-history offset, server checkpoint, or instruction to retry an outgoing job.
+SDK storage handles for the same database in one process share a wake signal.
+It carries no content. The subscriber listens before rereading SQLite and
+waits for a write, an authorization change or the earliest local expiry of
+room, call, Daily, billing or boost data. No periodic read is required.
+Self-profile, transfer, sync and incoming-DM observers use the same database
+signal to recheck their own clocks and cache incarnation. They do not borrow
+the chat revision or move any recovery position. A delayed namespace check
+cannot consume a commit made by another SDK handle during that check.
+External processes must hand work to the admitted coordinator, not write the
+cache directly. Only one pull can wait per subscription. Cancelling a pending
+pull consumes no revision. `stop()`, owner replacement, wipe, or close ends
+the stream. Never use the revision as a history offset, server checkpoint,
+or instruction to retry an outgoing job.
 
 On a new revision, restart the relevant [local query](#sqlite-only-queries)
 or reread the scoped snapshots or their explicit-owner forms:
@@ -669,3 +719,24 @@ the dialog, not its history, search documents or journal checkpoint. Local
 message touches cannot undo it; fresh authoritative disclosure can. A hint
 during a read requires a new read on the current authenticated connection.
 Neither list reads nor hint revisions are message replay cursors.
+
+## Daily and Post pages
+
+`Client::local_dailies`, `local_daily_archive`, `local_posts` and `local_post_feed`
+read [committed publications](../crates/tinkle-sdk/src/chats/social.rs). Subscribe
+to chat revisions, then read from the beginning on a new revision. `total: None`
+means unknown or withheld, not zero. `next` is a local continuation bound to
+the viewer, collection, author and revision. It is not a server token.
+
+Pages include the exact body, viewer-relative engagement and owner-only audience.
+Opening a page does not mark a Daily seen. An active Daily disappears at expiry;
+only an independent archive disclosure can show it again. Neither the archive
+nor a saved Post receipt grants file access. Playback still requires an explicit
+protected media operation. Session replacement requires fresh authorization;
+reopening SQLite alone cannot restore a viewer lease.
+
+Use `mark_viewed_daily`, `set_publication_like`, `edit_owned_publication`,
+`delete_owned_publication` and `save_owned_daily` for explicit intents. An
+omitted edit leaves the corresponding value unchanged; an empty caption clears
+it. Save inherits the Daily audience. A receipt confirms the original Post ID,
+not its visibility, body or current engagement.

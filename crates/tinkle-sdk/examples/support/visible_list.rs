@@ -8,7 +8,7 @@ use std::sync::{
 };
 use syntra_runtime::HandlerOutcome;
 use tinkle_sdk_schema::{
-    methods::{boostsservice, messagesservice as m},
+    methods::{boostsservice, callsservice, messagesservice as m},
     proto::*,
 };
 
@@ -74,7 +74,7 @@ pub fn reply(
 ) -> Option<HandlerOutcome> {
     let data = (|| {
         Some(match method {
-            m::GET_CHAT_DETAILS | m::GET_ROOM_MEMBERS => {
+            m::GET_CHAT_DETAILS | m::GET_ROOM_MEMBERS | callsservice::LIST_GROUP_CALLS => {
                 super::cloud_bootstrap::group_read(method, bytes, 71, "List group")?
             }
             boostsservice::GET_BOOST_STATUS => {
@@ -202,6 +202,7 @@ pub fn reply(
     })();
     match method {
         boostsservice::GET_BOOST_STATUS
+        | callsservice::LIST_GROUP_CALLS
         | m::BATCH_GET_MESSAGE_REACTIONS
         | m::GET_CHAT_DETAILS
         | m::GET_ROOM_MEMBERS

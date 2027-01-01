@@ -27,7 +27,10 @@ mod settlement;
 pub use settlement::Acceptances;
 mod stickers;
 pub use stickers::{
-    LocalSticker, LocalStickerLibrary, LocalStickerPack, StickerDiscovery, StickerRefresh,
+    LocalOwnedSticker, LocalSticker, LocalStickerLibrary, LocalStickerPack,
+    LocalStickerPackPreview, StickerCollectionRead, StickerDiscovery, StickerPackCollection,
+    StickerPackDetails, StickerPackRows, StickerPackSearch, StickerPackWindow, StickerRefresh,
+    StickerSearchRows, StickerSearchWindow,
 };
 mod threads;
 pub use threads::{ThreadAdvance, ThreadCipher, ThreadRefresh, ThreadWork};
@@ -38,7 +41,7 @@ mod visual_jobs;
 pub(crate) use visual_jobs::check_assets;
 pub use visual_jobs::VisualJobs;
 
-pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
+pub(super) fn install(tx: &Transaction<'_>, upgrade_catalog: bool) -> Result<(), StorageError> {
     tx.execute_batch("
 CREATE TABLE IF NOT EXISTS projection_generations(
     principal TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(typeof(generation)='integer' AND generation>0));
@@ -75,6 +78,9 @@ CREATE TABLE IF NOT EXISTS recipient_discovery_v1(
     tx.execute_batch(account::SCHEMA)?;
     tx.execute_batch(history::SCHEMA)?;
     stickers::migrate_clocks(tx)?;
+    if upgrade_catalog && tx.table_exists(None, "sticker_lists_v1")? {
+        stickers::install(tx)?;
+    }
     // Cover legacy upserts, including chat aliases and snapshot revalidation.
     for (table, target) in [
         ("stream_state", "NEW.stream"),

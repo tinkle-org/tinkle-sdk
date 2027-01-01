@@ -3,7 +3,10 @@ use super::{closed, read_db};
 use crate::{
     authorization::EnrollmentEpoch, CancelToken, Client, Storage, TinkleError, TrustSource,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tinkle_sdk_schema::methods::messagesservice::GET_DIALOGS;
 use tinkle_sdk_storage::StorageError;
 use tokio::sync::{watch, Mutex};
@@ -19,6 +22,19 @@ pub(crate) struct ChatScope {
 }
 
 impl ChatScope {
+    pub(crate) async fn retired(&self, client: &Client) {
+        let mut close = self.close.clone();
+        let gone = client.owner_gone();
+        let revoked = self.authority.revoked();
+        let source = client.retirement.source_changed();
+        tokio::select! {
+            _ = gone.cancelled() => {},
+            _ = revoked.cancelled() => {},
+            _ = source.cancelled() => {},
+            _ = close.changed() => {},
+        }
+    }
+
     pub(super) fn admission(&self) -> (u64, u64, u64) {
         (self.authority.generation, self.fence.0, self.fence.1)
     }
@@ -131,14 +147,9 @@ impl ChatRevisionSubscription {
     /// None ends this handle; discard its scope's snapshots and do not resubscribe
     /// until the current account has been admitted again.
     pub async fn next(&self) -> Result<Option<ChatRevision>, TinkleError> {
-        let mut close = self.scope.close.clone();
-        let gone = self.client.owner_gone();
-        let revoked = self.scope.authority.revoked();
         let result = tokio::select! { biased;
             _ = self.stop.cancelled() => return Ok(None),
-            _ = gone.cancelled() => return Ok(None),
-            _ = revoked.cancelled() => return Ok(None),
-            _ = close.changed() => return Ok(None),
+            _ = self.scope.retired(&self.client) => return Ok(None),
             result = self.pull() => result,
         };
         match result {
@@ -180,6 +191,7 @@ impl ChatRevisionSubscription {
             .try_lock()
             .map_err(|_| TinkleError::Subscription("chat revision pull already pending".into()))?;
         let mut wake = self.wake.clone();
+        let mut authorization = self.client.session_state.authorization_changes();
         #[cfg(test)]
         let mut first_probe = true;
         loop {
@@ -193,7 +205,7 @@ impl ChatRevisionSubscription {
                 .and_then(|g| self.client.session_state.preference_epoch(&g).map(|v| v.0));
             let retired = last.1.filter(|&old| Some(old) != session);
             let seen = last.0;
-            let revision = self
+            let (revision, deadline) = self
                 .read(move |db, p, i| {
                     if let Some(original) = retired {
                         db.retire_call_session(p, original)?;
@@ -201,7 +213,7 @@ impl ChatRevisionSubscription {
                         db.retire_billing_session(p, original)?;
                         db.retire_community_session(p, original)?;
                     }
-                    db.chat_revision(p, i, seen)
+                    db.chat_observation(p, i, seen)
                 })
                 .await?;
             last.1 = session;
@@ -222,10 +234,17 @@ impl ChatRevisionSubscription {
                 last.0 = Some(revision);
                 return Ok(Some(ChatRevision { revision }));
             }
+            let expiry = async {
+                let Some(millis) = deadline else {
+                    return std::future::pending::<()>().await;
+                };
+                let at = UNIX_EPOCH + Duration::from_millis(millis.max(0) as u64);
+                tokio::time::sleep(at.duration_since(SystemTime::now()).unwrap_or_default()).await;
+            };
             tokio::select! {
                 _ = wake.changed() => {},
-                // Other SQLite connections don't share this handle's wake channel.
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+                _ = authorization.changed() => {},
+                _ = expiry => {},
             }
         }
     }

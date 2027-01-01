@@ -1,11 +1,35 @@
 //! Principal-local chat revisions, dialog removals and hydration results.
 use super::*;
 use std::ops::{Deref, DerefMut};
-use std::sync::MutexGuard;
+use std::sync::{Arc, LazyLock, MutexGuard, Weak};
 use tokio::sync::watch;
 
-/// A hint is sent after transactions drop, never from a pre-commit hook. A rollback can
-/// produce a harmless extra hint. Separate connections discover changes by durable revision.
+/// Connections to the same cache share invalidations, never bodies or authorization.
+/// A commit during a suspended read is still visible to an independent observer.
+#[derive(Default)]
+pub(super) struct Signals {
+    pub(super) display: watch::Sender<()>,
+    pub(super) help: watch::Sender<()>,
+}
+
+impl Signals {
+    pub(super) fn shared(database: String) -> Arc<Self> {
+        use std::collections::HashMap;
+        static OPEN: LazyLock<Mutex<HashMap<String, Weak<Signals>>>> =
+            LazyLock::new(Mutex::default);
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(signals) = open.get(&database).and_then(Weak::upgrade) {
+            return signals;
+        }
+        open.retain(|_, value| value.strong_count() != 0);
+        let signals = Arc::new(Self::default());
+        open.insert(database, Arc::downgrade(&signals));
+        signals
+    }
+}
+
+/// A hint is sent after transactions drop, never from a pre-commit hook.
+/// A rollback can produce a harmless extra hint; SQLite owns the revision.
 pub(super) struct ConnectionGuard<'a> {
     conn: MutexGuard<'a, Connection>,
     start: u64,
@@ -380,6 +404,30 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_handles_share_only_their_database_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("views");
+        let open = || Storage::open(path.to_str().unwrap()).unwrap();
+        let observer = open();
+        let mut changes = observer.chat_wakes();
+        let mut help = observer.help_wakes();
+        let writer = open();
+        let separate = Storage::open_in_memory().unwrap();
+        separate.clear_principal("user:1").unwrap();
+        assert!(!changes.has_changed().unwrap() && !help.has_changed().unwrap());
+        writer.upsert_dialog("user:1", &dlg(1, 1)).unwrap();
+        assert!(changes.has_changed().unwrap());
+        assert!(!help.has_changed().unwrap());
+        changes.borrow_and_update();
+        writer.clear_principal("user:1").unwrap();
+        assert!(changes.has_changed().unwrap() && help.has_changed().unwrap());
+        help.borrow_and_update();
+        drop(writer);
+        open().forget_config("user:1", "other").unwrap();
+        assert!(help.has_changed().unwrap());
+    }
+
+    #[test]
     fn last_hint_is_retained_and_outbox_is_scoped_by_principal_and_source() {
         let db = Storage::open_in_memory().unwrap();
         let owner = "user:1";
@@ -603,7 +651,7 @@ impl Storage {
     }
     /// Subscribe before reading. Hints are coalesced and contain no account data.
     pub fn chat_wakes(&self) -> watch::Receiver<()> {
-        self.wake.subscribe()
+        self.signals.display.subscribe()
     }
 
     /// Revoke private observations only for the departing socket. Preserve
@@ -646,6 +694,18 @@ impl Storage {
         incarnation: u64,
         seen: Option<i64>,
     ) -> Result<Option<i64>, StorageError> {
+        self.chat_observation(principal, incarnation, seen)
+            .map(|(revision, _)| revision)
+    }
+
+    /// When the clock is unchanged, return the first pending local expiry
+    /// (Unix milliseconds) in the same transaction as the clock read.
+    pub fn chat_observation(
+        &self,
+        principal: &str,
+        incarnation: u64,
+        seen: Option<i64>,
+    ) -> Result<(Option<i64>, Option<i64>), StorageError> {
         check_principal(principal)?;
         self.observe_boosts(principal, None, |tx| {
             if Self::cache_incarnation(tx, principal)? != incarnation {
@@ -656,7 +716,25 @@ impl Storage {
             billing_summary::expire(tx, principal)?;
             expire_rooms(tx, principal)?;
             let current = observation_revision(tx, principal)?;
-            Ok((seen != Some(current)).then_some(current))
+            if seen != Some(current) {
+                return Ok((Some(current), None));
+            }
+            let (millis, seconds): (Option<i64>, Option<i64>) = tx.query_row(
+                "SELECT
+                     (SELECT min(expires) FROM (
+                      SELECT min(expires) AS expires FROM call_active_v1 WHERE principal=?1
+                      UNION ALL SELECT min(expires) FROM group_directory_v1 WHERE principal=?1 AND body IS NOT NULL
+                      UNION ALL SELECT min(expires) FROM room_state_v1 WHERE principal=?1 AND value IS NOT NULL
+                      UNION ALL SELECT min(expires) FROM daily_badges_v1 WHERE principal=?1)),
+                     (SELECT min(expires) FROM (
+                      SELECT min(expires) AS expires FROM billing_summary_v1 WHERE principal=?1
+                      UNION ALL SELECT min(expires) FROM boost_inventory_v1 WHERE principal=?1 AND visible=1
+                      UNION ALL SELECT min(expires) FROM boost_status_v1 WHERE principal=?1 AND lease IS NOT NULL
+                      UNION ALL SELECT min(expires) FROM boost_contributors_v1 WHERE principal=?1 AND lease IS NOT NULL))",
+                [principal],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((None, millis.into_iter().chain(seconds.map(|s| s.saturating_mul(1000))).min()))
         })
     }
 }

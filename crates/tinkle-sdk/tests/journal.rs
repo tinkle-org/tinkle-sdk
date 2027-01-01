@@ -57,6 +57,28 @@ async fn accept(listener: &TcpListener) -> (HostHandle, Calls) {
                 | methods::helpservice::GET_APP_CONFIG
                 | rpc::BATCH_GET_MESSAGE_REACTIONS
                 | rpc::LIST_MESSAGE_REACTIONS => vec![],
+                methods::stickersservice::GET_OWNED_PACKS => {
+                    assert_eq!(
+                        req.payload,
+                        p::GetOwnedPacksRequest {
+                            limit: 50,
+                            ..Default::default()
+                        }
+                        .encode_to_vec()
+                    );
+                    vec![]
+                }
+                methods::stickersservice::GET_ARCHIVED_PACKS => {
+                    assert_eq!(
+                        req.payload,
+                        p::GetArchivedPacksRequest {
+                            limit: 50,
+                            ..Default::default()
+                        }
+                        .encode_to_vec()
+                    );
+                    vec![]
+                }
                 methods::paymentsservice::GET_MY_ENTITLEMENTS
                 | methods::botsservice::LIST_OWNED_BOTS
                 | methods::boostsservice::GET_BOOST_CONFIGURATION
@@ -69,6 +91,22 @@ async fn accept(listener: &TcpListener) -> (HostHandle, Calls) {
                 }
                 methods::callsservice::LIST_CALL_HISTORY => {
                     let page = p::ListCallHistoryRequest::decode(&*req.payload).unwrap();
+                    assert_eq!((page.page_size, page.page_token), (Some(100), None));
+                    vec![]
+                }
+                methods::socialservice::LIST_POSTS => {
+                    let page = p::ListPostsRequest::decode(&*req.payload).unwrap();
+                    assert!(page.user_id > 0);
+                    assert_eq!((page.page_size, page.page_token), (Some(100), None));
+                    vec![]
+                }
+                methods::socialservice::LIST_DAILY_ARCHIVE => {
+                    let page = p::ListDailyArchiveRequest::decode(&*req.payload).unwrap();
+                    assert_eq!((page.page_size, page.page_token), (Some(100), None));
+                    vec![]
+                }
+                methods::socialservice::LIST_POST_FEED => {
+                    let page = p::ListPostFeedRequest::decode(&*req.payload).unwrap();
                     assert_eq!((page.page_size, page.page_token), (Some(100), None));
                     vec![]
                 }

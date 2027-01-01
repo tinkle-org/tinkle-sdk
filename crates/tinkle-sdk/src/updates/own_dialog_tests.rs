@@ -127,6 +127,20 @@ pub(super) async fn connected_with_replies(
 }
 
 impl Gateway {
+    pub(super) async fn notify_call(&self, entry: &p::Update) {
+        self.host
+            .host
+            .notify(
+                prost_types::Any {
+                    type_url: tinkle_sdk_schema::sync::CALL_UPDATE_URL.into(),
+                    value: entry.encode_to_vec(),
+                }
+                .encode_to_vec(),
+            )
+            .await
+            .unwrap();
+    }
+
     pub(super) async fn next(&mut self) -> (RpcRequest, Reply) {
         timeout(PAGE_TIME, self.requests.recv())
             .await

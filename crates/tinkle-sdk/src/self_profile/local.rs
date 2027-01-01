@@ -359,6 +359,7 @@ impl SelfProfileSubscription {
         let mut wake = self.scope.db.chat_wakes();
         let mut close = self.scope.close.clone();
         let client = &self.scope.client;
+        let mut authorization = client.session_state.authorization_changes();
         let changed = client.retirement.source_changed();
         let gone = client.owner_gone();
         loop {
@@ -369,8 +370,12 @@ impl SelfProfileSubscription {
                     return Err(retired());
                 }
                 if *delivered == Some(slot.revision) {
-                    // Other connections do not share this handle's wake channel.
-                    tokio::select! { _ = wake.changed() => (), _ = tokio::time::sleep(Duration::from_secs(2)) => () }
+                    // All handles to this cache share the commit signal. A
+                    // commit during validation remains pending on the receiver.
+                    tokio::select! {
+                        _ = wake.changed() => (),
+                        _ = authorization.changed() => (),
+                    }
                     return Ok(None);
                 }
                 Ok(Some(slot.revision))
@@ -587,6 +592,26 @@ impl LiveGeneration {
     }
 
     pub(crate) fn profile_hint(&self, entries: &[Update]) {
+        if entries.iter().any(|u| {
+            matches!(
+                u.change,
+                Some(
+                    Change::InstalledPacksChanged(_)
+                        | Change::StickerPackChanged(_)
+                        | Change::StickerAssetChanged(_)
+                        | Change::RecentStickersChanged(_)
+                        | Change::FavoriteStickersChanged(_)
+                        | Change::ReconciliationRequired(_)
+                )
+            )
+        }) {
+            self.invalidate_stickers();
+        } else if entries
+            .iter()
+            .any(|u| matches!(u.change, Some(Change::StickerAssetRepresentationChanged(_))))
+        {
+            self.sticker_viewers.send_replace(());
+        }
         self.room_demand.hints(entries);
         self.bot_demand.hints(entries);
         self.activity.withdraw(entries);

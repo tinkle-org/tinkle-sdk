@@ -112,6 +112,10 @@ impl Demand {
         self.peer_wake.subscribe()
     }
 
+    pub(crate) fn read_wakes(&self) -> [watch::Receiver<()>; 2] {
+        [self.users.wake.subscribe(), self.settings.wake.subscribe()]
+    }
+
     fn take_peers(&self) -> Vec<i64> {
         std::mem::take(&mut *self.peers.lock().unwrap_or_else(|e| e.into_inner()))
     }

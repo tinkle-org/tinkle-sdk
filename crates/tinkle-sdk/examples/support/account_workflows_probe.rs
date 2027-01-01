@@ -4,7 +4,7 @@
 mod retirement_store;
 use super::{
     account_workflows::{LAST_PEER, PEER_COUNT},
-    cloud_probe::{enroll_as, sqlite_client},
+    cloud_probe::{enroll_as, sqlite_client, HELP_READS},
     serve_control,
     tests::control,
 };
@@ -75,6 +75,12 @@ impl Fixture {
             let counts = initial_progress(&db)?;
             let trace = self.trace().await;
             let attempts = trace["attempts"].as_array().unwrap();
+            let mut outcomes = std::collections::BTreeMap::new();
+            for event in attempts {
+                let key = (event["method"].as_str(), event["status"].as_str());
+                *outcomes.entry(key).or_insert(0) += 1;
+            }
+            eprintln!("fixture method outcomes: {outcomes:?}");
             let saved = attempts
                 .iter()
                 .filter(|e| e["method"] == tinkle_sdk_schema::methods::contactsservice::GET_SAVED)
@@ -209,14 +215,15 @@ where
                     ]
                     .contains(&s.as_str()) =>
                 {
-                    tokio::task::yield_now().await
+                    // Do not continuously contend with the writer whose commit we need.
+                    sleep(Duration::from_millis(10)).await
                 }
                 other => return other,
             }
         }
     })
     .await
-    .expect("local scope did not settle")
+    .unwrap_or_else(|_| panic!("local scope did not settle: {}", std::any::type_name::<T>()))
 }
 
 #[tokio::test]
@@ -671,12 +678,31 @@ async fn hints_withdraw_without_foreground_retrieval() -> anyhow::Result<()> {
 async fn withheld_reads_do_not_invent_presence_or_cached_identity() -> anyhow::Result<()> {
     let f = Fixture::new().await?;
     let c = f.synced().await?;
-    f.ctl(json!({"op":"account_workflows_snapshot","revision":2,"withheld":true}))
-        .await;
-    f.ctl(json!({"op":"account_workflows_hint","kind":"all"}))
-        .await;
+    let db = rusqlite::Connection::open(f.dir.path().join("cache.sqlite"))?;
+    assert_eq!(
+        f.ctl(json!({"op":"account_workflows_snapshot","revision":2,"withheld":true}))
+            .await["ok"],
+        true
+    );
+    assert_eq!(
+        f.ctl(json!({"op":"account_workflows_hint","kind":"all"}))
+            .await["notified"],
+        1
+    );
     timeout(Duration::from_secs(10), async {
         loop {
+            // A full invalidation also restarts unrelated writers. Wait for actual
+            // empty peer projections, not merely withdrawal of their previous values.
+            let unavailable: i64 = db.query_row(
+                "SELECT count(*) FROM directory_v1 WHERE principal='user:42'
+                 AND user_id IN (1001,1002) AND basic=x'' AND extended=x''",
+                [],
+                |row| row.get(0),
+            )?;
+            if unavailable != 2 {
+                sleep(Duration::from_millis(10)).await;
+                continue;
+            }
             let profile = c.account().local_self_profile().await?;
             let peer = stable(|| c.local_user_profile(42, 1001)).await?;
             if profile.is_none() && matches!(peer, LocalUser::Unavailable { .. }) {
@@ -1007,6 +1033,9 @@ async fn saved_ready_repairs_through_background_rpc_then_local_reads_stay_quiet(
 
     c.start_foreground_sync().await?;
     let db = rusqlite::Connection::open(f.dir.path().join("cache.sqlite"))?;
+    // Wait for the independent profile commits before measuring local reads
+    // against the directory fence. GetSaved is still unavailable.
+    complete_directory(&f).await?;
     timeout(Duration::from_secs(60), async {
         loop {
             let trace = f.trace().await;
@@ -1059,7 +1088,6 @@ async fn saved_ready_repairs_through_background_rpc_then_local_reads_stay_quiet(
         anyhow::Ok(())
     })
     .await??;
-    complete_directory(&f).await?;
     assert_eq!(
         f.ctl(json!({"op":"account_workflows_saved_ready"})).await,
         json!({"ok":true,"saved_ready":true})
@@ -1078,6 +1106,14 @@ async fn saved_ready_repairs_through_background_rpc_then_local_reads_stay_quiet(
     );
     let old = retry["attempts"].as_array().unwrap();
     let new = settled_trace["attempts"].as_array().unwrap();
+    for method in HELP_READS {
+        let mut reads = new.iter().filter(|event| event["method"] == method);
+        let read = reads
+            .next()
+            .unwrap_or_else(|| panic!("missing managed {method}"));
+        assert!(read["returning"] == true && read["status"] == "payload");
+        assert!(reads.next().is_none(), "unexpected repeat of {method}");
+    }
     assert!(new.len() > old.len());
     assert_eq!(
         new[..old.len()]

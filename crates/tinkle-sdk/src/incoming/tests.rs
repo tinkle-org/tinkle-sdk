@@ -1,5 +1,19 @@
 //! Returning over loopback, with the same SQLite file across worker lifetimes.
 use super::peer::Peer;
+use crate::push_enrollment;
+struct Consent;
+#[async_trait::async_trait]
+impl crate::mobile_push::PushPlatform for Consent {
+    async fn consent(&self, owner: i64) -> Result<Option<f64>, TinkleError> {
+        Ok((owner == 42).then_some(1.0))
+    }
+    fn token(&self, _: i64) -> Result<Option<Vec<u8>>, TinkleError> {
+        unreachable!()
+    }
+    fn store_token(&self, _: i64, _: Option<Vec<u8>>) -> Result<(), TinkleError> {
+        unreachable!()
+    }
+}
 use crate::{
     ChatId, Client, CloudSyncStatus, DirectMessageRecoveryState as State,
     DirectMessageRecoveryStatus, DirectMessageStart as Start, Storage, TinkleError,
@@ -44,6 +58,23 @@ fn room() -> p::Message {
 struct Cache(tempfile::TempDir);
 
 impl Cache {
+    async fn restored(&self, peer: &Peer) -> Client {
+        let path = self.0.path().join("messages.sqlite");
+        let db = Storage::open(path.to_str().unwrap()).unwrap();
+        let client = Client::new_sqlite(
+            peer.config(),
+            crate::session_review_tests::support::source(),
+            Arc::new(db),
+        );
+        push_enrollment::restore_status(
+            &client,
+            &crate::session_review_tests::support::trust(),
+            peer.status().clone(),
+        )
+        .await;
+        client
+    }
+
     fn new() -> Self {
         Self(tempfile::tempdir().unwrap())
     }
@@ -112,7 +143,7 @@ async fn recipient_live_and_paged_replay_share_one_arrival_without_a_reader() {
             c.dialog = Some(text(8, 1));
             c.update = Some(text(8, 1));
         });
-        let client = cache.open(&peer).await;
+        let client = cache.restored(&peer).await;
         client.start_committed_sync().await.unwrap();
         caught_up(&client).await;
         assert!(peer.trace().methods.iter().any(|m| m == LIST_UPDATES));
@@ -135,8 +166,41 @@ async fn recipient_live_and_paged_replay_share_one_arrival_without_a_reader() {
             .await
             .unwrap();
         until(&client, State::Ready).await;
-        peer.publish(text(8, 1)).await.unwrap();
+        let payload = br#"{"v":1,"account_id":"42","target_id":"7","target_kind":"user","message_ids":[8],"event_id":"overlap"}"#;
+        let envelope = crate::parse_push_payload(payload).unwrap();
+        let manager = crate::PushManager::new(client.clone());
+        let sql = Connection::open(cache.0.path().join("messages.sqlite")).unwrap();
+        sql.execute_batch("CREATE TRIGGER interrupt_push BEFORE UPDATE ON background_sync_jobs
+            WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'hold completion'); END").unwrap();
+        let (wake, publish, demand) = tokio::join!(
+            manager.process_push(envelope.clone()), peer.publish(text(8, 1)), client.request_sync(42)
+        );
+        publish.unwrap();
+        demand.unwrap();
+        assert!(matches!(wake, crate::PushOutcome::Deferred { reason } if reason == "transient:complete"));
+        assert_eq!(cache.arrivals(), 1);
+        sql.execute_batch("DROP TRIGGER interrupt_push; UPDATE background_sync_jobs SET updated_at=1 WHERE job_id='push:overlap'").unwrap();
+        assert!(matches!(manager.process_push(envelope).await, crate::PushOutcome::Committed { .. }));
+        assert_eq!(cache.scalar("SELECT attempts FROM background_sync_jobs WHERE state='done' AND job_id='push:overlap'"), 2);
+        assert_eq!(cache.scalar("SELECT count(*) FROM recipient_updates_v1 WHERE checkpoint=CAST('next' AS BLOB)"), 1);
         peer.wait(|t| t.confirmed.contains(&1)).await;
+        caught_up(&client).await;
+        let at = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64();
+        let hint = crate::mobile_push::Hint::capture(&client, payload, at, Some(42), &Consent).await.unwrap().unwrap();
+        let before = peer.trace().methods.iter().filter(|m| m.ends_with("/GetMessages")).count();
+        assert!(client.mobile_wake(42, &hint, &Consent, Duration::from_secs(5)).await.unwrap());
+        assert!(client.take_push_notice(42, &hint, &Consent).await.unwrap());
+        assert!(!client.take_push_notice(42, &hint, &Consent).await.unwrap());
+        assert_eq!(peer.trace().methods.iter().filter(|m| m.ends_with("/GetMessages")).count(), before);
+        let delayed = br#"{"v":1,"account_id":"42","target_id":"7","target_kind":"user","message_ids":[8],"event_id":"delayed"}"#;
+        let later = crate::mobile_push::Hint::capture(&client, delayed, at, Some(42), &Consent).await.unwrap().unwrap();
+        assert!(client.mobile_wake(42, &later, &Consent, Duration::from_secs(5)).await.unwrap());
+        assert_eq!(peer.trace().methods.iter().filter(|m| m.ends_with("/GetMessages")).count(), before + 1);
+        caught_up(&client).await;
+        assert!(!client.take_push_notice(42, &later, &Consent).await.unwrap());
+        assert_eq!(cache.scalar("SELECT count(*) FROM background_sync_jobs WHERE kind='notice'"), 1);
+        drop(manager);
+        drop(sql);
         close(client).await;
 
         // Same acceptance, edited projection, then the original body on page two.
@@ -176,6 +240,134 @@ async fn recipient_live_and_paged_replay_share_one_arrival_without_a_reader() {
         peer.close().await;
     })
     .await;
+}
+
+#[tokio::test]
+async fn held_push_lookup_yields_to_live_delivery_and_reopens_before_job_completion() {
+    bounded(async {
+        use tinkle_sdk_schema::methods::messagesservice::GET_MESSAGES;
+        const PAYLOAD: &[u8] = br#"{"v":1,"account_id":"42","target_id":"7","target_kind":"user","message_ids":[8],"event_id":"held"}"#;
+        const CLAIM: &str = "SELECT attempts FROM background_sync_jobs WHERE principal='user:42'
+            AND job_id='push:held' AND state='claimed' AND claimed_by IS NOT NULL";
+        const JOURNAL: &str = "SELECT coalesce(max(cursor),0) FROM checkpoints
+            WHERE principal='user:42' AND stream='target:user:7'";
+        const RECIPIENT: &str = "SELECT CASE checkpoint WHEN CAST('cut' AS BLOB) THEN 0
+            WHEN CAST('next' AS BLOB) THEN 1 ELSE -1 END
+            FROM recipient_updates_v1 WHERE principal='user:42'";
+        const DM_ADVANCED: &str = "SELECT checkpoint<>baseline FROM incoming_stream_v1
+            WHERE principal='user:42'";
+        const BODY: &str = "SELECT body_revision FROM messages WHERE principal='user:42'
+            AND conversation_key='target:user:7' AND message_id=8";
+        let peer = Peer::new().await;
+        let cache = Cache::new();
+        let client = cache.restored(&peer).await;
+        client.start_committed_sync().await.unwrap();
+        // The initial recipient cut retires pre-cut live disclosure proofs.
+        // Establish a fresh Returning socket before racing the next addition.
+        caught_up(&client).await;
+        close(client).await;
+        let client = cache.restored(&peer).await;
+        client.start_committed_sync().await.unwrap();
+        client.start_direct_message_recovery(42, Start::NewConsumer).await.unwrap();
+        until(&client, State::Ready).await;
+        caught_up(&client).await;
+        assert_eq!(cache.scalar("SELECT coalesce(sum(unread_count),0) FROM dialogs"), 0);
+        assert_eq!(cache.arrivals(), 0);
+        // Only the held push response supplies revision three.
+        let (release, hold) = tokio::sync::oneshot::channel();
+        peer.configure(|c| c.hold_lookup = Some((text(8, 3), hold)));
+        let path = cache.0.path().join("messages.sqlite");
+        Connection::open(&path).unwrap().execute_batch(
+            "CREATE TRIGGER interrupt_push BEFORE UPDATE ON background_sync_jobs
+             WHEN NEW.job_id='push:held' AND NEW.state='done'
+             BEGIN SELECT RAISE(ABORT,'hold completion'); END"
+        ).unwrap();
+        let manager = crate::PushManager::new(client.clone());
+        let envelope = crate::parse_push_payload(PAYLOAD).unwrap();
+        let overlap = async {
+            peer.wait(|t| t.methods.iter().any(|m| m == GET_MESSAGES)).await;
+            assert_eq!(cache.scalar(CLAIM), 1);
+            let generation = client.session_generation().unwrap();
+            let before = generation.dialogs.revision();
+            peer.notify(text(8, 1)).await;
+            generation.dialogs.changed_since(before).await;
+            assert_eq!(cache.arrivals(), 1);
+            assert_eq!(cache.scalar(BODY), 1);
+            assert_eq!(cache.scalar(JOURNAL), 0);
+            assert_eq!(cache.scalar(RECIPIENT), 0);
+            assert_eq!(cache.scalar(DM_ADVANCED), 0);
+            assert!(peer.trace().confirmed.is_empty());
+
+            peer.configure(|c| {
+                c.dialog = Some(text(8, 1));
+                c.update = Some(text(8, 1));
+                c.edit = Some((37, text(8, 2)));
+            });
+            let (published, scan) = tokio::join!(peer.publish(text(8, 1)), client.request_sync(42));
+            assert_eq!(published.unwrap(), 1);
+            scan.unwrap();
+            peer.wait(|t| t.confirmed.contains(&1)).await;
+            caught_up(&client).await;
+            assert_eq!(cache.scalar(JOURNAL), 37);
+            assert_eq!(cache.scalar(RECIPIENT), 1);
+            assert_eq!(cache.scalar(DM_ADVANCED), 1);
+            assert_eq!(cache.scalar(BODY), 2);
+            assert_eq!(cache.scalar(CLAIM), 1);
+            release.send(()).unwrap();
+        };
+        let (wake, ()) = tokio::join!(manager.process_push(envelope), overlap);
+        assert!(matches!(&wake, crate::PushOutcome::Deferred { reason } if reason == "transient:complete"), "{wake:?}");
+        caught_up(&client).await;
+        let check_progress = || {
+            assert_eq!(cache.arrivals(), 1);
+            assert_eq!(cache.scalar(BODY), 3);
+            assert_eq!(cache.scalar(JOURNAL), 37);
+            assert_eq!(cache.scalar(RECIPIENT), 1);
+            assert_eq!(cache.scalar(DM_ADVANCED), 1);
+            assert_eq!(cache.scalar("SELECT unread_count FROM dialogs WHERE peer_id=7 AND read_state_pending=0"), 1);
+        };
+        check_progress();
+        assert_eq!(cache.scalar(CLAIM), 1);
+        drop(manager);
+        close(client).await;
+        check_progress();
+        assert_eq!(cache.scalar(CLAIM), 1);
+        let resumed = peer.trace().methods.len();
+        peer.append(text(8, 1));
+        let client = cache.restored(&peer).await;
+        client.start_foreground_sync().await.unwrap();
+        client.start_direct_message_recovery(42, Start::Resume).await.unwrap();
+        until(&client, State::Ready).await;
+        caught_up(&client).await;
+        peer.wait(|t| t.confirmed.contains(&2)).await;
+        assert!(peer.trace().pages.contains(&(1, 2)));
+        let at = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64();
+        let hint = crate::mobile_push::Hint::capture(&client, PAYLOAD, at, Some(42), &Consent).await.unwrap().unwrap();
+        assert_eq!(cache.scalar(CLAIM), 1);
+        check_progress();
+        assert!(!client.take_push_notice(42, &hint, &Consent).await.unwrap());
+        Connection::open(path).unwrap().execute_batch(
+            "DROP TRIGGER interrupt_push;
+             UPDATE background_sync_jobs SET updated_at=1 WHERE job_id='push:held'"
+        ).unwrap();
+        assert!(client.mobile_wake(42, &hint, &Consent, Duration::from_secs(5)).await.unwrap());
+        caught_up(&client).await;
+        assert_eq!(cache.scalar("SELECT attempts FROM background_sync_jobs WHERE job_id='push:held' AND state='done'"), 2);
+        let (a, b) = tokio::join!(
+            client.take_push_notice(42, &hint, &Consent),
+            client.take_push_notice(42, &hint, &Consent)
+        );
+        assert_ne!(a.unwrap(), b.unwrap());
+        assert_eq!(cache.scalar("SELECT count(*) FROM background_sync_jobs WHERE kind='notice'"), 1);
+        check_progress();
+        let history = client.chat(ChatId::User(7)).unwrap().local_messages(10).await.unwrap();
+        assert_eq!(history.messages.len(), 1);
+        assert_eq!(history.messages[0].text, "body 3");
+        assert_eq!(peer.trace().confirmed, [1, 2]);
+        assert!(!peer.trace().methods[resumed..].iter().any(|m| m == LIST_UPDATES));
+        close(client).await;
+        peer.close().await;
+    }).await;
 }
 
 #[tokio::test]

@@ -82,7 +82,7 @@ async fn commit_between_unchanged_read_and_wait_is_not_lost() {
         db.upsert_dialog(OWNER, &dialog("room", 1)).unwrap();
         gates.1.notify_one();
     };
-    // Don't let the independent-connection fallback mask a missed local wake.
+    // No second write or timer should be needed to release this waiter.
     let (result, ()) = timeout(Duration::from_millis(200), async {
         tokio::join!(read, change)
     })
@@ -133,7 +133,7 @@ async fn cancelled_pull_keeps_revision_and_concurrent_pull_never_queues() {
 }
 
 #[tokio::test]
-async fn independent_writer_wakes_by_probe_and_wipe_rejects_held_revision() {
+async fn independent_writer_wakes_and_wipe_rejects_held_revision() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cache.sqlite");
     let open = || Storage::open(path.to_str().unwrap()).unwrap();

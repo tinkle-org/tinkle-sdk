@@ -56,6 +56,14 @@ impl SecureEnrollmentStore for Store {
 /// Install through the public ACTIVE restore path, never by assigning the cache principal.
 pub(super) async fn restore(client: &Client, trust: &tinkle_sdk::ServerTrust, owner: i64) {
     let status = status(owner);
+    restore_status(client, trust, status).await;
+}
+
+pub(super) async fn restore_status(
+    client: &Client,
+    trust: &tinkle_sdk::ServerTrust,
+    status: DeviceEnrollmentStatus,
+) {
     let metadata = status.encode_to_vec();
     let mut record = b"TINKLE-ENROLL-1".to_vec();
     record.extend_from_slice(status.operation_id.as_bytes());

@@ -222,7 +222,13 @@ impl Peer {
                 config: Some(Default::default()),
             }
             .encode_to_vec(),
-            contacts::GET_SAVED
+            rpc::helpservice::GET_UPDATE_INFO
+            | rpc::helpservice::GET_COUNTRY_LIST
+            | rpc::helpservice::GET_TIMEZONE_LIST
+            | rpc::helpservice::GET_SUPPORT
+            | rpc::helpservice::GET_INVITE_TEXT
+            | rpc::helpservice::GET_TERMS_OF_SERVICE_UPDATE
+            | contacts::GET_SAVED
             | contacts::GET_BLOCKED
             | rpc::messagesservice::GET_DIALOGS
             | rpc::messagesservice::GET_RECENT_REACTIONS

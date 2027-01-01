@@ -121,6 +121,14 @@ impl Storage {
                 return Err(CacheScopeChanged);
             }
             let key = params![principal, deployment, kind, id, revision.to_be_bytes()];
+            crate::daily_tray::social::withdraw_item(
+                &tx,
+                principal,
+                deployment,
+                kind,
+                id,
+                Some(revision),
+            )?;
             tx.execute(
                 "INSERT INTO publication_access_v1(principal,deployment,kind,item,removed)
                  VALUES(?,?,?,?,?) ON CONFLICT DO UPDATE SET removed=excluded.removed
@@ -482,6 +490,7 @@ impl Position {
         }
         for &(scope, floor) in items {
             let (kind, id) = scope.key()?;
+            crate::daily_tray::social::withdraw_item(&tx, p, d, kind, id, floor)?;
             if let Some(rev) = floor {
                 if rev == 0 || kind == 3 {
                     return Err(CacheScopeChanged);
@@ -538,6 +547,15 @@ impl Position {
         }
         if kind == 1 {
             crate::daily_tray::withdraw_tx(&tx, &self.pass.principal, &self.deployment)?;
+        } else {
+            crate::daily_tray::social::withdraw_item(
+                &tx,
+                &self.pass.principal,
+                &self.deployment,
+                kind,
+                id,
+                None,
+            )?;
         }
         tx.execute(
             "UPDATE publication_fences_v1 SET epoch=epoch+1 WHERE principal=? AND deployment=?",

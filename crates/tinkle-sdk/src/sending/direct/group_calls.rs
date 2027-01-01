@@ -28,7 +28,7 @@ fn reference(value: &p::CallReference) -> bool {
     matches!(value.kind, Some(Kind::CallId(1..) | Kind::GroupCallId(1..)))
 }
 
-fn mid(value: &str) -> bool {
+pub(crate) fn mid(value: &str) -> bool {
     (1..=16).contains(&value.len())
         && value.bytes().all(|b| {
             matches!(b,

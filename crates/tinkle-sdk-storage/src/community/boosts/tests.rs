@@ -22,7 +22,9 @@ fn boost_move_is_atomic_and_a_late_read_cannot_discharge_a_release() {
     let open = || Storage::open(path.to_str().unwrap()).unwrap();
     let db = open();
     let begin = |live| db.begin_boost(P, S, 0, "move", b"original", Some(OLD), 100, || live);
+    let initial = db.chat_revision(P, 0, None).unwrap();
     assert!(begin(false).is_err());
+    assert_eq!(db.chat_revision(P, 0, initial).unwrap(), None);
     assert!(db.pending_boost(P, S, 0).unwrap().is_none());
     begin(true).unwrap();
     assert!(begin(true).is_err());
@@ -30,6 +32,7 @@ fn boost_move_is_atomic_and_a_late_read_cannot_discharge_a_release() {
     drop(db);
     let db = open();
     let pass = scan(&db);
+    let pending_revision = db.chat_revision(P, 0, None).unwrap();
     let mut round = 0;
     let mut next = || {
         round += 1;
@@ -52,6 +55,7 @@ fn boost_move_is_atomic_and_a_late_read_cannot_discharge_a_release() {
         )
         .unwrap();
     assert!(accept(b"original", true).is_err());
+    assert_eq!(db.chat_revision(P, 0, pending_revision).unwrap(), None);
     assert_eq!(db.pending_boost(P, S, 0).unwrap().unwrap().1, b"original");
     assert!(next().is_none());
     db.lock()
@@ -59,6 +63,10 @@ fn boost_move_is_atomic_and_a_late_read_cannot_discharge_a_release() {
         .execute_batch("DROP TRIGGER fail_destination")
         .unwrap();
     accept(b"original", true).unwrap();
+    assert_eq!(
+        db.chat_revision(P, 0, pending_revision).unwrap(),
+        pending_revision.map(|r| r + 1)
+    );
     assert!(db.pending_boost(P, S, 0).unwrap().is_none());
     assert!(pass
         .next_boost_repair(&db, "other".into(), 1)
@@ -121,9 +129,17 @@ fn boost_move_is_atomic_and_a_late_read_cannot_discharge_a_release() {
             .is_err());
     }
     let held = next().unwrap();
+    db.begin_boost(P, S, 0, "held", b"release", Some(NEW), 100, || true)
+        .unwrap();
     db.clear_principal(P).unwrap();
     assert!(held.finish(&db, [2; 32], None, || true).is_err());
-    for table in ["boost_origin_v1", "boost_repair_v1", "boost_evidence_v1"] {
+    for table in [
+        "community_intent_v1",
+        "boost_policy_clock_v1",
+        "boost_origin_v1",
+        "boost_repair_v1",
+        "boost_evidence_v1",
+    ] {
         assert_eq!(
             db.lock()
                 .unwrap()
@@ -176,8 +192,10 @@ fn boost_upgrade_keeps_legacy_key_without_inventing_a_previous_room() {
     db.lock()
         .unwrap()
         .execute_batch(
-            "DROP TABLE boost_origin_v1; DROP TABLE boost_repair_v1; DROP TABLE boost_evidence_v1;
-             DROP TABLE boost_policy_v1;",
+            "DROP TRIGGER boost_started; DROP TRIGGER boost_settled;
+             DROP TABLE boost_origin_v1; DROP TABLE boost_repair_v1; DROP TABLE boost_evidence_v1;
+             DROP TABLE boost_policy_v1;
+             UPDATE meta SET value='16' WHERE key='schema_version';",
         )
         .unwrap();
     db.retain_community(P, S, 0, "boost", "legacy", b"original")
@@ -185,6 +203,7 @@ fn boost_upgrade_keeps_legacy_key_without_inventing_a_previous_room() {
     drop(db);
     let db = open();
     assert_eq!(db.local_boost_allowance(P, S).unwrap(), None);
+    let before = db.chat_revision(P, 0, None).unwrap().unwrap();
     assert_eq!(
         db.pending_boost(P, S, 0).unwrap(),
         Some(("legacy".into(), b"original".to_vec()))
@@ -201,6 +220,7 @@ fn boost_upgrade_keeps_legacy_key_without_inventing_a_previous_room() {
         || true,
     )
     .unwrap();
+    assert_eq!(db.chat_revision(P, 0, None).unwrap(), Some(before + 1));
     let pass = scan(&db);
     assert_eq!(
         pass.next_boost_repair(&db, S.into(), 1)

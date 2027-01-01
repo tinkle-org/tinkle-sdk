@@ -77,7 +77,7 @@ mod lifecycle_tests;
 mod transaction_tests;
 
 /// Older readers must not disclose cached bodies without running withdrawal recovery.
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 /// Errors surfaced from storage. Messages are safe for FFI; no SQL text.
 #[derive(Debug, Error, Clone)]
@@ -520,6 +520,12 @@ pub struct FileCacheEntry {
     pub pinned: bool,
 }
 
+pub enum PushClaim {
+    Acquired,
+    Completed,
+    Deferred,
+}
+
 /// Durable upload/download job. `file_scope` + `file_id` address the
 /// `files` row (`upload_id` carries the pending remote id for uploads
 /// before the file is confirmed). `session_json` is an opaque resume
@@ -842,7 +848,7 @@ pub struct Storage {
     inner: Mutex<Connection>,
     // Access only under the connection guard; no contributor identities or tokens on disk.
     contributors: Mutex<boosts::ContributorCache>,
-    wake: tokio::sync::watch::Sender<()>,
+    signals: std::sync::Arc<chat_queries::Signals>,
 }
 
 impl Storage {
@@ -916,6 +922,7 @@ impl Storage {
                 "outgoing_jobs",
                 "outgoing_schedule_changes",
                 "community_intent_v1",
+                "saved_daily_ids_v1",
                 "boost_origin_v1",
                 "boost_repair_v1",
                 "boost_evidence_v1",
@@ -931,6 +938,7 @@ impl Storage {
                 "send_hydration_done",
                 "send_update_state",
                 "direct_intent_v1",
+                "direct_terminal_v1",
                 "group_membership_v1",
                 "group_join_v1",
                 "group_management_v1",
@@ -940,6 +948,8 @@ impl Storage {
                 "dialog_coverage",
                 "dialog_scan_members",
                 "cloud_config_v1",
+                "help_reference_v1",
+                "help_clock_v1",
                 "boost_policy_v1",
                 "boost_policy_clock_v1",
                 "self_profile_v1",
@@ -982,6 +992,8 @@ impl Storage {
                 "billing_refunds_v1",
                 "billing_watches_v1",
                 "billing_links_v1",
+                "billing_occurrences_v1",
+                "billing_receipts_v1",
                 "recipient_calls_v1",
                 "recipient_call_epochs_v1",
                 "recipient_call_rebuild_v1",
@@ -992,14 +1004,24 @@ impl Storage {
                 "call_active_v1",
                 "call_removed_v1",
                 "call_direct_floors_v1",
+                "group_directory_v1",
+                "group_directory_ids_v1",
+                "group_display_floor_v1",
                 "daily_tray_v1",
                 "daily_badges_v1",
+                "social_lists_v1",
+                "social_rows_v1",
+                "social_seen_v1",
                 "publication_expired_v1",
                 "publication_fences_v1",
                 "publication_identity_v1",
                 "publication_views_v1",
                 "publication_withheld_v1",
                 "sticker_recheck_v1",
+                "sticker_head_recheck_v1",
+                "sticker_collections_v1",
+                "sticker_positions_v1",
+                "sticker_search_v1",
                 "sticker_clocks_v1",
                 "sticker_lists_v1",
                 "sticker_scope_v1",
@@ -1089,12 +1111,16 @@ impl Storage {
     }
 
     fn from_connection(conn: Connection, database: OpenDatabase<'_>) -> Result<Self, StorageError> {
-        let s = Self {
+        let persistent = conn.path().is_some_and(|path| !path.is_empty());
+        let mut s = Self {
             inner: Mutex::new(conn),
             contributors: Mutex::default(),
-            wake: tokio::sync::watch::channel(()).0,
+            signals: Default::default(),
         };
         s.init(database)?;
+        if persistent {
+            s.signals = chat_queries::Signals::shared(s.authored_cache_identity()?);
+        }
         Ok(s)
     }
 
@@ -1272,6 +1298,19 @@ impl Storage {
                          AND typeof(value)='text' AND length(value)>0)<>2
                      OR NOT EXISTS(SELECT 1 FROM tables WHERE name IN ('chat_revisions',?1))
                      OR EXISTS(SELECT name FROM required EXCEPT SELECT name FROM tables)
+                     OR (NOT EXISTS(SELECT 1 FROM tables WHERE name='sticker_lists_v1')
+                         AND EXISTS(SELECT 1 FROM sqlite_master WHERE name IN
+                            ('sticker_cut_v1','sticker_scope_v1','sticker_items_v1','sticker_packs_v1',
+                             'sticker_media_v1','sticker_recheck_v1','sticker_clocks_v1')))
+                     OR (EXISTS(SELECT 1 FROM sqlite_master WHERE name IN
+                            ('sticker_clocks_v1','sticker_clocks_clear_v1','sticker_clocks_rotate_v1'))
+                         AND (SELECT count(*) FROM tables WHERE name IN
+                            ('sticker_scope_v1','sticker_items_v1','sticker_packs_v1',
+                             'sticker_media_v1','sticker_clocks_v1','sticker_recheck_v1'))<>6)
+                     OR (NOT EXISTS(SELECT 1 FROM tables WHERE name='sticker_recheck_v1')
+                         AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='sticker_retain_v1'))
+                     OR (NOT EXISTS(SELECT 1 FROM tables WHERE name='direct_terminal_v1')
+                         AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='direct_terminal_clear'))
                      OR (SELECT count(*) FROM tables WHERE name IN ('channel_reads_v1','channel_scans_v1'))=1
                      OR (NOT EXISTS(SELECT 1 FROM tables WHERE name='history_deletion_v1')
                          AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='history_deletion_started'))
@@ -1320,6 +1359,36 @@ impl Storage {
             )?;
             if missing {
                 return Err(StorageError::Corrupt("missing recovery state".into()));
+            }
+        }
+        if version >= 17 {
+            // Catalogs are still created on first disclosure. Once installed, even
+            // an empty catalog can own frozen clocks or interrupted reset work.
+            let missing: bool = conn.query_row(
+                "WITH tables(name) AS (SELECT name FROM sqlite_master WHERE type='table'),
+                 required(name) AS (VALUES
+                    ('display_revisions_v1'),('direct_terminal_v1'),('saved_daily_ids_v1'),
+                    ('help_clock_v1'),('help_reference_v1'),
+                    ('daily_tray_v1'),('daily_badges_v1'),('social_lists_v1'),('social_rows_v1'),('social_seen_v1'),
+                    ('billing_summary_v1'),('billing_identity_v1'),('billing_watches_v1'),
+                    ('billing_occurrences_v1'),('billing_receipts_v1'),
+                    ('call_lists_v1'),('call_direct_floors_v1'),('call_removed_v1'),
+                    ('group_directory_v1'),('group_directory_ids_v1'),('group_display_floor_v1'),
+                    ('boost_origin_v1'),('boost_repair_v1'),('boost_evidence_v1'),('boost_inventory_v1'),
+                    ('boost_status_v1'),('boost_status_epoch_v1'),('boost_contributors_v1'),
+                    ('boost_policy_v1'),('boost_policy_clock_v1')),
+                 catalog(name) AS (VALUES ('sticker_lists_v1'),('sticker_scope_v1'),('sticker_items_v1'),
+                    ('sticker_packs_v1'),('sticker_media_v1'),('sticker_clocks_v1'),('sticker_recheck_v1'),
+                    ('sticker_collections_v1'),('sticker_positions_v1'),('sticker_search_v1'),('sticker_head_recheck_v1'))
+                 SELECT EXISTS(SELECT name FROM required EXCEPT SELECT name FROM tables)
+                    OR NOT EXISTS(SELECT 1 FROM pragma_table_info('call_lists_v1') WHERE name='history_extra')
+                    OR (EXISTS(SELECT name FROM catalog INTERSECT SELECT name FROM tables)
+                        AND EXISTS(SELECT name FROM catalog EXCEPT SELECT name FROM tables))",
+                [],
+                |r| r.get(0),
+            )?;
+            if missing {
+                return Err(StorageError::Corrupt("missing projection state".into()));
             }
         }
         Ok(version)
@@ -1462,7 +1531,7 @@ impl Storage {
             tx.execute_batch("DROP TABLE IF EXISTS send_update_state;")?;
             tx.execute_batch(send_hydration::SCHEMA)?;
         }
-        updates::install(&tx)?;
+        updates::install(&tx, previous < 17)?;
         // A page for another stream may carry the withdrawn user's or room's photo.
         // Fence both sides of quarantine without retiring unrelated message reads.
         tx.execute_batch(
@@ -1493,6 +1562,14 @@ impl Storage {
         tx.execute_batch(include_str!("dialog_coverage.sql"))?;
         tx.execute_batch(publications::SCHEMA)?;
         tx.execute_batch(cloud_config::SCHEMA)?;
+        if previous < 17 {
+            // A retained pair must have a clock before its first withdrawal.
+            // Config revisions are opaque, not local observation counters.
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO help_clock_v1
+                 SELECT principal,deployment,1 FROM cloud_config_v1;",
+            )?;
+        }
         tx.execute_batch(self_profile::SCHEMA)?;
         tx.execute_batch(directory::SCHEMA)?;
         tx.execute_batch(preferences::SCHEMA)?;
@@ -1729,7 +1806,7 @@ impl Storage {
     fn lock(&self) -> Result<chat_queries::ConnectionGuard<'_>, StorageError> {
         self.inner
             .lock()
-            .map(|conn| chat_queries::ConnectionGuard::new(conn, &self.wake))
+            .map(|conn| chat_queries::ConnectionGuard::new(conn, &self.signals.display))
             .map_err(|_| StorageError::Corrupt("storage lock poisoned".into()))
     }
 
@@ -2180,6 +2257,7 @@ impl Storage {
             .lock()
             .map_err(|_| StorageError::CacheScopeChanged)?;
         tx.commit()?;
+        self.signals.help.send_replace(());
         contributors.retain(|(p, _, _), _| p != principal);
         Ok(())
     }
@@ -2196,11 +2274,12 @@ impl Storage {
         "bot_settings_v1",
         "call_direct_floors_v1",
         "cloud_config_v1",
+        "help_reference_v1",
+        "help_clock_v1",
         "boost_inventory_v1",
         "boost_contributors_v1",
         "boost_status_v1",
         "boost_status_epoch_v1",
-        "boost_policy_clock_v1",
         "display_revisions_v1",
         "self_profile_v1",
         "self_details_v1",
@@ -2226,7 +2305,11 @@ impl Storage {
         "conversation_quarantine",
         "entity_read_epochs",
         "direct_intent_v1",
+        "direct_terminal_v1",
         "community_intent_v1",
+        "saved_daily_ids_v1",
+        // Removing a pending assignment also advances the boost display clock.
+        "boost_policy_clock_v1",
         "boost_repair_v1",
         "boost_evidence_v1",
         "group_membership_v1",
@@ -5429,6 +5512,123 @@ impl Storage {
         Ok(changed == 1)
     }
 
+    /// Enqueue or recover only this exact hint. Reusing an event ID for
+    /// another target or payload cannot borrow an existing job's completion.
+    pub fn claim_push_job(
+        &self,
+        principal: &str,
+        incarnation: u64,
+        job: &BackgroundSyncJob,
+        owner: &str,
+        lease: i64,
+    ) -> Result<PushClaim, StorageError> {
+        check_principal(principal)?;
+        check_job_id(&job.job_id)?;
+        check_job_id(owner)?;
+        check_target_key(&job.target_key)?;
+        if job.updated_at < 0 || lease <= 0 || job.kind != "push" {
+            return Err(StorageError::InvalidInput("bad push claim".into()));
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::cache_incarnation(&tx, principal)? != incarnation {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO background_sync_jobs(principal,job_id,kind,target_key,
+             state,payload,attempts,next_due,claimed_by,updated_at)
+             VALUES(?1,?2,'push',?3,'pending',?4,0,?5,NULL,?5)",
+            params![
+                principal,
+                job.job_id,
+                job.target_key,
+                job.payload,
+                job.updated_at
+            ],
+        )?;
+        let claimed = tx.execute(
+            "UPDATE background_sync_jobs SET claimed_by=?5,updated_at=?6,attempts=attempts+1,state='claimed'
+             WHERE principal=?1 AND job_id=?2 AND kind='push' AND target_key=?3 AND payload=?4
+             AND ((state='pending' AND claimed_by IS NULL AND next_due<=?6)
+               OR (state='claimed' AND updated_at<?7))",
+            params![principal, job.job_id, job.target_key, job.payload, owner, job.updated_at, job.updated_at - lease],
+        )?;
+        let result = if claimed == 1 {
+            PushClaim::Acquired
+        } else if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM background_sync_jobs WHERE principal=?1 AND job_id=?2
+             AND kind='push' AND target_key=?3 AND payload=?4 AND state='done')",
+            params![principal, job.job_id, job.target_key, job.payload],
+            |row| row.get::<_, bool>(0),
+        )? {
+            PushClaim::Completed
+        } else {
+            PushClaim::Deferred
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// Reserve one foreground effect for an already disclosed arrival. A repeat
+    /// provider ID or a different wake naming the same message is not a new effect.
+    pub fn claim_push_notice(
+        &self,
+        principal: &str,
+        incarnation: u64,
+        revision: i64,
+        target: &str,
+        message: i64,
+        wake: &str,
+    ) -> Result<bool, StorageError> {
+        check_principal(principal)?;
+        check_target_key(target)?;
+        check_job_id(wake)?;
+        let id = format!("notice:{target}:{message}");
+        check_job_id(&id)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        if message <= 0
+            || Self::cache_incarnation(&tx, principal)? != incarnation
+            || chat_queries::observation_revision(&tx, principal)? != revision
+        {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO background_sync_jobs(principal,job_id,kind,target_key,
+             state,payload,attempts,next_due,claimed_by,updated_at)
+             SELECT ?1,?2,'notice',?3,'done',X'',1,0,NULL,0
+             WHERE EXISTS (SELECT 1 FROM background_sync_jobs WHERE principal=?1 AND job_id=?4
+                AND target_key=?3 AND state='done' AND kind='push')",
+            params![principal, id, target, wake],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// A stale worker must not complete or release its successor's lease.
+    pub fn settle_background_claim(
+        &self,
+        principal: &str,
+        job_id: &str,
+        owner: &str,
+        state: &str,
+        now: i64,
+    ) -> Result<bool, StorageError> {
+        check_principal(principal)?;
+        check_job_id(job_id)?;
+        check_job_id(owner)?;
+        if !matches!(state, "pending" | "done" | "failed") || now < 0 {
+            return Err(StorageError::InvalidInput("bad claim settlement".into()));
+        }
+        let changed = self.lock()?.execute(
+            "UPDATE background_sync_jobs SET state=?4, claimed_by=NULL, updated_at=?5,
+               next_due=CASE WHEN ?4='pending' THEN ?5+30 ELSE next_due END
+             WHERE principal=?1 AND job_id=?2 AND claimed_by=?3 AND state='claimed'",
+            params![principal, job_id, owner, state, now],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Terminal transition for a claimed job (`done` / `failed`).
     /// Clears `claimed_by` so the row reads as finished, not leased.
     pub fn complete_background_job(
@@ -5536,7 +5736,7 @@ mod tests {
         let db = Storage {
             inner: Mutex::new(conn),
             contributors: Mutex::default(),
-            wake: tokio::sync::watch::channel(()).0,
+            signals: Default::default(),
         };
         db.init(OpenDatabase::Cache(None)).unwrap();
         let conn = db.inner.lock().unwrap();

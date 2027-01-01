@@ -28,6 +28,117 @@ fn badge(user_id: i64) -> LocalDailyBadge {
 }
 
 #[test]
+fn post_floor_discards_cached_bodies_across_profile_and_feed_without_removing_the_daily() {
+    use social::{Body, Collection::*};
+    let db = Storage::open_in_memory().unwrap();
+    let body = |revision| Body {
+        item: 7,
+        revision,
+        media: [1; 32],
+        bytes: vec![7],
+        seen: false,
+    };
+    let commit = |revision| {
+        capture(&db).commit_publications(
+            &db,
+            S,
+            &[badge(7)],
+            Some(vec![
+                (Active(7), vec![body(1)]),
+                (Feed, vec![body(revision)]),
+                (Profile(7), vec![body(revision)]),
+            ]),
+            || true,
+            || {},
+        )
+    };
+    let page = |list| {
+        db.social_rows((P, D, A, S), read(&db, Some(S)).revision, list, 0, 10)
+            .unwrap()
+    };
+    commit(1).unwrap();
+    let held = capture(&db);
+    db.record_publication_removals(P, 0, D, &[(Scope::Post(7), 1)], || true)
+        .unwrap();
+    assert!(page(Feed).is_none() && page(Profile(7)).is_none());
+    assert_eq!(page(Active(7)).unwrap().total, 1);
+    assert!(held.commit(&db, S, &[], || true).is_err());
+    assert!(commit(1).is_err());
+    commit(2).unwrap();
+    assert_eq!(page(Feed).unwrap().total, 1);
+}
+
+#[test]
+fn social_commit_rolls_back_conflicts_and_preserves_seen_but_not_disclosure_across_restart() {
+    use social::{Body, Collection::*};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("publications");
+    let open = || Storage::open(path.to_str().unwrap()).unwrap();
+    let db = open();
+    let author = badge(7);
+    let body = |revision, seen, byte| Body {
+        item: 9,
+        revision,
+        media: [8; 32],
+        bytes: vec![byte],
+        seen,
+    };
+    let commit = |db: &Storage, revision, seen, byte, current| {
+        capture(db).commit_publications(
+            db,
+            S,
+            std::slice::from_ref(&author),
+            Some(vec![
+                (Active(7), vec![body(revision, seen, byte)]),
+                (Feed, vec![body(1, false, 42)]),
+                (Archive, vec![]),
+            ]),
+            || current,
+            || {},
+        )
+    };
+    let page = |db: &Storage, list| {
+        db.social_rows((P, D, A, S), read(db, Some(S)).revision, list, 0, 10)
+            .unwrap()
+    };
+    commit(&db, 1, true, 7, true).unwrap();
+    let before = read(&db, Some(S));
+    assert!(commit(&db, 1, false, 8, true).is_err());
+    assert!(commit(&db, 2, false, 8, false).is_err());
+    assert_eq!(read(&db, Some(S)), before);
+    assert_eq!(page(&db, Active(7)).unwrap().rows, [(vec![7], true)]);
+    commit(&db, 2, false, 8, true).unwrap();
+    assert_eq!(page(&db, Active(7)).unwrap().rows, [(vec![8], true)]);
+    assert_eq!(page(&db, Feed).unwrap().rows, [(vec![42], false)]);
+    assert!(page(&db, Profile(7)).is_none());
+    assert_eq!(page(&db, Archive).unwrap().total, 0);
+    {
+        let mut conn = db.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        expire_at(&tx, P, author.expires_at_millis).unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(page(&db, Active(7)).is_none());
+    assert!(page(&db, Archive).is_none());
+    assert_eq!(page(&db, Feed).unwrap().rows, [(vec![42], false)]);
+    drop(db);
+    let db = open();
+    assert!(page(&db, Feed).is_none());
+    assert!(commit(&db, 3, false, 9, true).is_err());
+    db.clear_principal(P).unwrap();
+    for table in ["social_lists_v1", "social_rows_v1", "social_seen_v1"] {
+        assert_eq!(
+            db.lock()
+                .unwrap()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
 fn complete_order_empty_and_exact_revisions() {
     let db = Storage::open_in_memory().unwrap();
     let start = read(&db, Some(S));

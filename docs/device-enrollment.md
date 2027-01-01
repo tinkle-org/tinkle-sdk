@@ -234,10 +234,10 @@ refresh on authenticated Returning connections and after invalidation. Newer
 invalidations block stale replies. During refresh, a definite `NotFound`, a
 malformed profile, or a withheld phone withdraws the snapshot without signing out.
 
-**Storage.** The current SQLite schema is **11**, installed by
+**Storage.** The current SQLite schema is **17**, installed by
 [`tinkle-sdk-storage/src/lib.rs`](../crates/tinkle-sdk-storage/src/lib.rs).
-The earlier v10 self-profile tables remain, but upgrading a legacy cache now
-conservatively withdraws account disclosures. See [runtime recovery](#account-runtime-recovery)
+Upgrading a cache without an account runtime proof conservatively withdraws
+account disclosures. See [runtime recovery](#account-runtime-recovery)
 before interpreting an offline miss. Completed sign-out, retirement, or
 account-deletion cleanup clears the owner's rows.
 

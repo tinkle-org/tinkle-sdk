@@ -5,6 +5,21 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS cloud_config_v1(
     principal TEXT NOT NULL, deployment TEXT NOT NULL, revision INTEGER NOT NULL,
     service BLOB NOT NULL, app_response BLOB NOT NULL, PRIMARY KEY(principal,deployment));
+CREATE TABLE IF NOT EXISTS help_clock_v1(
+    principal TEXT NOT NULL, deployment TEXT NOT NULL, revision INTEGER NOT NULL
+    CHECK(typeof(revision)='integer' AND revision>0), PRIMARY KEY(principal,deployment));
+CREATE TABLE IF NOT EXISTS help_reference_v1(
+    principal TEXT NOT NULL, deployment TEXT NOT NULL, platform TEXT NOT NULL, language TEXT NOT NULL,
+    release BLOB, support BLOB, invitation BLOB, countries BLOB, zones BLOB, terms BLOB,
+    PRIMARY KEY(principal,deployment,platform,language));
+CREATE TRIGGER IF NOT EXISTS help_pair_publish AFTER INSERT ON cloud_config_v1 BEGIN
+    INSERT INTO help_clock_v1 VALUES(NEW.principal,NEW.deployment,1)
+    ON CONFLICT(principal,deployment) DO UPDATE SET revision=revision+1;
+END;
+CREATE TRIGGER IF NOT EXISTS help_reference_publish AFTER INSERT ON help_reference_v1 BEGIN
+    INSERT INTO help_clock_v1 VALUES(NEW.principal,NEW.deployment,1)
+    ON CONFLICT(principal,deployment) DO UPDATE SET revision=revision+1;
+END;
 CREATE TABLE IF NOT EXISTS boost_policy_v1(
     principal TEXT NOT NULL, deployment TEXT NOT NULL,
     extra INTEGER NOT NULL CHECK(typeof(extra)='integer' AND extra BETWEEN 1 AND 5),
@@ -36,6 +51,25 @@ pub struct ConfigSlot {
     recipient: Option<(String, Option<i64>)>,
     incarnation: u64,
     pub row: Option<ConfigRow>,
+    pub help_revision: i64,
+    pub reference: Option<HelpReference>,
+}
+
+/// NULL means unknown, including for terms where the empty protobuf is a valid negative.
+#[derive(Default)]
+pub struct HelpReference {
+    pub release: Option<Vec<u8>>,
+    pub support: Option<Vec<u8>>,
+    pub invitation: Option<Vec<u8>>,
+    pub countries: Option<Vec<u8>>,
+    pub zones: Option<Vec<u8>>,
+    pub terms: Option<Vec<u8>>,
+}
+
+impl ConfigSlot {
+    pub fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
 }
 
 /// Issued only after both bodies commit. The installation position was sampled
@@ -61,6 +95,50 @@ fn pending(
 }
 
 impl ConfigProof {
+    pub fn commit_help(
+        &self,
+        db: &Storage,
+        platform: &str,
+        language: &str,
+        row: HelpReference,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
+        let mut conn = db.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let s = &self.slot;
+        self.check_row(&tx, &s.principal, &s.deployment)?;
+        // A change of preferred language must not resurrect an older pending
+        // document, invitation or contact on switching back.
+        if !language.starts_with("lists:") {
+            tx.execute(
+                "UPDATE help_reference_v1 SET terms=NULL,support=NULL,invitation=NULL
+                WHERE principal=? AND deployment=? AND (platform<>? OR language<>?)",
+                (&s.principal, &s.deployment, platform, language),
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO help_reference_v1 VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![
+                s.principal,
+                s.deployment,
+                platform,
+                language,
+                row.release,
+                row.support,
+                row.invitation,
+                row.countries,
+                row.zones,
+                row.terms
+            ],
+        )?;
+        if !current() {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        tx.commit()?;
+        db.signals.help.send_replace(());
+        Ok(())
+    }
+
     /// One policy read per committed configuration. A new pair replaces the
     /// parent and withdraws its allowance before admitting another response.
     pub fn commit_boost_policy(
@@ -198,6 +276,10 @@ pub(super) fn check_repairs(
 }
 
 impl Storage {
+    pub fn help_wakes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.signals.help.subscribe()
+    }
+
     /// Last committed display policy, never permission or an effective room limit.
     pub fn local_boost_allowance(
         &self,
@@ -234,6 +316,33 @@ impl Storage {
         deployment: &str,
         installation: Option<&str>,
     ) -> Result<ConfigSlot, StorageError> {
+        self.read_config_slot(principal, deployment, installation, None, true)
+    }
+
+    pub fn help_read(
+        &self,
+        principal: &str,
+        deployment: &str,
+        installation: Option<&str>,
+        locale: Option<(&str, &str, &str)>,
+    ) -> Result<ConfigSlot, StorageError> {
+        self.read_config_slot(
+            principal,
+            deployment,
+            installation,
+            locale,
+            locale.is_some(),
+        )
+    }
+
+    fn read_config_slot(
+        &self,
+        principal: &str,
+        deployment: &str,
+        installation: Option<&str>,
+        locale: Option<(&str, &str, &str)>,
+        bodies: bool,
+    ) -> Result<ConfigSlot, StorageError> {
         check_principal(principal)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -244,12 +353,45 @@ impl Storage {
             None => None,
         };
         let row = tx.query_row(
-            "SELECT revision,service,app_response FROM cloud_config_v1 WHERE principal=?1 AND deployment=?2",
-            (principal, deployment),
+            "SELECT revision,CASE WHEN ?3 THEN service ELSE x'' END,CASE WHEN ?3 THEN app_response ELSE x'' END
+             FROM cloud_config_v1 WHERE principal=?1 AND deployment=?2",
+            (principal, deployment, bodies),
             |r| Ok(ConfigRow { revision: r.get(0)?, service: r.get(1)?, app_response: r.get(2)? }),
         ).optional()?;
+        let help_revision = tx
+            .query_row(
+                "SELECT revision FROM help_clock_v1 WHERE principal=? AND deployment=?",
+                (principal, deployment),
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let reference = if let Some((platform, language, lists)) = locale {
+            tx.query_row(
+                "SELECT h.release,h.support,h.invitation,l.countries,l.zones,h.terms FROM help_reference_v1 h
+                LEFT JOIN help_reference_v1 l ON l.principal=h.principal AND l.deployment=h.deployment
+                  AND l.platform=h.platform AND l.language=?5
+                WHERE h.principal=?1 AND h.deployment=?2 AND h.platform=?3 AND h.language=?4",
+                (principal, deployment, platform, language, lists),
+                |r| {
+                    Ok(HelpReference {
+                        release: r.get(0)?,
+                        support: r.get(1)?,
+                        invitation: r.get(2)?,
+                        countries: r.get(3)?,
+                        zones: r.get(4)?,
+                        terms: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?
+        } else {
+            None
+        };
         tx.commit()?;
         Ok(ConfigSlot {
+            help_revision,
+            reference,
             principal: principal.into(),
             deployment: deployment.into(),
             database,
@@ -301,6 +443,7 @@ impl Storage {
             return Err(StorageError::CacheScopeChanged);
         }
         tx.commit()?;
+        self.signals.help.send_replace(());
         Ok(ConfigProof {
             slot,
             revision: row.revision,
@@ -314,6 +457,14 @@ impl Storage {
             "DELETE FROM cloud_config_v1 WHERE principal=?1 AND deployment=?2",
             (principal, deployment),
         )?;
+        tx.execute(
+            "DELETE FROM help_reference_v1 WHERE principal=? AND deployment=?",
+            (principal, deployment),
+        )?;
+        tx.execute(
+            "UPDATE help_clock_v1 SET revision=revision+1 WHERE principal=? AND deployment=?",
+            (principal, deployment),
+        )?;
         // Boost reads can predate the first configuration or still be in flight.
         if crate::valid_account_scope_key(deployment)
             && crate::check_account_principal(principal).is_ok()
@@ -322,6 +473,7 @@ impl Storage {
             Self::withdraw_all_status(&tx, principal, deployment)?;
         }
         tx.commit()?;
+        self.signals.help.send_replace(());
         Ok(())
     }
 }
@@ -333,6 +485,62 @@ mod tests {
         cloud::Pass,
         updates::{Applied, Demand, Transition},
     };
+
+    #[test]
+    fn help_clock_and_locales_rollback_together_and_retire_with_the_principal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("help");
+        let open = || Storage::open(path.to_str().unwrap()).unwrap();
+        let db = open();
+        let p = "user:42";
+        let pair = |revision, ok| {
+            db.commit_config_fenced(
+                db.config_slot(p, "trust").unwrap(),
+                ConfigRow {
+                    revision,
+                    service: vec![16, 60],
+                    app_response: vec![18, 0],
+                },
+                || ok,
+            )
+        };
+        let proof = pair(1, true).unwrap();
+        let row = || HelpReference {
+            terms: Some(vec![]),
+            countries: Some(vec![1]),
+            ..Default::default()
+        };
+        proof.commit_help(&db, "ios", "en", row(), || true).unwrap();
+        let read = |lang| {
+            open()
+                .help_read(p, "trust", None, Some(("ios", "en", lang)))
+                .unwrap()
+        };
+        let first = read("en");
+        assert_eq!(first.reference.unwrap().terms, Some(vec![]));
+        assert!(proof
+            .commit_help(&db, "ios", "zh", row(), || false)
+            .is_err());
+        assert!(pair(2, false).is_err());
+        let second = read("zh");
+        assert_eq!(first.help_revision, second.help_revision);
+        assert_eq!(second.row.unwrap().revision, 1);
+        assert!(second.reference.unwrap().countries.is_none());
+        assert_eq!(read("en").reference.unwrap().countries, Some(vec![1]));
+        assert!(db
+            .help_read(p, "other", None, Some(("ios", "en", "en")))
+            .unwrap()
+            .reference
+            .is_none());
+        assert!(db
+            .help_read(p, "trust", None, Some(("macos", "en", "en")))
+            .unwrap()
+            .reference
+            .is_none());
+        db.clear_principal(p).unwrap();
+        assert!(proof.commit_help(&db, "ios", "en", row(), || true).is_err());
+        assert!(read("en").reference.is_none());
+    }
 
     #[test]
     fn boost_policy_follows_the_committed_pair_without_advancing_on_rollback() {

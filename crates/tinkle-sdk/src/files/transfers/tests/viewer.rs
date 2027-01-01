@@ -424,6 +424,46 @@ async fn post_withdrawal_purges_playback_after_claim_deadline_with_a_parked_wait
 }
 
 #[tokio::test]
+async fn sticker_withdrawal_interrupts_the_held_read_without_a_file_or_a_second_lookup() {
+    let _permit = VIEWERS.acquire().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut peer = fixture(&dir).await;
+    let c = peer.client.clone();
+    let reference = MediaReference::Sticker {
+        asset_id: 88,
+        version: u64::MAX,
+    };
+    let mut open = Box::pin(c.open_media(OWNER, reference, CancelToken::new()));
+    let (query, held) = tokio::select! {
+        result = &mut open => panic!("early viewer result: {}", result.is_ok()),
+        request = peer.request::<p::GetStickerAssetsRequest>(stickersservice::GET_STICKER_ASSETS) => request,
+    };
+    assert!(query.asset_ids.is_empty() && query.message_reference.is_none());
+    assert_eq!(
+        query.references,
+        [p::AssetReference {
+            asset_id: 88,
+            asset_version: u64::MAX
+        }]
+    );
+    c.session_generation().unwrap().profile_hint(&[p::Update {
+        change: Some(p::update::Change::StickerAssetChanged(
+            p::StickerAssetChanged {
+                asset_id: 88,
+                asset_version: Some(u64::MAX),
+            },
+        )),
+    }]);
+    assert!(timeout(Duration::from_secs(1), open)
+        .await
+        .unwrap()
+        .is_err());
+    drop(held);
+    assert!(peer.calls.try_recv().is_err());
+    c.close().await;
+}
+
+#[tokio::test]
 async fn images_bind_exact_identity_version_and_preserve_frozen_representations() {
     let _permit = VIEWERS.acquire().await.unwrap();
     timeout(BUDGET, async {
@@ -582,11 +622,51 @@ async fn images_bind_exact_identity_version_and_preserve_frozen_representations(
                 );
                 if valid && !replaced {
                     let lease = opened.unwrap();
-                    assert_eq!(
-                        std::fs::read(lease.claim(lease.uri()).await.unwrap()).unwrap(),
-                        SOURCE
-                    );
-                    lease.stop();
+                    let path = lease.claim(lease.uri()).await.unwrap();
+                    assert_eq!(std::fs::read(&path).unwrap(), SOURCE);
+                    if let MediaReference::Sticker { asset_id, version } = request {
+                        let mut waiter = Box::pin(lease.wait_for_invalidation());
+                        assert!(futures_util::poll!(&mut waiter).is_pending());
+                        let change = p::StickerAssetRepresentationChanged {
+                            asset: Some(p::AssetReference {
+                                asset_id,
+                                asset_version: version,
+                            }),
+                            main_file_id: 77,
+                            representation_revision: u64::MAX,
+                        };
+                        c.session_generation().unwrap().profile_hint(&[p::Update {
+                            change: Some(p::update::Change::StickerAssetRepresentationChanged(
+                                change,
+                            )),
+                        }]);
+                        assert!(!lease.is_current());
+                        waiter.await.unwrap();
+                        assert!(!path.exists());
+                    } else if revision.is_none() {
+                        let mut waiter = Box::pin(lease.wait_for_invalidation());
+                        assert!(timeout(Duration::from_millis(20), &mut waiter)
+                            .await
+                            .is_err());
+                        match request {
+                            MediaReference::ProfilePhoto { user_id, .. } => {
+                                let change = p::UserChanged { user_id };
+                                c.session_generation().unwrap().account_updates.hints(&[
+                                    p::Update {
+                                        change: Some(p::update::Change::UserChanged(change)),
+                                    },
+                                ]);
+                            }
+                            MediaReference::RoomPhoto { .. } => {
+                                c.live_mgr().await.unwrap().mark_action_hint();
+                            }
+                            _ => unreachable!(),
+                        }
+                        waiter.await.unwrap();
+                        assert!(!lease.is_current() && !path.exists());
+                    } else {
+                        lease.stop();
+                    }
                     let transfers = c.local_transfers(OWNER).await.unwrap();
                     assert_eq!(transfers.transfers[0].representation_revision, revision);
                     assert!(!transfers.transfers[0].available);

@@ -300,6 +300,28 @@ async fn protected_foreground_reopens_exact_only_draft_and_favorite_without_hint
 }
 
 #[tokio::test]
+async fn yielding_a_catalog_page_cannot_park_the_shared_checkpoint_writer() {
+    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (client, host, mut requests) = protected(db.clone(), false).await;
+    let reader = client.own_dialog_scope(42).await.unwrap();
+    let pass = seed(&reader, &db).await;
+    let held = reader.checkpoint_save.lock().await;
+    let mut page = Box::pin(reader.catalog_turn(&pass, StickerSweep::new(false)));
+    assert!(timeout(Duration::from_millis(25), &mut page).await.is_err());
+    drop(held);
+    // The next supervisor turn must be able to acquire the FIFO writer
+    // without first polling the catalog waiter again.
+    timeout(PAGE_TIME, reader.cloud_db(|_| Ok(())))
+        .await
+        .expect("catalog held the checkpoint queue")
+        .unwrap();
+    assert_eq!(page.await.unwrap().1, Status::CatchingUp);
+    assert!(requests.try_recv().is_err());
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
 async fn incremental_exact_batches_resume_inside_one_asset_across_unsigned_versions() {
     let db = Arc::new(Storage::open_in_memory().unwrap());
     let (client, host, mut rx) = protected(db.clone(), false).await;
@@ -325,6 +347,12 @@ async fn incremental_exact_batches_resume_inside_one_asset_across_unsigned_versi
     pos.commit_foreground_stickers(&db, &views, || true)
         .unwrap();
     let mut sweep = StickerSweep::new(true);
+    for _ in 0..2 {
+        assert_eq!(
+            sweep.turn(&reader, &pass).await.unwrap(),
+            Status::CatchingUp
+        );
+    }
     for batch in versions.chunks(15) {
         let (result, ()) = tokio::join!(sweep.turn(&reader, &pass), async {
             let (wire, reply) = timeout(PAGE_TIME, rx.recv()).await.unwrap().unwrap();
@@ -373,7 +401,7 @@ async fn held_exact_batch_rejects_supersession_bad_tail_and_terminal_denial() {
     let sql = Connection::open(path).unwrap();
     for case in ["hint", "catalog", "malformed", "denied"] {
         let mut sweep = StickerSweep::new(false);
-        for _ in 0..2 {
+        for _ in 0..4 {
             assert_eq!(
                 sweep.turn(&reader, &pass).await.unwrap(),
                 Status::CatchingUp

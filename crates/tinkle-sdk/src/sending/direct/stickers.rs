@@ -30,6 +30,30 @@ fn invalid() -> TinkleError {
     TinkleError::Codec("invalid sticker command or receipt".into())
 }
 
+// A dropped waiter may already have sent the request. Supersede held reads
+// even when there is no receipt, including for the managed post-send save.
+pub(super) struct Repair<'a> {
+    pub generation: &'a crate::liveness::LiveGeneration,
+    pub method: &'a str,
+    pub armed: bool,
+}
+
+impl Drop for Repair<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.generation.invalidate_stickers();
+            if matches!(
+                self.method,
+                s::SAVE_RECENT_STICKER | s::CLEAR_RECENT_STICKERS
+            ) {
+                self.generation
+                    .sticker_recents
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
 // Retain only what the corresponding receipt can actually corroborate.
 pub(super) enum Command {
     Ack,
@@ -181,7 +205,7 @@ impl Command {
         let result = receipt.and_then(|wire| self.check(method, owner, &wire, hints));
         let accepted = matches!(result, Ok((true, _)));
         if invalidated || accepted {
-            generation.sticker_catalog.fetch_add(1, Ordering::SeqCst);
+            generation.invalidate_stickers();
         }
         if recent || accepted && matches!(method, s::SAVE_RECENT_STICKER | s::CLEAR_RECENT_STICKERS)
         {

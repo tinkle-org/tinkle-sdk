@@ -1,6 +1,8 @@
 use super::*;
 #[path = "../activity/send_tests.rs"]
 mod activity;
+#[path = "../analytics/peer.rs"]
+mod analytics_peer;
 #[cfg(tinkle_async_actions)]
 #[path = "../attachment_tests.rs"]
 mod attachments;
@@ -801,6 +803,48 @@ async fn late_replies_cannot_cross_aba_replacement_wipe_or_cancellation() {
         host.close().await;
         assert!(db.cached_message_ids(OWNER, KEY).unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn terminal_conversation_item_is_local_and_independent_of_private_history() {
+    let db = Arc::new(Storage::open_in_memory().unwrap());
+    let (c, host, calls) = connect(db.clone()).await;
+    let chat = c.chat(ChatId::User(7)).unwrap();
+    let mut item = body(1, 1);
+    item.message.clear();
+    item.call_summary = Some(p::CallMessageSummary {
+        call: Some(p::CallReference {
+            kind: Some(p::call_reference::Kind::CallId(17)),
+        }),
+        media_kind: 2,
+        ended: Some(p::CallEnded {
+            reason: 1,
+            ended_at: Some(prost_types::Timestamp {
+                seconds: 123,
+                nanos: 0,
+            }),
+            duration_seconds: Some(0),
+        }),
+    });
+    let seed = project::project_messages_to_ops(KEY, &[item.clone()], &Default::default()).unwrap();
+    db.apply_journal_page_fenced(OWNER, KEY, &seed, 33, 0)
+        .unwrap();
+    let scope = db
+        .call_list_scope(OWNER, "deployment", "digest", 0)
+        .unwrap();
+    scope.remove(&db, &[(false, 17)], || true).unwrap();
+    let summary = chat.local_call_summary(1).await.unwrap().unwrap();
+    assert!(summary.video && !summary.group);
+    assert_eq!(
+        (summary.outcome.as_str(), summary.duration_seconds),
+        ("completed", Some(0))
+    );
+    assert_eq!(chat.local_messages(10).await.unwrap().messages.len(), 1);
+    item.message = "not a summary".into();
+    assert!(crate::chats::engagement::terminal_summary(&item, 0).is_none());
+    assert!(calls.is_empty());
+    c.close().await;
+    host.close().await;
 }
 
 #[tokio::test]

@@ -1,6 +1,156 @@
 use super::*;
 
 #[test]
+fn pack_membership_is_independent_of_installed_order_and_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("library");
+    let open = || Storage::open(file.to_str().unwrap()).unwrap();
+    let p = "user:42";
+    let pass = Pass {
+        principal: p.into(),
+        incarnation: 0,
+        id: 12,
+    };
+    let list = |db: &Storage, collection, kind, after| {
+        let rev = db.chat_revision(p, 0, None).unwrap().unwrap();
+        db.local_sticker_packs(
+            p,
+            "a",
+            "account",
+            rev,
+            StickerPackWindow {
+                collection,
+                kind,
+                after,
+                limit: 1,
+            },
+        )
+        .unwrap()
+    };
+    use StickerPackCollection::{Archived, Owned};
+    let preview = |id, kind| p::StickerPackPreview {
+        id,
+        owner_id: 42,
+        kind,
+        name: format!("Pack {id}"),
+        short_name: format!("pack{id}"),
+        pack_revision: u64::MAX,
+        published: id == 2,
+        sticker_count: 1,
+        covers: vec![p::StickerView {
+            id,
+            kind,
+            owner_id: 42,
+            file_id: id + 10,
+            asset_version: u64::MAX,
+            fallback_text: if kind == 2 {
+                "🙂".into()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        }],
+    };
+    {
+        let db = open();
+        pass.begin(&db).unwrap();
+        let pos = || pass.position(&db, "a").unwrap();
+        let refresh = || pos().foreground_stickers(&db, "account".into()).unwrap();
+        let mut library = refresh();
+        library.installed = Some(vec![]);
+        pos()
+            .commit_foreground_stickers(&db, &library, || true)
+            .unwrap();
+        // A cache that predates either list starts with unknown coverage.
+        db.lock()
+            .unwrap()
+            .execute_batch("DROP TABLE sticker_positions_v1; DROP TABLE sticker_collections_v1")
+            .unwrap();
+        assert!(list(&db, Owned, None, None).is_none());
+        let mut owned = refresh();
+        owned.collection = Some(StickerCollectionRead::Owned(vec![
+            preview(3, 2),
+            preview(2, 1),
+        ]));
+        assert!(pos()
+            .commit_foreground_stickers(&db, &owned, || false)
+            .is_err());
+        assert!(list(&db, Owned, None, None).is_none());
+        pos()
+            .commit_foreground_stickers(&db, &owned, || true)
+            .unwrap();
+        let mut archived = refresh();
+        archived.collection = Some(StickerCollectionRead::Archived(vec![
+            p::ArchivedPackEntry {
+                pack: Some(preview(2, 1)),
+                uninstalled_at: Some(Default::default()),
+            },
+        ]));
+        pos()
+            .commit_foreground_stickers(&db, &archived, || true)
+            .unwrap();
+        let mut installed = refresh();
+        installed.installed = Some(vec![]);
+        pos()
+            .commit_foreground_stickers(&db, &installed, || true)
+            .unwrap();
+        let (first, next) = list(&db, Owned, None, None).unwrap();
+        assert_eq!((first[0].id, next), (3, Some(0)));
+        assert_eq!(first[0].covers[0].emoji, "🙂");
+        assert_eq!(list(&db, Owned, None, next).unwrap().0[0].id, 2);
+        let (filtered, next) = list(&db, Owned, Some(1), None).unwrap();
+        assert_eq!((filtered[0].id, next), (2, None));
+        let (archived, _) = list(&db, Archived, None, None).unwrap();
+        assert_eq!(archived[0].archived_at_millis, Some(0));
+        assert_eq!(archived[0].covers[0].version, u64::MAX);
+        assert_eq!(pos().checkpoint(), None);
+    }
+    let db = open();
+    let pos = || pass.position(&db, "a").unwrap();
+    let refresh = || pos().foreground_stickers(&db, "account".into()).unwrap();
+    assert_eq!(list(&db, Owned, None, None).unwrap().0[0].id, 3);
+    let old = refresh();
+    let mut replacement = refresh();
+    replacement.collection = Some(StickerCollectionRead::Owned(vec![]));
+    pos()
+        .commit_foreground_stickers(&db, &replacement, || true)
+        .unwrap();
+    assert!(pos()
+        .commit_foreground_stickers(&db, &old, || true)
+        .is_err());
+    assert!(list(&db, Owned, None, None).unwrap().0.is_empty());
+    assert_eq!(list(&db, Archived, None, None).unwrap().0[0].id, 2);
+    let mut invalid = refresh();
+    for packs in [
+        vec![preview(2, 1), preview(3, 2)],
+        vec![preview(2, 1), preview(2, 1)],
+        vec![p::StickerPackPreview {
+            owner_id: 71,
+            ..preview(2, 1)
+        }],
+    ] {
+        invalid.collection = Some(StickerCollectionRead::Owned(packs));
+        assert!(pos()
+            .commit_foreground_stickers(&db, &invalid, || true)
+            .is_err());
+        assert!(list(&db, Owned, None, None).unwrap().0.is_empty());
+    }
+    pos()
+        .commit(&db, Transition::Cut(b"begin"), || true)
+        .unwrap();
+    assert!(list(&db, Archived, None, None).is_none());
+    assert!(list(&db, Owned, None, None).is_none());
+    assert_eq!(
+        db.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM sticker_positions_v1", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn ordinary_library_has_no_checkpoint_and_cannot_cross_stores_or_reset() {
     let db = Storage::open_in_memory().unwrap();
     let p = "user:42";

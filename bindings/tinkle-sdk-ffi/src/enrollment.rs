@@ -33,6 +33,20 @@ impl ProtectedEnrollmentRecord {
     pub fn copy_for_secure_storage(&self) -> Vec<u8> {
         self.inner.expose_secret().to_vec()
     }
+
+    pub fn matches_push_scope(
+        &self,
+        deployment: crate::config::ServerTrustFfi,
+        owner: i64,
+        operation: String,
+    ) -> Result<bool, FfiError> {
+        Ok(tinkle_sdk::mobile_push::matches_push_scope(
+            &self.inner,
+            &deployment.core()?,
+            owner,
+            &operation,
+        ))
+    }
 }
 
 /// Exact atomic transaction requested of platform protected storage.
@@ -505,12 +519,16 @@ impl TinkleClient {
         &self,
         store: Arc<dyn FfiSecureEnrollmentStore>,
     ) -> Result<EnrollmentStatus, FfiError> {
-        Ok(status(
-            &self
-                .core_client()
+        // The disposition probe and Returning installation share a deep
+        // future. Poll it on the owned runtime, not the host's callback stack.
+        let client = self.core_client().clone();
+        crate::runtime::on_worker(async move {
+            let restored = client
                 .restore_active_enrollment(Arc::new(Adapter(store)))
-                .await?,
-        ))
+                .await?;
+            Ok(status(&restored))
+        })
+        .await
     }
 }
 

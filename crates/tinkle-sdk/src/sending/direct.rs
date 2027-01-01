@@ -588,6 +588,15 @@ pub(crate) async fn call<T>(
                     rooms.invalidate_all();
                 }
             }
+            let mut sticker_repair = if sticker {
+                Some(stickers::Repair {
+                    generation: caller.bound_transfer_generation().ok_or_else(closed)?,
+                    method,
+                    armed: true,
+                })
+            } else {
+                None
+            };
             let result = if tracked {
                 scope
                     .channel_attempt(payload, Client::remaining_timeout_ms(&budget)?, token)
@@ -602,6 +611,10 @@ pub(crate) async fn call<T>(
                     )
                     .await
             };
+            if let (Some(repair), Err(error)) = (&mut sticker_repair, &result) {
+                repair.armed =
+                    error.is_unknown_outcome() || error.code() == crate::ErrorCode::Cancelled;
+            }
             if result.as_ref().is_err_and(|e| {
                 matches!(
                     e.code(),
@@ -716,7 +729,16 @@ pub(crate) async fn call<T>(
                     &mut entries,
                     boost_fence.as_mut().ok_or_else(closed)?,
                 ),
-                Request::Social(edit) => edit.validate(method, &raw, &mut entries),
+                Request::Social(edit) => {
+                    // Even a receipt without siblings invalidates held reads.
+                    // Only a fresh disclosure may change the visible state.
+                    caller
+                        .bound_transfer_generation()
+                        .ok_or_else(closed)?
+                        .daily_revision
+                        .fetch_add(1, Ordering::SeqCst);
+                    edit.validate(method, &raw, &mut entries)
+                }
                 Request::Publication(selection) => {
                     let receipt = selection.validate(method, &raw, &mut entries);
                     rooms::repair_body_hints(&mut entries, receipt.is_ok());
@@ -761,6 +783,9 @@ pub(crate) async fn call<T>(
                     result
                 }
             };
+            if let Some(repair) = &mut sticker_repair {
+                repair.armed = decision.is_err();
+            }
             if method == tinkle_sdk_schema::methods::paymentsservice::GET_MY_ENTITLEMENTS
                 && decision.is_err()
             {

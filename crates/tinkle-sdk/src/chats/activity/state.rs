@@ -166,6 +166,7 @@ impl LiveActivity {
     }
 
     pub(crate) fn clear(&self) {
+        self.reports.invalidate();
         self.fence_management();
         if let Some(rooms) = self.boost_status.get() {
             rooms.invalidate_all();
@@ -179,6 +180,7 @@ impl LiveActivity {
     }
 
     pub(super) fn deny(&self, key: &str) {
+        self.reports.invalidate();
         self.state.send_modify(|state| {
             state.invalidate(key);
             if state.withdrawn.len() >= LIMIT {
@@ -201,6 +203,9 @@ impl LiveActivity {
 
     // A fresh socket must supply a fresh disclosure after an access withdrawal.
     pub(crate) fn withdraw(&self, entries: &[p::Update]) {
+        if entries.iter().any(|entry| !Self::discloses(entry)) {
+            self.reports.invalidate();
+        }
         if entries.iter().any(|u| {
             matches!(
                 &u.change,

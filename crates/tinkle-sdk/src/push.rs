@@ -14,8 +14,8 @@
 //! 4. Fetch authoritative bodies (never trust notification text as a message row).
 //! 5. Commit via the shared `ingest_messages` helper (same-cursor commit,
 //!    never moves the journal cursor).
-//! 6. Reconcile mutations + bounded catch-up (`reconcile_target` within
-//!    the remaining deadline).
+//! 6. Signal the running foreground coordinator. Only a standalone client
+//!    without a supervisor performs bounded reconcile itself.
 //! 7. Mark the job complete only after ingest. Cache commit and job completion are separate.
 //!
 //! Cancellation-safe: dropping the future never corrupts SQLite
@@ -411,9 +411,7 @@ pub fn parse_push_payload(bytes: &[u8]) -> Result<PushEnvelope, TinkleError> {
     })
 }
 
-/// Canonical target key for foreground/open-event forwarding, if routing
-/// is present. Hosts use this to navigate + `reconcile_target` when the
-/// user opens the notification (no fetch happens here).
+/// Parse a routing hint, not evidence of authority or a navigation decision.
 pub fn push_envelope_target_key(envelope: &PushEnvelope) -> Option<String> {
     envelope.target_key()
 }
@@ -487,8 +485,7 @@ impl PushManager {
 
         // 3. Account gate: envelope must name an account and it must match
         //    the currently authenticated principal (epoch/generation fence
-        //    vs logout/switch). Mismatch defers under the envelope's
-        //    account so the right login retries it.
+        //    vs logout/switch). Never seed a different login's queue from a hint.
         let owner_id = match envelope.account_user_id.filter(|id| *id > 0) {
             Some(id) => id,
             None => {
@@ -501,8 +498,6 @@ impl PushManager {
         let wanted = format!("user:{owner_id}");
         let current = self.client.principal().await;
         if current != wanted {
-            self.persist_envelope_job(&wanted, &envelope, &target_key, now)
-                .await;
             return PushOutcome::Deferred {
                 reason: if current == crate::sync::UNKNOWN_PRINCIPAL {
                     "logged_out".into()
@@ -527,6 +522,13 @@ impl PushManager {
                 }
             };
 
+        // A still-open denied socket cannot reserve an event or mask the
+        // authorization failure with a duplicate/competing job result.
+        if scoped.is_connected().await && scoped.clone().bind_push_connection().is_err() {
+            return PushOutcome::Deferred {
+                reason: "returning_unavailable".into(),
+            };
+        }
         // 4. Durable enqueue (first-wins) + stale-claim recovery + claim.
         //    An anonymous SQLite database or missing table cannot retain the job.
         let storage = match self.client.sqlite_storage() {
@@ -547,9 +549,16 @@ impl PushManager {
             "event_id": envelope.event_id,
         }))
         .unwrap_or_default();
-        let enqueued = {
+        let Ok(Some(incarnation)) = scoped.dialog_incarnation(owner_id).await else {
+            return PushOutcome::Deferred {
+                reason: "transient:enqueue".into(),
+            };
+        };
+        let owner = push_owner_id();
+        let claim = {
             let st = storage.clone();
             let wanted_c = wanted.clone();
+            let claimant = owner.clone();
             let job = tinkle_sdk_storage::BackgroundSyncJob {
                 job_id: job_id.clone(),
                 kind: PUSH_JOB_KIND.to_string(),
@@ -562,73 +571,39 @@ impl PushManager {
                 updated_at: now,
             };
             tokio::task::spawn_blocking(move || {
-                matches!(st.is_file_backed(), Ok(true))
-                    && st.enqueue_background_job(&wanted_c, &job).is_ok()
-            })
-            .await
-        };
-        if !matches!(enqueued, Ok(true)) {
-            return PushOutcome::Deferred {
-                reason: "transient:enqueue".into(),
-            };
-        }
-        // Recover claims left behind by an interrupted wake before claiming.
-        // Best-effort: log failures but continue — a stale claim only
-        // forces this wake to lose the race, never to corrupt state.
-        {
-            let st = storage.clone();
-            let wanted_c = wanted.clone();
-            match tokio::task::spawn_blocking(move || {
-                st.requeue_stale_background_jobs(&wanted_c, now - PUSH_CLAIM_LEASE_SECS, now, now)
-            })
-            .await
-            {
-                Ok(Ok(n)) => {
-                    if n > 0 {
-                        tracing::debug!(requeued = n, "push requeued stale claims");
-                    }
+                if !st.is_file_backed().ok()? {
+                    return None;
                 }
-                _ => tracing::warn!("push requeue stale claims failed"),
-            }
-        }
-        let owner = push_owner_id();
-        let claimed = {
-            let st = storage.clone();
-            let (w, j, o) = (wanted.clone(), job_id.clone(), owner.clone());
-            tokio::task::spawn_blocking(move || st.claim_background_job(&w, &j, &o, None, now))
-                .await
+                st.claim_push_job(
+                    &wanted_c,
+                    incarnation,
+                    &job,
+                    &claimant,
+                    PUSH_CLAIM_LEASE_SECS,
+                )
+                .ok()
+            })
+            .await
         };
-        let claimed = match claimed {
-            Ok(Ok(true)) => true,
-            Ok(Ok(false)) => false,
-            _ => {
-                return PushOutcome::Deferred {
-                    reason: "transient:claim".into(),
-                };
-            }
-        };
-        if !claimed {
-            // Lost the job claim, or an idempotent replay on the active account.
-            let done = {
-                let st = storage.clone();
-                let (w, j) = (wanted.clone(), job_id.clone());
-                tokio::task::spawn_blocking(move || st.get_background_job(&w, &j))
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .flatten()
-                    .map(|job| job.state == "done")
-                    .unwrap_or(false)
-            };
-            if done && scoped.bind_push_connection().is_ok() {
+        use tinkle_sdk_storage::PushClaim;
+        match claim {
+            Ok(Some(PushClaim::Acquired)) => {}
+            Ok(Some(PushClaim::Completed)) if scoped.clone().bind_push_connection().is_ok() => {
                 return PushOutcome::Committed {
                     target_key,
                     message_ids: envelope.message_ids.clone(),
                 };
             }
-            return PushOutcome::Deferred {
-                reason: "already_claimed".into(),
-            };
+            Ok(Some(_)) => {
+                return PushOutcome::Deferred {
+                    reason: "already_claimed".into(),
+                }
+            }
+            _ => {
+                return PushOutcome::Deferred {
+                    reason: "transient:enqueue".into(),
+                }
+            }
         }
 
         // Settle the claim on early return. These job transitions are separate
@@ -643,17 +618,10 @@ impl PushManager {
                 job_id.to_string(),
                 owner.to_string(),
             );
-            let due = now_unix() + 30;
             let at = now_unix();
             async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    let owned = match st.get_background_job(&w, &j) {
-                        Ok(Some(job)) => job.claimed_by.as_deref() == Some(o.as_str()),
-                        _ => false,
-                    };
-                    if owned {
-                        let _ = st.release_background_job(&w, &j, due, at);
-                    }
+                    st.settle_background_claim(&w, &j, &o, "pending", at)
                 })
                 .await;
             }
@@ -668,12 +636,15 @@ impl PushManager {
                 job_id.to_string(),
                 state.to_string(),
             );
+            let o = owner.clone();
             let at = now_unix();
             async move {
                 matches!(
-                    tokio::task::spawn_blocking(move || st.complete_background_job(&w, &j, &s, at))
-                        .await,
-                    Ok(Ok(()))
+                    tokio::task::spawn_blocking(
+                        move || st.settle_background_claim(&w, &j, &o, &s, at)
+                    )
+                    .await,
+                    Ok(Ok(true))
                 )
             }
         };
@@ -693,6 +664,12 @@ impl PushManager {
 
         // 5. Reuse the foreground connection owner, never restore from the wake.
         if !self.client.is_connected().await {
+            if scoped.foreground_sync_enabled() {
+                release(&storage, &wanted, &job_id, &owner).await;
+                return PushOutcome::Deferred {
+                    reason: "returning_unavailable".into(),
+                };
+            }
             let connect_fut = scoped.connect_push();
             match tokio::time::timeout_at(deadline, connect_fut).await {
                 Ok(Ok(())) => {}
@@ -873,7 +850,13 @@ impl PushManager {
         // 8. Reconcile mutations + bounded catch-up (best-effort: bodies
         //    above are already durable, so reconcile failure still commits).
         let mut reconciled = false;
-        if Instant::now() < deadline {
+        if client.foreground_sync_enabled() {
+            // The installed coordinator alone owns journal/recipient recovery.
+            reconciled = matches!(
+                tokio::time::timeout_at(deadline, client.request_sync(owner_id)).await,
+                Ok(Ok(()))
+            );
+        } else if Instant::now() < deadline {
             reconciled = client
                 .reconcile_target_until(&target_key, Some(deadline))
                 .await
@@ -884,7 +867,9 @@ impl PushManager {
         }
 
         if client.check_push_connection().is_err()
-            || (envelope.message_ids.is_empty() && !reconciled)
+            || ((client.foreground_sync_enabled() || envelope.message_ids.is_empty())
+                && !reconciled)
+            || Instant::now() >= deadline
         {
             release(&storage, &wanted, &job_id, &owner).await;
             return PushOutcome::Deferred {
@@ -913,16 +898,13 @@ impl PushManager {
     }
 
     async fn persist_account_job(&self, envelope: &PushEnvelope, now: i64) {
-        let principal = match envelope.account_principal() {
-            Some(p) => p,
-            None => match self.client.sqlite_storage() {
-                Some(_) => self.client.principal().await,
-                None => return,
-            },
-        };
-        if principal == crate::sync::UNKNOWN_PRINCIPAL {
+        let Some(owner) = envelope.account_user_id.filter(|id| *id > 0) else {
             return;
-        }
+        };
+        let Ok(scoped) = self.client.push_account_scope(owner).await else {
+            return;
+        };
+        let principal = format!("user:{owner}");
         let Some(storage) = self.client.sqlite_storage() else {
             return;
         };
@@ -956,45 +938,9 @@ impl PushManager {
         // Insert-if-absent: never upsert over a claimed/done job (would
         // reopen completed work or steal another invocation's claim).
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = storage.enqueue_background_job(&principal, &job);
-        })
-        .await;
-    }
-
-    async fn persist_envelope_job(
-        &self,
-        principal: &str,
-        envelope: &PushEnvelope,
-        target_key: &str,
-        now: i64,
-    ) {
-        let Some(storage) = self.client.sqlite_storage() else {
-            return;
-        };
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "v": envelope.version,
-            "account_id": envelope.account_user_id,
-            "target_kind": envelope.target_kind,
-            "target_id": envelope.target_id,
-            "message_ids": envelope.message_ids,
-            "event_id": envelope.event_id,
-        }))
-        .unwrap_or_default();
-        let job = tinkle_sdk_storage::BackgroundSyncJob {
-            job_id: push_job_id(envelope),
-            kind: PUSH_JOB_KIND.to_string(),
-            target_key: target_key.to_string(),
-            state: "pending".to_string(),
-            payload,
-            attempts: 0,
-            next_due: now,
-            claimed_by: None,
-            updated_at: now,
-        };
-        let (st, p) = (storage.clone(), principal.to_string());
-        // Insert-if-absent: never upsert over a claimed/done job.
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = st.enqueue_background_job(&p, &job);
+            if scoped.check_push_account().is_ok() {
+                let _ = storage.enqueue_background_job(&principal, &job);
+            }
         })
         .await;
     }
@@ -1049,25 +995,42 @@ impl PushTokenKind {
 }
 
 impl Client {
-    /// Return the navigation hint even if the bounded foreground refresh fails.
-    /// A tap requests a fresh journal read, not a replay of the durable wake job.
+    async fn push_call_scope(&self) -> Result<Self, TinkleError> {
+        let (epoch, revision) = self.transfer_application_fence()?;
+        let generation = self
+            .bound_transfer_generation()
+            .cloned()
+            .map_or_else(|| self.session_generation(), Ok)?;
+        let original = self
+            .for_application_scope(epoch, revision)
+            .for_session_generation(generation);
+        let owner = original.check_owner_read(None)?;
+        let caller = original.push_account_scope(owner).await?;
+        caller.check_push_connection()?;
+        Ok(caller)
+    }
+
+    /// Local membership only. Provider integrations must also verify consent
+    /// and receipt freshness, as `mobile_open` does.
     pub async fn open_push_notification(&self, envelope: &PushEnvelope) -> Option<String> {
         let key = envelope.target_key()?;
-        if let (PUSH_ENVELOPE_VERSION, Some(owner)) = (envelope.version, envelope.account_user_id) {
-            let deadline =
-                Instant::now() + std::time::Duration::from_secs(PUSH_DEFAULT_BUDGET_SECS);
-            let connect = async {
-                let scoped = self.push_account_scope(owner).await?;
-                if !scoped.is_connected().await {
-                    scoped.connect_push().await?;
-                }
-                scoped.bind_push_connection()
-            };
-            if let Ok(Ok(client)) = tokio::time::timeout_at(deadline, connect).await {
-                let _ = client.reconcile_target_until(&key, Some(deadline)).await;
-            }
+        if envelope.version != PUSH_ENVELOPE_VERSION {
+            return None;
         }
-        Some(key)
+        let client = self
+            .push_account_scope(envelope.account_user_id?)
+            .await
+            .ok()?
+            .bind_push_connection()
+            .ok()?;
+        let page = client
+            .chat(envelope.chat_id()?)
+            .ok()?
+            .local_summary()
+            .await
+            .ok()?;
+        client.check_push_connection().ok()?;
+        crate::mobile_push::route(envelope, &page).map(|_| key)
     }
 
     /// Register a push token (`AccountService/RegisterPush`).
@@ -1083,18 +1046,25 @@ impl Client {
         if token.trim().is_empty() {
             return Err(TinkleError::Codec("push token must not be blank".into()));
         }
+        let caller = self.push_call_scope().await?;
         let req = tinkle_sdk_schema::proto::RegisterPushRequest {
             token,
             r#type: token_type.proto_value(),
             lang_code,
         };
-        let _resp: tinkle_sdk_schema::proto::RegisterPushResponse = crate::services::call_typed(
-            self,
+        let resp: tinkle_sdk_schema::proto::RegisterPushResponse = crate::services::call_typed(
+            &caller,
             tinkle_sdk_schema::methods::accountservice::REGISTER_PUSH,
             &req,
             30_000,
         )
         .await?;
+        caller.check_push_connection()?;
+        if !resp.device.is_some_and(|d| {
+            d.token == req.token && d.r#type == req.r#type && d.lang_code == req.lang_code
+        }) {
+            return Err(TinkleError::Codec("unconfirmed push registration".into()));
+        }
         Ok(())
     }
 
@@ -1105,14 +1075,16 @@ impl Client {
         if token.trim().is_empty() {
             return Err(TinkleError::Codec("push token must not be blank".into()));
         }
+        let caller = self.push_call_scope().await?;
         let req = tinkle_sdk_schema::proto::UnregisterPushRequest { token };
         let resp: tinkle_sdk_schema::proto::UnregisterPushResponse = crate::services::call_typed(
-            self,
+            &caller,
             tinkle_sdk_schema::methods::accountservice::UNREGISTER_PUSH,
             &req,
             30_000,
         )
         .await?;
+        caller.check_push_connection()?;
         Ok(resp.removed)
     }
 

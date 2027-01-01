@@ -2,12 +2,20 @@
 use crate::{FfiError, TinkleClient};
 use std::sync::Arc;
 use tinkle_sdk::group_membership::{Coordinator, Endpoint, Facts, JoinIntent};
+mod directory;
 mod management;
+mod media;
 
 #[derive(uniffi::Object)]
 pub struct GroupMembershipCoordinator(Coordinator);
 #[derive(uniffi::Object)]
-pub struct GroupMembershipEndpoint(Endpoint);
+pub struct GroupMembershipEndpoint(Arc<Endpoint>);
+
+async fn worker<T: Send + 'static>(
+    action: impl std::future::Future<Output = Result<T, tinkle_sdk::TinkleError>> + Send + 'static,
+) -> Result<T, FfiError> {
+    crate::runtime::on_worker(async move { action.await.map_err(Into::into) }).await
+}
 
 #[derive(uniffi::Record)]
 pub struct GroupPendingJoin {
@@ -99,7 +107,7 @@ impl From<Facts> for GroupMembershipFacts {
 impl From<(Endpoint, Facts)> for GroupMembershipAdmission {
     fn from((e, f): (Endpoint, Facts)) -> Self {
         Self {
-            endpoint: Arc::new(GroupMembershipEndpoint(e)),
+            endpoint: Arc::new(GroupMembershipEndpoint(Arc::new(e))),
             facts: f.into(),
         }
     }
@@ -147,6 +155,10 @@ impl TinkleClient {
 }
 #[uniffi::export(async_runtime = "tokio")]
 impl GroupMembershipCoordinator {
+    pub fn is_current(&self) -> bool {
+        self.0.current()
+    }
+
     /// Storage-only transactional handoff after the previous writer has drained.
     pub async fn import_legacy(
         &self,
@@ -177,16 +189,35 @@ impl GroupMembershipCoordinator {
         Ok(self.0.selected().await?)
     }
     pub async fn join(&self, call_id: i64) -> Result<GroupMembershipAdmission, FfiError> {
-        Ok(self.0.join(call_id).await?.into())
+        let group = self.0.clone();
+        Ok(worker(async move { group.join(call_id).await })
+            .await?
+            .into())
     }
     pub async fn recover(&self, call_id: i64) -> Result<GroupMembershipAdmission, FfiError> {
-        Ok(self.0.recover(call_id).await?.into())
+        let group = self.0.clone();
+        Ok(worker(async move { group.recover(call_id).await })
+            .await?
+            .into())
     }
 }
 #[uniffi::export(async_runtime = "tokio")]
 impl GroupMembershipEndpoint {
+    pub fn media_ticket(&self) -> Arc<crate::call_media::CallMediaTicket> {
+        Arc::new(crate::call_media::CallMediaTicket(self.0.media_ticket()))
+    }
+
+    pub fn record_quality(
+        &self,
+        value: crate::chats::call_history::CallQuality,
+    ) -> Result<(), FfiError> {
+        Ok(self.0.record_quality(value)?)
+    }
     pub async fn restart(&self) -> Result<GroupMembershipAdmission, FfiError> {
-        Ok(self.0.restart().await?.into())
+        let endpoint = self.0.clone();
+        Ok(worker(async move { endpoint.restart().await })
+            .await?
+            .into())
     }
     pub fn is_current(&self) -> bool {
         self.0.current()
@@ -195,10 +226,14 @@ impl GroupMembershipEndpoint {
         self.0.retire()
     }
     pub async fn refresh(&self) -> Result<GroupMembershipFacts, FfiError> {
-        Ok(self.0.refresh().await?.into())
+        let endpoint = self.0.clone();
+        Ok(worker(async move { endpoint.refresh().await })
+            .await?
+            .into())
     }
     pub async fn leave(&self) -> Result<(), FfiError> {
-        Ok(self.0.leave().await?)
+        let endpoint = self.0.clone();
+        worker(async move { endpoint.leave().await }).await
     }
     /// Legacy selector: rejects locally without changing membership. Use explicit Leave instead.
     pub async fn end_for_everyone(&self) -> Result<(), FfiError> {

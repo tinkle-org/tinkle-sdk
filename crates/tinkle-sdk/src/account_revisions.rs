@@ -3,7 +3,7 @@ use crate::{
     authorization::EnrollmentEpoch, cache_read::read_db, client::self_profile::account_scope,
     CancelToken, Client, Storage, TinkleError,
 };
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tinkle_sdk_storage::StorageError;
 use tokio::sync::{watch, Mutex};
 
@@ -74,10 +74,12 @@ impl AccountRevisionSubscription {
         let mut close = self.close.clone();
         let gone = self.client.owner_gone();
         let revoked = self.authority.revoked();
+        let source = self.client.retirement.source_changed();
         let result = tokio::select! { biased;
             _ = self.stop.cancelled() => return Ok(None),
             _ = gone.cancelled() => return Ok(None),
             _ = revoked.cancelled() => return Ok(None),
+            _ = source.cancelled() => return Ok(None),
             _ = close.changed() => return Ok(None),
             result = self.pull() => result,
         };
@@ -140,6 +142,7 @@ impl AccountRevisionSubscription {
             TinkleError::Subscription("account revision pull already pending".into())
         })?;
         let mut wake = self.db.chat_wakes();
+        let mut authorization = self.client.session_state.authorization_changes();
         loop {
             self.check_scope().await?;
             wake.borrow_and_update();
@@ -162,8 +165,7 @@ impl AccountRevisionSubscription {
             }
             tokio::select! {
                 _ = wake.changed() => {},
-                // Independent SQLite writers do not share the wake channel.
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+                _ = authorization.changed() => {},
             }
         }
     }

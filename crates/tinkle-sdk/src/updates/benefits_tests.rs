@@ -1408,7 +1408,7 @@ async fn benefits_reservation_expires_after_reopen_and_quiet_poll_refreshes_with
 
 #[tokio::test]
 async fn owner_inventory_page_expires_offline_without_replaying_a_move() {
-    use crate::chats::{BoostInventoryState, BoostRoom};
+    use crate::chats::{BoostChange, BoostInventoryState, BoostRoom};
     use std::time::{SystemTime, UNIX_EPOCH};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("offline");
@@ -1416,12 +1416,19 @@ async fn owner_inventory_page_expires_offline_without_replaying_a_move() {
     let db = open();
     let (client, reader, pass, mut server) = start(db.clone()).await;
     let source = reader.cloud_namespace.clone();
+    let request = p::ApplyBoostsRequest {
+        request_id: "12345678-1234-4234-8234-123456789abc".into(),
+        expected_revision: 8,
+        assignment: Some(p::apply_boosts_request::Assignment::Target(
+            target(Room::ChannelId(7)).unwrap(),
+        )),
+    };
     db.begin_boost(
         USER,
         &source,
         pass.incarnation,
-        "held",
-        b"original",
+        &request.request_id,
+        &request.encode_to_vec(),
         None,
         END,
         || true,
@@ -1492,6 +1499,15 @@ async fn owner_inventory_page_expires_offline_without_replaying_a_move() {
     assert!(expired.revision > initial.revision);
     assert_eq!(expired.revision, local.revision);
     assert_eq!(local.state, BoostInventoryState::Unknown);
+    let unresolved = offline.local_boost_change().await.unwrap();
+    assert_eq!(unresolved.revision, expired.revision);
+    assert_eq!(
+        unresolved.pending,
+        Some(BoostChange {
+            owner_revision: 8,
+            destination: Some(BoostRoom::Channel(7)),
+        })
+    );
     assert!(
         db.pending_boost(USER, &source, pass.incarnation)
             .unwrap()

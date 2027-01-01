@@ -255,7 +255,7 @@ pub struct SyncManager {
     tracked: Mutex<HashMap<String, Target>>,
     /// Coalesced read demand survives a full app event queue; it carries no outcome or object data.
     #[cfg(tinkle_async_actions)]
-    action_hint_revision: std::sync::atomic::AtomicU64,
+    action_hint_revision: tokio::sync::watch::Sender<u64>,
 }
 
 impl SyncManager {
@@ -291,7 +291,7 @@ impl SyncManager {
             event_rx: Mutex::new(rx),
             tracked: Mutex::new(HashMap::new()),
             #[cfg(tinkle_async_actions)]
-            action_hint_revision: std::sync::atomic::AtomicU64::new(0),
+            action_hint_revision: Default::default(),
         })
     }
 
@@ -334,14 +334,18 @@ impl SyncManager {
     #[cfg(tinkle_async_actions)]
     pub(crate) fn mark_action_hint(&self) {
         self.action_hint_revision
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     /// Read the connection-local demand counter around an authoritative query.
     #[cfg(tinkle_async_actions)]
     pub(crate) fn action_hint_revision(&self) -> u64 {
-        self.action_hint_revision
-            .load(std::sync::atomic::Ordering::SeqCst)
+        *self.action_hint_revision.borrow()
+    }
+
+    #[cfg(all(tinkle_async_actions, not(target_arch = "wasm32")))]
+    pub(crate) fn action_wakes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.action_hint_revision.subscribe()
     }
 
     /// Current fencing generation.

@@ -2,6 +2,7 @@ use super::*;
 use crate::{session_review_tests::support, Enrollment, UploadParams};
 use crate::{ChatId, MediaReference};
 use prost::Message;
+use std::time::Duration;
 use syntra_core::{
     proto::{frame::Body, rpc_result::Outcome, Frame, RpcError, RpcResult},
     secure_channel as sc,
@@ -521,6 +522,38 @@ async fn profile_room_and_sticker_have_independent_last_range_rechecks() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn offline_observers_end_on_a_cache_wipe_from_an_independent_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache");
+    let open = || Storage::open(path.to_str().unwrap()).unwrap();
+    let mut peer = Peer::new(Arc::new(open()), false).await;
+    let external = open();
+    let client = &peer.client;
+    let transfers = client.subscribe_transfers(OWNER).await.unwrap();
+    let sync = client.subscribe_sync_status(OWNER).await.unwrap();
+    let incoming = client
+        .subscribe_direct_message_recovery(OWNER)
+        .await
+        .unwrap();
+    assert_eq!(transfers.next().await.unwrap(), Some(0));
+    assert_eq!(
+        sync.next().await.unwrap(),
+        Some(crate::CloudSyncStatus::Unknown)
+    );
+    assert_eq!(incoming.next().await.unwrap(), Some(Default::default()));
+    let reads = async { tokio::join!(transfers.next(), sync.next(), incoming.next()) };
+    tokio::pin!(reads);
+    assert!(timeout(Duration::from_millis(50), &mut reads)
+        .await
+        .is_err());
+    external.clear_principal("user:42").unwrap();
+    let (a, b, c) = timeout(BUDGET, reads).await.unwrap();
+    assert!(a.unwrap().is_none() && b.unwrap().is_none() && c.unwrap().is_none());
+    assert!(peer.calls.try_recv().is_err());
+    client.close().await;
 }
 
 #[tokio::test]

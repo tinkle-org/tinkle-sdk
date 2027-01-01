@@ -55,9 +55,11 @@ pub(crate) struct LiveGeneration {
     /// Socket-only admission and last issued endpoint. Never persisted.
     pub(crate) fresh_direct_call: std::sync::Mutex<Option<crate::direct_calls::Admission>>,
     pub(crate) direct_peer: std::sync::atomic::AtomicU64,
-    pub(crate) direct_terminal: tokio::sync::Mutex<crate::direct_calls::control::Attempts>,
+    pub(crate) direct_lane: std::sync::Mutex<std::sync::Weak<crate::direct_calls::signals::Lane>>,
+    pub(crate) direct_terminal: tokio::sync::Mutex<()>,
     /// Journal version of the endpoint handed to the group media host on this socket.
     pub(crate) group_endpoint: std::sync::atomic::AtomicI64,
+    pub(crate) joined_room: std::sync::Mutex<Option<crate::group_membership::JoinedDisplay>>,
     pub(crate) call_visibility: crate::call_updates::Visibility,
     display_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     pub(crate) daily_revision: std::sync::atomic::AtomicU64,
@@ -73,9 +75,14 @@ pub(crate) struct LiveGeneration {
     pub(crate) sticker_recents: std::sync::atomic::AtomicU64,
     /// Supersedes collection reads without turning a receipt into catalog state.
     pub(crate) sticker_catalog: std::sync::atomic::AtomicU64,
+    /// Interrupt held downloads and active renderers independently of SQLite.
+    pub(crate) sticker_viewers: tokio::sync::watch::Sender<()>,
+    pub(crate) sticker_writer: Arc<tokio::sync::Mutex<()>>,
     pub(crate) sticker_confirmed: std::sync::atomic::AtomicU64,
     pub(crate) sticker_pending: AtomicBool,
     pub(crate) sticker_unsupported: AtomicBool,
+    pub(crate) unavailable_pack_lists: std::sync::atomic::AtomicU8,
+    pub(crate) sticker_requests: crate::chats::StickerRequests,
     /// Local overlap fence only. Bot replies carry no settings revision.
     pub(crate) bot_settings: std::sync::atomic::AtomicU64,
     /// Invalidates committed observations only when exact withdrawal is insufficient.
@@ -113,6 +120,8 @@ impl LiveGeneration {
     /// Retire exactly the previous display lease. Observers independently
     /// check for a missed retirement before serving their next revision.
     pub(crate) fn retire_displays(&self, session: u128) {
+        self.call_visibility.retire_media();
+        self.call_visibility.quality.retire();
         let (Some(runtime), Some(profile)) = (self.display_runtime.get(), self.profile.get())
         else {
             return;
@@ -133,6 +142,11 @@ impl LiveGeneration {
                 != self.daily_confirmed.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn invalidate_stickers(&self) {
+        self.sticker_catalog.fetch_add(1, Ordering::SeqCst);
+        self.sticker_viewers.send_replace(());
+    }
+
     pub(crate) fn sticker_work_pending(&self) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
         self.profile.get().is_some()
@@ -145,8 +159,10 @@ impl LiveGeneration {
         Arc::new(Self {
             fresh_direct_call: Default::default(),
             direct_peer: Default::default(),
+            direct_lane: Default::default(),
             direct_terminal: Default::default(),
             group_endpoint: Default::default(),
+            joined_room: Default::default(),
             call_visibility: Default::default(),
             display_runtime: Default::default(),
             daily_revision: Default::default(),
@@ -160,9 +176,13 @@ impl LiveGeneration {
             channel_dispatch: Default::default(),
             sticker_recents: Default::default(),
             sticker_catalog: Default::default(),
+            sticker_viewers: Default::default(),
+            sticker_writer: Default::default(),
             sticker_confirmed: Default::default(),
             sticker_pending: Default::default(),
             sticker_unsupported: Default::default(),
+            unavailable_pack_lists: Default::default(),
+            sticker_requests: Default::default(),
             bot_settings: Default::default(),
             bot_observations: Default::default(),
             bot_writers: Default::default(),

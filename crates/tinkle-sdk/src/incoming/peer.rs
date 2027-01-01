@@ -78,6 +78,9 @@ pub(crate) struct Trace {
 pub(crate) struct Controls {
     pub dialog: Option<p::Message>,
     pub update: Option<p::Message>,
+    pub edit: Option<(i64, p::Message)>,
+    /// Hold one captured lookup reply without blocking other requests on this socket.
+    pub hold_lookup: Option<(p::Message, tokio::sync::oneshot::Receiver<()>)>,
     pub denied: bool,
     pub lookup_denied: bool,
     /// Applies to new connections only.
@@ -653,7 +656,15 @@ async fn accept(socket: TcpStream, shared: Arc<Shared>, stop: CancellationToken)
             if ready.wait_for(|v| *v).await.is_err() {
                 return HandlerOutcome::error(ErrorCode::Unavailable, "closed");
             }
-            rpc.rpc(method, payload)
+            let lookup = method == messages::GET_MESSAGES;
+            let reply = rpc.rpc(method, payload);
+            if lookup {
+                let hold = rpc.shared.state.lock().unwrap().controls.hold_lookup.take();
+                if let Some((_, release)) = hold {
+                    let _ = release.await;
+                }
+            }
+            reply
         }
     }));
     let accepting = syntra_net::tcp::accept_stream(
@@ -815,8 +826,11 @@ impl Controls {
                 let r = p::GetMessagesRequest::decode(bytes).unwrap();
                 p::GetMessagesResponse {
                     messages: self
-                        .dialog
-                        .iter()
+                        .hold_lookup
+                        .as_ref()
+                        .map(|(body, _)| body)
+                        .or(self.dialog.as_ref())
+                        .into_iter()
                         .filter(|m| r.target == m.target && r.message_ids.contains(&m.message_id))
                         .cloned()
                         .collect(),
@@ -824,14 +838,30 @@ impl Controls {
                 }
                 .encode_to_vec()
             }
-            messages::LIST_MESSAGE_CHANGES => p::ListMessageChangesResponse {
-                last_accept_seq: p::ListMessageChangesRequest::decode(bytes)
-                    .unwrap()
-                    .after_accept_seq,
-                more_available: Some(false),
-                ..Default::default()
+            messages::LIST_MESSAGE_CHANGES => {
+                let r = p::ListMessageChangesRequest::decode(bytes).unwrap();
+                let mut page = p::ListMessageChangesResponse {
+                    last_accept_seq: r.after_accept_seq,
+                    more_available: Some(false),
+                    ..Default::default()
+                };
+                if let Some((seq, m)) = self
+                    .edit
+                    .as_ref()
+                    .filter(|(seq, m)| *seq > r.after_accept_seq && m.target == r.target)
+                {
+                    page.changes.push(p::TargetChange {
+                        accept_seq: *seq,
+                        message_id: m.message_id,
+                        kind: p::TargetChangeKind::Edited as i32,
+                        message_revision: m.body_revision,
+                        message: Some(m.clone()),
+                        ..Default::default()
+                    });
+                    page.last_accept_seq = *seq;
+                }
+                page.encode_to_vec()
             }
-            .encode_to_vec(),
             messages::GET_RECENT_REACTIONS
             | messages::GET_UNREAD_MENTIONS
             | contactsservice::GET_CONTACTS

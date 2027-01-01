@@ -130,7 +130,14 @@ async fn handle_mock_request(id: u64, req: RpcRequest) -> Frame {
             }
         }
         "/tinkle.v1.AccountService/RegisterPush" => {
-            let resp = RegisterPushResponse { device: None };
+            let resp = RegisterPushResponse {
+                device: Some(tinkle_sdk_schema::proto::PushDevice {
+                    token: "apns-token-abc".into(),
+                    r#type: 1,
+                    lang_code: "en".into(),
+                    registered_at: None,
+                }),
+            };
             let mut b = Vec::new();
             resp.encode(&mut b).unwrap();
             RpcResult {
@@ -377,7 +384,7 @@ async fn push_invalid_cache_input_fails_job_without_partial_commit() {
 /// replays Committed without duplicating rows.
 #[tokio::test]
 async fn push_duplicate_event_is_idempotent() {
-    let (addr, _, _) = start_mock(Mode::Returning).await;
+    let (addr, reads, _) = start_mock(Mode::Returning).await;
     let (_dir, storage) = file_storage();
     let c = active_client(addr, storage.clone()).await;
 
@@ -388,11 +395,19 @@ async fn push_duplicate_event_is_idempotent() {
         matches!(first, tinkle_sdk::PushOutcome::Committed { .. }),
         "first wake must commit, got {first:?}"
     );
-    let second = mgr.process_push(env).await;
+    let before = reads.load(Ordering::SeqCst);
+    let second = mgr.process_push(env.clone()).await;
     assert!(
         matches!(second, tinkle_sdk::PushOutcome::Committed { .. }),
         "duplicate wake must replay Committed, got {second:?}"
     );
+    let mut conflict = env;
+    conflict.message_ids = vec![201];
+    assert!(matches!(
+        mgr.process_push(conflict).await,
+        tinkle_sdk::PushOutcome::Deferred { .. }
+    ));
+    assert_eq!(reads.load(Ordering::SeqCst), before);
     let rows = storage
         .get_messages("user:42", "target:room:10", 20, None)
         .unwrap();
@@ -402,7 +417,7 @@ async fn push_duplicate_event_is_idempotent() {
 }
 
 #[tokio::test]
-async fn push_open_reconciles_again_after_wake_dedup() {
+async fn push_open_cannot_infer_membership_from_completed_job() {
     let (addr, reads, _) = start_mock(Mode::Returning).await;
     let (_dir, storage) = file_storage();
     let c = active_client(addr, storage.clone()).await;
@@ -418,9 +433,9 @@ async fn push_open_reconciles_again_after_wake_dedup() {
         assert_eq!(c.target_cursor(key).await, Some(1));
     }
     let before = reads.load(Ordering::SeqCst);
-    assert_eq!(c.open_push_notification(&env).await.as_deref(), Some(key));
-    assert_eq!(c.target_cursor(key).await, Some(2));
-    assert_eq!(reads.load(Ordering::SeqCst), before + 2); // journal + history only
+    assert_eq!(c.open_push_notification(&env).await, None);
+    assert_eq!(c.target_cursor(key).await, Some(1));
+    assert_eq!(reads.load(Ordering::SeqCst), before);
     let job = storage
         .get_background_job("user:42", "push:opened")
         .unwrap()
@@ -431,39 +446,21 @@ async fn push_open_reconciles_again_after_wake_dedup() {
 }
 
 #[tokio::test]
-async fn push_open_deadline_releases_reconcile_slot() {
+async fn push_open_miss_never_starts_a_reconcile_slot() {
     let (addr, reads, _) = start_mock(Mode::Returning).await;
     let (_dir, storage) = file_storage();
     let c = active_client(addr, storage).await;
     let mut env = push_envelope("slow-open", vec![]);
     env.target_id = Some(12);
     let key = "target:room:12";
-    let open = c.open_push_notification(&env);
-    tokio::pin!(open);
-    tokio::select! {
-        _ = &mut open => panic!("refresh returned before the journal read"),
-        _ = async {
-            while reads.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        } => {}
-    }
-    tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(
-        tinkle_sdk::PUSH_DEFAULT_BUDGET_SECS + 1,
-    ))
-    .await;
-    tokio::time::resume();
-    assert_eq!(open.await.as_deref(), Some(key));
-    assert_eq!(
-        c.target_status(key).await,
-        Some(tinkle_sdk::ReconcileStatus::Failed)
-    );
+    assert_eq!(c.open_push_notification(&env).await, None);
+    assert_eq!(c.target_status(key).await, None);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
     c.close().await;
 }
 
 #[tokio::test]
-async fn push_open_reconciles_without_sqlite_but_wake_still_requires_it() {
+async fn push_open_and_wake_require_sqlite() {
     let (addr, reads, _) = start_mock(Mode::Returning).await;
     let c = tinkle_sdk::Client::new(
         support::config(addr),
@@ -482,9 +479,9 @@ async fn push_open_reconciles_without_sqlite_but_wake_still_requires_it() {
         }
     );
     assert_eq!(reads.load(Ordering::SeqCst), 0);
-    assert_eq!(c.open_push_notification(&env).await.as_deref(), Some(key));
-    assert_eq!(c.target_cursor(key).await, Some(1));
-    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(c.open_push_notification(&env).await, None);
+    assert_eq!(c.target_cursor(key).await, None);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
     c.close().await;
 }
 
@@ -550,6 +547,10 @@ async fn push_after_logout_defers_and_wipes() {
     assert!(c.logout().await.is_ok());
 
     let after = mgr.process_push(push_envelope("evt-lo-2", vec![401])).await;
+    assert!(storage
+        .get_background_job("user:42", "push:evt-lo-2")
+        .unwrap()
+        .is_none());
     match after {
         tinkle_sdk::PushOutcome::Deferred { reason } => assert_eq!(reason, "logged_out"),
         other => panic!("post-logout wake must defer logged_out, got {other:?}"),
@@ -565,9 +566,7 @@ async fn push_after_logout_defers_and_wipes() {
     c.close().await;
 }
 
-/// Logged-out self-attestation guard: a push-path job persisted while
-/// logged out must not count as prior-auth evidence. Two consecutive
-/// wakes stay `logged_out` and write no message rows.
+/// Logged-out wakes must neither resurrect an account nor recreate its queue.
 #[tokio::test]
 async fn push_logged_out_wakes_do_not_self_resurrect() {
     let (addr, _, _) = start_mock(Mode::Bootstrap).await;
@@ -696,7 +695,11 @@ async fn push_rejects_bootstrap_wrong_owner_and_returning_without_installation()
                 reason: expected.into()
             }
         );
-        assert_eq!(c.open_push_notification(&env).await, env.target_key());
+        assert_eq!(c.open_push_notification(&env).await, None);
+        assert!(storage
+            .get_background_job("user:42", "push:no-authority")
+            .unwrap()
+            .is_none());
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         c.close().await;
     }
@@ -762,8 +765,12 @@ async fn push_open_socket_without_current_authorization_does_not_fetch_or_reconc
                 reason: "returning_unavailable".into()
             }
         );
-        assert_eq!(c.open_push_notification(&env).await, env.target_key());
+        assert_eq!(c.open_push_notification(&env).await, None);
         assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(storage
+            .get_background_job("user:42", "push:denied")
+            .unwrap()
+            .is_none());
     }
     assert!(storage
         .get_messages("user:42", "target:room:10", 10, None)
@@ -776,17 +783,16 @@ async fn push_open_socket_without_current_authorization_does_not_fetch_or_reconc
 /// job survives for the next wake.
 #[tokio::test]
 async fn push_deadline_expiry_defers() {
-    let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
-    // No connection: the expired deadline must win before any dial.
-    let cfg = support::config("127.0.0.1:1".parse().unwrap());
-    let c = tinkle_sdk::Client::new_sqlite(cfg, support::source(), storage.clone());
-    c.set_principal_user_id(42).await;
+    let (_dir, storage) = file_storage();
+    let (addr, reads, _) = start_mock(Mode::Returning).await;
+    let c = active_client(addr, storage.clone()).await;
 
     let mgr = tinkle_sdk::PushManager::new(c.clone());
     let past = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
     let outcome = mgr
         .process_push_with_deadline(push_envelope("evt-dl-1", vec![500]), past)
         .await;
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
     match outcome {
         tinkle_sdk::PushOutcome::Deferred { reason } => assert_eq!(reason, "deadline"),
         other => panic!("expired deadline must defer, got {other:?}"),
@@ -857,6 +863,11 @@ async fn push_pending_work_survives_sqlite_reopen() {
         assert!(storage
             .claim_background_job("user:42", &job_id, "push-app-1", None, 4)
             .unwrap());
+        for state in ["done", "pending", "failed"] {
+            assert!(!storage
+                .settle_background_claim("user:42", &job_id, "push-ext-1", state, 5)
+                .unwrap());
+        }
         storage
             .complete_background_job("user:42", &job_id, "done", 5)
             .unwrap();
@@ -864,14 +875,124 @@ async fn push_pending_work_survives_sqlite_reopen() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[tokio::test]
+#[ignore = "subprocess for push_claim_reopens_after_process_death"]
+async fn push_interrupted_child() {
+    let path = std::env::var("PUSH_FIXTURE_CACHE").unwrap();
+    let storage = Arc::new(tinkle_sdk::Storage::open(&path).unwrap());
+    let (addr, _, _) = start_mock(Mode::Returning).await;
+    let c = active_client(addr, storage.clone()).await;
+    c.check_push_owner(42).await.unwrap();
+    let manager = tinkle_sdk::PushManager::new(c);
+    let event = push_envelope("process", vec![301]);
+    if std::env::var("PUSH_FIXTURE_PHASE").unwrap() == "before" {
+        let outcome = manager
+            .process_push_with_deadline(event, tokio::time::Instant::now())
+            .await;
+        assert!(matches!(outcome, tinkle_sdk::PushOutcome::Deferred { .. }));
+        assert!(storage
+            .claim_background_job("user:42", "push:process", "dead", None, 1)
+            .unwrap());
+        std::process::exit(70);
+    }
+    let sql = rusqlite::Connection::open(path).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER hold_completion BEFORE UPDATE ON background_sync_jobs
+        WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'hold'); END;",
+    )
+    .unwrap();
+    let outcome = manager.process_push(event).await;
+    assert!(
+        matches!(outcome, tinkle_sdk::PushOutcome::Deferred { reason } if reason == "transient:complete")
+    );
+    std::process::exit(71);
+}
+
+#[tokio::test]
+async fn push_claim_reopens_after_process_death() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.sqlite");
+    for (phase, exit) in [("before", 70), ("after", 71)] {
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "push_interrupted_child", "--ignored"])
+            .env("PUSH_FIXTURE_CACHE", &path)
+            .env("PUSH_FIXTURE_PHASE", phase)
+            .kill_on_drop(true);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(15), child.status())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), Some(exit));
+        let db = tinkle_sdk::Storage::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            db.get_background_job("user:42", "push:process")
+                .unwrap()
+                .unwrap()
+                .state,
+            "claimed"
+        );
+        let rows = db
+            .get_messages("user:42", "target:room:10", 5, None)
+            .unwrap();
+        assert_eq!(rows.len(), usize::from(phase == "after"));
+        assert!(
+            db.load_journal("user:42", "target:room:10")
+                .unwrap()
+                .unwrap_or(0)
+                == 0
+        );
+    }
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "DROP TRIGGER hold_completion; UPDATE background_sync_jobs SET updated_at=1 WHERE job_id='push:process';"
+    ).unwrap();
+    let storage = Arc::new(tinkle_sdk::Storage::open(path.to_str().unwrap()).unwrap());
+    let (addr, reads, _) = start_mock(Mode::Returning).await;
+    let client = active_client(addr, storage.clone()).await;
+    let manager = tinkle_sdk::PushManager::new(client.clone());
+    let event = push_envelope("process", vec![301]);
+    assert!(matches!(
+        manager.process_push(event.clone()).await,
+        tinkle_sdk::PushOutcome::Committed { .. }
+    ));
+    let attempts = reads.load(Ordering::SeqCst);
+    assert!(matches!(
+        manager.process_push(event).await,
+        tinkle_sdk::PushOutcome::Committed { .. }
+    ));
+    assert_eq!(reads.load(Ordering::SeqCst), attempts);
+    assert_eq!(
+        storage
+            .get_messages("user:42", "target:room:10", 5, None)
+            .unwrap()
+            .len(),
+        1
+    );
+    let job = storage
+        .get_background_job("user:42", "push:process")
+        .unwrap()
+        .unwrap();
+    assert_eq!((job.state.as_str(), job.attempts), ("done", 3));
+    client.close().await;
+}
+
 /// Typed push-token lifecycle over the mock AccountService.
 #[tokio::test]
 async fn push_token_lifecycle_round_trip() {
-    let (addr, _, _) = start_mock(Mode::Bootstrap).await;
+    let (addr, _, _) = start_mock(Mode::Returning).await;
     let storage = Arc::new(tinkle_sdk_storage::Storage::open_in_memory().unwrap());
     let c = push_client(addr, storage);
-    c.connect().await.unwrap();
     c.set_principal_user_id(42).await;
+    assert!(c
+        .register_push(
+            "not-authority".into(),
+            tinkle_sdk::PushTokenKind::Apns,
+            "en".into()
+        )
+        .await
+        .is_err());
+    assert!(c.unregister_push("not-authority".into()).await.is_err());
+    push_enrollment::restore(&c, &support::trust(), 42).await;
 
     c.register_push(
         "apns-token-abc".to_string(),
@@ -886,8 +1007,6 @@ async fn push_token_lifecycle_round_trip() {
         .await
         .unwrap();
     assert!(removed);
-    // This cache fixture is Bootstrap-only, so remote authenticated revocation
-    // is unconfirmed even though local cleanup must succeed.
-    assert!(!c.logout().await.unwrap());
+    c.logout().await.unwrap();
     c.close().await;
 }

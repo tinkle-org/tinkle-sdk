@@ -10,6 +10,9 @@ pub(super) struct History {
     wrong_link: bool,
     omit_second: bool,
     bulk: bool,
+    other_invoice: bool,
+    changed_receipt: bool,
+    wrong_amount: bool,
 }
 
 fn payment(id: &str, revision: u64) -> p::Payment {
@@ -32,7 +35,33 @@ fn payment(id: &str, revision: u64) -> p::Payment {
 
 impl History {
     pub(super) fn answer(&self, req: &RpcRequest) -> Option<Vec<u8>> {
+        let payment = |id: &str, revision| {
+            let mut row = payment(id, revision);
+            if self.other_invoice {
+                row.origin = p::PaymentOrigin::OtherInvoice as i32;
+                row.invoice_id = Some(format!("invoice-{id}"));
+                row.billing_source_id = None;
+            }
+            row
+        };
         match req.method.as_str() {
+            rpc::CREATE_REFUND if self.other_invoice => {
+                let request = p::CreateRefundRequest::decode(req.payload.as_slice()).unwrap();
+                assert_eq!(request.payment_id, "first");
+                assert!(crate::enrollment::uuid(&request.request_id));
+                Some(
+                    p::CreateRefundResponse {
+                        refund: Some(p::Refund {
+                            payment_id: "first".into(),
+                            refund_id: "pending".into(),
+                            state: p::RefundState::Pending as i32,
+                            revision: 1,
+                        }),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                )
+            }
             rpc::GET_MY_ENTITLEMENTS => {
                 assert!(req.payload.is_empty());
                 Some(
@@ -95,10 +124,17 @@ impl History {
                 }
                 Some(page.encode_to_vec())
             }
-            rpc::GET_PAYMENT => {
-                let request = p::GetPaymentRequest::decode(req.payload.as_slice()).unwrap();
-                let Some(p::get_payment_request::Lookup::PaymentId(id)) = request.lookup else {
-                    panic!("not an exact owner payment");
+            rpc::GET_PAYMENT | rpc::GET_PAYMENT_RECEIPT => {
+                let id = if req.method == rpc::GET_PAYMENT_RECEIPT {
+                    p::GetPaymentReceiptRequest::decode(req.payload.as_slice())
+                        .unwrap()
+                        .payment_id
+                } else {
+                    let request = p::GetPaymentRequest::decode(req.payload.as_slice()).unwrap();
+                    let Some(p::get_payment_request::Lookup::PaymentId(id)) = request.lookup else {
+                        panic!("not an exact owner payment");
+                    };
+                    id
                 };
                 let revision = match id.as_str() {
                     "first" => self.revision.max(1),
@@ -106,6 +142,19 @@ impl History {
                     _ if self.bulk => id.strip_prefix("row-").unwrap().parse().unwrap(),
                     _ => panic!("unrecognized payment"),
                 };
+                if req.method == rpc::GET_PAYMENT_RECEIPT {
+                    let mut settled = payment(&id, revision);
+                    if self.wrong_amount {
+                        settled.amount.as_mut().unwrap().minor_units -= 1;
+                    }
+                    return Some(
+                        p::GetPaymentReceiptResponse {
+                            payment: Some(settled),
+                            settled_at: if self.changed_receipt { 1000 } else { 999 },
+                        }
+                        .encode_to_vec(),
+                    );
+                }
                 Some(
                     p::GetPaymentResponse {
                         outcome: Some(p::get_payment_response::Outcome::Payment(payment(
@@ -137,6 +186,159 @@ impl History {
             _ => None,
         }
     }
+}
+
+#[tokio::test]
+async fn typed_refund_requires_the_displayed_occurrence_and_explicit_confirmation() {
+    use crate::billing::{
+        AppleEvidence, AppleLaunch, ApplePurchase, BillingState, DecisionError as E,
+        LabBillingDevice, ProtectedStore,
+    };
+    #[derive(Default)]
+    struct Journal(std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>);
+    impl ProtectedStore for Journal {
+        fn original(&self, key: &str) -> Result<Option<Vec<u8>>, E> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        fn insert_original(&self, key: &str, bytes: &[u8]) -> Result<bool, E> {
+            let mut data = self.0.lock().unwrap();
+            if data.contains_key(key) {
+                return Ok(false);
+            }
+            data.insert(key.into(), bytes.into());
+            Ok(true)
+        }
+        fn consume_intent(&self, _: &str, _: &str) -> Result<bool, E> {
+            panic!("refund cannot launch")
+        }
+    }
+    #[async_trait::async_trait]
+    impl LabBillingDevice for Journal {
+        fn current(&self, owner: i64) -> bool {
+            owner == 42
+        }
+        fn product(&self) -> String {
+            "sku".into()
+        }
+        async fn purchase(&self, _: AppleLaunch) -> Result<ApplePurchase, E> {
+            panic!("refund cannot purchase")
+        }
+        async fn restore(&self) -> Result<Vec<AppleEvidence>, E> {
+            panic!("refund cannot restore")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::with_plan(
+        dir.path().join("refund").to_str().unwrap(),
+        4_102_444_800,
+        Some((true, None)),
+        Plan {
+            ledger: Some(History {
+                other_invoice: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await;
+    f.wait(b"cut", 0, Status::CaughtUp).await;
+    let device = Journal::default();
+    let submissions = || {
+        f.plan
+            .lock()
+            .unwrap()
+            .reads
+            .iter()
+            .filter(|r| r.as_str() == rpc::CREATE_REFUND)
+            .count()
+    };
+    assert_eq!(
+        f.client
+            .review_refund(42, "second".into(), u64::MAX, &device)
+            .await
+            .unwrap()
+            .state,
+        BillingState::Refunded
+    );
+    assert_eq!(
+        f.client
+            .review_refund(42, "first".into(), 1, &device)
+            .await
+            .unwrap()
+            .state,
+        BillingState::Ready
+    );
+    assert!(f
+        .client
+        .confirm_refund(42, "first".into(), 2, &device)
+        .await
+        .is_err());
+    f.plan
+        .lock()
+        .unwrap()
+        .ledger
+        .as_mut()
+        .unwrap()
+        .changed_receipt = true;
+    assert!(f
+        .client
+        .confirm_refund(42, "first".into(), 1, &device)
+        .await
+        .is_err());
+    f.plan
+        .lock()
+        .unwrap()
+        .ledger
+        .as_mut()
+        .unwrap()
+        .changed_receipt = false;
+    assert_eq!(submissions(), 0);
+    // An unrelated dialog can commit between the two receipt checks. It
+    // changes the display clock, not the payment or the review's lease.
+    let db = f.client.sqlite_storage().unwrap();
+    let cache = db.principal_cache_incarnation("user:42").unwrap();
+    let before = db.chat_revision("user:42", cache, None).unwrap().unwrap();
+    f.plan.lock().unwrap().hold_account = Some(rpc::GET_PAYMENT_RECEIPT);
+    let (result, ()) = tokio::join!(
+        f.client.confirm_refund(42, "first".into(), 1, &device),
+        async {
+            let (request, held) = timeout(WAIT, f.held.recv()).await.unwrap().unwrap();
+            assert_eq!(request.method, rpc::GET_PAYMENT_RECEIPT);
+            db.upsert_chat(
+                "user:42",
+                &tinkle_sdk_storage::ChatRow {
+                    chat_id: 27,
+                    proto: p::Chat {
+                        chat_id: 27,
+                        title: "Other room".into(),
+                        chat_type: p::ChatType::Group as i32,
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                },
+            )
+            .unwrap();
+            assert!(db
+                .chat_revision("user:42", cache, Some(before))
+                .unwrap()
+                .is_some());
+            let mut plan = f.plan.lock().unwrap();
+            plan.hold_account = None;
+            held.send(plan.ledger.as_ref().unwrap().answer(&request).unwrap())
+                .unwrap();
+        }
+    );
+    assert_eq!(result.unwrap().state, BillingState::PaymentPending);
+    assert_eq!(submissions(), 1);
+    assert!(device
+        .0
+        .lock()
+        .unwrap()
+        .values()
+        .any(
+            |v| p::CreateRefundRequest::decode(v.as_slice()).is_ok_and(|r| r.payment_id == "first")
+        ));
+    f.stop().await;
 }
 
 #[tokio::test]
@@ -215,6 +417,29 @@ async fn ledger_rereads_omitted_watches_and_never_adds_an_unlisted_refund_to_the
     f.stop().await;
 }
 
+// An independent display commit can revoke an in-flight snapshot. Retry only
+// that local selection, never an exposed value, a different session or an RPC.
+async fn assert_history_withheld(f: &Fixture) {
+    let generation = f.client.session_generation().unwrap();
+    timeout(PAGE_TIME, async {
+        loop {
+            assert!(f.client.session_state.active_on(&generation));
+            match f.client.local_billing_details().await {
+                Err(TinkleError::Sync(reason)) if reason == "read scope changed" => {
+                    tokio::task::yield_now().await;
+                }
+                result => {
+                    let row = result.unwrap();
+                    assert!(row.summary.payments.is_none() && row.receipts.is_empty());
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn refund_cannot_redirect_a_payment_after_the_display_writer_bound_its_identity() {
     let dir = tempfile::tempdir().unwrap();
@@ -283,13 +508,7 @@ async fn refund_cannot_redirect_a_payment_after_the_display_writer_bound_its_ide
             .iter()
             .any(|m| m == rpc::GET_PAYMENT));
         assert_eq!(f.progress(), (b"cut".to_vec(), 0, false));
-        assert!(f
-            .client
-            .local_billing_summary()
-            .await
-            .unwrap()
-            .payments
-            .is_none());
+        assert_history_withheld(&f).await;
         assert_ne!(f.client.cloud_sync_status().await, Status::CaughtUp);
         f.stop().await;
         drop(held);
@@ -395,13 +614,7 @@ async fn payment_cannot_redirect_a_refund_after_a_recipient_only_read_and_restar
             assert!(!plan.reads.iter().any(|m| m == rpc::GET_REFUND));
             assert_eq!(plan.cuts, 0);
         }
-        assert!(f
-            .client
-            .local_billing_summary()
-            .await
-            .unwrap()
-            .payments
-            .is_none());
+        assert_history_withheld(&f).await;
         f.stop().await;
     }
 }
@@ -601,6 +814,10 @@ async fn protected_ledger_preserves_order_and_checkout_uncertainty_through_repai
     f.wait(b"next", 0, Status::CaughtUp).await;
     let repaired = f.client.local_billing_summary().await.unwrap();
     assert_eq!(repaired.payments.unwrap()[1].revision, 2);
+    let details = f.client.local_billing_details().await.unwrap();
+    assert_eq!(details.receipts.len(), 2);
+    assert_eq!(details.receipts[0].payment_id, "second");
+    assert_eq!(details.receipts[0].settled_at, 999);
     assert!(
         timeout(WAIT, observed.next())
             .await
@@ -666,7 +883,11 @@ async fn protected_ledger_preserves_order_and_checkout_uncertainty_through_repai
         assert!(plan.reads.iter().all(|m| !m.contains("PaymentsService")
             || matches!(
                 m.as_str(),
-                rpc::LIST_PAYMENTS | rpc::GET_MY_ENTITLEMENTS | rpc::GET_PAYMENT | rpc::GET_REFUND
+                rpc::LIST_PAYMENTS
+                    | rpc::GET_MY_ENTITLEMENTS
+                    | rpc::GET_PAYMENT
+                    | rpc::GET_REFUND
+                    | rpc::GET_PAYMENT_RECEIPT
             )));
     }
     f.stop().await;
@@ -675,7 +896,7 @@ async fn protected_ledger_preserves_order_and_checkout_uncertainty_through_repai
 #[tokio::test]
 async fn repeated_or_cross_partition_ledger_never_publishes_a_prefix() {
     let dir = tempfile::tempdir().unwrap();
-    for name in ["repeat", "partition", "wrong-link"] {
+    for name in ["repeat", "partition", "wrong-link", "wrong-amount"] {
         let path = dir.path().join(name);
         let f = Fixture::with_plan(
             path.to_str().unwrap(),
@@ -686,6 +907,7 @@ async fn repeated_or_cross_partition_ledger_never_publishes_a_prefix() {
                     duplicate: name == "repeat",
                     bad_tail: name == "partition",
                     wrong_link: name == "wrong-link",
+                    wrong_amount: name == "wrong-amount",
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -700,13 +922,7 @@ async fn repeated_or_cross_partition_ledger_never_publishes_a_prefix() {
         .await
         .unwrap();
         f.wait(b"cut", 1, Status::Failed).await;
-        assert!(f
-            .client
-            .local_billing_summary()
-            .await
-            .unwrap()
-            .payments
-            .is_none());
+        assert_history_withheld(&f).await;
         assert!(f.plan.lock().unwrap().polls.is_empty());
         f.stop().await;
     }

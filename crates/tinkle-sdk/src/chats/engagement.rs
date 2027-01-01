@@ -19,6 +19,63 @@ pub struct LocalRecentReactions {
     pub choices: Option<Vec<RecentReaction>>,
 }
 
+/// A conversation body is not a private history or participation grant.
+pub struct LocalCallSummary {
+    pub revision: i64,
+    pub group: bool,
+    pub video: bool,
+    pub outcome: String,
+    pub ended_at_millis: i64,
+    pub duration_seconds: Option<u32>,
+}
+
+pub(super) fn terminal_summary(m: &p::Message, revision: i64) -> Option<LocalCallSummary> {
+    use p::{call_reference::Kind as Call, target::Kind as Target};
+    let body = m.call_summary?;
+    if !m.message.is_empty()
+        || !m.entities.is_empty()
+        || m.media.is_some()
+        || !matches!(body.media_kind, 1 | 2)
+    {
+        return None;
+    }
+    let group = match (body.call?.kind?, m.target?.kind?) {
+        (Call::CallId(1..), Target::UserId(1..)) => false,
+        (Call::GroupCallId(1..), Target::ChatId(1..)) => true,
+        _ => return None,
+    };
+    let end = body.ended?;
+    let outcome = match p::CallEndReason::try_from(end.reason).ok()? {
+        p::CallEndReason::Completed => "completed",
+        p::CallEndReason::Declined => "declined",
+        p::CallEndReason::Cancelled => "cancelled",
+        p::CallEndReason::NoAnswer => "unanswered",
+        p::CallEndReason::Busy => "busy",
+        p::CallEndReason::Failed => "failed",
+        p::CallEndReason::Unspecified => "unknown",
+    };
+    Some(LocalCallSummary {
+        revision,
+        group,
+        video: body.media_kind == 2,
+        outcome: outcome.into(),
+        ended_at_millis: crate::direct_calls::control::timestamp_ms(end.ended_at?).ok()?,
+        duration_seconds: end.duration_seconds,
+    })
+}
+
+impl Chat {
+    pub async fn local_call_summary(
+        &self,
+        message_id: i64,
+    ) -> Result<Option<LocalCallSummary>, TinkleError> {
+        self.engagement(message_id, |_, revision, message| {
+            Ok(message.and_then(|m| terminal_summary(&m, revision)))
+        })
+        .await
+    }
+}
+
 pub struct ReactionSummary {
     pub choice: RecentReaction,
     pub count: i32,

@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use StorageError::CacheScopeChanged;
 
 pub(crate) mod floors;
+pub mod groups;
 mod rows;
 #[cfg(test)]
 mod tests;
@@ -77,6 +78,12 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
         return Err(StorageError::Corrupt("missing direct call floors".into()));
     }
     tx.execute_batch(include_str!("call_lists/schema.sql"))?;
+    // Keep the original bounded count and its withdrawal triggers intact.
+    // Older clients fail closed on an extended list (row count mismatch).
+    if !Storage::has_column(tx, "call_lists_v1", "history_extra")? {
+        tx.execute_batch("ALTER TABLE call_lists_v1 ADD COLUMN history_extra INTEGER NOT NULL DEFAULT 0 CHECK(history_extra BETWEEN 0 AND 2100);")?;
+    }
+    groups::install(tx)?;
     if upgrade {
         floors::upgrade(tx)?;
         tx.execute("INSERT INTO meta VALUES('call_direct_floors_v1','1')", [])?;
@@ -96,6 +103,7 @@ fn now() -> Result<i64, StorageError> {
 /// Called by the committed observation clock. Retire timed rows once, without
 /// turning a stale last row into proof of an empty active list.
 pub(crate) fn expire(tx: &Transaction<'_>, principal: &str) -> Result<(), StorageError> {
+    groups::expire(tx, principal, now()?)?;
     expire_at(tx, principal, now()?)
 }
 
@@ -276,7 +284,7 @@ impl CallListScope {
         let row = tx
             .query_row(
                 "SELECT account,database_id,cache,history_epoch,active_epoch,
-             history_count,active_count,session,observed_ms FROM call_lists_v1
+             history_count+history_extra,active_count,session,observed_ms FROM call_lists_v1
              WHERE principal=? AND deployment=?",
                 self.keys(),
                 |r| {
@@ -390,8 +398,25 @@ impl CallListScope {
         deleted: &[(bool, i64)],
         current: impl FnOnce() -> bool,
     ) -> Result<(), StorageError> {
+        self.partition(db, deleted, &[], current)
+    }
+
+    /// Withhold unavailable references until a new authorized read. Only
+    /// confirmed deletions create permanent floors, in the same transaction.
+    pub fn partition(
+        &self,
+        db: &Storage,
+        deleted: &[(bool, i64)],
+        unavailable: &[(bool, i64)],
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
         let mut seen = HashSet::new();
-        if deleted.len() > 100 || deleted.iter().any(|&k| k.1 <= 0 || !seen.insert(k)) {
+        if deleted.len() + unavailable.len() > 100
+            || deleted
+                .iter()
+                .chain(unavailable)
+                .any(|&k| k.1 <= 0 || !seen.insert(k))
+        {
             return Err(StorageError::InvalidInput("invalid call removal".into()));
         }
         self.write(db, current, |tx, _, _| {
@@ -402,16 +427,19 @@ impl CallListScope {
                     "INSERT INTO call_removed_v1 VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
                     params![p, d, group, id],
                 )?;
+            }
+            for &(group, id) in deleted.iter().chain(unavailable) {
                 removed += tx.execute(
                     "DELETE FROM call_history_v1 WHERE principal=? AND deployment=? AND grouped=? AND id=?",
                     params![p, d, group, id],
                 )?;
             }
-            if !deleted.is_empty() {
+            if !seen.is_empty() {
                 floors::ended(tx, self.keys(), deleted.iter().filter(|r| !r.0).map(|r| r.1))?;
                 tx.execute(
                     "UPDATE call_lists_v1 SET history_epoch=history_epoch+1,
-                     history_count=history_count-?1,version=version+(?1>0)
+                     history_count=min(1000,history_count+history_extra-?1),
+                     history_extra=max(0,history_extra-?1),version=version+(?1>0)
                      WHERE principal=?2 AND deployment=?3",
                     params![sql_count(removed)?, p, d],
                 )?;

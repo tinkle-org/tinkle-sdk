@@ -5,7 +5,7 @@ fn valid_history(p: &str, rows: &[LocalCallHistoryEntry]) -> bool {
     let mut prior = i64::MAX;
     // Server nanoseconds have already been truncated. Preserve wire order
     // within a millisecond instead of inventing a secondary order.
-    rows.len() <= 1000
+    rows.len() <= 3100
         && rows.iter().all(|r| {
             let ordered = r.ended_at_millis <= prior;
             prior = r.ended_at_millis;
@@ -50,7 +50,7 @@ impl CallListScope {
             "SELECT h.id,h.grouped,h.peer,h.event,h.ended,h.duration FROM call_history_v1 h
              WHERE principal=? AND deployment=? AND NOT EXISTS(SELECT 1 FROM call_removed_v1 r
              WHERE r.principal=h.principal AND r.deployment=h.deployment
-             AND r.grouped=h.grouped AND r.id=h.id) ORDER BY ordinal LIMIT 1001",
+             AND r.grouped=h.grouped AND r.id=h.id) ORDER BY ordinal LIMIT 3101",
         )?;
         let rows = stmt
             .query_map(self.keys(), |r| {
@@ -143,8 +143,8 @@ impl CallListScope {
             }
         }
         tx.execute(
-            "UPDATE call_lists_v1 SET history_epoch=history_epoch+1,history_count=?,version=version+?
-             WHERE principal=? AND deployment=?",
+            "UPDATE call_lists_v1 SET history_epoch=history_epoch+1,history_count=min(?1,1000),
+             history_extra=max(0,?1-1000),version=version+?2 WHERE principal=?3 AND deployment=?4",
             params![sql_count(kept.len())?, changed, p, d],
         )?;
         Ok(())

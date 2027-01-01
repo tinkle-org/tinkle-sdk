@@ -2,6 +2,12 @@ use super::*;
 use tinkle_sdk_schema::methods::socialservice as rpc;
 
 pub(in crate::client::cloud::updates) fn empty_tray(method: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+    if matches!(
+        method,
+        rpc::LIST_POST_FEED | rpc::LIST_DAILY_ARCHIVE | rpc::LIST_POSTS | rpc::LIST_DAILIES
+    ) {
+        return Some(Vec::new());
+    }
     let first = p::ListDailyFeedRequest {
         page_size: Some(100),
         page_token: None,
@@ -14,15 +20,26 @@ pub(super) struct Feed {
     duplicate: bool,
     hidden: bool,
     unseen: bool,
+    fault: Option<&'static str>,
 }
 
+fn deadline() -> i64 {
+    static END: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *END.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 3600
+    })
+}
 fn visible(user_id: i64, unseen: bool) -> p::DailyAvailability {
     p::DailyAvailability {
         user_id,
         has_active_dailies: true,
         has_unseen_dailies: unseen,
         next_expiry_at: Some(prost_types::Timestamp {
-            seconds: 4_000_000_000,
+            seconds: deadline(),
             nanos: 123_000_000,
         }),
     }
@@ -114,8 +131,109 @@ async fn unsupported_display_reader_never_disables_ordinary_reconciliation_or_re
 }
 
 impl Feed {
+    fn daily(&self, id: i64) -> p::Daily {
+        let end = deadline() - if id == 42 { 7200 } else { 0 };
+        let time = |seconds| {
+            Some(prost_types::Timestamp {
+                seconds,
+                nanos: 123_000_000,
+            })
+        };
+        p::Daily {
+            daily_id: id,
+            author_id: id,
+            revision: 1,
+            published_at: time(end - 86400),
+            expires_at: time(end),
+            seen: id == 7 && !self.unseen,
+            media: Some(photo()),
+            audience: (id == 42).then(|| p::SocialAudience {
+                mode: 2,
+                user_ids: vec![7, 8],
+            }),
+            ..Default::default()
+        }
+    }
     pub(super) fn answer(&self, req: &RpcRequest) -> Option<Vec<u8>> {
         match req.method.as_str() {
+            rpc::LIST_DAILIES => {
+                let r = p::ListDailiesRequest::decode(&*req.payload).unwrap();
+                assert_eq!((r.page_size, r.page_token), (Some(100), None));
+                Some(
+                    p::ListDailiesResponse {
+                        dailies: vec![self.daily(r.user_id)],
+                        next_page_token: None,
+                    }
+                    .encode_to_vec(),
+                )
+            }
+            rpc::LIST_DAILY_ARCHIVE => {
+                let r = p::ListDailyArchiveRequest::decode(&*req.payload).unwrap();
+                assert_eq!((r.page_size, r.page_token), (Some(100), None));
+                Some(
+                    p::ListDailyArchiveResponse {
+                        dailies: vec![self.daily(42)],
+                        next_page_token: None,
+                    }
+                    .encode_to_vec(),
+                )
+            }
+            rpc::GET_DAILY => {
+                let r = p::GetDailyRequest::decode(&*req.payload).unwrap();
+                let mut daily = self.daily(r.daily_id);
+                if self.fault == Some("audience") {
+                    daily.audience = Some(p::SocialAudience {
+                        mode: 2,
+                        user_ids: vec![42],
+                    });
+                }
+                Some(p::GetDailyResponse { daily: Some(daily) }.encode_to_vec())
+            }
+            rpc::LIST_POST_FEED => {
+                let r = p::ListPostFeedRequest::decode(&*req.payload).unwrap();
+                assert_eq!(r.page_size, Some(100));
+                let second = r.page_token.is_some();
+                if second {
+                    assert_eq!(r.page_token.as_deref(), Some("posts"))
+                }
+                let duplicate = self.fault == Some("duplicate");
+                Some(
+                    p::ListPostFeedResponse {
+                        posts: vec![post(if second && !duplicate { 7 } else { 8 })],
+                        next_page_token: (!second || self.fault == Some("cycle"))
+                            .then(|| "posts".into()),
+                    }
+                    .encode_to_vec(),
+                )
+            }
+            rpc::LIST_POSTS => {
+                let r = p::ListPostsRequest::decode(&*req.payload).unwrap();
+                assert_eq!((r.page_size, r.page_token), (Some(100), None));
+                Some(
+                    p::ListPostsResponse {
+                        posts: if r.user_id == 7 {
+                            vec![post(9), post(8), post(7)]
+                        } else {
+                            vec![]
+                        },
+                        next_page_token: None,
+                    }
+                    .encode_to_vec(),
+                )
+            }
+            rpc::GET_POST => {
+                let r = p::GetPostRequest::decode(&*req.payload).unwrap();
+                Some(
+                    p::GetPostResponse {
+                        post: Some(post(if self.fault == Some("identity") {
+                            r.post_id + 1
+                        } else {
+                            r.post_id
+                        })),
+                    }
+                    .encode_to_vec(),
+                )
+            }
             rpc::LIST_DAILY_FEED => {
                 let request = p::ListDailyFeedRequest::decode(&*req.payload).unwrap();
                 assert_eq!(request.page_size, Some(100));
@@ -160,6 +278,151 @@ impl Feed {
     }
 }
 
+fn photo() -> p::SocialMedia {
+    p::SocialMedia {
+        file_id: 999,
+        kind: Some(p::social_media::Kind::Photo(p::ImageMetadata {
+            width: 12,
+            height: 8,
+            format: 1,
+            validation: Some(p::MediaValidation {
+                profile: 2,
+                version: 1,
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+fn post(post_id: i64) -> p::Post {
+    p::Post {
+        post_id,
+        author_id: 7,
+        revision: u64::MAX,
+        media: vec![photo()],
+        published_at: Some(prost_types::Timestamp {
+            seconds: 1700000000,
+            nanos: 42,
+        }),
+        liked_by_me: true,
+        like_count: u64::MAX,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn mismatched_disclosures_and_repeated_continuations_cannot_publish_a_partial_page() {
+    let dir = tempfile::tempdir().unwrap();
+    for fault in ["audience", "identity", "duplicate", "cycle"] {
+        let f = Fixture::with_plan(
+            dir.path().join(fault).to_str().unwrap(),
+            4102444800,
+            Some((true, None)),
+            Plan {
+                tray: Some(Feed {
+                    fault: Some(fault),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+        f.wait(b"cut", 1, Status::Failed).await;
+        assert!(f.client.local_daily_tray().await.unwrap().authors.is_none());
+        assert!(f
+            .client
+            .local_post_feed(None, 10)
+            .await
+            .unwrap()
+            .total
+            .is_none());
+        assert_eq!(
+            f.sql
+                .query_row("SELECT count(*) FROM social_rows_v1", [], |r| r
+                    .get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
+        f.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn social_pages_are_local_and_scoped_to_the_original_viewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::with_plan(
+        dir.path().join("pages").to_str().unwrap(),
+        4102444800,
+        Some((true, None)),
+        Plan {
+            tray: Some(Feed::default()),
+            ..Default::default()
+        },
+    )
+    .await;
+    f.wait(b"cut", 0, Status::CaughtUp).await;
+    let count = || {
+        f.plan
+            .lock()
+            .unwrap()
+            .reads
+            .iter()
+            .filter(|s| s.contains("SocialService"))
+            .count()
+    };
+    let before = count();
+    let daily = f.client.local_dailies(7, None, 1).await.unwrap();
+    assert_eq!(daily.rows[0].seen, Some(true));
+    assert_eq!(daily.rows[0].id, 7);
+    let archive = f.client.local_daily_archive(None, 1).await.unwrap();
+    assert_eq!(archive.rows[0].author_id, 42);
+    assert_eq!(archive.rows[0].audience_users, [7, 8]);
+    let profile = f.client.local_posts(7, None, 10).await.unwrap();
+    assert_eq!(profile.total, Some(3));
+    let feed = f.client.local_post_feed(None, 1).await.unwrap();
+    assert_eq!(feed.total, Some(2));
+    assert_eq!(feed.rows[0].id, 8);
+    assert!(f.client.local_posts(7, feed.next.clone(), 1).await.is_err());
+    let second = f.client.local_post_feed(feed.next, 1).await.unwrap();
+    assert_eq!(second.rows[0].id, 7);
+    assert_eq!(second.rows[0].likes, Some(u64::MAX));
+    assert_eq!(second.rows[0].audience_mode, None);
+    assert_eq!(count(), before);
+    let g = f.client.session_generation().unwrap();
+    f.plan.lock().unwrap().hold_account = Some(rpc::GET_POST);
+    let hint = p::Update {
+        change: Some(Change::PostLikesChanged(p::PostLikesChanged { post_id: 7 })),
+    };
+    g.daily_changes(&[hint]);
+    let (request, held) = timeout(WAIT, f.held.recv()).await.unwrap().unwrap();
+    assert_eq!(request.method, rpc::GET_POST);
+    assert!(f
+        .client
+        .local_post_feed(None, 1)
+        .await
+        .unwrap()
+        .total
+        .is_none());
+    g.daily_changes(&[p::Update {
+        change: Some(Change::ContactsChanged(Default::default())),
+    }]);
+    held.send(
+        p::GetPostResponse {
+            post: Some(post(8)),
+        }
+        .encode_to_vec(),
+    )
+    .unwrap();
+    assert!(f
+        .client
+        .local_daily_archive(None, 1)
+        .await
+        .unwrap()
+        .total
+        .is_none());
+    f.stop().await;
+}
+
 #[tokio::test]
 async fn protected_tray_orders_all_authors_and_rechecks_visibility_before_delivery() {
     let dir = tempfile::tempdir().unwrap();
@@ -181,7 +444,12 @@ async fn protected_tray_orders_all_authors_and_rechecks_visibility_before_delive
             .unwrap()
             .reads
             .iter()
-            .filter(|s| s.starts_with("/tinkle.v1.SocialService/"))
+            .filter(|s| {
+                matches!(
+                    s.as_str(),
+                    rpc::LIST_DAILY_FEED | rpc::BATCH_GET_DAILY_AVAILABILITY
+                )
+            })
             .count()
     };
     let before = count();
@@ -192,7 +460,7 @@ async fn protected_tray_orders_all_authors_and_rechecks_visibility_before_delive
     let authors = tray.authors.unwrap();
     assert_eq!(authors.len(), 2);
     assert_eq!((authors[0].user_id, authors[1].user_id), (i64::MAX, 7));
-    assert_eq!(authors[1].expires_at_millis, 4_000_000_000_123);
+    assert_eq!(authors[1].expires_at_millis, deadline() * 1000 + 123);
     assert!(authors[0].unseen && !authors[1].unseen);
     assert_eq!(count(), before);
     assert_eq!(before, 3);

@@ -10,7 +10,28 @@ use std::sync::{
 use tinkle_sdk_schema::proto as p;
 use tokio::sync::Mutex;
 
+mod description;
+use description::Description;
+
+pub enum LocalSignal {
+    Offer {
+        sdp: String,
+    },
+    Answer {
+        sdp: String,
+    },
+    Candidate {
+        candidate: String,
+        mid: Option<String>,
+        line: u32,
+    },
+    Gathered,
+}
+
 pub struct Lane {
+    peer_owner: crate::call_media::PeerOwner,
+    visibility: crate::call_updates::Watch,
+    presentations: crate::presentations::Presentations,
     incarnation: u64,
     media: std::sync::Mutex<MediaLedger>,
     commands: Commands,
@@ -20,14 +41,18 @@ pub struct Lane {
     callee_id: i64,
     video: bool,
     limit: usize,
+    page_limit: usize,
     closed: AtomicBool,
     cursor: Mutex<Cursor>,
+    local: Mutex<Description>,
+    remote: Mutex<Description>,
 }
 #[derive(Default)]
 struct Cursor {
     sent: u64,
     applied: u64,
     pending: Option<u64>,
+    last_signal: Option<p::CallSignal>,
     // Set before dispatch: dropping a future must not reuse this sequence for different bytes.
     outbound: Option<Vec<u8>>,
 }
@@ -74,6 +99,9 @@ impl Preparation<'_> {
         self.peer
             .compare_exchange(self.incarnation, next, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| conflict())?;
+        if let Some(socket) = self.commands.client.bound_send_generation() {
+            socket.call_visibility.retire_direct_peer(self.incarnation);
+        }
         self.incarnation = next;
         Ok(())
     }
@@ -104,6 +132,12 @@ impl Commands {
         };
         preparation.current()?;
         let api = self.client.calls();
+        let watch = |generation| {
+            socket
+                .call_visibility
+                .watch(crate::call_updates::Scope::DirectEndpoint(call, generation))
+        };
+        let mut preparing = watch(0);
         let row = api
             .get_call(p::GetCallRequest {
                 selector: Some(p::get_call_request::Selector::CallId(call)),
@@ -119,6 +153,7 @@ impl Commands {
         let read = || api.get_call_connection(p::GetCallConnectionRequest { call_id: call });
         let mut connection = read().await?.connection.ok_or_else(invalid)?;
         preparation.check().await?;
+        preparing.check()?;
         let current = connection.session.clone().ok_or_else(invalid)?;
         if current.call_id != call || current.generation == 0 || current.session_id.is_empty() {
             return Err(invalid());
@@ -156,6 +191,15 @@ impl Commands {
                     {
                         false
                     }
+                    EndpointState::Restarting(before, old, issued)
+                        if super::follows(before, &row)
+                            && current.generation > *old
+                            && issued.as_ref().is_none_or(|expected| {
+                                expected == &current || current.generation > expected.generation
+                            }) =>
+                    {
+                        false
+                    }
                     EndpointState::Installed(before, issued)
                         if super::follows(before, &row)
                             && (current.generation > issued.generation
@@ -163,7 +207,11 @@ impl Commands {
                                     && previous.as_ref().is_none_or(|s| s == issued)) =>
                     {
                         if previous.as_ref() == Some(&current) && !repair {
+                            super::check_relays(&connection)?;
                             return Ok(None);
+                        }
+                        if current.generation > issued.generation {
+                            preparation.advance()?;
                         }
                         current.generation == issued.generation
                     }
@@ -180,12 +228,21 @@ impl Commands {
             // Even cancellation after dispatch could leave the old generation
             // replaced. Retire it before the CAS, never restore or repeat it.
             preparation.advance()?;
+            {
+                let mut slot = socket.fresh_direct_call.lock().map_err(|_| conflict())?;
+                preparation.current()?;
+                *slot = Some((
+                    call,
+                    selection.revision,
+                    EndpointState::Restarting(row, current.generation, None),
+                ));
+            }
             let restart = api
                 .restart_call_connection(p::RestartCallConnectionRequest {
                     session: Some(current.clone()),
                 })
                 .await;
-            preparation.check().await?;
+            preparation.current()?;
             let issued = match restart {
                 Ok(reply) => Some(
                     reply
@@ -204,6 +261,17 @@ impl Commands {
                 }
                 Err(e) => return Err(e),
             };
+            if let Some(expected) = &issued {
+                let mut slot = socket.fresh_direct_call.lock().map_err(|_| conflict())?;
+                preparation.current()?;
+                *slot = Some((
+                    call,
+                    selection.revision,
+                    EndpointState::Restarting(row, current.generation, Some(expected.clone())),
+                ));
+            }
+            preparation.check().await?;
+            preparing = watch(current.generation);
             connection = read().await?.connection.ok_or_else(invalid)?;
             preparation.check().await?;
             if !connection.session.as_ref().is_some_and(|s| {
@@ -216,14 +284,14 @@ impl Commands {
             }
         }
         let session = connection.session.clone().ok_or_else(invalid)?;
-        let cfg = api.get_call_configuration(Default::default()).await?;
+        let visibility = watch(session.generation);
+        preparing.check()?;
+        let cfg = self.check_mode(row.requested_media).await?;
         preparation.check().await?;
         let limit = cfg.max_signal_bytes.min(1_048_576) as usize;
         super::control::check_endpoint_lifetime(&row)?;
         super::check_relays(&connection)?;
-        if limit == 0 {
-            return Err(invalid());
-        }
+        visibility.check()?;
         {
             let mut slot = socket.fresh_direct_call.lock().map_err(|_| conflict())?;
             preparation.advance()?;
@@ -234,8 +302,19 @@ impl Commands {
             ));
         }
         Ok(Some(Lane {
+            peer_owner: crate::call_media::PeerOwner::issue(
+                &self.client,
+                self.store.clone(),
+                self.owner,
+                crate::call_media::Endpoint::Direct(preparation.incarnation),
+                p::call_reference::Kind::CallId(call),
+                session.generation,
+                (row.requested_media == 2, &connection.ice_servers),
+            )?,
+            visibility,
             incarnation: preparation.incarnation,
             media: Default::default(),
+            presentations: Default::default(),
             caller_id: row.caller_id,
             callee_id: row.callee_id,
             video: row.requested_media == 2,
@@ -243,12 +322,128 @@ impl Commands {
             connection,
             session,
             limit,
+            page_limit: cfg.max_pending_signals.min(256) as usize,
             closed: AtomicBool::new(false),
             cursor: Default::default(),
+            local: Default::default(),
+            remote: Default::default(),
         }))
     }
 }
 impl Lane {
+    pub(crate) fn accepts_notice(&self, id: i64, generation: u64, signals: bool) -> bool {
+        id == self.session.call_id
+            && if signals {
+                generation == self.session.generation && self.check().is_ok()
+            } else {
+                generation > self.session.generation
+                    && !self.closed.load(Ordering::Acquire)
+                    && self
+                        .commands
+                        .client
+                        .bound_send_generation()
+                        .is_some_and(|g| g.direct_peer.load(Ordering::Acquire) == self.incarnation)
+            }
+    }
+    /// Repeated retrieval returns the same single-use ticket.
+    pub fn media_ticket(&self) -> Arc<crate::call_media::CallMediaTicket> {
+        self.peer_owner.0.clone()
+    }
+    /// Publish a weak reference only. The native engine owner controls the lifetime.
+    pub fn attach(self) -> Result<Arc<Self>, TinkleError> {
+        let lane = Arc::new(self);
+        let socket = lane
+            .commands
+            .client
+            .bound_send_generation()
+            .ok_or_else(conflict)?;
+        let mut slot = socket.direct_lane.lock().map_err(|_| conflict())?;
+        lane.check()?;
+        *slot = Arc::downgrade(&lane);
+        Ok(lane)
+    }
+    fn publisher(&self) -> p::call_presentation_endpoint::Endpoint {
+        p::call_presentation_endpoint::Endpoint::Direct(self.session.clone())
+    }
+    async fn active_video(&self) -> Result<prost_types::Timestamp, TinkleError> {
+        self.check()?;
+        if !self.video {
+            return Err(invalid());
+        }
+        let calls = self.commands.client.calls();
+        let call = calls
+            .get_call(p::GetCallRequest {
+                selector: Some(p::get_call_request::Selector::CallId(self.session.call_id)),
+            })
+            .await?
+            .call
+            .ok_or_else(invalid)?;
+        if !super::valid_call_identity(&call, self.commands.owner)
+            || !self.matches_call(&self.commands, &call)
+            || call.requested_media != 2
+        {
+            return Err(invalid());
+        }
+        let Some(p::call::State::Active(active)) = call.state else {
+            return Err(invalid());
+        };
+        let connection = calls
+            .get_call_connection(p::GetCallConnectionRequest {
+                call_id: self.session.call_id,
+            })
+            .await?
+            .connection
+            .ok_or_else(invalid)?;
+        self.check()?;
+        if connection.session.as_ref() != Some(&self.session) {
+            return Err(conflict());
+        }
+        super::check_relays(&connection)?;
+        active.started_at.ok_or_else(invalid)
+    }
+    pub async fn list_presentations(
+        &self,
+    ) -> Result<Vec<crate::presentations::Share>, TinkleError> {
+        let start = self
+            .active_video()
+            .await
+            .inspect_err(|_| self.presentations.withhold())?;
+        let rows = self
+            .presentations
+            .list(&self.commands.client, self.publisher(), |r| {
+                [self.caller_id, self.callee_id].contains(&r.presenter_user_id)
+                    && r.participant_id.is_none()
+                    && r.started_at
+                        .is_some_and(|t| (t.seconds, t.nanos) >= (start.seconds, start.nanos))
+            })
+            .await?;
+        self.check()?;
+        Ok(rows)
+    }
+    pub async fn start_presentation(&self, consent: bool) -> Result<String, TinkleError> {
+        if !consent {
+            return Err(invalid());
+        }
+        self.active_video().await?;
+        let id = self
+            .presentations
+            .start(&self.commands.client, self.publisher(), consent)
+            .await?;
+        self.list_presentations().await?;
+        if !self.permits_presentation(&id) {
+            return Err(conflict());
+        }
+        Ok(id)
+    }
+    pub fn permits_presentation(&self, id: &str) -> bool {
+        self.check().is_ok() && self.presentations.permits(0, id, true)
+    }
+    pub async fn stop_presentation(&self, id: String) -> Result<(), TinkleError> {
+        self.check()?;
+        self.presentations
+            .stop(&self.commands.client, self.publisher(), id)
+            .await
+    }
     /// Reserve synchronously, in engine observation order, before launching any network work.
     pub fn media_observed(
         &self,
@@ -382,6 +577,7 @@ impl Lane {
     }
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.peer_owner.0.revoke();
         // Close also fences a preparation still waiting on this lane. Closing
         // an older handle must not advance the newer lane's incarnation.
         if let (Some(socket), Some(next)) = (
@@ -397,6 +593,7 @@ impl Lane {
         }
     }
     pub fn check(&self) -> Result<(), TinkleError> {
+        self.visibility.check()?;
         if self.closed.load(Ordering::Acquire)
             || !self
                 .commands
@@ -408,15 +605,112 @@ impl Lane {
         {
             return Err(invalid());
         }
-        self.commands.check_active()
+        self.commands.check_active()?;
+        super::check_relays(&self.connection).inspect_err(|_| self.close())
     }
     pub fn caller(&self) -> bool {
         self.caller_id == self.commands.owner
+    }
+    /// Accept only a final aggregate from this live provider lane.
+    pub fn record_quality(
+        &self,
+        value: crate::call_history::CallQuality,
+    ) -> Result<(), TinkleError> {
+        self.check()?;
+        let socket = self
+            .commands
+            .client
+            .bound_send_generation()
+            .ok_or_else(invalid)?;
+        socket
+            .call_visibility
+            .quality
+            .record(false, self.session.call_id, value)
     }
     pub fn connection(&self) -> Result<Vec<u8>, TinkleError> {
         self.check()?;
         super::check_relays(&self.connection)?;
         Ok(self.connection.encode_to_vec())
+    }
+    /// Native effect input only; recheck the lane at peer creation and every callback.
+    pub fn relays(&self) -> Result<&[p::call_connection::IceServer], TinkleError> {
+        self.check()?;
+        Ok(&self.connection.ice_servers)
+    }
+    pub fn video(&self) -> bool {
+        self.video
+    }
+
+    /// A native engine supplies its own description and ICE events in order.
+    /// Rust derives transport targets and the end markers from that description.
+    pub async fn send_local(&self, signal: LocalSignal) -> Result<(), TinkleError> {
+        use p::call_signal_payload::{Candidate, Kind};
+        self.check()?;
+        let mut local = self.local.try_lock().map_err(|_| conflict())?;
+        let send = |kind| self.send(p::CallSignalPayload { kind: Some(kind) }.encode_to_vec());
+        if matches!(signal, LocalSignal::Offer { .. }) && !self.caller()
+            || matches!(signal, LocalSignal::Answer { .. }) && self.caller()
+        {
+            return Err(invalid());
+        }
+        match signal {
+            LocalSignal::Offer { sdp } | LocalSignal::Answer { sdp } => {
+                if local.installed() {
+                    return Err(conflict());
+                }
+                let description = Description::parse(&sdp, self.video)?;
+                let kind = if self.caller() {
+                    Kind::Offer(sdp)
+                } else {
+                    Kind::Answer(sdp)
+                };
+                send(kind).await?;
+                *local = description;
+            }
+            LocalSignal::Candidate {
+                candidate,
+                mid,
+                line,
+            } => {
+                let target = local.resolve(mid.as_deref(), Some(line), None, false)?;
+                send(Kind::Candidate(Candidate {
+                    candidate,
+                    target: Some(target),
+                }))
+                .await?;
+            }
+            LocalSignal::Gathered => {
+                for target in local.finish()? {
+                    send(Kind::EndOfCandidates(target)).await?;
+                }
+            }
+        }
+        self.check()
+    }
+
+    /// Deliver a fully resolved ICE locator to a native peer. A bad description
+    /// cannot be skipped: recovering the endpoint requires a new generation.
+    pub async fn next_for_engine(&self) -> Result<Effect, TinkleError> {
+        use p::call_signal_payload::Kind::*;
+        let mut remote = self.remote.try_lock().map_err(|_| conflict())?;
+        let mut effect = self.next().await?;
+        if let Effect::Apply { payload, .. } = &mut effect {
+            let checked = (|| {
+                match payload.kind.as_mut().ok_or_else(invalid)? {
+                    Offer(sdp) | Answer(sdp) => *remote = Description::parse(sdp, self.video)?,
+                    Candidate(c) => {
+                        let t = c.target.as_mut().ok_or_else(invalid)?;
+                        *t = remote.resolve(t.mid.as_deref(), t.line, Some(&t.ufrag), false)?;
+                    }
+                    EndOfCandidates(t) => {
+                        *t = remote.resolve(t.mid.as_deref(), t.line, Some(&t.ufrag), true)?;
+                    }
+                }
+                self.check()
+            })();
+            checked.inspect_err(|_| self.close())?;
+        }
+        Ok(effect)
     }
     pub async fn send(&self, bytes: Vec<u8>) -> Result<(), TinkleError> {
         let mut c = self.cursor.lock().await;
@@ -425,6 +719,7 @@ impl Lane {
             return Err(invalid());
         }
         let payload = p::CallSignalPayload::decode(bytes.as_slice()).map_err(|_| invalid())?;
+        validate_payload(&payload)?;
         use p::call_signal_payload::Kind::*;
         let valid = match payload.kind.as_ref() {
             Some(Offer(_)) => c.sent == 0 && self.caller(),
@@ -486,11 +781,21 @@ impl Lane {
                 })
                 .await
             {
+                Err(e) if e.code() == syntra_core::ErrorCode::FailedPrecondition => {
+                    self.close();
+                    return Err(e);
+                }
                 Err(e) if transient(&e) => continue,
                 r => r?,
             };
             self.check()?;
-            if page.acknowledged_through > c.applied || page.signals.len() > 256 {
+            if page.acknowledged_through > c.applied
+                || page.signals.len() > self.page_limit
+                || page.signals.iter().enumerate().any(|(i, s)| {
+                    s.session.as_ref() != Some(&self.session)
+                        || page.acknowledged_through.checked_add(i as u64 + 1) != Some(s.position)
+                })
+            {
                 return Err(invalid());
             }
             let Some(first) = page.signals.into_iter().next() else {
@@ -501,26 +806,23 @@ impl Lane {
                 };
             };
             let position = first.position;
-            if page.acknowledged_through.checked_add(1) != Some(position)
-                || first.session.as_ref() != Some(&self.session)
-            {
+            let expiry = first.expires_at.ok_or_else(invalid)?;
+            if super::control::timestamp_ms(expiry)? as u64 <= super::millis()? {
                 return Err(invalid());
             }
             if position <= c.applied {
+                if position != c.applied || c.last_signal.as_ref() != Some(&first) {
+                    return Err(invalid());
+                }
                 match self.ack(position).await {
                     Err(e) if transient(&e) => (),
                     r => r?,
                 };
                 continue;
             }
-            let payload = first.payload.ok_or_else(invalid)?;
-            let expiry = first.expires_at.ok_or_else(invalid)?;
-            let now = SystemTimeNow::now()?;
-            if expiry.seconds < 0
-                || !(0..1_000_000_000).contains(&expiry.nanos)
-                || (expiry.seconds, expiry.nanos) <= now
-                || payload.encoded_len() > self.limit
-            {
+            let payload = first.payload.as_ref().ok_or_else(invalid)?;
+            validate_payload(payload)?;
+            if payload.encoded_len() > self.limit {
                 return Err(invalid());
             }
             use p::call_signal_payload::Kind::*;
@@ -535,6 +837,8 @@ impl Lane {
                 return Err(invalid());
             }
             c.pending = Some(position);
+            let payload = payload.clone();
+            c.last_signal = Some(first);
             return Ok(Effect::Apply { position, payload });
         }
         Ok(Effect::RetryLater)
@@ -542,6 +846,15 @@ impl Lane {
     pub async fn accepted(&self, position: u64) -> Result<(), TinkleError> {
         let mut c = self.cursor.lock().await;
         self.check()?;
+        let expiry = c
+            .last_signal
+            .as_ref()
+            .and_then(|s| s.expires_at)
+            .ok_or_else(invalid)?;
+        if super::control::timestamp_ms(expiry)? as u64 <= super::millis()? {
+            self.close();
+            return Err(invalid());
+        }
         c.accept(position)?;
         // Retain applied before attempting ACK. On uncertainty next() re-lists and only re-ACKs.
         match self.ack(position).await {
@@ -652,14 +965,27 @@ impl Cursor {
         Ok(())
     }
 }
-struct SystemTimeNow;
-impl SystemTimeNow {
-    fn now() -> Result<(i64, i32), TinkleError> {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| invalid())?;
-        Ok((t.as_secs() as i64, t.subsec_nanos() as i32))
-    }
+fn validate_payload(payload: &p::CallSignalPayload) -> Result<(), TinkleError> {
+    use p::call_signal_payload::Kind::*;
+    let valid = match payload.kind.as_ref().ok_or_else(invalid)? {
+        Offer(s) | Answer(s) => {
+            !s.trim().is_empty()
+                && !s.contains('\0')
+                && s.lines()
+                    .filter(|line| line.starts_with("a=candidate:"))
+                    .all(|line| description::relay(&line[2..]))
+        }
+        Candidate(c) => {
+            description::relay(&c.candidate) && c.target.as_ref().is_some_and(valid_target)
+        }
+        EndOfCandidates(t) => valid_target(t),
+    };
+    valid.then_some(()).ok_or_else(invalid)
+}
+fn valid_target(t: &p::call_signal_payload::IceTarget) -> bool {
+    !t.ufrag.trim().is_empty()
+        && (t.line.is_some() || t.mid.is_some())
+        && t.mid.as_ref().is_none_or(|s| !s.trim().is_empty())
 }
 fn transient(e: &TinkleError) -> bool {
     e.is_unknown_outcome()

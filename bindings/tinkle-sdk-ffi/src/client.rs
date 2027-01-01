@@ -381,6 +381,7 @@ fn call_invalidation_matches_mobile_event_encoding() {
 #[derive(uniffi::Object)]
 pub struct TinkleClient {
     inner: tinkle_sdk::Client,
+    pub(crate) billing: crate::billing::Registration,
 }
 
 impl TinkleClient {
@@ -416,6 +417,7 @@ fn test_trust() -> tinkle_sdk::ServerTrust {
 #[cfg(test)]
 pub(crate) fn disconnected_test_client() -> TinkleClient {
     TinkleClient {
+        billing: Default::default(),
         inner: tinkle_sdk::Client::new(
             test_config(),
             tinkle_sdk::TrustSource::Bootstrap(test_trust()),
@@ -487,7 +489,10 @@ impl TinkleClient {
             trust_source.take()?,
             Arc::new(crate::store::FfiStoreAdapter(store)),
         );
-        Ok(Arc::new(Self { inner }))
+        Ok(Arc::new(Self {
+            inner,
+            billing: Default::default(),
+        }))
     }
 
     /// Create a client sharing one native SQLite file. Rust reconciles
@@ -508,7 +513,10 @@ impl TinkleClient {
             trust_source.take()?,
             storage.native_handle(),
         );
-        Ok(Arc::new(Self { inner }))
+        Ok(Arc::new(Self {
+            inner,
+            billing: Default::default(),
+        }))
     }
 
     /// Foreground connect: encrypted TCP + Syntra handshake to ACTIVE.
@@ -1184,6 +1192,7 @@ mod chat_read_tests {
         };
         let db = Arc::new(tinkle_sdk::Storage::open_in_memory().unwrap());
         let client = TinkleClient {
+            billing: Default::default(),
             inner: tinkle_sdk::Client::new_sqlite(test_config(), source, db),
         };
         client.set_principal_user_id(42).await.unwrap();
@@ -1237,6 +1246,21 @@ mod chat_read_tests {
         ));
         client.stop().await;
         assert!(b.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn offline_help_miss_and_observers_are_scoped_to_one_admission() {
+        let client = offline_owner().await;
+        assert!(client.local_help(43, "en".into()).await.is_err());
+        let first = client.subscribe_help_revisions(42).await.unwrap();
+        let second = client.subscribe_help_revisions(42).await.unwrap();
+        first.stop();
+        assert!(first.next().await.unwrap().is_none());
+        let row = client.local_help(42, "en".into()).await.unwrap();
+        assert!(row.configuration.is_none() && row.terms.is_none());
+        assert_eq!(second.next().await.unwrap(), Some(row.revision));
+        client.stop().await;
+        assert!(second.next().await.unwrap().is_none());
     }
 
     #[tokio::test]
