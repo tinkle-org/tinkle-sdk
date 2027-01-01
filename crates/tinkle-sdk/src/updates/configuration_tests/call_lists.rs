@@ -6,6 +6,7 @@ use tinkle_sdk_schema::methods::callsservice as rpc;
 pub(super) struct Catalog {
     repeat: bool,
     deleted: bool,
+    extended: bool,
 }
 
 fn reference(group: bool) -> p::CallReference {
@@ -32,6 +33,33 @@ impl Catalog {
             rpc::LIST_CALL_HISTORY => {
                 let r = p::ListCallHistoryRequest::decode(bytes).unwrap();
                 assert_eq!(r.page_size, Some(100));
+                if self.extended {
+                    let page: i64 = r.page_token.as_deref().unwrap_or("0").parse().unwrap();
+                    let pages = if self.repeat { 32 } else { 11 };
+                    assert!((0..pages).contains(&page));
+                    return Some(
+                        p::ListCallHistoryResponse {
+                            entries: (0..100)
+                                .map(|i| p::CallHistoryEntry {
+                                    call: Some(p::CallReference {
+                                        kind: Some(Kind::CallId((pages - page) * 100 - i)),
+                                    }),
+                                    target: Some(parse_target_key("target:user:73").unwrap()),
+                                    direction: 1,
+                                    media_kind: 1,
+                                    created_at: time(100),
+                                    ended: Some(p::CallEnded {
+                                        ended_at: time(103),
+                                        reason: 4,
+                                        duration_seconds: None,
+                                    }),
+                                })
+                                .collect(),
+                            next_page_token: (page + 1 < pages).then(|| (page + 1).to_string()),
+                        }
+                        .encode_to_vec(),
+                    );
+                }
                 let tail = match r.page_token.as_deref() {
                     None => false,
                     Some("held-history") => true,
@@ -65,6 +93,29 @@ impl Catalog {
             }
             rpc::LIST_ACTIVE_CALLS => {
                 assert!(bytes.is_empty());
+                if self.extended {
+                    return Some(
+                        p::ListActiveCallsResponse {
+                            calls: (0..3)
+                                .map(|i| p::Call {
+                                    call_id: 2000 + i,
+                                    caller_id: 73 + i,
+                                    callee_id: 42,
+                                    requested_media: 1,
+                                    profile: 1,
+                                    created_at: time(100),
+                                    revision: 1,
+                                    state: Some(p::call::State::Ringing(p::CallRinging {
+                                        expires_at: time(if i == 1 { 200 } else { 4102444800 }),
+                                        received_at: None,
+                                    })),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                        }
+                        .encode_to_vec(),
+                    );
+                }
                 p::ListActiveCallsResponse {
                     calls: vec![p::Call {
                         call_id: i64::MAX,
@@ -82,6 +133,24 @@ impl Catalog {
                 }
                 .encode_to_vec()
             }
+            rpc::SET_CALL_RATING => {
+                let r = p::SetCallRatingRequest::decode(bytes).unwrap();
+                assert_eq!((r.call, r.stars), (Some(reference(false)), 5));
+                vec![]
+            }
+            rpc::SUBMIT_CALL_DIAGNOSTICS => {
+                let r = p::SubmitCallDiagnosticsRequest::decode(bytes).unwrap();
+                assert!(r.consent);
+                assert_eq!(r.call, Some(reference(true)));
+                assert_eq!(
+                    r.diagnostics,
+                    Some(p::CallDiagnostics {
+                        packet_loss_per_mille: Some(0),
+                        ..Default::default()
+                    })
+                );
+                vec![]
+            }
             rpc::DELETE_CALL_HISTORY => {
                 let request = p::DeleteCallHistoryRequest::decode(bytes).unwrap();
                 assert_eq!(request.calls, vec![reference(false)]);
@@ -96,6 +165,150 @@ impl Catalog {
             _ => return None,
         })
     }
+}
+
+#[tokio::test]
+async fn recents_page_past_a_thousand_and_keep_all_live_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::with_plan(
+        dir.path().join("extended").to_str().unwrap(),
+        4102444800,
+        None,
+        Plan {
+            calls: Some(Catalog {
+                extended: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await;
+    f.wait(b"cut", 0, Status::CaughtUp).await;
+    let before = f.plan.lock().unwrap().reads.clone();
+    let page = f.client.local_call_page(22).await.unwrap();
+    let rows = page.history.unwrap();
+    assert_eq!((rows.len(), rows[0].id, rows[49].id), (50, 50, 1));
+    assert_eq!(
+        page.active
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        [2000, 2002]
+    );
+    assert_eq!(f.plan.lock().unwrap().reads, before);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn truncated_history_never_claims_empty_or_blocks_live_invitations() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::with_plan(
+        dir.path().join("bounded").to_str().unwrap(),
+        4102444800,
+        None,
+        Plan {
+            calls: Some(Catalog {
+                extended: true,
+                repeat: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await;
+    timeout(WAIT, async {
+        loop {
+            if let Ok(lists) = f.client.local_call_page(1).await {
+                assert!(lists.history.is_none());
+                if lists.active.is_some_and(|rows| rows.len() == 2) {
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        f.plan
+            .lock()
+            .unwrap()
+            .reads
+            .iter()
+            .filter(|m| *m == rpc::LIST_CALL_HISTORY)
+            .count(),
+        31
+    );
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn private_feedback_requires_visible_history_and_a_single_measured_opt_in() {
+    use crate::call_history::{CallQuality, TerminalCall};
+    let dir = tempfile::tempdir().unwrap();
+    let f = open(dir.path().join("private").to_str().unwrap(), false).await;
+    f.wait(b"cut", 0, Status::CaughtUp).await;
+    let direct = TerminalCall {
+        group: false,
+        id: 17,
+    };
+    let group = TerminalCall {
+        group: true,
+        id: 17,
+    };
+    let c = &f.client;
+    let socket = c.session_generation().unwrap();
+    let samples = &socket.call_visibility.quality;
+    assert!(c.rate_call(42, direct, 0).await.is_err());
+    assert!(c.rate_call(42, direct, 6).await.is_err());
+    assert!(c.rate_call(43, direct, 5).await.is_err());
+    c.rate_call(42, direct, 5).await.unwrap();
+    assert!(!c.has_call_quality(group).await.unwrap());
+    assert!(c.share_call_quality(42, group, true).await.is_err());
+    assert!(samples.record(true, 17, CallQuality::default()).is_err());
+    assert!(samples
+        .record(
+            true,
+            17,
+            CallQuality {
+                jitter_ms: Some(60001),
+                ..Default::default()
+            }
+        )
+        .is_err());
+    let quality = CallQuality {
+        packet_loss_per_mille: Some(0),
+        ..Default::default()
+    };
+    samples.record(false, 17, quality).unwrap();
+    assert!(c.share_call_quality(42, direct, false).await.is_err());
+    assert!(!c.has_call_quality(direct).await.unwrap());
+    samples.record(true, 17, quality).unwrap();
+    assert!(c.has_call_quality(group).await.unwrap());
+    c.share_call_quality(42, group, true).await.unwrap();
+    assert!(samples.record(true, 17, quality).is_err());
+    assert!(c.share_call_quality(42, group, true).await.is_err());
+    assert!(c.remove_call_entry(42, direct).await.unwrap());
+    assert!(c.rate_call(42, direct, 5).await.is_err());
+    assert!(c.has_call_quality(direct).await.is_err());
+    for method in [
+        rpc::SET_CALL_RATING,
+        rpc::SUBMIT_CALL_DIAGNOSTICS,
+        rpc::DELETE_CALL_HISTORY,
+    ] {
+        assert_eq!(
+            f.plan
+                .lock()
+                .unwrap()
+                .reads
+                .iter()
+                .filter(|m| *m == method)
+                .count(),
+            1
+        );
+    }
+    f.stop().await;
 }
 
 async fn open(path: &str, repeat: bool) -> Fixture {
@@ -153,7 +366,8 @@ async fn protected_call_lists_reopen_without_connection_effects_or_resurrecting_
         [
             rpc::LIST_CALL_HISTORY,
             rpc::LIST_CALL_HISTORY,
-            rpc::LIST_ACTIVE_CALLS
+            rpc::LIST_ACTIVE_CALLS,
+            rpc::LIST_GROUP_CALL_INVITATIONS
         ]
     );
     let removed = f
@@ -179,7 +393,10 @@ async fn protected_call_lists_reopen_without_connection_effects_or_resurrecting_
     observer.stop();
     assert!(methods().iter().all(|s| matches!(
         s.as_str(),
-        rpc::LIST_CALL_HISTORY | rpc::LIST_ACTIVE_CALLS | rpc::DELETE_CALL_HISTORY
+        rpc::LIST_CALL_HISTORY
+            | rpc::LIST_ACTIVE_CALLS
+            | rpc::DELETE_CALL_HISTORY
+            | rpc::LIST_GROUP_CALL_INVITATIONS
     )));
     f.stop().await;
     let f = open(path, false).await;
@@ -268,6 +485,150 @@ async fn unsupported_active_reader_preserves_ordinary_history_without_repeated_p
         );
         assert!(plan.polls.is_empty() && plan.cuts == 0);
     }
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn unavailable_removal_does_not_withdraw_the_other_kind_or_create_a_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = open(dir.path().join("unavailable").to_str().unwrap(), false).await;
+    f.wait(b"cut", 0, Status::CaughtUp).await;
+    f.plan.lock().unwrap().hold_account = Some(rpc::DELETE_CALL_HISTORY);
+    let c = f.client.background_clone();
+    let remove = tokio::spawn(async move {
+        c.remove_call_entry(
+            42,
+            crate::call_history::TerminalCall {
+                group: true,
+                id: 17,
+            },
+        )
+        .await
+    });
+    let (request, reply) = timeout(WAIT, f.held.recv()).await.unwrap().unwrap();
+    assert_eq!(request.method, rpc::DELETE_CALL_HISTORY);
+    assert_eq!(
+        p::DeleteCallHistoryRequest::decode(request.payload.as_slice())
+            .unwrap()
+            .calls,
+        [reference(true)]
+    );
+    f.plan.lock().unwrap().hold_account = Some(rpc::LIST_CALL_HISTORY);
+    reply
+        .send(
+            p::DeleteCallHistoryResponse {
+                unavailable: vec![reference(true)],
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+    assert!(!remove.await.unwrap().unwrap());
+    let rows = f.client.local_call_page(1).await.unwrap().history.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].group);
+    assert_eq!(
+        f.sql
+            .query_row("SELECT count(*) FROM call_removed_v1", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn rejected_diagnostics_and_held_rating_cannot_undo_deletion() {
+    use crate::call_history::{CallQuality, TerminalCall};
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = open(dir.path().join("overlap").to_str().unwrap(), false).await;
+    f.wait(b"cut", 0, Status::CaughtUp).await;
+    let call = TerminalCall {
+        group: false,
+        id: 17,
+    };
+    let socket = f.client.session_generation().unwrap();
+    socket
+        .call_visibility
+        .quality
+        .record(
+            false,
+            17,
+            CallQuality {
+                round_trip_ms: Some(25),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    f.plan.lock().unwrap().hold_account = Some(rpc::SUBMIT_CALL_DIAGNOSTICS);
+    let c = f.client.background_clone();
+    let submitting = tokio::spawn(async move { c.share_call_quality(42, call, true).await });
+    let (req, held) = timeout(WAIT, f.held.recv()).await.unwrap().unwrap();
+    assert_eq!(req.method, rpc::SUBMIT_CALL_DIAGNOSTICS);
+    held.0
+        .send(Outcome::Error(syntra_core::proto::RpcError {
+            code: crate::ErrorCode::InvalidArgument as i32,
+            ..Default::default()
+        }))
+        .unwrap();
+    assert!(submitting.await.unwrap().is_err());
+    assert!(!f.client.has_call_quality(call).await.unwrap());
+    f.plan.lock().unwrap().hold_account = Some(rpc::SET_CALL_RATING);
+    let c = f.client.background_clone();
+    let rating = tokio::spawn(async move { c.rate_call(42, call, 1).await });
+    let (req, held) = timeout(WAIT, f.held.recv()).await.unwrap().unwrap();
+    assert_eq!(req.method, rpc::SET_CALL_RATING);
+    assert!(timeout(WAIT, f.client.remove_call_entry(42, call))
+        .await
+        .unwrap()
+        .unwrap());
+    held.send(vec![]).unwrap();
+    assert!(rating.await.unwrap().is_err());
+    assert!(f.client.has_call_quality(call).await.is_err());
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn history_hint_withholds_only_history_and_restarts_without_a_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = open(dir.path().join("hint").to_str().unwrap(), false).await;
+    f.wait(b"cut", 0, Status::CaughtUp).await;
+    {
+        // Let the current poll deliver the marker. An explicit sync would
+        // also start a new display pass before reading recipient updates.
+        let mut plan = f.plan.lock().unwrap();
+        plan.hold_account = Some(rpc::LIST_CALL_HISTORY);
+        plan.page = Some(batch(vec![Change::CallHistoryChanged(
+            p::CallHistoryChanged {},
+        )]));
+    }
+    let (req, held) = timeout(WAIT, f.held.recv()).await.unwrap().unwrap();
+    assert_eq!(req.method, rpc::LIST_CALL_HISTORY);
+    assert_eq!(
+        p::ListCallHistoryRequest::decode(req.payload.as_slice())
+            .unwrap()
+            .page_token,
+        None
+    );
+    let lists = f.client.local_call_lists().await.unwrap();
+    assert!(f.plan.lock().unwrap().page.is_none());
+    assert!(lists.history.is_none());
+    assert_eq!(lists.active.unwrap().len(), 1);
+    held.0
+        .send(Outcome::Error(syntra_core::proto::RpcError {
+            code: crate::ErrorCode::PermissionDenied as i32,
+            ..Default::default()
+        }))
+        .unwrap();
+    timeout(WAIT, async {
+        while !f.client.session_state.denied() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(f.client.local_call_page(1).await.is_err());
+    assert_eq!(f.progress(), (b"cut".to_vec(), 0, false));
     f.stop().await;
 }
 
@@ -399,6 +760,22 @@ async fn presentation_refresh_and_disconnect_retire_only_the_original_active_lea
     let first = observer.next().await.unwrap().unwrap();
     let old = f.client.local_call_lists().await.unwrap();
     assert_eq!(old.active.as_ref().unwrap().len(), 1);
+    let call = crate::call_history::TerminalCall {
+        group: true,
+        id: 17,
+    };
+    g.call_visibility
+        .quality
+        .record(
+            true,
+            17,
+            crate::call_history::CallQuality {
+                jitter_ms: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(f.client.has_call_quality(call).await.unwrap());
     f.client.session_state.network(g.clone(), false);
     let next = timeout(WAIT, observer.next())
         .await
@@ -409,6 +786,11 @@ async fn presentation_refresh_and_disconnect_retire_only_the_original_active_lea
     let hidden = f.client.local_call_lists().await.unwrap();
     assert!(hidden.active.is_none());
     assert_eq!(hidden.history, old.history);
+    assert!(!f.client.has_call_quality(call).await.unwrap());
+    assert_eq!(
+        f.client.local_call_page(1).await.unwrap().history,
+        old.history
+    );
     observer.stop();
     f.stop().await;
 }

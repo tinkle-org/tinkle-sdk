@@ -35,8 +35,10 @@ for arguments, ordering, and limits.
 | `TinkleClient` | [`local_daily_tray`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalDailyTray` |
 | `TinkleClient` | [`local_call_lists`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalCallLists` |
 | `TinkleClient` | [`local_sticker_library`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalStickerLibrary` |
+| `TinkleClient` | [`local_sticker_packs`](../bindings/tinkle-sdk-ffi/src/chats/sticker_packs.rs) | `LocalStickerPackPage` |
 | `TinkleClient` | [`local_boost_policy`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalBoostPolicy` |
 | `TinkleClient` | [`local_boost_inventory`](../bindings/tinkle-sdk-ffi/src/chats/engagement.rs) | `LocalBoostInventory` |
+| `TinkleClient` | [`local_boost_change`](../bindings/tinkle-sdk-ffi/src/community.rs) | `LocalBoostChange` |
 | `TinkleClient` | [`local_owned_bots`](../bindings/tinkle-sdk-ffi/src/chats/bot_settings.rs) | `LocalOwnedBots` |
 | `TinkleClient` | [`local_bot_settings`](../bindings/tinkle-sdk-ffi/src/chats/bot_settings.rs) | `LocalBotSettings` |
 | `Chat` | [`local_room_details`](../bindings/tinkle-sdk-ffi/src/chats/rooms.rs) | `LocalRoomDetails` |
@@ -78,6 +80,14 @@ is unknown. A known revision without `expiresAt` confirms no slot. Otherwise
 the slot is available if both room IDs are absent, or assigned to exactly one
 of `groupId` and `channelId`. Never infer permission from the assigned room.
 
+`TinkleClient.localBoostChange()` reads only the owner's unresolved intent.
+An absent `ownerRevision` means no pending change. With a revision, one ID
+identifies the original destination; two absent IDs mean an explicit release.
+Insertion and settlement advance the same local chat clock as inventory.
+Do not combine different observation revisions or substitute an inventory
+revision for the original. Only an explicit [retry](native-workflows.md#boost-assignment)
+can submit the retained bytes. The operation key stays in Rust.
+
 `Chat.localBoostStatus(channel:)` selects a group (`false`) or a channel
 (`true`). Compare the local `revision` with the chat observation. Preserve
 `roomRevision` and `activeBoostCount` as unsigned 64-bit values. When the
@@ -109,6 +119,15 @@ History distinguishes direct and group IDs even at the same numeric value.
 Active rows are display data only. Recheck participation, endpoint and lifetime
 in the explicit command workflow. Neither attachment nor local paging starts
 discovery, signaling, ringing or capture.
+
+`TinkleClient.localStickerPacks(collection:filter:cursor:limit:)` reads
+owned or archived previews, filtered before applying the 1–100 row limit.
+An owned list includes private drafts. The archive has its own order and
+uninstall timestamps. Continue only with the returned `next` on the same
+installation, revision, collection and filter. The [foreground reader](../crates/tinkle-sdk/src/updates/stickers/lists.rs)
+keeps remote continuations private. It validates up to 512 packs and 2 MiB
+per collection, then publishes the list atomically. A failed traversal cannot
+publish a prefix as complete. Opening a list does not start the reader.
 
 `TinkleClient.localStickerLibrary()` returns the ordered `installed` packs,
 sticker-only `recent` items and `favorites`. Each list is independently optional. An absent

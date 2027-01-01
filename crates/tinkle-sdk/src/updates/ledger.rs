@@ -5,8 +5,9 @@ use crate::{
     billing::{display::Coverage, validation},
     service_catalog::mutation_response::exact_fields,
 };
+use tinkle_sdk_schema::methods::paymentsservice::GET_PAYMENT_RECEIPT;
 use tinkle_sdk_schema::methods::paymentsservice::{GET_PAYMENT, GET_REFUND, LIST_PAYMENTS};
-use tinkle_sdk_storage::billing_summary::BillingSummaryScope;
+use tinkle_sdk_storage::billing_summary::{BillingSummaryScope, LocalSettlement};
 
 fn identifier(id: &str) -> bool {
     id.len() <= 256 && validation::id(id)
@@ -50,6 +51,7 @@ struct Traversal {
     serial: u64,
     rows: Vec<p::Payment>,
     refunds: Vec<p::Refund>,
+    receipts: Vec<LocalSettlement>,
     detached: Vec<p::Payment>,
     known: Vec<String>,
     missing: Vec<String>,
@@ -159,6 +161,36 @@ impl Traversal {
                 self.refunds.push(refund);
             }
             if previous.is_some() {
+                if row.state() == p::PaymentState::Succeeded {
+                    current()?;
+                    let q = p::GetPaymentReceiptRequest {
+                        payment_id: id.clone(),
+                    };
+                    match client.update_rpc(GET_PAYMENT_RECEIPT, &q).await {
+                        Ok(bytes) => {
+                            let raw = Zeroizing::new(bytes);
+                            if raw.len() > 16 * 1024 {
+                                return Err(invalid());
+                            }
+                            exact_fields(".tinkle.v1.GetPaymentReceiptResponse", &raw)?;
+                            let receipt = p::GetPaymentReceiptResponse::decode(raw.as_slice())
+                                .map_err(|_| invalid())?;
+                            if receipt.payment.as_ref() != Some(&row) || receipt.settled_at <= 0 {
+                                return Err(invalid());
+                            }
+                            self.receipts.push(LocalSettlement {
+                                payment_id: id,
+                                settled_at: receipt.settled_at,
+                            });
+                        }
+                        Err(e)
+                            if matches!(
+                                e.code(),
+                                crate::ErrorCode::NotFound | crate::ErrorCode::Unimplemented
+                            ) && !e.is_unknown_outcome() => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 self.rows[self.checked] = row;
                 self.checked += 1;
             } else {
@@ -315,6 +347,7 @@ impl LedgerSweep {
                     serial: basis.serial,
                     rows: Vec::new(),
                     refunds: Vec::new(),
+                    receipts: Vec::new(),
                     detached: Vec::new(),
                     known,
                     missing: Vec::new(),
@@ -368,7 +401,7 @@ impl LedgerSweep {
         let (live, _waiter) = tokio::sync::oneshot::channel::<()>();
         client
             .cloud_db(move |db| {
-                stage.scope.commit_with_detached(
+                stage.scope.commit_details(
                     db,
                     (session, serial),
                     &basis.value,
@@ -377,6 +410,7 @@ impl LedgerSweep {
                     if complete { &stage.refunds } else { &[] },
                     if complete { &stage.missing } else { &[] },
                     if complete { &stage.detached } else { &[] },
+                    if complete { &stage.receipts } else { &[] },
                     |row| benefits::display_identity(&keys, &source, row),
                     || {
                         !live.is_closed()

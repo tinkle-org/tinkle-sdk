@@ -7,12 +7,9 @@ use crate::{
 };
 use prost::Message;
 use sha2::{Digest, Sha256};
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 use tinkle_sdk_schema::{
     methods::filesservice as rpc,
@@ -187,14 +184,14 @@ impl TransferSubscription {
             .try_lock()
             .map_err(|_| transfer_error("transfer observation pending"))?;
         let mut wake = self.scope.db.chat_wakes();
-        let mut closed = self.scope.client.read_scope_closed.subscribe();
-        let gone = self.scope.client.owner_gone();
+        let mut authorization = self.scope.client.session_state.authorization_changes();
+        let retired = self.scope.scope.retired(&self.scope.client);
+        tokio::pin!(retired);
         loop {
             wake.borrow_and_update();
             let revision = tokio::select! { biased;
                 _ = self.stop.cancelled() => return Ok(None),
-                _ = closed.changed() => return Ok(None),
-                _ = gone.cancelled() => return Ok(None),
+                _ = &mut retired => return Ok(None),
                 result = self.scope.revision() => match result {
                     Err(TinkleError::SignedOut | TinkleError::Sync(_)) => return Ok(None),
                     other => other?,
@@ -206,10 +203,9 @@ impl TransferSubscription {
             }
             tokio::select! {
                 _ = self.stop.cancelled() => return Ok(None),
-                _ = closed.changed() => return Ok(None),
-                _ = gone.cancelled() => return Ok(None),
+                _ = &mut retired => return Ok(None),
                 _ = wake.changed() => {},
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+                _ = authorization.changed() => {},
             }
         }
     }

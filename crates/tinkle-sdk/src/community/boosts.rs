@@ -17,6 +17,7 @@ impl Attempt {
         owner: i64,
         revision: u64,
         assignment: Assignment,
+        retry: Option<bool>,
     ) -> Result<(Self, p::ApplyBoostsRequest), E> {
         if revision == 0 {
             return Err(E::InvalidRequest);
@@ -31,6 +32,10 @@ impl Attempt {
         let pending = scope
             .store(move |db, p, s| db.pending_boost(p, s, inc))
             .await?;
+        // Check under the assignment flight: a delayed retry must never mint a new key.
+        if retry.is_some_and(|expected| expected != pending.is_some()) {
+            return Err(E::Conflict);
+        }
         let uuid = match &pending {
             Some((id, _)) if valid_operation_key(id) => id.clone(),
             Some(_) => return Err(E::Storage),
@@ -53,14 +58,21 @@ impl Attempt {
                 .cloned()
                 .ok_or(E::ScopeChanged)?;
             let epoch = socket.boost_changes.load(Ordering::SeqCst);
-            let before = caller
-                .boosts()
-                .get_my_boosts(p::GetMyBoostsRequest {})
-                .await?
-                .my_boosts
-                .filter(|v| v.revision == revision)
-                .and_then(|v| v.slot)
-                .ok_or(E::Conflict)?;
+            // Keep the original session and journal guard with the waiter.
+            // Only the nested RPC runs on the runtime's larger stack.
+            let reader = caller.background_clone();
+            let before = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                reader
+                    .boosts()
+                    .get_my_boosts(p::GetMyBoostsRequest {})
+                    .await
+            }))
+            .await
+            .map_err(|_| E::ScopeChanged)??
+            .my_boosts
+            .filter(|v| v.revision == revision)
+            .and_then(|v| v.slot)
+            .ok_or(E::Conflict)?;
             let previous = before.target.map(room).transpose()?;
             let admission = caller.background_clone();
             let (live, _waiter) = tokio::sync::oneshot::channel::<()>();

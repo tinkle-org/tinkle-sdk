@@ -59,3 +59,35 @@ WHEN OLD.pending=1 AND NEW.pending<>1 BEGIN
     UPDATE daily_tray_v1 SET version=version+1 WHERE principal=NEW.principal
         AND deployment=NEW.deployment AND size IS NOT NULL;
 END;
+
+-- Complete traversals only. A profile and the contact feed may reference
+-- the same exact body but never share membership or a continuation.
+CREATE TABLE IF NOT EXISTS social_lists_v1(
+    principal TEXT NOT NULL, deployment TEXT NOT NULL, collection TEXT NOT NULL,
+    size INTEGER NOT NULL CHECK(size BETWEEN 0 AND 1000),
+    runtime BLOB NOT NULL CHECK(length(runtime)=16), session BLOB NOT NULL CHECK(length(session)=16),
+    post INTEGER NOT NULL CHECK(post IN (0,1)),
+    PRIMARY KEY(principal,deployment,collection),
+    FOREIGN KEY(principal,deployment) REFERENCES daily_tray_v1 ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS social_rows_v1(
+    principal TEXT NOT NULL, deployment TEXT NOT NULL, collection TEXT NOT NULL,
+    ordinal INTEGER NOT NULL, kind INTEGER NOT NULL, item INTEGER NOT NULL,
+    revision BLOB NOT NULL CHECK(length(revision)=8), digest BLOB NOT NULL CHECK(length(digest)=32),
+    body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 262144),
+    PRIMARY KEY(principal,deployment,collection,ordinal),
+    UNIQUE(principal,deployment,collection,kind,item),
+    FOREIGN KEY(principal,deployment,collection) REFERENCES social_lists_v1 ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS social_seen_v1(
+    principal TEXT NOT NULL, deployment TEXT NOT NULL, item INTEGER NOT NULL,
+    PRIMARY KEY(principal,deployment,item),
+    FOREIGN KEY(principal,deployment) REFERENCES daily_tray_v1 ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS social_session_v1 AFTER UPDATE OF session ON daily_tray_v1
+WHEN NEW.session IS NULL OR NEW.session IS NOT OLD.session BEGIN
+    -- Expiry advances observed_ms while withdrawing the tray. A saved Post
+    -- does not expire with its Daily. Reset, logout and access loss clear both.
+    DELETE FROM social_lists_v1 WHERE principal=NEW.principal AND deployment=NEW.deployment
+        AND NOT (post=1 AND NEW.session IS NULL AND NEW.observed_ms>OLD.observed_ms);
+END;

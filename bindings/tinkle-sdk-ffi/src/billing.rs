@@ -3,7 +3,9 @@ use crate::FfiError;
 use std::sync::Arc;
 use tinkle_sdk::billing as core;
 mod decisions;
+mod workflow;
 pub use decisions::*;
+pub use workflow::*;
 
 #[uniffi::export(with_foreign)]
 pub trait BillingSecureStore: Send + Sync {

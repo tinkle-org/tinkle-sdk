@@ -151,9 +151,11 @@ Foreign hosts use the same pipeline through `tinkle_sdk_ffi::push`. Pass the raw
 provider payload to `parse_push_payload`, then call `handle_push_wake` with the
 decoded envelope and a bounded wake budget. `Committed` permits refreshing the
 conversation; `Deferred` needs a later retry; `Failed` carries a sanitized
-reason. On foreground open, use `push_target_key` for navigation and
-`open_push_notification` for authoritative refresh. The consumer's generated
-bindings own language names and async dispatch.
+reason. Never navigate from `push_target_key`. Use `capture_push` and
+`open_push` with the protected platform provider for local-only navigation.
+`open_push_notification` checks committed membership but not provider consent.
+The mobile wake path accepts at most 100 IDs, requires the installed foreground
+coordinator, and signals demand rather than running a second journal loop.
 
 Push-token lifecycle: `register_push(token,
 "apns"|"apns_voip"|"fcm", lang_code)` after sign-in and on every rotation,

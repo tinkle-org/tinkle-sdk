@@ -157,6 +157,10 @@ async fn asset_lookup_checks_optional_disclosure_and_preserves_withheld_identity
             next == b"next"
         );
         assert_eq!(db.file_refcount(USER, "", 9).unwrap(), 0);
+        let position = reader.position(&pass).await.unwrap();
+        for selector in [None, Some(6)] {
+            assert!(position.sticker_asset(&db, 31, selector).unwrap().is_none());
+        }
     }
     assert!(
         timeout(PAGE_TIME, updates.next())

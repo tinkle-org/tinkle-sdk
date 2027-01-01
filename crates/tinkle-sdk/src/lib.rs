@@ -94,6 +94,8 @@ pub mod own_dialog;
 #[cfg(all(tinkle_async_actions, not(target_arch = "wasm32")))]
 pub mod photo_replacement;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod presentations;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod publications;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod recent_reactions;
@@ -124,7 +126,14 @@ pub(crate) mod session;
 #[cfg(test)]
 extern crate self as tinkle_sdk;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod call_history;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod call_media;
+#[cfg(not(target_arch = "wasm32"))]
 mod call_updates;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../tests/support/push_enrollment.rs"]
+mod push_enrollment;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod session_review_tests;
 #[cfg(not(target_arch = "wasm32"))]

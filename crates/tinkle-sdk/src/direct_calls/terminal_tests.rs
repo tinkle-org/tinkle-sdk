@@ -54,7 +54,13 @@ async fn connected(
                 callsservice::GET_CALL => p::GetCallResponse { call: Some(*row) }.encode_to_vec(),
                 callsservice::GET_CALL_CONFIGURATION => p::GetCallConfigurationResponse {
                     max_signal_bytes: 1024,
-                    ..Default::default()
+                    profiles: vec![1],
+                    media_kinds: vec![1],
+                    max_pending_signals: 256,
+                    max_active_calls: 1,
+                    signal_ttl_seconds: 120,
+                    ringing_timeout_seconds: 60,
+                    connecting_timeout_seconds: 60,
                 }
                 .encode_to_vec(),
                 callsservice::GET_CALL_CONNECTION => p::GetCallConnectionResponse {
@@ -139,6 +145,13 @@ async fn finish_closes_only_the_matching_lane_on_both_terminal_paths() {
     };
     let row = Arc::new(Mutex::new(active));
     let (client, host, cmd, lane) = connected(row.clone()).await;
+    let sample = crate::call_history::CallQuality {
+        round_trip_ms: Some(60_000),
+        jitter_ms: Some(0),
+        packet_loss_per_mille: Some(1_000),
+    };
+    lane.record_quality(sample).unwrap();
+    assert!(lane.record_quality(sample).is_err());
     assert!(lane.report_media(1, true, true).await.is_err());
     *row.lock().unwrap() = p::Call {
         state: Some(terminal()),
@@ -193,6 +206,7 @@ async fn finish_closes_only_the_matching_lane_on_both_terminal_paths() {
         .await
         .unwrap();
     assert!(foreign.check().is_err());
+    assert!(foreign.record_quality(sample).is_err());
     client.close().await;
     other.close().await;
     host.close().await;

@@ -51,9 +51,11 @@ pub(crate) fn history_entries(
 /// The registry holds only weak references to live operations.
 #[derive(Default)]
 pub(crate) struct Visibility {
+    pub(crate) quality: crate::call_history::Measurements,
     pub(crate) access: Arc<tinkle_sdk_storage::updates::calls::LiveAccess>,
     watchers: Mutex<Vec<Weak<Interest>>>,
     lists: AtomicU64,
+    groups: AtomicU64,
     published: AtomicU64,
     history_unavailable: AtomicBool,
     active_unavailable: AtomicBool,
@@ -61,10 +63,14 @@ pub(crate) struct Visibility {
 
 struct Interest {
     scope: Scope,
-    revoked: AtomicBool,
+    revoked: crate::CancelToken,
 }
 
 pub(crate) enum Scope {
+    /// The endpoint generation and the local issuance that owns its native effects.
+    Media(Kind, u64, u64),
+    Native(Kind, Arc<crate::call_media::Pending>),
+    DirectEndpoint(i64, u64),
     Participation(Kind),
     Review(i64),
     Joining(i64),
@@ -73,6 +79,7 @@ pub(crate) enum Scope {
     Retiring(p::GroupCallSession),
     PresentationBarrier(Kind),
     Share(Endpoint, String),
+    AdmittedShare(Endpoint, String),
     Shares(Kind),
     Stop(Endpoint, String),
     History,
@@ -91,17 +98,23 @@ impl Scope {
 
     fn call(&self) -> Option<Kind> {
         match self {
-            Self::Participation(k) | Self::Shares(k) | Self::PresentationBarrier(k) => Some(*k),
+            Self::DirectEndpoint(id, _) => Some(Kind::CallId(*id)),
+            Self::Participation(k)
+            | Self::Shares(k)
+            | Self::PresentationBarrier(k)
+            | Self::Native(k, _)
+            | Self::Media(k, ..) => Some(*k),
             Self::Review(id) | Self::Joining(id) | Self::Snapshot(id, ..) => {
                 Some(Kind::GroupCallId(*id))
             }
             Self::Active(s)
             | Self::Retiring(s)
             | Self::Share(Endpoint::Group(s), _)
+            | Self::AdmittedShare(Endpoint::Group(s), _)
             | Self::Stop(Endpoint::Group(s), _) => Some(Kind::GroupCallId(s.group_call_id)),
-            Self::Share(Endpoint::Direct(s), _) | Self::Stop(Endpoint::Direct(s), _) => {
-                Some(Kind::CallId(s.call_id))
-            }
+            Self::Share(Endpoint::Direct(s), _)
+            | Self::AdmittedShare(Endpoint::Direct(s), _)
+            | Self::Stop(Endpoint::Direct(s), _) => Some(Kind::CallId(s.call_id)),
             Self::History | Self::DeleteHistory => None,
         }
     }
@@ -109,6 +122,7 @@ impl Scope {
     fn active(&self) -> Option<&p::GroupCallSession> {
         match self {
             Self::Active(s)
+            | Self::AdmittedShare(Endpoint::Group(s), _)
             | Self::Share(Endpoint::Group(s), _)
             | Self::Stop(Endpoint::Group(s), _) => Some(s),
             _ => None,
@@ -121,14 +135,24 @@ pub(crate) struct Watch(Arc<Interest>);
 
 impl Watch {
     pub(crate) fn check(&self) -> Result<(), crate::TinkleError> {
-        if self.0.revoked.load(Ordering::Acquire) {
+        if self.0.revoked.is_cancelled() {
             return Err(crate::TinkleError::Sync("call visibility changed".into()));
         }
         Ok(())
     }
+
+    pub(crate) async fn revoked(&self) {
+        self.0.revoked.cancelled().await;
+    }
 }
 
 impl Visibility {
+    pub(crate) fn group_epoch(&self) -> u64 {
+        self.groups.load(Ordering::Acquire)
+    }
+    pub(crate) fn refresh_groups(&self) {
+        self.groups.fetch_add(1, Ordering::AcqRel);
+    }
     // An unsupported optional reader is not probed again on this socket.
     pub(crate) fn list_available(&self, history: bool) -> bool {
         let flag = if history {
@@ -185,10 +209,14 @@ impl Visibility {
                 return false;
             };
             match (&scope, &w.scope) {
-                (PresentationBarrier(id), Share(..) | Shares(_)) if w.scope.call() == Some(*id) => {
-                    w.revoked.store(true, Ordering::Release)
+                (PresentationBarrier(id), Share(..) | AdmittedShare(..) | Shares(_))
+                    if w.scope.call() == Some(*id) =>
+                {
+                    w.revoked.cancel()
                 }
-                (Share(..) | Shares(_), PresentationBarrier(id)) if scope.call() == Some(*id) => {
+                (Share(..) | AdmittedShare(..) | Shares(_), PresentationBarrier(id))
+                    if scope.call() == Some(*id) =>
+                {
                     blocked = true
                 }
                 (Retiring(a), Retiring(b))
@@ -197,7 +225,7 @@ impl Visibility {
                         && a.session_id == b.session_id =>
                 {
                     if a.generation > b.generation {
-                        w.revoked.store(true, Ordering::Release);
+                        w.revoked.cancel();
                     } else {
                         blocked = true;
                     }
@@ -207,46 +235,73 @@ impl Visibility {
                 (Retiring(a), Joining(id) | Shares(Kind::GroupCallId(id)))
                     if a.group_call_id == *id =>
                 {
-                    w.revoked.store(true, Ordering::Release)
+                    w.revoked.cancel()
                 }
                 (Joining(id) | Shares(Kind::GroupCallId(id)), Retiring(a))
                     if a.group_call_id == *id =>
                 {
                     blocked = true
                 }
-                (Retiring(a), other) if other.superseded_by(a) => {
-                    w.revoked.store(true, Ordering::Release)
-                }
+                (Retiring(a), other) if other.superseded_by(a) => w.revoked.cancel(),
                 (other, Retiring(a)) if other.superseded_by(a) => blocked = true,
                 (History, DeleteHistory) => blocked = true,
-                (Share(_, x), Stop(_, y)) if scope.call() == w.scope.call() && x == y => {
+                (Share(_, x) | AdmittedShare(_, x), Stop(_, y))
+                    if scope.call() == w.scope.call() && x == y =>
+                {
                     blocked = true
                 }
                 (Shares(a), Stop(..) | Share(..)) if Some(*a) == w.scope.call() => blocked = true,
-                (DeleteHistory, History) => w.revoked.store(true, Ordering::Release),
-                (Stop(_, x), Share(_, y)) if scope.call() == w.scope.call() && x == y => {
-                    w.revoked.store(true, Ordering::Release)
+                (DeleteHistory, History) => w.revoked.cancel(),
+                (Stop(_, x), Share(_, y) | AdmittedShare(_, y))
+                    if scope.call() == w.scope.call() && x == y =>
+                {
+                    w.revoked.cancel()
                 }
-                (Stop(..) | Share(..), Shares(b)) if scope.call() == Some(*b) => {
-                    w.revoked.store(true, Ordering::Release)
-                }
+                (Stop(..) | Share(..), Shares(b)) if scope.call() == Some(*b) => w.revoked.cancel(),
                 _ => {}
             }
-            !w.revoked.load(Ordering::Acquire)
+            !w.revoked.is_cancelled()
         });
         let full = blocked || active.len() >= 1024;
         let guard = Arc::new(Interest {
             scope,
-            revoked: AtomicBool::new(full),
+            revoked: crate::CancelToken::new(),
         });
         if !full {
             active.push(Arc::downgrade(&guard));
+        } else {
+            guard.revoked.cancel();
         }
         Watch(guard)
     }
 
     pub(crate) fn revoke(&self, call: Kind) {
         self.invalidate(|w| w.scope.call() == Some(call));
+    }
+
+    pub(crate) fn retire_direct_peer(&self, incarnation: u64) {
+        self.invalidate(
+            |w| matches!(w.scope, Scope::Media(Kind::CallId(_), _, id) if id == incarnation),
+        );
+    }
+
+    pub(crate) fn retire_group_peer(&self, revision: i64) {
+        self.invalidate(|w| matches!(w.scope, Scope::Media(Kind::GroupCallId(_), _, id) if id == revision as u64));
+    }
+
+    pub(crate) fn retire_media(&self) {
+        self.invalidate(|w| matches!(w.scope, Scope::Media(..) | Scope::Native(..)));
+    }
+
+    fn notify_media(&self, call: Kind, notice: crate::call_media::Notice) {
+        let active = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+        for item in active.iter().filter_map(Weak::upgrade) {
+            if let Scope::Native(key, pending) = &item.scope {
+                if call == *key && !item.revoked.is_cancelled() {
+                    pending.wake(notice);
+                }
+            }
+        }
     }
 
     fn invalidate(&self, matches: impl Fn(&Interest) -> bool) {
@@ -258,7 +313,7 @@ impl Visibility {
                     return false;
                 };
                 if matches(&w) {
-                    w.revoked.store(true, Ordering::Release);
+                    w.revoked.cancel();
                     return false;
                 }
                 true
@@ -266,13 +321,18 @@ impl Visibility {
     }
 
     pub(crate) fn reset(&self) {
+        self.refresh_groups();
         self.refresh_lists();
         self.invalidate(|_| true);
     }
 
     pub(crate) fn revoke_shares(&self, call: Kind) {
         self.invalidate(|w| {
-            w.scope.call() == Some(call) && matches!(w.scope, Scope::Share(..) | Scope::Shares(_))
+            w.scope.call() == Some(call)
+                && matches!(
+                    w.scope,
+                    Scope::Share(..) | Scope::AdmittedShare(..) | Scope::Shares(_)
+                )
         });
     }
 
@@ -289,7 +349,20 @@ impl Visibility {
     }
 
     pub(crate) fn observe(&self, entries: &[p::Update]) {
+        use crate::call_media::Notice;
         for u in entries {
+            if matches!(
+                &u.change,
+                Some(
+                    Change::GroupCallChanged(_)
+                        | Change::GroupCallParticipantsChanged(_)
+                        | Change::GroupCallInvitationChanged(_)
+                        | Change::GroupCallStartReminderChanged(_)
+                        | Change::GroupCallAccessChanged(_)
+                )
+            ) {
+                self.refresh_groups();
+            }
             match &u.change {
                 Some(Change::GroupCallAccessChanged(v)) if v.group_call_id > 0 => {
                     self.revoke(Kind::GroupCallId(v.group_call_id))
@@ -317,6 +390,9 @@ impl Visibility {
                         {
                             self.revoke_shares(Kind::GroupCallId(c.group_call_id));
                         }
+                        if c.revision > 0 {
+                            self.notify_media(Kind::GroupCallId(c.group_call_id), Notice::Roster);
+                        }
                     }
                 }
                 Some(Change::GroupCallParticipantsChanged(v)) => {
@@ -324,11 +400,19 @@ impl Visibility {
                         matches!(w.scope, Scope::Snapshot(id, _, roster)
                         if id == v.group_call_id && roster < v.participants_revision)
                     });
+                    if v.participants_revision > 0 {
+                        self.notify_media(Kind::GroupCallId(v.group_call_id), Notice::Roster);
+                    }
                 }
                 Some(Change::CallChanged(v)) => {
                     if let Some(c) = &v.call {
                         if c.call_id > 0 && c.revision > 0 {
                             self.refresh_lists();
+                            if matches!(c.state, Some(p::call::State::Ended(_))) {
+                                self.invalidate(|w| matches!(w.scope,
+                                    Scope::DirectEndpoint(id, _) | Scope::Media(Kind::CallId(id), ..)
+                                    if id == c.call_id));
+                            }
                         }
                         if c.revision > 0
                             && (c.requested_media == 1
@@ -336,12 +420,17 @@ impl Visibility {
                         {
                             self.revoke_shares(Kind::CallId(c.call_id));
                         }
+                        if c.revision > 0 {
+                            self.notify_media(Kind::CallId(c.call_id), Notice::Status);
+                        }
                     }
                 }
                 Some(Change::CallConnectionRefreshRequired(v)) => {
                     self.invalidate(|w| {
-                        matches!(&w.scope, Scope::Share(Endpoint::Direct(s), _)
+                        matches!(&w.scope, Scope::Share(Endpoint::Direct(s), _) | Scope::AdmittedShare(Endpoint::Direct(s), _)
                         if v.call_id == s.call_id && v.generation > s.generation)
+                            || matches!(w.scope, Scope::Media(Kind::CallId(id), generation, _) | Scope::DirectEndpoint(id, generation)
+                            if v.call_id == id && v.generation > generation)
                     });
                 }
                 Some(Change::CallHistoryChanged(_)) => {
@@ -353,6 +442,9 @@ impl Visibility {
                         self.refresh_lists();
                     }
                     self.invalidate(|w| matches!(w.scope, Scope::Shares(k) if Some(k) == v.call.and_then(|c| c.kind)));
+                    if let Some(call) = v.call.and_then(|c| c.kind) {
+                        self.notify_media(call, Notice::Presentations);
+                    }
                 }
                 Some(Change::ReconciliationRequired(_)) => self.reset(),
                 _ => {}
@@ -435,11 +527,41 @@ impl CallInbox {
                 }
             }
         }
-        self.generation.call_visibility.observe(entries);
+        let visibility = &self.generation.call_visibility;
         let mut floors = self.floors.lock().unwrap_or_else(|e| e.into_inner());
         let mut dirty = false;
         for entry in entries {
+            // The public inbox coalesces generic invalidations. Its floor
+            // cannot suppress a wake for the actual private endpoint.
+            use crate::call_media::Notice;
+            let (id, generation, effect) = match &entry.change {
+                Some(Change::CallSignalsAvailable(v)) => (v.call_id, v.generation, Notice::Signals),
+                Some(Change::CallConnectionRefreshRequired(v)) => {
+                    (v.call_id, v.generation, Notice::Status)
+                }
+                _ => {
+                    if floors.admit(self.owner, entry) {
+                        visibility.observe(std::slice::from_ref(entry));
+                        dirty = true;
+                    }
+                    continue;
+                }
+            };
+            let live = self
+                .generation
+                .direct_lane
+                .lock()
+                .ok()
+                .and_then(|s| s.upgrade());
+            let eligible = live
+                .is_some_and(|lane| lane.accepts_notice(id, generation, effect == Notice::Signals));
+            // Revocation can synchronously close the issuing lane. Capture
+            // eligibility first, but retire even an outstanding preparation.
+            visibility.observe(std::slice::from_ref(entry));
             dirty |= floors.admit(self.owner, entry);
+            if eligible && !floors.terminal(id) {
+                visibility.notify_media(Kind::CallId(id), effect);
+            }
         }
         if dirty {
             self.changed.notify_one();
@@ -448,6 +570,12 @@ impl CallInbox {
 }
 
 impl Floors {
+    fn terminal(&self, id: i64) -> bool {
+        self.0
+            .iter()
+            .any(|x| x.0 == Domain::Direct && x.1 == id && x.3)
+    }
+
     /// Reduce one typed change to read demand. Disjoint domains never compare revisions.
     pub(crate) fn admit(&mut self, owner: i64, update: &p::Update) -> bool {
         use Domain::*;
@@ -527,10 +655,7 @@ impl Floors {
             Change::CallHistoryChanged(_) => return true,
             _ => return false,
         };
-        if id <= 0
-            || revision == 0
-            || (domain == Endpoint && self.0.iter().any(|x| x.0 == Direct && x.1 == id && x.3))
-        {
+        if id <= 0 || revision == 0 || (domain == Endpoint && self.terminal(id)) {
             return false;
         }
         if let Some(slot) = self.0.iter_mut().find(|x| (x.0, x.1) == (domain, id)) {

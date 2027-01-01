@@ -8,7 +8,8 @@
 //! lazily from [`crate::TinkleClient::new`], so construction never runs
 //! without a runtime in place).
 
-use std::sync::OnceLock;
+use crate::{FfiError, MessageMutationControl};
+use std::sync::{Arc, OnceLock};
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -24,6 +25,60 @@ fn build() -> tokio::runtime::Runtime {
 /// first call.
 pub fn init() {
     let _ = RUNTIME.get_or_init(build);
+}
+
+/// Poll nested RPCs on a Rust worker, not on the foreign executor's stack.
+/// The set owns the task, so dropping a waiter never detaches a command.
+pub(crate) async fn on_worker<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, FfiError>> + Send + 'static,
+) -> Result<T, FfiError> {
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(Box::pin(work));
+    match tasks.join_next().await {
+        Some(Ok(result)) => result,
+        Some(Err(failure)) if failure.is_panic() => {
+            Err(FfiError::Internal("native work interrupted".into()))
+        }
+        _ => Err(FfiError::Cancelled),
+    }
+}
+
+pub(crate) async fn controlled<T: Send + 'static>(
+    control: Option<Arc<MessageMutationControl>>,
+    work: impl std::future::Future<Output = Result<T, tinkle_sdk::TinkleError>> + Send + 'static,
+) -> Result<T, FfiError> {
+    let token = crate::chats::token(control)?.unwrap_or_default();
+    on_worker(async move {
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(FfiError::Cancelled),
+            result = work => Ok(result?),
+        }
+    })
+    .await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dropping_a_foreign_waiter_aborts_its_worker() {
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (ownership, released) = tokio::sync::oneshot::channel::<()>();
+    let mut waiter = Box::pin(on_worker::<()>(async move {
+        let _ownership = ownership;
+        started.send(()).unwrap();
+        std::future::pending().await
+    }));
+    tokio::select! {
+        result = &mut waiter => panic!("unexpected completion: {result:?}"),
+        started = ready => started.unwrap(),
+    }
+    drop(waiter);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), released)
+            .await
+            .unwrap()
+            .is_err()
+    );
 }
 
 /// Idempotent foreign-callable init. Hosts call this at process startup.

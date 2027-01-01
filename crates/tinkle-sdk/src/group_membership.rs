@@ -6,8 +6,14 @@ use crate::{
     sending::Scope,
     Client, TinkleError,
 };
+pub mod directory;
 pub mod management;
+pub mod media;
+mod moderation;
 mod snapshot;
+pub(crate) use moderation::JoinedDisplay;
+pub use moderation::ParticipantChange;
+pub use moderation::{JoinedMember, JoinedRoom};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{
@@ -93,12 +99,21 @@ impl Client {
 }
 
 pub struct Endpoint {
+    peer_owner: crate::call_media::PeerOwner,
+    media: tokio::sync::Mutex<media::Exchange>,
+    pub(crate) presentations: crate::presentations::Presentations,
     c: Coordinator,
     watch: Watch,
     active: Watch,
     retired: AtomicBool,
     session: p::GroupCallSession,
     revision: i64,
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.retire();
+    }
 }
 
 /// Preserve the predecessor without retaining an endpoint handle. A winning
@@ -146,9 +161,25 @@ pub struct Facts {
 }
 
 impl Coordinator {
+    fn replace_endpoint(&self, revision: i64) {
+        let prior = self
+            .generation
+            .group_endpoint
+            .swap(revision, Ordering::AcqRel);
+        if prior != 0 {
+            self.generation.call_visibility.retire_group_peer(prior);
+        }
+    }
+
     fn watch(&self, id: i64) -> Watch {
         self.generation.call_visibility.watch_group(id)
     }
+
+    /// A retained management view is scoped to this enrollment and socket.
+    pub fn current(&self) -> bool {
+        self.check().is_ok()
+    }
+
     fn check(&self) -> Result<(), TinkleError> {
         self.scope.check().map_err(|_| stale())?;
         // An open socket can already have lost Returning authorization.
@@ -312,7 +343,7 @@ impl Coordinator {
                 return Err(invalid());
             }
         }
-        if rows.len() > call.participant_count as usize
+        if rows.len() != call.participant_count as usize
             || !rows
                 .iter()
                 .any(|r| r.participant_id == s.participant_id && r.user_id == self.owner)
@@ -376,7 +407,7 @@ impl Coordinator {
             visibility.watch_snapshot(&current),
         ];
         incoming.check()?;
-        let facts = self.facts(&watches, current, s.clone()).await?;
+        let facts = self.facts(&watches, current.clone(), s.clone()).await?;
         let fence = watches.clone();
         let revision = self
             .journal(move |j| {
@@ -385,11 +416,22 @@ impl Coordinator {
             })
             .await?;
         visible(&watches)?;
-        self.generation
-            .group_endpoint
-            .store(revision, Ordering::Release);
+        self.replace_endpoint(revision);
+        let peer_owner = crate::call_media::PeerOwner::issue(
+            &self.client,
+            self.scope.clone(),
+            self.owner,
+            crate::call_media::Endpoint::Group(revision, active.clone()),
+            p::call_reference::Kind::GroupCallId(id),
+            s.generation,
+            (facts.video, &facts.servers),
+        )?;
+        self.display(revision, &current, &facts, &watches)?;
         Ok((
             Endpoint {
+                peer_owner,
+                media: Default::default(),
+                presentations: Default::default(),
                 c: self.clone(),
                 watch,
                 active,
@@ -475,6 +517,7 @@ impl Coordinator {
         } else {
             (rev, s)
         };
+        self.generation.call_visibility.refresh_groups();
         self.install(watch, rev, call, s).await
     }
     /// Private lookup only. Restart a verified existing transport before handing it to a new peer.
@@ -518,20 +561,20 @@ impl Coordinator {
         let (call, s) = match lookup {
             Ok(Some(pair)) => pair,
             Ok(None) => {
-                self.generation.group_endpoint.store(0, Ordering::Release);
+                self.replace_endpoint(0);
                 self.write(row.revision, id, None, None).await?;
                 return Err(stale());
             }
             Err(e) => {
                 if no_membership(&e) && row.selected == Some(id) && self.check().is_ok() {
-                    self.generation.group_endpoint.store(0, Ordering::Release);
+                    self.replace_endpoint(0);
                     self.write(row.revision, id, None, row.pending).await?;
                 }
                 return Err(e);
             }
         };
         watch.check()?;
-        self.generation.group_endpoint.store(0, Ordering::Release);
+        self.replace_endpoint(0);
         if let Some(repair) = row.repair {
             // The previous peer was consumed before dispatch and no winner
             // has been handed out. Never restart this discovery, even on a tie.
@@ -744,9 +787,27 @@ fn relays(
 }
 
 impl Endpoint {
+    pub fn media_ticket(&self) -> Arc<crate::call_media::CallMediaTicket> {
+        self.peer_owner.0.clone()
+    }
+
     /// Synchronous host fence, including socket loss. Must be checked after media awaits.
     pub fn current(&self) -> bool {
         self.watch.check().is_ok() && self.active.check().is_ok() && self.selected_here()
+    }
+    /// The provider never supplies the call identity.
+    pub fn record_quality(
+        &self,
+        value: crate::call_history::CallQuality,
+    ) -> Result<(), TinkleError> {
+        if !self.current() {
+            return Err(stale());
+        }
+        self.c
+            .generation
+            .call_visibility
+            .quality
+            .record(true, self.session.group_call_id, value)
     }
     fn selected_here(&self) -> bool {
         !self.retired.load(Ordering::Acquire)
@@ -757,12 +818,21 @@ impl Endpoint {
         // Consumption already removed the displayed revision during a repair.
         // A concurrent local retirement must also fence its outstanding result.
         self.retired.store(true, Ordering::Release);
+        self.peer_owner.0.revoke();
         let _ = self.c.generation.group_endpoint.compare_exchange(
             self.revision,
             0,
             Ordering::AcqRel,
             Ordering::Acquire,
         );
+        self.discard_roster();
+    }
+    fn discard_roster(&self) {
+        if let Ok(mut slot) = self.c.generation.joined_room.lock() {
+            if slot.as_ref().is_some_and(|s| s.revision == self.revision) {
+                *slot = None
+            }
+        }
     }
     async fn selected(&self) -> Result<(), TinkleError> {
         let id = self.session.group_call_id;
@@ -799,11 +869,15 @@ impl Endpoint {
             self.c.generation.call_visibility.watch_snapshot(&call),
         ];
         incoming.check()?;
-        let facts = self.c.facts(&watches, call, self.session.clone()).await?;
+        let facts = self
+            .c
+            .facts(&watches, call.clone(), self.session.clone())
+            .await?;
         visible(&watches)?;
         if !self.current() {
             return Err(stale());
         }
+        self.c.display(self.revision, &call, &facts, &watches)?;
         Ok(facts)
     }
     pub async fn refresh(&self) -> Result<Facts, TinkleError> {
@@ -879,14 +953,16 @@ impl Endpoint {
             })
             .await?;
         self.c.write(rev, id, None, None).await?;
+        self.c.generation.call_visibility.refresh_groups();
         Ok(())
     }
     fn consume(&self) -> Result<(), TinkleError> {
+        self.peer_owner.0.revoke();
         self.c
             .generation
             .group_endpoint
             .compare_exchange(self.revision, 0, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| ())
+            .map(|_| self.discard_roster())
             .map_err(|_| stale())
     }
 }

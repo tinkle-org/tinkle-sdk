@@ -3,6 +3,7 @@ use super::{uuid, DecisionError as E};
 use prost::Message;
 use tinkle_sdk_schema::proto as p;
 
+#[derive(Clone)]
 pub enum Step {
     Blocked,
     Reserve(Vec<u8>),

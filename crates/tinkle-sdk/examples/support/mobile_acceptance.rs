@@ -9,7 +9,8 @@ use syntra_runtime::HandlerOutcome;
 use tinkle_sdk_schema::{
     methods::{
         accountservice, authservice, boostsservice, botsservice, callsservice, connectionservice,
-        messagesservice, paymentsservice, socialservice, stickersservice, usersservice,
+        helpservice as h, messagesservice, paymentsservice, socialservice, stickersservice,
+        usersservice,
     },
     proto::*,
 };
@@ -261,6 +262,39 @@ mod tests {
         let active = active_fixture();
         let inactive = Authority::default();
         for (method, request) in [
+            (
+                h::GET_UPDATE_INFO,
+                GetUpdateInfoRequest {
+                    source: "host".into(),
+                }
+                .encode_to_vec(),
+            ),
+            (
+                h::GET_UPDATE_INFO,
+                GetUpdateInfoRequest {
+                    source: "ios".into(),
+                }
+                .encode_to_vec(),
+            ),
+            (h::GET_SUPPORT, vec![]),
+            (h::GET_INVITE_TEXT, vec![]),
+            (h::GET_TERMS_OF_SERVICE_UPDATE, vec![]),
+            (
+                h::GET_COUNTRY_LIST,
+                GetCountryListRequest {
+                    lang_code: "en".into(),
+                    hash: None,
+                }
+                .encode_to_vec(),
+            ),
+            (
+                h::GET_TIMEZONE_LIST,
+                GetTimezoneListRequest {
+                    lang_code: "en".into(),
+                    hash: None,
+                }
+                .encode_to_vec(),
+            ),
             (boostsservice::GET_MY_BOOSTS, vec![]),
             (boostsservice::GET_BOOST_CONFIGURATION, vec![]),
             (paymentsservice::GET_MY_ENTITLEMENTS, vec![]),
@@ -289,8 +323,32 @@ mod tests {
                 .encode_to_vec(),
             ),
             (callsservice::LIST_ACTIVE_CALLS, vec![]),
+            (
+                callsservice::LIST_GROUP_CALL_INVITATIONS,
+                ListGroupCallInvitationsRequest {
+                    page_size: 100,
+                    page_token: String::new(),
+                }
+                .encode_to_vec(),
+            ),
             (botsservice::LIST_OWNED_BOTS, vec![]),
             (stickersservice::GET_INSTALLED_PACKS, vec![]),
+            (
+                stickersservice::GET_OWNED_PACKS,
+                GetOwnedPacksRequest {
+                    limit: 50,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                stickersservice::GET_ARCHIVED_PACKS,
+                GetArchivedPacksRequest {
+                    limit: 50,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
             (stickersservice::GET_RECENT_STICKERS, vec![]),
             (stickersservice::GET_FAVORITE_STICKERS, vec![]),
         ] {
@@ -300,6 +358,38 @@ mod tests {
             assert!(active.dispatch(Mode::Bootstrap, method, &request).is_none());
             assert!(active.dispatch(Mode::Returning, method, &[255]).is_none());
             assert!(active.dispatch(Mode::Returning, method, &request).is_some());
+        }
+    }
+
+    #[test]
+    fn help_reference_rejects_unmodeled_platform_and_conditional_lists() {
+        let active = active_fixture();
+        for (method, request) in [
+            (
+                h::GET_UPDATE_INFO,
+                GetUpdateInfoRequest {
+                    source: "unknown".into(),
+                }
+                .encode_to_vec(),
+            ),
+            (
+                h::GET_COUNTRY_LIST,
+                GetCountryListRequest {
+                    lang_code: "en".into(),
+                    hash: Some(1),
+                }
+                .encode_to_vec(),
+            ),
+            (
+                h::GET_TIMEZONE_LIST,
+                GetTimezoneListRequest {
+                    lang_code: "en".into(),
+                    hash: Some(1),
+                }
+                .encode_to_vec(),
+            ),
+        ] {
+            assert!(active.dispatch(Mode::Returning, method, &request).is_none());
         }
     }
 
@@ -808,6 +898,11 @@ impl Authority {
         let mut s = self.0.lock().unwrap();
         let bootstrap = mode == Mode::Bootstrap && s.retired.is_none();
         let returning = mode == Mode::Returning && s.active();
+        if returning && !s.awaiting_restore_probe {
+            if let Some(reply) = help_reference(method, bytes) {
+                return Some(reply);
+            }
+        }
         let other = self.1.peer;
         let peer = || {
             Some(Target {
@@ -1069,6 +1164,17 @@ impl Authority {
             callsservice::LIST_ACTIVE_CALLS if returning && bytes.is_empty() => {
                 ListActiveCallsResponse::default().encode_to_vec()
             }
+            callsservice::LIST_GROUP_CALL_INVITATIONS if returning => {
+                let request = ListGroupCallInvitationsRequest::decode(bytes).ok()?;
+                if request.page_size != 100 || !request.page_token.is_empty() {
+                    return None;
+                }
+                ListGroupCallInvitationsResponse {
+                    revision: 1,
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            }
             botsservice::LIST_OWNED_BOTS if returning && bytes.is_empty() => {
                 ListOwnedBotsResponse::default().encode_to_vec()
             }
@@ -1112,6 +1218,27 @@ impl Authority {
                 }
                 ListCallHistoryResponse::default().encode_to_vec()
             }
+            socialservice::LIST_POSTS if returning => {
+                let req = ListPostsRequest::decode(bytes).ok()?;
+                if req.user_id <= 0 || req.page_size != Some(100) || req.page_token.is_some() {
+                    return None;
+                }
+                ListPostsResponse::default().encode_to_vec()
+            }
+            socialservice::LIST_DAILY_ARCHIVE if returning => {
+                let req = ListDailyArchiveRequest::decode(bytes).ok()?;
+                if req.page_size != Some(100) || req.page_token.is_some() {
+                    return None;
+                }
+                ListDailyArchiveResponse::default().encode_to_vec()
+            }
+            socialservice::LIST_POST_FEED if returning => {
+                let req = ListPostFeedRequest::decode(bytes).ok()?;
+                if req.page_size != Some(100) || req.page_token.is_some() {
+                    return None;
+                }
+                ListPostFeedResponse::default().encode_to_vec()
+            }
             socialservice::LIST_DAILY_FEED if returning => {
                 let req = ListDailyFeedRequest::decode(bytes).ok()?;
                 if req.page_size != Some(100) || req.page_token.is_some() {
@@ -1121,6 +1248,28 @@ impl Authority {
             }
             stickersservice::GET_INSTALLED_PACKS if returning && bytes.is_empty() => {
                 GetInstalledPacksResponse::default().encode_to_vec()
+            }
+            stickersservice::GET_OWNED_PACKS
+                if returning
+                    && bytes
+                        == (GetOwnedPacksRequest {
+                            limit: 50,
+                            ..Default::default()
+                        })
+                        .encode_to_vec() =>
+            {
+                vec![]
+            }
+            stickersservice::GET_ARCHIVED_PACKS
+                if returning
+                    && bytes
+                        == (GetArchivedPacksRequest {
+                            limit: 50,
+                            ..Default::default()
+                        })
+                        .encode_to_vec() =>
+            {
+                vec![]
             }
             stickersservice::GET_RECENT_STICKERS if returning && bytes.is_empty() => {
                 GetRecentStickersResponse::default().encode_to_vec()
@@ -1260,6 +1409,72 @@ impl Authority {
         };
         Some(HandlerOutcome::Payload(body))
     }
+}
+
+/// Shared by the encrypted peers only after active Returning admission.
+pub(super) fn help_reference(method: &str, bytes: &[u8]) -> Option<HandlerOutcome> {
+    Some(HandlerOutcome::Payload(match method {
+        h::GET_UPDATE_INFO => {
+            let source = GetUpdateInfoRequest::decode(bytes).ok()?.source;
+            if !matches!(source.as_str(), "host" | "ios") {
+                return None;
+            }
+            GetUpdateInfoResponse {
+                version: "1.2.3".into(),
+                url: "https://store.invalid/update".into(),
+                mandatory: false,
+                description: "Notes".into(),
+            }
+            .encode_to_vec()
+        }
+        h::GET_SUPPORT if bytes.is_empty() => GetSupportResponse {
+            url: "https://support.invalid/help".into(),
+            email: "help@example.invalid".into(),
+            phone: String::new(),
+        }
+        .encode_to_vec(),
+        h::GET_INVITE_TEXT if bytes.is_empty() => GetInviteTextResponse {
+            message: "Invitation".into(),
+        }
+        .encode_to_vec(),
+        h::GET_TERMS_OF_SERVICE_UPDATE if bytes.is_empty() => {
+            GetTermsOfServiceUpdateResponse::default().encode_to_vec()
+        }
+        h::GET_COUNTRY_LIST => {
+            let req = GetCountryListRequest::decode(bytes).ok()?;
+            if req.lang_code != "en" || req.hash.is_some() {
+                return None;
+            }
+            GetCountryListResponse {
+                hash: 1,
+                text_direction: "ltr".into(),
+                countries: vec![Country {
+                    iso2: "GB".into(),
+                    name: "United Kingdom".into(),
+                    phone_code: "+44".into(),
+                    flag: String::new(),
+                }],
+            }
+            .encode_to_vec()
+        }
+        h::GET_TIMEZONE_LIST => {
+            let req = GetTimezoneListRequest::decode(bytes).ok()?;
+            if req.lang_code != "en" || req.hash.is_some() {
+                return None;
+            }
+            GetTimezoneListResponse {
+                hash: 1,
+                text_direction: "ltr".into(),
+                timezones: vec![Timezone {
+                    id: "Europe/London".into(),
+                    country: "GB".into(),
+                    name: "London".into(),
+                }],
+            }
+            .encode_to_vec()
+        }
+        _ => return None,
+    }))
 }
 
 fn enrollment_reference(enrollment: &DeviceEnrollment) -> DeviceEnrollmentReference {

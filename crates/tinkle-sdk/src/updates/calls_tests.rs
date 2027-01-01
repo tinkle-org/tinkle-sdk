@@ -179,6 +179,61 @@ fn mixed() -> Vec<p::Update> {
     ]
 }
 
+#[tokio::test]
+async fn live_and_reply_call_changes_wake_only_their_readers_without_advancing_replay() {
+    use crate::call_updates::Scope as Watch;
+    for live in [true, false] {
+        let db = Arc::new(Storage::open_in_memory().unwrap());
+        let (client, reader, pass, mut server) = start(db).await;
+        let generation = client.session_generation().unwrap();
+        let visibility = &generation.call_visibility;
+        let unrelated = visibility.watch_group(8);
+        let mut tags = Vec::new();
+        for entry in mixed().into_iter().take(7).chain([access()]) {
+            let bytes = entry.encode_to_vec();
+            let (tag, _) = prost::encoding::decode_key(&mut bytes.as_slice()).unwrap();
+            tags.push(tag);
+            let before = (visibility.list_epoch(), visibility.group_epoch());
+            let group = visibility.watch_group(7);
+            let history = visibility.watch(Watch::History);
+            let shares = visibility.watch(Watch::Shares(Kind::GroupCallId(7)));
+            if live {
+                server.notify_call(&entry).await;
+            } else {
+                let request = p::EndCallRequest { call_id: 19 };
+                let response = p::EndCallResponse {
+                    updates: vec![entry],
+                };
+                let calls = client.calls();
+                let (receipt, ()) = tokio::join!(
+                    calls.end_call(request),
+                    reply(&mut server, rpc::END_CALL, request, response)
+                );
+                assert!(receipt.unwrap().updates.is_empty());
+            }
+            assert!(matches!(
+                timeout(PAGE_TIME, client.next_event()).await.unwrap(),
+                Some(crate::SyncEvent::CallsChanged)
+            ));
+            assert_eq!(visibility.list_epoch() > before.0, matches!(tag, 57 | 65));
+            assert_eq!(
+                visibility.group_epoch() > before.1,
+                matches!(tag, 60..=63 | 66)
+            );
+            assert_eq!(group.check().is_err(), tag == 66);
+            assert_eq!(history.check().is_err(), tag == 65);
+            assert_eq!(shares.check().is_err(), matches!(tag, 64 | 66));
+            unrelated.check().unwrap();
+            assert_eq!(
+                reader.position(&pass).await.unwrap().checkpoint(),
+                Some(b"cut".as_slice())
+            );
+        }
+        assert_eq!(tags, [57, 60, 61, 62, 63, 64, 65, 66]);
+        server.close(client).await;
+    }
+}
+
 async fn reply(server: &mut Gateway, method: &str, request: impl Message, response: impl Message) {
     server
         .request(method, request)

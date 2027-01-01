@@ -15,6 +15,9 @@ use tinkle_sdk_schema::proto::{
 use tinkle_sdk_storage::cloud_config::{ConfigProof, ConfigRow, ConfigSlot};
 use tokio::{sync::watch, time::Instant};
 
+mod reference;
+pub use reference::*;
+
 pub(crate) fn namespace(source: &TrustSource) -> String {
     match source {
         TrustSource::Returning { trust, .. }
@@ -271,6 +274,7 @@ impl Client {
                             caller.wait_foreground_sync().await;
                             tokio::join!(
                                 caller.cloud_loop(db, &generation, format!("user:{owner}")),
+                                Box::pin(caller.help_loop(&generation)),
                                 caller.profile_loop(&generation, owner),
                                 caller.inventory_loop(&generation, owner),
                                 caller.boost_status_loop(&generation, owner),

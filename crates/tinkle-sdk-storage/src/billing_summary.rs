@@ -11,6 +11,57 @@ mod rows;
 mod tests;
 mod watches;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalBillingDetails {
+    pub summary: LocalBillingSummary,
+    pub receipts: Vec<LocalSettlement>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalSettlement {
+    pub payment_id: String,
+    pub settled_at: i64,
+}
+
+/// A refund selection belongs to the exact installation, ledger epoch and
+/// authorized occurrence. Unrelated chat commits do not change this proof.
+#[derive(PartialEq, Eq)]
+pub struct RefundSettlement {
+    scope: BillingSummaryScope,
+    pub payment: LocalPayment,
+    pub settled_at: i64,
+}
+
+fn receipts(
+    tx: &Transaction<'_>,
+    p: &str,
+    d: &str,
+    summary: &LocalBillingSummary,
+) -> Result<Vec<LocalSettlement>, StorageError> {
+    let Some(rows) = &summary.payments else {
+        return Ok(vec![]);
+    };
+    let mut stmt = tx.prepare("SELECT payment, settled FROM billing_receipts_v1 JOIN billing_payments_v1 USING(principal,deployment,payment) WHERE principal=? AND deployment=? ORDER BY ordinal LIMIT 1001")?;
+    let mut result = Vec::new();
+    let mut cursor = stmt.query([p, d])?;
+    let mut payments = rows.iter();
+    while let Some(row) = cursor.next()? {
+        let payment_id: String = row.get(0)?;
+        let settled_at = row.get(1)?;
+        if settled_at <= 0
+            || !payments
+                .any(|r| r.payment_id == payment_id && r.state == p::PaymentState::Succeeded as i32)
+        {
+            return Err(CacheScopeChanged);
+        }
+        result.push(LocalSettlement {
+            payment_id,
+            settled_at,
+        });
+    }
+    Ok(result)
+}
+
 /// Unknown history is distinct from a verified empty traversal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBillingSummary {
@@ -91,6 +142,10 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
         }
     }
     let exact = tx.table_exists(None, "billing_watches_v1")?;
+    let receipts = tx.table_exists(None, "billing_receipts_v1")?;
+    if receipts != tx.table_exists(None, "billing_occurrences_v1")? || receipts && !installed {
+        return Err(StorageError::Corrupt("incomplete billing receipts".into()));
+    }
     if exact != tx.table_exists(None, "billing_refunds_v1")?
         || exact != tx.table_exists(None, "billing_links_v1")?
         || exact && !installed
@@ -214,11 +269,68 @@ impl Storage {
         session: Option<(u128, u64)>,
         revision: i64,
     ) -> Result<LocalBillingSummary, StorageError> {
+        Ok(self
+            .local_billing_details(p, deployment, account, session, revision)?
+            .summary)
+    }
+
+    pub fn local_billing_details(
+        &self,
+        p: &str,
+        deployment: &str,
+        account: &str,
+        session: Option<(u128, u64)>,
+        revision: i64,
+    ) -> Result<LocalBillingDetails, StorageError> {
+        self.billing_view(p, deployment, account, session, Some(revision))
+            .map(|(_, details)| details)
+    }
+
+    /// Select only a listed payment with an exact, still-visible receipt.
+    pub fn refund_settlement(
+        &self,
+        p: &str,
+        deployment: &str,
+        account: &str,
+        cache: u64,
+        session: (u128, u64),
+        payment_id: &str,
+    ) -> Result<RefundSettlement, StorageError> {
+        let (scope, details) = self.billing_view(p, deployment, account, Some(session), None)?;
+        if i64::try_from(cache).ok() != Some(scope.cache) {
+            return Err(CacheScopeChanged);
+        }
+        let payment = details
+            .summary
+            .payments
+            .and_then(|rows| rows.into_iter().find(|row| row.payment_id == payment_id))
+            .ok_or(CacheScopeChanged)?;
+        let receipt = details
+            .receipts
+            .into_iter()
+            .find(|row| row.payment_id == payment_id)
+            .ok_or(CacheScopeChanged)?;
+        Ok(RefundSettlement {
+            scope,
+            payment,
+            settled_at: receipt.settled_at,
+        })
+    }
+
+    fn billing_view(
+        &self,
+        p: &str,
+        deployment: &str,
+        account: &str,
+        session: Option<(u128, u64)>,
+        expected: Option<i64>,
+    ) -> Result<(BillingSummaryScope, LocalBillingDetails), StorageError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(Immediate)?;
-        let scope = BillingSummaryScope::identify(&tx, p, deployment, account)?;
         expire(&tx, p)?;
-        if chat_queries::observation_revision(&tx, p)? != revision {
+        let scope = BillingSummaryScope::identify(&tx, p, deployment, account)?;
+        let revision = chat_queries::observation_revision(&tx, p)?;
+        if expected.is_some_and(|prior| prior != revision) {
             tx.commit()?;
             return Err(CacheScopeChanged);
         }
@@ -232,8 +344,15 @@ impl Storage {
                 scope.read(&tx, session, &mut result)?;
             }
         }
+        let receipts = receipts(&tx, p, deployment, &result)?;
         tx.commit()?;
-        Ok(result)
+        Ok((
+            scope,
+            LocalBillingDetails {
+                summary: result,
+                receipts,
+            },
+        ))
     }
 
     /// Retire all generations of this session, never a replacement session.
@@ -357,6 +476,36 @@ impl BillingSummaryScope {
         identity: impl Fn(BillingRecord<'_>) -> ([u8; 32], [u8; 32]),
         current: impl FnOnce() -> bool,
     ) -> Result<(), StorageError> {
+        self.commit_details(
+            db,
+            session,
+            coverage,
+            can_request_checkout,
+            payments,
+            refunds,
+            missing,
+            detached,
+            &[],
+            identity,
+            current,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_details(
+        &self,
+        db: &Storage,
+        session: (u128, u64),
+        coverage: &p::MyEntitlements,
+        can_request_checkout: bool,
+        payments: Option<&[p::Payment]>,
+        refunds: &[p::Refund],
+        missing: &[String],
+        detached: &[p::Payment],
+        settlements: &[LocalSettlement],
+        identity: impl Fn(BillingRecord<'_>) -> ([u8; 32], [u8; 32]),
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StorageError> {
         if !session.1.is_multiple_of(2) {
             return Err(CacheScopeChanged);
         }
@@ -428,9 +577,38 @@ impl BillingSummaryScope {
             payments: None,
         };
         self.read(&tx, session, &mut old)?;
-        let changed = old != snapshot;
+        let prior = receipts(&tx, p, d, &old)?;
+        let mut listed = payments.unwrap_or_default().iter().zip(&keys);
+        for receipt in settlements {
+            use sha2::{Digest, Sha256};
+            let (_, ((selector, _), _)) = listed
+                .find(|(row, _)| {
+                    row.payment_id == receipt.payment_id
+                        && row.state() == p::PaymentState::Succeeded
+                })
+                .ok_or(CacheScopeChanged)?;
+            let digest: [u8; 32] = Sha256::new()
+                .chain_update(selector)
+                .chain_update(receipt.settled_at.to_be_bytes())
+                .finalize()
+                .into();
+            if receipt.settled_at <= 0 || tx.execute(
+                "INSERT INTO billing_occurrences_v1 VALUES(?,?,?,?) ON CONFLICT(principal,deployment,selector)
+                 DO UPDATE SET digest=excluded.digest WHERE billing_occurrences_v1.digest=excluded.digest",
+                params![p,d,selector,digest],
+            )? != 1 {
+                return Err(CacheScopeChanged);
+            }
+        }
+        let changed = old != snapshot || prior != settlements;
         if changed {
             self.replace(&tx, &snapshot)?;
+            for r in settlements {
+                tx.execute(
+                    "INSERT INTO billing_receipts_v1 VALUES(?,?,?,?)",
+                    params![p, d, r.payment_id, r.settled_at],
+                )?;
+            }
         }
         let notify = changed && !self.pending(&tx)?;
         if tx.execute(

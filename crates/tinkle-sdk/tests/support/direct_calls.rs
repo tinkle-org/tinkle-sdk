@@ -28,6 +28,9 @@ fn ended() -> p::call::State {
 
 #[derive(Default)]
 struct Peer {
+    page: Option<p::ListCallSignalsResponse>,
+    limit: Option<u32>,
+    presentations: p::ListCallPresentationsResponse,
     start: Option<p::StartCallRequest>,
     lookup_override: Option<p::Call>,
     sends: Vec<p::SendCallSignalRequest>,
@@ -80,6 +83,61 @@ impl Peer {
             self.methods.push(path.to_owned());
         }
         match path {
+            m::LIST_CALL_PRESENTATIONS => {
+                assert_eq!(
+                    p::ListCallPresentationsRequest::decode(bytes)
+                        .unwrap()
+                        .call
+                        .unwrap()
+                        .kind,
+                    Some(p::call_reference::Kind::CallId(83))
+                );
+                self.presentations.encode_to_vec()
+            }
+            m::START_CALL_PRESENTATION => {
+                let request = p::StartCallPresentationRequest::decode(bytes).unwrap();
+                assert_eq!(
+                    request.endpoint.unwrap().endpoint,
+                    Some(p::call_presentation_endpoint::Endpoint::Direct(
+                        self.session()
+                    ))
+                );
+                let share = p::CallPresentation {
+                    call: Some(p::CallReference {
+                        kind: Some(p::call_reference::Kind::CallId(83)),
+                    }),
+                    presentation_id: request.presentation_id,
+                    presenter_user_id: 42,
+                    participant_id: None,
+                    started_at: at(100),
+                };
+                self.presentations.revision += 1;
+                self.presentations.presentations.push(share.clone());
+                p::StartCallPresentationResponse {
+                    presentation: Some(share),
+                    updates: vec![],
+                }
+                .encode_to_vec()
+            }
+            m::STOP_CALL_PRESENTATION => {
+                let request = p::StopCallPresentationRequest::decode(bytes).unwrap();
+                assert_eq!(
+                    request.endpoint.unwrap().endpoint,
+                    Some(p::call_presentation_endpoint::Endpoint::Direct(
+                        self.session()
+                    ))
+                );
+                assert_eq!(
+                    self.presentations
+                        .presentations
+                        .pop()
+                        .unwrap()
+                        .presentation_id,
+                    request.presentation_id
+                );
+                self.presentations.revision += 1;
+                vec![]
+            }
             m::LIST_ACTIVE_CALLS => p::ListActiveCallsResponse {
                 calls: std::iter::once(self.incoming())
                     .chain(self.extra_call)
@@ -170,10 +228,14 @@ impl Peer {
                 .encode_to_vec()
             }
             m::GET_CALL_CONFIGURATION => p::GetCallConfigurationResponse {
-                max_signal_bytes: 8192,
+                max_signal_bytes: self.limit.unwrap_or(8192),
                 profiles: vec![1],
                 media_kinds: vec![1, 2],
-                ..Default::default()
+                max_pending_signals: 256,
+                max_active_calls: 1,
+                signal_ttl_seconds: 120,
+                ringing_timeout_seconds: 60,
+                connecting_timeout_seconds: 60,
             }
             .encode_to_vec(),
             m::END_CALL => {
@@ -218,6 +280,9 @@ impl Peer {
                 p::SendCallSignalResponse { sequence: n }.encode_to_vec()
             }
             m::LIST_CALL_SIGNALS => {
+                if let Some(page) = &self.page {
+                    return page.encode_to_vec();
+                }
                 let answered = self.acks.len() >= 2;
                 let kind = if answered {
                     self.candidate.clone().map(Kind::Candidate)
@@ -264,6 +329,270 @@ impl Peer {
             _ => panic!("unexpected fixture method"),
         }
     }
+}
+
+#[tokio::test]
+async fn direct_configuration_and_private_winner_gate_the_voice_endpoint() {
+    let peer = Arc::new(Mutex::new(Peer {
+        generation: 7,
+        limit: Some(0),
+        ..Peer::default()
+    }));
+    let (client, host) = connected(peer.clone()).await;
+    let cmd = client.direct_commands(42).await.unwrap();
+    assert!(cmd.start(71, false).await.is_err());
+    assert!(cmd.answer(84).await.is_err());
+    assert_eq!(
+        peer.lock().unwrap().methods,
+        [
+            m::GET_CALL_CONFIGURATION,
+            m::GET_CALL,
+            m::GET_CALL_CONFIGURATION
+        ]
+    );
+    assert_eq!(cmd.selected().await.unwrap(), None);
+    peer.lock().unwrap().limit = Some(8192);
+    let answered = cmd.answer_summary(84).await.unwrap();
+    assert_eq!(answered.call_id, 84);
+    assert_eq!(answered.callee_id, 42);
+    assert!(matches!(answered.state, Some(p::call::State::Active(_))));
+    let lane = cmd.prepare_lane(84, None, false).await.unwrap().unwrap();
+    assert_eq!(lane.previous(42, 84).unwrap().generation, 7);
+    assert!(!lane.video());
+    assert!(lane.report_media(1, false, true).await.is_err());
+    assert!(lane
+        .media_observed(MediaChange::Camera, false, true)
+        .is_err());
+    assert_eq!(lane.relays().unwrap().len(), 1);
+    let trace = peer.lock().unwrap().methods.clone();
+    let methods: Vec<_> = trace.iter().map(String::as_str).collect();
+    assert!(methods.ends_with(&[
+        m::ACKNOWLEDGE_INCOMING_CALL,
+        m::ACCEPT_CALL,
+        m::GET_CALL,
+        m::GET_CALL,
+        m::GET_CALL_CONNECTION,
+        m::GET_CALL_CONFIGURATION
+    ]));
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn private_notifications_only_wake_the_matching_live_engine() {
+    use p::update::Change;
+    use std::time::Duration;
+    use tinkle_sdk::call_media::MediaCall;
+    use tokio::time::timeout;
+
+    let peer = Arc::new(Mutex::new(Peer {
+        generation: 7,
+        ..Peer::default()
+    }));
+    let (client, host) = connected(peer.clone()).await;
+    let notify = |change| {
+        host.host.notify(
+            prost_types::Any {
+                type_url: tinkle_sdk_schema::sync::CALL_UPDATE_URL.into(),
+                value: p::Update {
+                    change: Some(change),
+                }
+                .encode_to_vec(),
+            }
+            .encode_to_vec(),
+        )
+    };
+    let signal = |call_id, generation| {
+        Change::CallSignalsAvailable(p::CallSignalsAvailable {
+            call_id,
+            generation,
+        })
+    };
+    let cmd = client.direct_commands(42).await.unwrap();
+    let id = 84;
+    cmd.answer(id).await.unwrap();
+    let call = MediaCall::Direct { id };
+    let notices = client.subscribe_call_effects(42, call).await.unwrap();
+    let lane = cmd
+        .prepare_lane(id, None, false)
+        .await
+        .unwrap()
+        .unwrap()
+        .attach()
+        .unwrap();
+    let ticket = lane.media_ticket();
+    ticket.claim(&client, 42, call).unwrap();
+    let before = peer.lock().unwrap().methods.clone();
+    for wake in [signal(83, 7), signal(id, 6), signal(id, 8)] {
+        notify(wake).await.unwrap();
+    }
+    assert!(timeout(Duration::from_millis(100), notices.next())
+        .await
+        .is_err());
+    for _ in 0..2 {
+        notify(signal(id, 7)).await.unwrap();
+        let wake = timeout(Duration::from_secs(2), notices.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(wake.signals && !wake.status);
+        assert!(ticket.current());
+    }
+    notify(Change::CallConnectionRefreshRequired(
+        p::CallConnectionRefreshRequired {
+            call_id: id,
+            generation: 8,
+        },
+    ))
+    .await
+    .unwrap();
+    let refresh = timeout(Duration::from_secs(2), notices.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(refresh.status && !refresh.signals);
+    assert!(!ticket.current() && lane.check().is_err());
+    assert_eq!(before, peer.lock().unwrap().methods);
+    notices.stop();
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn direct_signal_pages_require_current_contiguous_engine_acceptance() {
+    let peer = Arc::new(Mutex::new(Peer {
+        generation: 7,
+        ..Peer::default()
+    }));
+    let (client, host) = connected(peer.clone()).await;
+    let cmd = client.direct_commands(42).await.unwrap();
+    assert_eq!(cmd.start(71, true).await.unwrap(), 83);
+    let lane = cmd.prepare_lane(83, None, false).await.unwrap().unwrap();
+    let offer = || {
+        p::CallSignalPayload {
+            kind: Some(Kind::Offer("fixture-offer".into())),
+        }
+        .encode_to_vec()
+    };
+    lane.send(offer()).await.unwrap();
+    assert!(lane.send(offer()).await.is_err());
+    let session = lane.previous(42, 83).unwrap();
+    let signal = |position| p::CallSignal {
+        position,
+        session: Some(session.clone()),
+        expires_at: at(4_000_000_000),
+        payload: Some(p::CallSignalPayload {
+            kind: Some(if position == 1 {
+                Kind::Answer("fixture-answer".into())
+            } else {
+                Kind::EndOfCandidates(IceTarget {
+                    mid: None,
+                    line: Some(0),
+                    ufrag: "fixture".into(),
+                })
+            }),
+        }),
+    };
+    let page = |signals| {
+        peer.lock().unwrap().page = Some(p::ListCallSignalsResponse {
+            signals,
+            acknowledged_through: 0,
+        });
+    };
+    for bad in [
+        vec![signal(2)],
+        vec![signal(1), signal(1)],
+        vec![signal(1), signal(3), signal(2)],
+        vec![p::CallSignal {
+            expires_at: at(1),
+            ..signal(1)
+        }],
+        vec![p::CallSignal {
+            session: Some(p::CallSession {
+                generation: 6,
+                ..session.clone()
+            }),
+            ..signal(1)
+        }],
+    ] {
+        page(bad);
+        assert!(lane.next().await.is_err());
+        assert!(lane.accepted(1).await.is_err());
+    }
+    page((1..=256).map(signal).collect());
+    assert!(matches!(
+        lane.next().await.unwrap(),
+        Effect::Apply { position: 1, .. }
+    ));
+    assert!(lane.accepted(2).await.is_err());
+    assert!(peer.lock().unwrap().acks.is_empty());
+    let _ = lane.accepted(1).await;
+    page(vec![p::CallSignal {
+        payload: signal(2).payload,
+        ..signal(1)
+    }]);
+    assert!(lane.next().await.is_err());
+    assert_eq!(peer.lock().unwrap().acks, [1]);
+    peer.lock().unwrap().page = None;
+    assert!(matches!(lane.next().await.unwrap(), Effect::Empty));
+    assert_eq!(peer.lock().unwrap().acks, [1, 1]);
+    let replacement = client
+        .direct_commands(42)
+        .await
+        .unwrap()
+        .prepare_lane(83, Some(session), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(lane.send(offer()).await.is_err());
+    replacement.send(offer()).await.unwrap();
+    peer.lock().unwrap().acks.clear();
+    assert!(matches!(
+        replacement.next().await.unwrap(),
+        Effect::Apply { position: 1, .. }
+    ));
+    replacement.close();
+    assert!(replacement.accepted(1).await.is_err());
+    {
+        let remote = peer.lock().unwrap();
+        assert_eq!(
+            remote
+                .sends
+                .iter()
+                .map(|s| (s.session.as_ref().unwrap().generation, s.sequence))
+                .collect::<Vec<_>>(),
+            [(7, 1), (8, 1)]
+        );
+        assert!(remote.acks.is_empty());
+        assert_eq!(
+            remote
+                .methods
+                .iter()
+                .filter(|s| s.as_str() == m::SEND_CALL_SIGNAL)
+                .count(),
+            2
+        );
+        assert_eq!(
+            remote
+                .methods
+                .iter()
+                .filter(|s| s.as_str() == m::ACKNOWLEDGE_CALL_SIGNALS)
+                .count(),
+            2
+        );
+        assert_eq!(
+            remote
+                .methods
+                .iter()
+                .filter(|s| s.as_str() == m::LIST_CALL_SIGNALS)
+                .count(),
+            10
+        );
+    }
+    client.close().await;
+    host.close().await;
 }
 
 #[tokio::test]
@@ -486,7 +815,7 @@ async fn answer_denied_acknowledgement_never_selects_or_accepts() {
 }
 
 #[tokio::test]
-async fn answer_denied_accept_releases_selection_after_ringing_readback() {
+async fn answer_denied_accept_releases_selection_without_unauthorized_readback() {
     let peer = Arc::new(Mutex::new(Peer {
         deny_answer_at: Some(m::ACCEPT_CALL),
         ..Peer::default()
@@ -503,7 +832,6 @@ async fn answer_denied_accept_releases_selection_after_ringing_readback() {
             m::GET_CALL_CONFIGURATION,
             m::ACKNOWLEDGE_INCOMING_CALL,
             m::ACCEPT_CALL,
-            m::GET_CALL,
         ]
     );
     c.close().await;
@@ -574,6 +902,48 @@ async fn decline_call_rejects_caller_and_preserves_ringing_selection_on_denial()
         peer.lock().unwrap().methods,
         [m::GET_CALL, m::GET_CALL, m::DECLINE_CALL, m::GET_CALL]
     );
+    c.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn direct_presentation_requires_consent_exact_presenter_and_monotonic_list() {
+    let peer = Arc::new(Mutex::new(Peer {
+        generation: 7,
+        ..Default::default()
+    }));
+    let (c, host) = connected(peer.clone()).await;
+    let commands = c.direct_commands(42).await.unwrap();
+    commands.import(None, None).await.unwrap();
+    assert_eq!(commands.start(71, true).await.unwrap(), 83);
+    let lane = commands
+        .prepare_lane(83, None, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(lane.start_presentation(false).await.is_err());
+    peer.lock().unwrap().presentations.revision = 8;
+    let id = lane.start_presentation(true).await.unwrap();
+    assert!(lane.permits_presentation(&id));
+    let good = peer.lock().unwrap().presentations.clone();
+    for variant in 0..3 {
+        let mut bad = good.clone();
+        match variant {
+            0 => bad.revision -= 1,
+            1 => bad.presentations.push(bad.presentations[0].clone()),
+            _ => bad.presentations[0].presenter_user_id = 71,
+        }
+        peer.lock().unwrap().presentations = bad;
+        assert!(lane.list_presentations().await.is_err());
+        assert!(!lane.permits_presentation(&id));
+    }
+    peer.lock().unwrap().presentations = good;
+    assert!(lane.stop_presentation("wrong".into()).await.is_err());
+    lane.stop_presentation(id.clone()).await.unwrap();
+    assert!(!lane.permits_presentation(&id));
+    assert!(lane.list_presentations().await.unwrap().is_empty());
+    lane.close();
+    assert!(lane.list_presentations().await.is_err());
     c.close().await;
     host.close().await;
 }

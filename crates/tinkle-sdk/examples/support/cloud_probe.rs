@@ -12,6 +12,18 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+pub(super) const HELP_READS: [&str; 6] = {
+    use tinkle_sdk_schema::methods::helpservice as h;
+    [
+        h::GET_UPDATE_INFO,
+        h::GET_SUPPORT,
+        h::GET_INVITE_TEXT,
+        h::GET_TERMS_OF_SERVICE_UPDATE,
+        h::GET_COUNTRY_LIST,
+        h::GET_TIMEZONE_LIST,
+    ]
+};
+
 #[tokio::test]
 async fn reconnect_resumes_journals_and_withdraws_only_the_room_message() -> anyhow::Result<()> {
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
@@ -74,6 +86,13 @@ async fn reconnect_resumes_journals_and_withdraws_only_the_room_message() -> any
             .map(|e| e["page"].as_i64())
             .collect();
         assert_eq!(pages, [Some(1), Some(2)]);
+        for method in HELP_READS {
+            assert_eq!(
+                reads(method.rsplit('/').next().unwrap()).len(),
+                1,
+                "{method}"
+            );
+        }
         let config = reads("GetAppConfig");
         assert_eq!(
             config[0]["hash"],
@@ -103,7 +122,16 @@ async fn wait_for_snapshot(client: &Client, rev: u32) -> anyhow::Result<()> {
                         && config.data_centers == 1
                 })
         {
-            return Ok(());
+            let help = local(async || client.local_help(42, "en").await).await?;
+            if help.update.is_some()
+                && help.support.is_some()
+                && help.invitation.is_some()
+                && help.terms.is_some()
+                && help.countries.is_some()
+                && help.timezones.is_some()
+            {
+                return Ok(());
+            }
         }
         sleep(Duration::from_millis(25)).await;
     }
@@ -423,19 +451,67 @@ async fn list_probe(pin: bool) -> anyhow::Result<()> {
         );
     }
     let events = trace["list"].as_array().unwrap();
+    // Separate the modeled foreground readers from the one explicit intent.
+    // A new RPC must not disappear from the assertion merely because it starts with Get.
     let attempts: Vec<_> = events
         .iter()
         .filter_map(|e| e["rpc"].as_str())
         .filter(|m| {
-            *m != "BatchGetMessageReactions"
-                && !["List", "Query", "Observe", "Get"]
-                    .iter()
-                    .any(|p| m.starts_with(p))
+            !matches!(
+                *m,
+                "GetSessions"
+                    | "GetUserComplete"
+                    | "GetUsers"
+                    | "GetContacts"
+                    | "GetBlocked"
+                    | "GetSaved"
+                    | "GetPrivacy"
+                    | "GetNotificationSettings"
+                    | "GetContentSettings"
+                    | "GetProfilePhotos"
+                    | "GetConfig"
+                    | "GetAppConfig"
+                    | "GetUpdateInfo"
+                    | "GetSupport"
+                    | "GetInviteText"
+                    | "GetTermsOfServiceUpdate"
+                    | "GetCountryList"
+                    | "GetTimezoneList"
+                    | "GetMyEntitlements"
+                    | "ListPayments"
+                    | "GetMyBoosts"
+                    | "GetBoostConfiguration"
+                    | "GetBoostStatus"
+                    | "ListOwnedBots"
+                    | "ListActiveCalls"
+                    | "ListCallHistory"
+                    | "ListGroupCalls"
+                    | "ListGroupCallInvitations"
+                    | "ListDailyFeed"
+                    | "ListDailyArchive"
+                    | "ListPosts"
+                    | "ListPostFeed"
+                    | "GetInstalledPacks"
+                    | "GetOwnedPacks"
+                    | "GetArchivedPacks"
+                    | "GetRecentStickers"
+                    | "GetFavoriteStickers"
+                    | "GetRecentReactions"
+                    | "BatchGetMessageReactions"
+                    | "GetDialogs"
+                    | "GetChatDetails"
+                    | "GetRoomMembers"
+                    | "GetRoomOnlineCount"
+                    | "ListMessageChanges"
+                    | "GetHistory"
+                    | "GetMessages"
+            )
         })
         .collect();
     anyhow::ensure!(
         attempts == [if pin { "SetDialogPin" } else { "SendMessage" }]
-            && trace["list_overflow"] != true
+            && trace["list_overflow"] != true,
+        "unexpected explicit attempts or trace overflow: {attempts:?}"
     );
     let first = events
         .iter()

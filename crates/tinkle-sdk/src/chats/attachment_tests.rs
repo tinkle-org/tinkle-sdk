@@ -533,6 +533,65 @@ async fn visual_preparations_reuse_exact_uploads_and_never_submit_on_inspection(
 }
 
 #[tokio::test]
+async fn publication_selection_resolves_completed_uploads_without_reopening_the_picker() {
+    use crate::publications::{DraftChange, Kind};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("publication.sqlite");
+    let open = || Arc::new(Storage::open(path.to_str().unwrap()).unwrap());
+    let (client, host, mut calls) = connect(open()).await;
+    let input = dir.path().join("input");
+    prepare_photo(&client, &mut calls, &input, "prepared", 11).await;
+    let kind = Kind::Post;
+    let read = || client.local_publication_draft(42, kind);
+    let empty = read().await.unwrap();
+    let stage = |key: &str| {
+        client.change_publication_draft(
+            42,
+            kind,
+            empty.basis.clone(),
+            DraftChange::Stage {
+                handles: vec!["picker".into()],
+                preparations: vec![key.into()],
+            },
+        )
+    };
+    assert!(matches!(stage("missing").await, Err(SendError::Conflict)));
+    stage("prepared").await.unwrap();
+    assert!(matches!(stage("prepared").await, Err(SendError::Conflict)));
+    let staged = read().await.unwrap();
+    assert_eq!(staged.snapshot.items[0].handle, "picker");
+    assert!(!staged.snapshot.pending);
+    assert!(calls.try_recv().is_err());
+    client.close().await;
+    host.close().await;
+    drop(client);
+
+    let (client, host, mut calls) = connect(open()).await;
+    let reopened = client.local_publication_draft(42, kind).await.unwrap();
+    assert_eq!(reopened.basis, staged.basis);
+    assert_eq!(reopened.snapshot.items, staged.snapshot.items);
+    assert!(client.local_publication_draft(43, kind).await.is_err());
+    let remove = |basis| {
+        client.change_publication_draft(
+            42,
+            kind,
+            basis,
+            DraftChange::Remove {
+                handle: "picker".into(),
+            },
+        )
+    };
+    assert!(matches!(
+        remove(empty.basis).await,
+        Err(SendError::Conflict)
+    ));
+    assert!(remove(reopened.basis).await.unwrap().items.is_empty());
+    assert!(calls.try_recv().is_err());
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
 async fn completed_photos_keep_selection_order_and_fence_replaced_attachment_actions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("media.sqlite");

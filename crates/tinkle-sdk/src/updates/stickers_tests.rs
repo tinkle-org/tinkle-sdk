@@ -9,6 +9,28 @@ use tinkle_sdk_schema::methods::stickersservice as rpc;
 const USER: &str = "user:42";
 
 pub(super) fn empty_library(method: &str, payload: &[u8]) -> Option<Vec<u8>> {
+    if method == rpc::GET_OWNED_PACKS {
+        assert_eq!(
+            payload,
+            p::GetOwnedPacksRequest {
+                limit: 50,
+                ..Default::default()
+            }
+            .encode_to_vec()
+        );
+        return Some(Vec::new());
+    }
+    if method == rpc::GET_ARCHIVED_PACKS {
+        assert_eq!(
+            payload,
+            p::GetArchivedPacksRequest {
+                limit: 50,
+                ..Default::default()
+            }
+            .encode_to_vec()
+        );
+        return Some(Vec::new());
+    }
     // The protected foreground fixture also serves `detail()` above an
     // otherwise empty library. Accept only its deduplicated exact request.
     if method == rpc::GET_STICKER_ASSETS {
@@ -36,6 +58,8 @@ pub(super) fn empty_library(method: &str, payload: &[u8]) -> Option<Vec<u8>> {
 
 #[path = "stickers_tests/catalog.rs"]
 mod catalog;
+#[path = "stickers_tests/commands.rs"]
+mod commands;
 #[path = "stickers_tests/foreground.rs"]
 mod foreground;
 

@@ -25,6 +25,22 @@ fn fresh(delivered: f64, since: f64, at: f64) -> bool {
     since > 0. && delivered >= since && (0.0..=86400.).contains(&(at - delivered))
 }
 
+/// Local predicate for a protected handoff, not a session installation. The host
+/// must hold the namespace claim and compare the current slot, not a saved copy.
+pub fn matches_push_scope(
+    record: &crate::SecretBlob,
+    deployment: &crate::ServerTrust,
+    owner: i64,
+    operation: &str,
+) -> bool {
+    crate::enrollment::retained_metadata(record).is_ok_and(|(trust, status)| {
+        &trust == deployment
+            && status.user_id == owner
+            && status.operation_id == operation
+            && crate::enrollment::validate_status(&status).is_ok()
+    })
+}
+
 pub struct Hint {
     deployment: crate::ServerTrust,
     warm_scope: Option<(Client, (u64, u64))>,
@@ -49,19 +65,66 @@ impl Hint {
         let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_slice(payload) else {
             return Ok(None);
         };
+        // Direct provider callbacks must describe one canonical route. Do not
+        // combine competing wrappers or let a compatibility alias override it.
+        if fields.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "custom"
+                    | "additionalData"
+                    | "additional_data"
+                    | "data"
+                    | "accountId"
+                    | "targetId"
+                    | "targetKind"
+                    | "messageIds"
+                    | "message_id"
+                    | "eventId"
+                    | "version"
+                    | "ver"
+                    | "user_id"
+                    | "chat_id"
+                    | "room_id"
+            )
+        }) {
+            return Ok(None);
+        }
+        let warm_scope = match selected {
+            Some(_) => Some((
+                client.background_clone(),
+                client.transfer_application_fence()?,
+            )),
+            None => None,
+        };
+        let deployment = client.enrollment_trust().await;
         fields.retain(|k, _| {
             matches!(
                 k.as_str(),
                 "v" | "account_id" | "target_kind" | "target_id" | "message_ids" | "event_id"
             )
         });
+        if fields
+            .get("message_ids")
+            .is_some_and(|v| v.as_array().is_none_or(|ids| ids.len() > 100))
+            || fields.get("event_id").is_some_and(|v| {
+                v.as_str()
+                    .is_none_or(|id| id.trim().is_empty() || id.len() > 128)
+            })
+        {
+            return Ok(None);
+        }
         let envelope = crate::parse_push_payload(
             &serde_json::to_vec(&fields).map_err(|_| TinkleError::Codec("invalid push".into()))?,
         )?;
         let Some(owner) = envelope.account_user_id.filter(|id| *id > 0) else {
             return Ok(None);
         };
-        if envelope.version != crate::PUSH_ENVELOPE_VERSION
+        if fields
+            .get("message_ids")
+            .and_then(|v| v.as_array())
+            .is_some_and(|ids| ids.len() != envelope.message_ids.len())
+            || envelope.message_ids.iter().any(|id| *id <= 0)
+            || envelope.version != crate::PUSH_ENVELOPE_VERSION
             || envelope.target().is_none()
             || selected.is_some_and(|s| s != owner)
         {
@@ -74,14 +137,8 @@ impl Hint {
             return Ok(None);
         }
         Ok(Some(Self {
-            deployment: client.enrollment_trust().await,
-            warm_scope: match selected {
-                Some(_) => Some((
-                    client.background_clone(),
-                    client.transfer_application_fence()?,
-                )),
-                None => None,
-            },
+            deployment,
+            warm_scope,
             envelope,
             owner,
             delivered,
@@ -121,46 +178,33 @@ pub struct Route {
     pub kind: String,
     pub title: String,
 }
-fn route(h: &Hint, page: &p::GetDialogsResponse) -> Option<Route> {
-    let target = h.envelope.target()?;
-    if !page.dialogs.iter().any(|d| d.target == Some(target)) {
+impl PushEnvelope {
+    pub(crate) fn chat_id(&self) -> Option<crate::ChatId> {
+        match self.target()?.kind? {
+            p::target::Kind::UserId(id) => Some(crate::ChatId::User(id)),
+            p::target::Kind::ChatId(id) => Some(crate::ChatId::Room(id)),
+        }
+    }
+}
+
+pub(crate) fn route(envelope: &PushEnvelope, page: &crate::chats::LocalChatPage) -> Option<Route> {
+    use crate::chats::ChatKind;
+    let [head] = page.chats.as_slice() else {
+        return None;
+    };
+    if page.next.is_some() || head.target_key != envelope.target_key()? {
         return None;
     }
-    let (kind, id, title) = match target.kind? {
-        p::target::Kind::UserId(id) => (
-            "user",
-            id,
-            page.users.iter().find_map(|u| match &u.user_type {
-                Some(p::user::UserType::Data(u)) if u.id == id => u
-                    .name
-                    .as_ref()
-                    .filter(|s| !s.is_empty())
-                    .or(u.username.as_ref()),
-                _ => None,
-            }),
-        ),
-        p::target::Kind::ChatId(id) => {
-            let chat = page.chats.iter().find(|c| c.chat_id == id);
-            let channel = chat.is_some_and(|c| {
-                matches!(
-                    p::ChatType::try_from(c.chat_type),
-                    Ok(p::ChatType::Channel | p::ChatType::Broadcast)
-                )
-            });
-            (
-                if channel { "channel" } else { "group" },
-                id,
-                chat.map(|c| &c.title),
-            )
-        }
+    let kind = match (envelope.target()?.kind?, head.kind) {
+        (p::target::Kind::UserId(_), ChatKind::User) => "user",
+        (p::target::Kind::ChatId(_), ChatKind::Group) => "group",
+        (p::target::Kind::ChatId(_), ChatKind::Channel | ChatKind::Broadcast) => "channel",
+        _ => return None,
     };
     Some(Route {
-        id: format!("{}:{id}", if kind == "user" { "user" } else { "room" }),
+        id: head.target_key.strip_prefix("target:")?.into(),
         kind: kind.into(),
-        title: title
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| id.to_string()),
+        title: head.title.clone(),
     })
 }
 
@@ -173,15 +217,16 @@ impl Scope {
     async fn capture(client: &Client, owner: i64) -> Result<Self, TinkleError> {
         let generation = client.session_generation()?;
         let client = client
-            .own_dialog_scope(owner)
+            .push_account_scope(owner)
             .await?
+            .bind_push_connection()?
             .for_session_generation(generation.clone());
         let scope = Self { client, generation };
         scope.check()?;
         Ok(scope)
     }
     fn check(&self) -> Result<(), TinkleError> {
-        self.client.transfer_application_fence()?;
+        self.client.check_push_connection()?;
         if !self.client.session_state.active_on(&self.generation) {
             return Err(TinkleError::SignedOut);
         }
@@ -190,6 +235,11 @@ impl Scope {
 }
 
 impl Client {
+    /// Local admission check for native effects. Never selects an account or dials.
+    pub async fn check_push_owner(&self, owner: i64) -> Result<(), TinkleError> {
+        Scope::capture(self, owner).await?.check()
+    }
+
     pub async fn mobile_open(
         &self,
         owner: i64,
@@ -201,7 +251,6 @@ impl Client {
             if !hint.eligible(self, owner, platform).await? {
                 return Ok(None);
             }
-            // Opening explicitly checks dialog access; it is not a push fetch or cache fill.
             let client = hint
                 .scoped_client(self)?
                 .push_account_scope(owner)
@@ -215,30 +264,87 @@ impl Client {
                 client.check_push_connection()?;
                 generation.dialogs.with_revision(revision, || Ok(()))
             };
-            let mut scan = crate::chats::DialogScan::default();
-            for _ in 0..50 {
-                if !hint.eligible(self, owner, platform).await? {
-                    return Ok(None);
-                }
-                check()?;
-                let page = client.load_dialogs_network_only(scan.request(100)).await?;
-                check()?;
-                let more = scan.advance(&page)?;
-                if let Some(route) = route(hint, &page) {
-                    if !hint.eligible(self, owner, platform).await? {
-                        return Ok(None);
-                    }
-                    check()?;
-                    return Ok(Some(route));
-                }
-                if !more {
-                    return Ok(None);
-                }
+            let Some(id) = hint.envelope.chat_id() else {
+                return Ok(None);
+            };
+            let chat = client.chat(id)?;
+            let first = chat.local_summary().await?;
+            if route(&hint.envelope, &first).is_none()
+                || !hint.eligible(self, owner, platform).await?
+            {
+                return Ok(None);
             }
-            Err(TinkleError::Sync("push dialog scan incomplete".into()))
+            let current = chat.local_summary().await?;
+            check()?;
+            if first.revision != current.revision {
+                return Ok(None);
+            }
+            Ok(route(&hint.envelope, &current))
         })
         .await
         .unwrap_or(Ok(None))
+    }
+
+    /// No body, title or provider text is released. Even a successful fetch
+    /// cannot present a muted, hidden, self-authored or already read message.
+    pub async fn take_push_notice(
+        &self,
+        owner: i64,
+        hint: &Hint,
+        platform: &dyn PushPlatform,
+    ) -> Result<bool, TinkleError> {
+        let client = hint
+            .scoped_client(self)?
+            .push_account_scope(owner)
+            .await?
+            .bind_push_connection()?;
+        if !hint.eligible(self, owner, platform).await? {
+            return Ok(false);
+        }
+        let Some(id) = hint.envelope.chat_id() else {
+            return Ok(false);
+        };
+        let incarnation = client
+            .dialog_incarnation(owner)
+            .await?
+            .ok_or(TinkleError::SignedOut)?;
+        let page = client.chat(id)?.local_summary().await?;
+        let [head] = page.chats.as_slice() else {
+            return Ok(false);
+        };
+        let Some(preview) = &head.preview else {
+            return Ok(false);
+        };
+        if route(&hint.envelope, &page).is_none()
+            || head.muted
+            || head.read_state_pending
+            || head.unread_count <= 0
+            || head.top_message <= head.read_inbox_max_id
+            || preview.from_id <= 0
+            || preview.from_id == owner
+            || !hint.envelope.message_ids.contains(&head.top_message)
+        {
+            return Ok(false);
+        }
+        client.check_push_connection()?;
+        let db = client.sqlite_storage().ok_or(TinkleError::SignedOut)?;
+        let key = head.target_key.clone();
+        let message = head.top_message;
+        let wake = crate::push_job_id(&hint.envelope);
+        let claimed = crate::cache_read::read_db(move || {
+            db.claim_push_notice(
+                &format!("user:{owner}"),
+                incarnation,
+                page.revision,
+                &key,
+                message,
+                &wake,
+            )
+        })
+        .await?;
+        let eligible = claimed && hint.eligible(self, owner, platform).await?;
+        client.check_push_connection()?;
+        Ok(eligible)
     }
 
     pub async fn mobile_wake(
@@ -253,7 +359,16 @@ impl Client {
             if !hint.eligible(self, owner, platform).await? || Instant::now() >= end {
                 return Ok(false);
             }
-            let client = hint.scoped_client(self)?;
+            let client = hint
+                .scoped_client(self)?
+                .push_account_scope(owner)
+                .await?
+                .bind_push_connection()?;
+            if !client.foreground_sync_enabled()
+                || self.mobile_open(owner, hint, platform).await?.is_none()
+            {
+                return Ok(false);
+            }
             let outcome = PushManager::new(client.clone())
                 .process_push_with_deadline(hint.envelope.clone(), end)
                 .await;
@@ -262,7 +377,7 @@ impl Client {
                     if !hint.eligible(self, owner, platform).await? {
                         return Ok(false);
                     }
-                    client.transfer_application_fence()?;
+                    client.check_push_connection()?;
                     Ok(true)
                 }
                 PushOutcome::Deferred { .. } => Ok(false),
@@ -291,11 +406,15 @@ impl Client {
                     s
                 })
         }
+        let scope = Scope::capture(self, owner).await?;
+        let _registration = self
+            .push_registration
+            .try_lock()
+            .map_err(|_| TinkleError::SecureStore)?;
         let old = platform.token(owner)?;
         if token.is_none() && old.is_none() {
             return Ok(());
         }
-        let scope = Scope::capture(self, owner).await?;
         let since = if token.is_some() {
             platform.consent(owner).await?
         } else {
@@ -307,14 +426,17 @@ impl Client {
             return Err(TinkleError::SignedOut);
         }
         scope.check()?;
+        if platform.token(owner)? != old {
+            return Err(TinkleError::SecureStore);
+        }
         if let Some(old) = old.filter(|t| Some(t) != token.as_ref()) {
-            match scope.client.unregister_push(hex(&old)).await {
-                Ok(_) => {}
-                Err(e)
-                    if e.code() == syntra_core::ErrorCode::NotFound && !e.is_unknown_outcome() => {}
-                Err(e) => return Err(e),
+            if !scope.client.unregister_push(hex(&old)).await? {
+                return Err(TinkleError::Sync("push removal unconfirmed".into()));
             }
             scope.check()?;
+            if platform.token(owner)?.as_ref() != Some(&old) {
+                return Err(TinkleError::SecureStore);
+            }
             platform.store_token(owner, None)?;
         }
         if let Some(token) = token {
@@ -322,12 +444,23 @@ impl Client {
                 return Err(TinkleError::SignedOut);
             }
             scope.check()?;
+            if platform
+                .token(owner)?
+                .is_some_and(|existing| existing != token)
+            {
+                return Err(TinkleError::SecureStore);
+            }
             let encoded = hex(&token);
-            platform.store_token(owner, Some(token))?;
+            platform.store_token(owner, Some(token.clone()))?;
             scope
                 .client
                 .register_push(encoded, PushTokenKind::Apns, language)
                 .await?;
+            if platform.consent(owner).await? != since
+                || platform.token(owner)?.as_ref() != Some(&token)
+            {
+                return Err(TinkleError::SignedOut);
+            }
             scope.check()?;
         }
         Ok(())

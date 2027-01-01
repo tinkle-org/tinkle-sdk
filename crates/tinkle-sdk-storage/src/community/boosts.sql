@@ -1,3 +1,14 @@
+-- Pending changes share the boost display clock, not dialog pagination.
+CREATE TRIGGER IF NOT EXISTS boost_started AFTER INSERT ON community_intent_v1
+WHEN NEW.slot='boost' BEGIN
+    INSERT INTO boost_policy_clock_v1 VALUES(NEW.principal,1)
+    ON CONFLICT(principal) DO UPDATE SET revision=revision+1;
+END;
+CREATE TRIGGER IF NOT EXISTS boost_settled AFTER DELETE ON community_intent_v1
+WHEN OLD.slot='boost' BEGIN
+    INSERT INTO boost_policy_clock_v1 VALUES(OLD.principal,1)
+    ON CONFLICT(principal) DO UPDATE SET revision=revision+1;
+END;
 -- Only the pre-dispatch inventory can identify the old room. Older pending
 -- commands have no origin; never backfill them from a later inventory.
 CREATE TABLE IF NOT EXISTS boost_origin_v1(

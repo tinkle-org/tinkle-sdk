@@ -120,6 +120,22 @@ pub(super) fn group_read(method: &str, bytes: &[u8], id: i64, title: &str) -> Op
         })
         .collect();
     match method {
+        callsservice::LIST_GROUP_CALLS => {
+            let request = ListGroupCallsRequest::decode(bytes).ok()?;
+            if request.target?.room != Some(room_query_target::Room::ChatId(id))
+                || request.page_size != 100
+                || !request.page_token.is_empty()
+            {
+                return None;
+            }
+            Some(
+                ListGroupCallsResponse {
+                    revision: 1,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )
+        }
         m::GET_CHAT_DETAILS if GetChatDetailsRequest::decode(bytes).ok()?.chat_id == id => Some(
             GetChatDetailsResponse {
                 chat_details: Some(ChatDetails {
@@ -159,7 +175,9 @@ pub(super) fn group_read(method: &str, bytes: &[u8], id: i64, title: &str) -> Op
 
 fn read(rev: i64, method: &str, bytes: &[u8], event: &mut Value) -> Option<Vec<u8>> {
     Some(match method {
-        m::GET_CHAT_DETAILS | m::GET_ROOM_MEMBERS => group_read(method, bytes, 81, label(ROOM))?,
+        m::GET_CHAT_DETAILS | m::GET_ROOM_MEMBERS | callsservice::LIST_GROUP_CALLS => {
+            group_read(method, bytes, 81, label(ROOM))?
+        }
         m::BATCH_GET_MESSAGE_REACTIONS => {
             let req = BatchGetMessageReactionsRequest::decode(bytes).ok()?;
             scoped(req.target)?;
@@ -313,6 +331,12 @@ pub fn reply(
         | auth::RESUME_ENROLLMENT
         | auth::ACTIVATE_ENROLLMENT
         | connectionservice::KEEP_ALIVE
+        | helpservice::GET_UPDATE_INFO
+        | helpservice::GET_SUPPORT
+        | helpservice::GET_INVITE_TEXT
+        | helpservice::GET_TERMS_OF_SERVICE_UPDATE
+        | helpservice::GET_COUNTRY_LIST
+        | helpservice::GET_TIMEZONE_LIST
         | usersservice::GET_USER_COMPLETE
         | accountservice::GET_SESSIONS
         | boostsservice::GET_BOOST_CONFIGURATION
@@ -321,10 +345,16 @@ pub fn reply(
         | paymentsservice::GET_MY_ENTITLEMENTS
         | paymentsservice::LIST_PAYMENTS
         | socialservice::LIST_DAILY_FEED
+        | socialservice::LIST_POSTS
+        | socialservice::LIST_POST_FEED
+        | socialservice::LIST_DAILY_ARCHIVE
         | stickersservice::GET_INSTALLED_PACKS
+        | stickersservice::GET_OWNED_PACKS
+        | stickersservice::GET_ARCHIVED_PACKS
         | stickersservice::GET_RECENT_STICKERS
         | stickersservice::GET_FAVORITE_STICKERS
         | callsservice::LIST_CALL_HISTORY
+        | callsservice::LIST_GROUP_CALL_INVITATIONS
         | callsservice::LIST_ACTIVE_CALLS => authority.reply(mode, method, bytes),
         m::GET_POLL_RESULTS
         | accountservice::GET_PRIVACY

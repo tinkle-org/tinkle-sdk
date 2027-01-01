@@ -122,7 +122,10 @@ impl Evidence {
                 self.created_call.is_none()
                     && self.shown_revision > 0
                     && r.group_call_id > 0
-                    && matches!(r.user_ids.as_slice(),[id] if *id>0 && *id!=owner)
+                    && (1..=50).contains(&r.user_ids.len())
+                    && r.user_ids.iter().enumerate().all(|(index, &id)| {
+                        id > 0 && id != owner && !r.user_ids[..index].contains(&id)
+                    })
                     && key_matches(&r.idempotency_key)
             }
             Request::Start(r) => {
@@ -223,6 +226,95 @@ impl Coordinator {
     }
 }
 impl Management {
+    /// Each input represents an independently drained legacy invite slot.
+    /// Do not sort the recipients: the receipt has the same order.
+    pub async fn invite_batch(
+        &self,
+        call: i64,
+        revision: u64,
+        slots: Vec<LegacyCheck>,
+    ) -> Result<Vec<i64>, TinkleError> {
+        let _writer = self.membership.writer()?;
+        if self.pending() || self.legacy == LegacyCheck::Unknown || !(1..=50).contains(&slots.len())
+        {
+            return Err(changed());
+        }
+        let user_ids = slots
+            .into_iter()
+            .map(|slot| match slot {
+                LegacyCheck::RoomAndInviteSlotsEmpty { call: id, user } if id == call => Ok(user),
+                _ => Err(changed()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let now = now_ms()?;
+        let evidence = Evidence {
+            request: Some(Request::Invite(p::InviteGroupCallParticipantsRequest {
+                group_call_id: call,
+                user_ids,
+                idempotency_key: crate::direct_calls::new_key(now as u64),
+            })),
+            created_ms: now,
+            shown_revision: revision,
+            created_call: None,
+        };
+        evidence.validate(self.room, self.membership.owner)?;
+        self.dispatch_batch(evidence, true).await
+    }
+
+    pub async fn recover_invitations(&self) -> Result<Vec<i64>, TinkleError> {
+        let _writer = self.membership.writer()?;
+        self.dispatch_batch(self.pending.clone().ok_or_else(changed)?, false)
+            .await
+    }
+
+    async fn dispatch_batch(&self, e: Evidence, first: bool) -> Result<Vec<i64>, TinkleError> {
+        let Some(Request::Invite(r)) = &e.request else {
+            return Err(changed());
+        };
+        let watch = Some(
+            self.membership
+                .generation
+                .call_visibility
+                .watch(CallScope::Review(r.group_call_id)),
+        );
+        self.authorize().await?;
+        let call = self.lookup(r.group_call_id).await?;
+        if call.revision < e.shown_revision
+            || first
+                && (call.revision != e.shown_revision
+                    || !matches!(state(&call)?, Outcome::Scheduled | Outcome::Live))
+        {
+            return Err(changed());
+        }
+        let guard = self
+            .membership
+            .generation
+            .call_visibility
+            .watch_snapshot(&call);
+        let rev = self.replace(self.revision, Some(&e), watch.clone()).await?;
+        visible(&watch)?;
+        guard.check()?;
+        let result = if first {
+            self.membership
+                .client
+                .calls()
+                .invite_group_call_participants(r.clone())
+                .await
+        } else {
+            retained::<p::InviteGroupCallParticipantsResponse>(
+                &self.membership.client,
+                callsservice::INVITE_GROUP_CALL_PARTICIPANTS,
+                &r.encode_to_vec(),
+            )
+            .await
+        };
+        let ids = self.keyed_reply(rev, first, result).await?.invitation_ids;
+        visible(&watch)?;
+        self.authorize().await?;
+        self.replace(rev, None, watch.clone()).await?;
+        visible(&watch)?;
+        Ok(ids)
+    }
     /// Local observation only; a true value does not authorize replay.
     pub fn pending(&self) -> bool {
         self.pending.is_some()
@@ -285,6 +377,9 @@ impl Management {
                 "legacy group management is query-only".into(),
             ));
         }
+        self.check_manager().await
+    }
+    pub(super) async fn check_manager(&self) -> Result<(), TinkleError> {
         let owner = self.membership.owner;
         let allowed = match self.room {
             Room::ChatId(id) => {
@@ -334,7 +429,7 @@ impl Management {
     }
     /// Dispatch only against the room version the caller reviewed. No implicit retry.
     pub async fn confirm(&self, command: Command) -> Result<Outcome, TinkleError> {
-        // The backend ends the call when its last manager leaves; clients never stage End.
+        // Leave does not establish the outcome for other participants.
         if matches!(command, Command::End { .. }) {
             return Err(super::end_disabled());
         }
@@ -342,6 +437,7 @@ impl Management {
         if self.pending() {
             return Err(changed());
         }
+        let basis = self.membership.generation.call_visibility.group_epoch();
         let watch = match command {
             Command::Invite { call, .. }
             | Command::Start { call, .. }
@@ -438,6 +534,10 @@ impl Management {
         };
         visible(&watch)?;
         let rev = self.replace(self.revision, Some(&e), watch.clone()).await?;
+        if self.membership.generation.call_visibility.group_epoch() != basis {
+            self.replace(rev, None, None).await?;
+            return Err(changed());
+        }
         self.resolve(e, rev, true, watch, observed).await
     }
     /// Claim exactly this handle's evidence. Unkeyed transitions are *never* reissued here.
@@ -446,6 +546,9 @@ impl Management {
     pub async fn recover(&self) -> Result<Outcome, TinkleError> {
         let _writer = self.membership.writer()?;
         let e = self.pending.clone().ok_or_else(changed)?;
+        if matches!(&e.request,Some(Request::Invite(r)) if r.user_ids.len()!=1) {
+            return Err(changed());
+        }
         let watch = e.call().map(|id| {
             // An invitation can already be terminal on an exact replay.
             // Its original ID is still private and subject to current access.
@@ -489,6 +592,7 @@ impl Management {
     ) -> Result<Outcome, TinkleError> {
         self.membership.check()?;
         visible(&watch)?;
+        let _repair = super::directory::RepairOnReturn(&self.membership);
         let calls = self.membership.client.calls();
         let outcome = match e.request.as_ref().ok_or_else(invalid)? {
             Request::Create(r) => {

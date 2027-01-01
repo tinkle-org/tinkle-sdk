@@ -395,6 +395,88 @@ fn linked() -> (p::Payment, p::Refund) {
 }
 
 #[test]
+fn receipt_installation_is_additive_atomic_and_lease_scoped() {
+    let db = Storage::open_in_memory().unwrap();
+    save(&db, &coverage(1), Some(&[payment(1)])).unwrap();
+    {
+        let mut connection = db.lock().unwrap();
+        connection
+            .execute_batch("DROP TABLE billing_receipts_v1; DROP TABLE billing_occurrences_v1")
+            .unwrap();
+        let tx = connection.transaction().unwrap();
+        install(&tx).unwrap();
+        tx.rollback().unwrap();
+        assert!(!connection
+            .table_exists(None, "billing_receipts_v1")
+            .unwrap());
+        let tx = connection.transaction().unwrap();
+        install(&tx).unwrap();
+        install(&tx).unwrap();
+        tx.commit().unwrap();
+    }
+    let details = || {
+        db.local_billing_details(P, D, A, Some(S), read(&db, Some(S)).revision)
+            .unwrap()
+    };
+    let before = details();
+    assert!(before.receipts.is_empty());
+    let selection = || db.refund_settlement(P, D, A, 0, S, "1");
+    assert!(selection().is_err());
+    let save_receipt = |id: &str, settled_at, current| {
+        capture(&db).commit_details(
+            &db,
+            S,
+            &coverage(1),
+            false,
+            Some(&[payment(1)]),
+            &[],
+            &[],
+            &[],
+            &[LocalSettlement {
+                payment_id: id.into(),
+                settled_at,
+            }],
+            identity,
+            || current,
+        )
+    };
+    assert!(save_receipt("2", 42, true).is_err());
+    assert!(save_receipt("1", 42, false).is_err());
+    assert_eq!(details(), before);
+    save_receipt("1", 42, true).unwrap();
+    let published = details();
+    assert!(published.summary.revision > before.summary.revision);
+    assert_eq!(published.receipts[0].settled_at, 42);
+    let shown = selection().unwrap();
+    assert_eq!(shown.settled_at, 42);
+    assert!(db.refund_settlement(P, D, A, 0, S, "other").is_err());
+    assert!(db.refund_settlement(P, D, A, 1, S, "1").is_err());
+    assert!(db.refund_settlement(P, D, A, 0, (7, S.1), "1").is_err());
+    assert!(save_receipt("1", 43, true).is_err());
+    assert_eq!(details(), published);
+    assert!(db
+        .local_billing_details(P, D, A, None, published.summary.revision)
+        .unwrap()
+        .receipts
+        .is_empty());
+    capture(&db)
+        .withdraw_parts(&db, false, true, || true)
+        .unwrap();
+    let withdrawn = details();
+    assert!(selection().is_err());
+    assert!(save_receipt("1", 43, true).is_err());
+    assert!(
+        withdrawn.summary.coverage.is_some()
+            && withdrawn.summary.payments.is_none()
+            && withdrawn.receipts.is_empty()
+    );
+    save_receipt("1", 42, true).unwrap();
+    let replaced = selection().unwrap();
+    assert_eq!(shown.payment, replaced.payment);
+    assert!(shown != replaced);
+}
+
+#[test]
 fn upgrade_does_not_treat_a_legacy_list_as_verified_exact_reads() {
     let db = Storage::open_in_memory().unwrap();
     save(&db, &coverage(1), Some(&[payment(1)])).unwrap();

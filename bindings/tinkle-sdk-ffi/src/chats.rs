@@ -10,12 +10,15 @@ pub mod activity;
 #[cfg(tinkle_async_actions)]
 pub mod attachments;
 pub mod bot_settings;
+pub mod call_history;
 pub mod engagement;
 mod history_deletion;
 mod local;
 mod mutations;
 mod participants;
 pub mod rooms;
+pub mod sticker_commands;
+pub mod sticker_packs;
 mod unread;
 mod writers;
 pub use local::*;

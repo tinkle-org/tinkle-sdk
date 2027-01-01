@@ -17,6 +17,22 @@ RPCS = {'Users/GetUsers': {'scope': 'Mobile'}, 'Users/GetUserComplete': {'scope'
 
 
 class PlanTests(unittest.TestCase):
+    def test_caller_review_is_separate_from_candidates_and_device_acceptance(self):
+        sample = '''<!-- counts:start -->
+| Mobile caller paths reviewed in the restricted integration (source and injected checks only) | 2 | 1 | 1 |
+<!-- counts:end -->
+<!-- methods:start -->
+| `Read` | Mobile | Unary | [x] | [x] | — | — | [x] `local` | [x] | [ ] | [ ] |
+| `Write` | Mobile | Unary | [x] | [x] | — | — | [x] `submit` | [ ] | [ ] | [ ] |
+| `Sync` | Managed | Unary | [x] | [x] | — | — | [ ] | N/A | [ ] | [ ] |
+| `Restricted` | Gap | Unary | [ ] | [ ] | — | — | [ ] | [ ] | [ ] | [ ] |
+<!-- methods:end -->'''
+        audit['caller_counts'](sample)
+        for old, new in [('2 | 1 | 1', '2 | 2 | 0'), ('[x] `local`', '[ ]'),
+                         ('`submit` | [ ]', '`submit` | [x]'), ('N/A', '[x]'), ('Gap', 'Managed')]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                audit['caller_counts'](sample.replace(old, new))
+
     def test_host_signoff_is_not_inferred_from_fixture_or_dispatch(self):
         sample = '''<!-- counts:start -->
 | Reviewed command dispositions (Rust host) | 1 | 0 | 1 |

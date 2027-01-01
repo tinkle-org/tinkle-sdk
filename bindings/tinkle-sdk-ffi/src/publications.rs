@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     task::{Poll, Waker},
 };
-use tinkle_sdk::publications::{Command, Item, Kind};
+use tinkle_sdk::publications::{Command, DraftChange, Item, Kind};
 use tinkle_sdk_schema::{methods::UNARY_REQUEST_LIMIT, proto as p};
 
 #[derive(uniffi::Enum)]
@@ -144,6 +144,37 @@ impl From<tinkle_sdk::publications::Receipt> for PublicationReceipt {
     }
 }
 #[derive(uniffi::Record)]
+pub struct PublicationDraft {
+    pub basis: String,
+    pub items: Vec<PublicationItem>,
+    pub pending: bool,
+    pub receipt: Option<PublishedIds>,
+}
+
+#[derive(uniffi::Record)]
+pub struct PublishedIds {
+    pub daily_id: Option<i64>,
+    pub post_id: Option<i64>,
+}
+
+impl From<tinkle_sdk::publications::Receipt> for PublishedIds {
+    fn from(value: tinkle_sdk::publications::Receipt) -> Self {
+        Self {
+            daily_id: value.daily_id,
+            post_id: value.post_id,
+        }
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct PublicationSubmission {
+    pub order: Vec<String>,
+    pub caption: Option<String>,
+    pub audience: PublicationAudience,
+    pub also_post: bool,
+}
+
+#[derive(uniffi::Record)]
 pub struct PublicationSnapshot {
     pub items: Vec<PublicationItem>,
     pub pending: bool,
@@ -269,6 +300,105 @@ impl TinkleClient {
                 also_post,
             )
             .await?
+            .into())
+    }
+
+    pub async fn local_publication_draft(
+        &self,
+        owner: i64,
+        kind: PublicationKind,
+    ) -> Result<PublicationDraft, FfiSendError> {
+        let draft = self
+            .core_client()
+            .local_publication_draft(owner, kind.into())
+            .await?;
+        let snapshot = draft.snapshot;
+        Ok(PublicationDraft {
+            basis: draft.basis,
+            items: snapshot
+                .items
+                .into_iter()
+                .map(|item| {
+                    Ok(PublicationItem {
+                        video: item.video()?,
+                        handle: item.handle,
+                    })
+                })
+                .collect::<Result<_, FfiSendError>>()?,
+            pending: snapshot.pending,
+            receipt: snapshot.receipt.map(Into::into),
+        })
+    }
+
+    pub async fn stage_publication_selection(
+        &self,
+        owner: i64,
+        kind: PublicationKind,
+        basis: String,
+        handles: Vec<String>,
+        preparations: Vec<String>,
+    ) -> Result<(), FfiSendError> {
+        self.core_client()
+            .change_publication_draft(
+                owner,
+                kind.into(),
+                basis,
+                DraftChange::Stage {
+                    handles,
+                    preparations,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_publication_item(
+        &self,
+        owner: i64,
+        kind: PublicationKind,
+        basis: String,
+        handle: String,
+    ) -> Result<(), FfiSendError> {
+        self.core_client()
+            .change_publication_draft(owner, kind.into(), basis, DraftChange::Remove { handle })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn submit_publication_draft(
+        &self,
+        owner: i64,
+        kind: PublicationKind,
+        basis: String,
+        input: PublicationSubmission,
+    ) -> Result<PublishedIds, FfiSendError> {
+        let change = DraftChange::Submit {
+            order: input.order,
+            caption: input.caption,
+            audience: input.audience.into(),
+            also_post: input.also_post,
+        };
+        Ok(self
+            .core_client()
+            .change_publication_draft(owner, kind.into(), basis, change)
+            .await?
+            .receipt
+            .ok_or(FfiSendError::InvalidRequest)?
+            .into())
+    }
+
+    pub async fn retry_publication_draft(
+        &self,
+        owner: i64,
+        kind: PublicationKind,
+        basis: String,
+    ) -> Result<PublishedIds, FfiSendError> {
+        Ok(self
+            .core_client()
+            .change_publication_draft(owner, kind.into(), basis, DraftChange::Retry)
+            .await?
+            .receipt
+            .ok_or(FfiSendError::InvalidRequest)?
             .into())
     }
 

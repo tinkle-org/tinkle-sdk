@@ -578,6 +578,136 @@ fn community_upgrade_preserves_pending_operations_and_rolls_back_both_domains() 
 }
 
 #[test]
+fn unmarked_projection_rows_cannot_be_adopted_even_without_their_parent() {
+    let mut sql = Connection::open_in_memory().unwrap();
+    for table in [
+        "group_directory_v1",
+        "group_directory_ids_v1",
+        "group_display_floor_v1",
+        "billing_occurrences_v1",
+        "billing_receipts_v1",
+        "direct_terminal_v1",
+        "saved_daily_ids_v1",
+        "social_seen_v1",
+        "help_clock_v1",
+        "sticker_head_recheck_v1",
+    ] {
+        let tx = sql.transaction().unwrap();
+        tx.execute_batch(&format!(
+            "CREATE TABLE {table}(principal TEXT); INSERT INTO {table} VALUES('user:42');"
+        ))
+        .unwrap();
+        assert!(matches!(
+            Storage::check_media_encoding(&tx, OpenDatabase::Cache(None)),
+            Err(StorageError::Corrupt(_))
+        ));
+    }
+}
+
+#[test]
+fn projection_upgrade_rolls_back_and_preserves_retained_work_and_floors() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("cache");
+    let path = file.to_str().unwrap();
+    let db = Storage::open(path).unwrap();
+    let identity = db.authored_cache_identity().unwrap();
+    let job = seed(&db, OWNER);
+    let position = pass(OWNER).position(&db, SOURCE).unwrap();
+    let mut catalog = position.foreground_stickers(&db, "account".into()).unwrap();
+    catalog.installed = Some(vec![]);
+    position
+        .commit_foreground_stickers(&db, &catalog, || true)
+        .unwrap();
+    db.lock().unwrap().execute_batch(
+        "DROP TRIGGER sticker_retain_heads_v1;
+         DROP TABLE sticker_head_recheck_v1; DROP TABLE sticker_search_v1;
+         DROP TABLE sticker_positions_v1; DROP TABLE sticker_collections_v1;
+         DROP TRIGGER social_session_v1; DROP TABLE social_seen_v1;
+         DROP TABLE social_rows_v1; DROP TABLE social_lists_v1; DROP TABLE saved_daily_ids_v1;
+         DROP TRIGGER boost_started; DROP TRIGGER boost_settled;
+         DROP TRIGGER help_pair_publish; DROP TRIGGER help_reference_publish;
+         DROP TABLE help_reference_v1; DROP TABLE help_clock_v1;
+         DROP TABLE billing_occurrences_v1; DROP TABLE billing_receipts_v1;
+         DROP TRIGGER direct_terminal_clear; DROP TABLE direct_terminal_v1;
+         DROP TRIGGER group_directory_room_v1; DROP TRIGGER group_directory_reset_v1;
+         DROP TRIGGER group_directory_cut_v1; DROP TABLE group_directory_ids_v1;
+         DROP TABLE group_directory_v1; DROP TABLE group_display_floor_v1;
+         DELETE FROM meta WHERE key='group_directory_v1';
+         ALTER TABLE call_lists_v1 DROP COLUMN history_extra;
+         INSERT INTO cloud_config_v1 VALUES('user:42','local',77,x'01',x'02');
+         INSERT INTO call_direct_floors_v1(principal,deployment,id,ended) VALUES('user:42','local',7,1);
+         INSERT INTO boost_policy_clock_v1 VALUES('user:42',37);
+         INSERT INTO community_intent_v1 VALUES('user:42','local','boost','original',x'05');
+         INSERT INTO background_sync_jobs(principal,job_id,kind,target_key,state,payload,attempts,next_due,claimed_by,updated_at)
+            VALUES('user:42','event','push','target:room:7','claimed',x'07',2,1,'worker',9);
+         UPDATE meta SET value='16' WHERE key='schema_version';
+         CREATE TRIGGER interrupt BEFORE UPDATE ON meta
+         WHEN NEW.key='schema_version' AND NEW.value='17'
+         BEGIN SELECT RAISE(ABORT,'interrupted'); END;"
+    ).unwrap();
+    let revision = chat_queries::observation_revision(&db.lock().unwrap(), OWNER).unwrap();
+    drop(db);
+    let reopen = || Storage::open_existing(path, &identity);
+    assert!(matches!(reopen(), Err(StorageError::Unavailable(e)) if e == "interrupted"));
+    {
+        let sql = Connection::open(path).unwrap();
+        assert_eq!(
+            Storage::check_database(&sql, OpenDatabase::Cache(Some(&identity))).unwrap(),
+            16
+        );
+        for table in [
+            "sticker_search_v1",
+            "social_seen_v1",
+            "help_clock_v1",
+            "billing_receipts_v1",
+            "group_display_floor_v1",
+            "direct_terminal_v1",
+        ] {
+            assert!(!sql.table_exists(None, table).unwrap());
+        }
+        assert!(!Storage::has_column(&sql, "call_lists_v1", "history_extra").unwrap());
+        sql.execute_batch("DROP TRIGGER interrupt").unwrap();
+    }
+    for _ in 0..2 {
+        let db = reopen().unwrap();
+        check_retained(&db, OWNER, &job);
+        assert_eq!(db.chat_revision(OWNER, 0, None).unwrap(), Some(revision));
+        let push = db.get_background_job(OWNER, "event").unwrap().unwrap();
+        assert_eq!(push.claimed_by.as_deref(), Some("worker"));
+        assert_eq!((push.attempts, push.payload), (2, vec![7]));
+        let sql = db.lock().unwrap();
+        assert_eq!(
+            Storage::check_database(&sql, OpenDatabase::Cache(Some(&identity))).unwrap(),
+            17
+        );
+        assert!(sql
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM call_direct_floors_v1 WHERE id=7 AND ended=1)
+             AND EXISTS(SELECT 1 FROM boost_policy_clock_v1 WHERE revision=37)
+             AND EXISTS(SELECT 1 FROM community_intent_v1 WHERE slot='boost' AND body=x'05')
+             AND EXISTS(SELECT 1 FROM help_clock_v1 WHERE revision=1)
+             AND EXISTS(SELECT 1 FROM cloud_config_v1 WHERE revision=77)
+             AND EXISTS(SELECT 1 FROM sticker_lists_v1 WHERE installed=1)
+             AND NOT EXISTS(SELECT 1 FROM sticker_collections_v1)
+             AND NOT EXISTS(SELECT 1 FROM help_reference_v1)
+             AND NOT EXISTS(SELECT 1 FROM billing_receipts_v1)
+             AND NOT EXISTS(SELECT 1 FROM social_lists_v1)
+             AND NOT EXISTS(SELECT 1 FROM group_directory_v1)",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+    }
+    reopen()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TABLE sticker_head_recheck_v1")
+        .unwrap();
+    assert!(matches!(reopen(), Err(StorageError::Corrupt(_))));
+}
+
+#[test]
 fn incompatible_or_damaged_storage_is_refused_without_repair_or_restamping() {
     for fault in [
         "UPDATE meta SET value='future' WHERE key='media_encoding'",
@@ -593,6 +723,17 @@ fn incompatible_or_damaged_storage_is_refused_without_repair_or_restamping() {
         "DROP TABLE file_transfer_intents_v1",
         "DROP TABLE file_upload_negotiations_v1",
         "DROP TABLE direct_intent_v1",
+        "DROP TABLE direct_terminal_v1",
+        "DROP TRIGGER direct_terminal_clear; DROP TABLE direct_terminal_v1",
+        "DROP TABLE saved_daily_ids_v1",
+        "DROP TABLE social_rows_v1; DROP TABLE social_lists_v1; DROP TABLE social_seen_v1",
+        "DROP TABLE help_clock_v1",
+        "DROP TABLE help_reference_v1",
+        "DROP TABLE billing_occurrences_v1; DROP TABLE billing_receipts_v1",
+        "DROP TABLE boost_origin_v1; DROP TABLE boost_repair_v1; DROP TABLE boost_evidence_v1",
+        "DROP TABLE group_display_floor_v1",
+        "ALTER TABLE call_lists_v1 DROP COLUMN history_extra",
+        "DROP TABLE display_revisions_v1",
         "DROP TABLE group_join_v1",
         "DROP TABLE publication_slots_v1",
         "DROP TABLE history_deletion_v1",

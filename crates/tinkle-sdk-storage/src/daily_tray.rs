@@ -5,6 +5,7 @@ use rusqlite::TransactionBehavior::Immediate;
 use std::collections::HashSet;
 use StorageError::CacheScopeChanged;
 
+pub mod social;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +38,13 @@ pub struct DailyTrayScope {
 }
 
 pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    let social = tx.table_exists(None, "social_lists_v1")?;
+    if social != tx.table_exists(None, "social_rows_v1")?
+        || social != tx.table_exists(None, "social_seen_v1")?
+        || social && !tx.table_exists(None, "daily_tray_v1")?
+    {
+        return Err(StorageError::Corrupt("incomplete publication lists".into()));
+    }
     if tx.table_exists(None, "daily_tray_v1")? != tx.table_exists(None, "daily_badges_v1")? {
         return Err(StorageError::Corrupt("incomplete Daily tray".into()));
     }
@@ -271,6 +279,20 @@ impl DailyTrayScope {
         current: impl FnOnce() -> bool,
         publish: impl FnOnce(),
     ) -> Result<(), StorageError> {
+        self.commit_publications(db, session, authors, None, current, publish)
+    }
+
+    /// Commit membership, body equality evidence and the display revision
+    /// under the same epoch captured before the first author page.
+    pub fn commit_publications(
+        &self,
+        db: &Storage,
+        session: u128,
+        authors: &[LocalDailyBadge],
+        lists: Option<Vec<(social::Collection, Vec<social::Body>)>>,
+        current: impl FnOnce() -> bool,
+        publish: impl FnOnce(),
+    ) -> Result<(), StorageError> {
         let mut seen = HashSet::new();
         if authors.len() > 1000
             || authors
@@ -315,12 +337,15 @@ impl DailyTrayScope {
                 ])?;
             }
         }
-        let notify = changed && !self.pending(&tx)?;
+        let notify = (changed || lists.is_some()) && !self.pending(&tx)?;
         let written = tx.execute(
             "UPDATE daily_tray_v1 SET epoch=epoch+1,version=version+?,observed_ms=max(observed_ms,?),
              size=?,runtime=?,session=? WHERE principal=? AND deployment=? AND epoch=?",
             params![notify,at,sql_count(authors.len())?,self.runtime,session.to_be_bytes(),p,d,self.epoch],
         )?;
+        if let Some(lists) = lists {
+            self.replace_social(&tx, session, lists)?;
+        }
         if written != 1 || !current() {
             return Err(CacheScopeChanged);
         }

@@ -9,6 +9,7 @@ use tinkle_sdk_storage::StorageError;
 use tokio::sync::watch;
 
 mod activity;
+pub mod analytics;
 pub use activity::*;
 mod bot_settings;
 pub(crate) use bot_settings::BotDemand;
@@ -36,6 +37,11 @@ mod room_commands;
 pub(crate) use room_commands::RoomDispatch;
 pub use room_commands::{ChannelIdentity, ParticipantHistoryDeletion, RoomInvitation};
 mod snapshots;
+mod sticker_commands;
+mod sticker_packs;
+pub use sticker_commands::{CreatedStickerPack, StickerPackKind, StickerPin};
+mod social;
+pub use social::*;
 mod threads;
 mod unread;
 mod writers;
@@ -51,6 +57,7 @@ pub(crate) use remote::{channel_page, history_ops};
 pub(crate) use revisions::ChatScope;
 pub use revisions::{ChatRevision, ChatRevisionSubscription};
 pub use snapshots::*;
+pub use sticker_packs::*;
 pub use threads::*;
 #[cfg(test)]
 pub(crate) use unread::RESERVED;
@@ -241,10 +248,12 @@ fn classify_document(d: p::Document) -> (ChatMessageKind, Option<i64>, Option<St
 fn project(target_key: String, m: p::Message) -> ChatMessage {
     use p::media::Media;
     use ChatMessageKind::*;
+    let summary = engagement::terminal_summary(&m, 0);
     let mut text = m.message;
     let (kind, file_id, sticker_emoji) = match (m.media, m.call_summary) {
         (None, None) => (Text, None, None),
-        (None, Some(_)) => (Call, None, None),
+        (None, Some(_)) if summary.is_some() => (Call, None, None),
+        (None, Some(_)) => (Unknown, None, None),
         (Some(_), Some(_)) => (Unknown, None, None),
         (Some(media), None) => match media.media {
             Some(Media::Photo(v)) => (Photo, Some(v.file_id), None),

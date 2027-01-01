@@ -1,5 +1,6 @@
 //! One-shot chat snapshots. No subscription, history offset, or recovery demand.
 use super::{closed, dialog_title_and_mute, project, read_db, revisions::ChatScope, user_label};
+use crate::group_membership::directory::{Display, LocalCallInvitations, LocalRoomCalls};
 use crate::{
     client::{parse_target_key, target_key_of},
     Client, Storage, TinkleError,
@@ -8,7 +9,8 @@ use prost::Message;
 use std::collections::HashMap;
 use tinkle_sdk_schema::{methods::messagesservice as rpc, proto as p};
 pub use tinkle_sdk_storage::billing_summary::{
-    LocalBillingSummary, LocalPayment, LocalPremiumCoverage, LocalPremiumSource,
+    LocalBillingDetails, LocalBillingSummary, LocalPayment, LocalPremiumCoverage,
+    LocalPremiumSource, LocalSettlement,
 };
 pub use tinkle_sdk_storage::call_lists::{LocalActiveCall, LocalCallHistoryEntry, LocalCallLists};
 pub use tinkle_sdk_storage::daily_tray::{LocalDailyBadge, LocalDailyTray};
@@ -135,6 +137,18 @@ pub enum BoostRoom {
     Channel(i64),
 }
 
+/// Original owner intent, not a statement of current eligibility or room access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoostChange {
+    pub owner_revision: u64,
+    pub destination: Option<BoostRoom>,
+}
+
+pub struct LocalBoostChange {
+    pub revision: i64,
+    pub pending: Option<BoostChange>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalBoostInventory {
     /// Principal-local observation clock, never an assignment precondition.
@@ -146,6 +160,11 @@ impl Client {
     /// Private LAB history and coverage, never billing or fulfillment authority.
     /// A missing owner observation or ledger is unknown, not an empty account.
     pub async fn local_billing_summary(&self) -> Result<LocalBillingSummary, TinkleError> {
+        Ok(self.local_billing_details().await?.summary)
+    }
+
+    /// The same lease and observation revision cover history and settlement times.
+    pub async fn local_billing_details(&self) -> Result<LocalBillingDetails, TinkleError> {
         use tinkle_sdk_schema::methods::paymentsservice::LIST_PAYMENTS;
         let owner = self.chat_owner()?;
         let scope = ChatScope::capture(self, owner, LIST_PAYMENTS)?;
@@ -165,7 +184,7 @@ impl Client {
         let expected = account.clone();
         let summary = self
             .chat_snapshot(owner, LIST_PAYMENTS, move |cache, revision| {
-                cache.db.local_billing_summary(
+                cache.db.local_billing_details(
                     cache.principal,
                     &deployment,
                     &expected,
@@ -265,6 +284,96 @@ impl Client {
         Ok(snapshot)
     }
 
+    async fn group_directory(&self, source: i64) -> Result<(i64, Option<Display>), TinkleError> {
+        let owner = self.chat_owner()?;
+        let method = if source == 0 {
+            tinkle_sdk_schema::methods::callsservice::LIST_GROUP_CALL_INVITATIONS
+        } else {
+            tinkle_sdk_schema::methods::callsservice::LIST_GROUP_CALLS
+        };
+        let scope = ChatScope::capture(self, owner, method)?;
+        let identity = scope.check(self)?;
+        let account = self
+            .local_collection_account(owner)?
+            .ok_or(TinkleError::SecureStore)?;
+        let expected = account.clone();
+        let lease = || {
+            self.session_generation().ok().map(|g| {
+                (
+                    g.call_visibility.group_epoch(),
+                    g.call_visibility.access.pending(),
+                    self.session_state.preference_epoch(&g).map(|s| s.0),
+                )
+            })
+        };
+        let before = lease();
+        let deployment = self.recipient_deployment().await?;
+        let (revision, body) = self
+            .chat_snapshot(owner, method, move |cache, revision| {
+                Ok((
+                    revision,
+                    cache.db.local_group_directory(
+                        cache.principal,
+                        &deployment,
+                        &expected,
+                        source,
+                        revision,
+                    )?,
+                ))
+            })
+            .await?;
+        if scope.check(self)? != identity
+            || self.local_collection_account(owner)?.as_ref() != Some(&account)
+            || before != lease()
+        {
+            return Err(closed());
+        }
+        if before.is_some_and(|v| v.1) {
+            return Ok((revision, None));
+        }
+        Ok((
+            revision,
+            body.map(|b| {
+                Display::decode(b.as_slice())
+                    .map_err(|_| closed())?
+                    .checked(owner, source)
+            })
+            .transpose()?,
+        ))
+    }
+
+    pub async fn local_room_calls(
+        &self,
+        room_id: i64,
+        channel: bool,
+    ) -> Result<LocalRoomCalls, TinkleError> {
+        if room_id <= 0 {
+            return Err(closed());
+        }
+        let (revision, body) = self
+            .group_directory(if channel { -room_id } else { room_id })
+            .await?;
+        Ok(LocalRoomCalls {
+            revision,
+            calls: body
+                .map(|b| {
+                    b.calls
+                        .into_iter()
+                        .map(TryInto::try_into)
+                        .collect::<Result<_, _>>()
+                })
+                .transpose()?,
+        })
+    }
+
+    pub async fn local_call_invitations(&self) -> Result<LocalCallInvitations, TinkleError> {
+        let (revision, body) = self.group_directory(0).await?;
+        Ok(LocalCallInvitations {
+            revision,
+            invitations: body.map(Display::pending).transpose()?,
+        })
+    }
+
     /// Committed collections for this installation, in display order. Neither
     /// a cache miss nor a preview-only pack schedules retrieval or media access.
     pub async fn local_sticker_library(&self) -> Result<LocalStickerLibrary, TinkleError> {
@@ -289,6 +398,49 @@ impl Client {
             return Err(closed());
         }
         Ok(library)
+    }
+
+    /// Read the original retry selection without retrieving inventory or sending.
+    pub async fn local_boost_change(&self) -> Result<LocalBoostChange, TinkleError> {
+        use p::{apply_boosts_request::Assignment, room_query_target::Room};
+        self.chat_snapshot(
+            self.chat_owner()?,
+            tinkle_sdk_schema::methods::boostsservice::GET_MY_BOOSTS,
+            |cache, revision| {
+                let original =
+                    cache
+                        .db
+                        .pending_boost(cache.principal, cache.source, cache.incarnation)?;
+                let pending = original
+                    .map(|(key, bytes)| {
+                        let request = p::ApplyBoostsRequest::decode(bytes.as_slice())
+                            .map_err(|_| StorageError::IntentConflict)?;
+                        if !crate::community::valid_operation_key(&key)
+                            || request.request_id != key
+                            || request.expected_revision == 0
+                            || request.encode_to_vec() != bytes
+                        {
+                            return Err(StorageError::IntentConflict);
+                        }
+                        let destination = match request.assignment {
+                            Some(Assignment::Release(())) => None,
+                            Some(Assignment::Target(target)) => Some(match target.room {
+                                Some(Room::ChatId(id @ 1..)) => BoostRoom::Group(id),
+                                Some(Room::ChannelId(id @ 1..)) => BoostRoom::Channel(id),
+                                _ => return Err(StorageError::IntentConflict),
+                            }),
+                            None => return Err(StorageError::IntentConflict),
+                        };
+                        Ok(BoostChange {
+                            owner_revision: request.expected_revision,
+                            destination,
+                        })
+                    })
+                    .transpose()?;
+                Ok(LocalBoostChange { revision, pending })
+            },
+        )
+        .await
     }
 
     /// Read only committed owner data. Missing and expired slots are unknown
@@ -443,6 +595,7 @@ impl Client {
                 .chat_revision(&p, proof.incarnation(), None)?
                 .ok_or(StorageError::CacheScopeChanged)?;
             let mut cache = Cache {
+                incarnation: proof.incarnation(),
                 pages: super::pagination::PageScope::new(pages, admission, &proof),
                 db: &store,
                 principal: &p,
@@ -468,6 +621,11 @@ impl Client {
                         | tinkle_sdk_schema::methods::boostsservice::GET_BOOST_STATUS
                         | tinkle_sdk_schema::methods::boostsservice::LIST_BOOSTS
                         | tinkle_sdk_schema::methods::stickersservice::GET_INSTALLED_PACKS
+                        | tinkle_sdk_schema::methods::stickersservice::GET_OWNED_PACKS
+                        | tinkle_sdk_schema::methods::stickersservice::GET_ARCHIVED_PACKS
+                        | tinkle_sdk_schema::methods::stickersservice::GET_PACK
+                        | tinkle_sdk_schema::methods::stickersservice::GET_STICKER_ASSETS
+                        | tinkle_sdk_schema::methods::stickersservice::SEARCH_PACKS
                         | tinkle_sdk_schema::methods::callsservice::LIST_CALL_HISTORY
                         | tinkle_sdk_schema::methods::socialservice::LIST_DAILY_FEED
                         | tinkle_sdk_schema::methods::paymentsservice::LIST_PAYMENTS
@@ -488,6 +646,7 @@ impl Client {
 }
 
 pub(super) struct Cache<'a> {
+    incarnation: u64,
     pub(super) pages: super::pagination::PageScope<'a>,
     pub(super) db: &'a Storage,
     pub(super) principal: &'a str,

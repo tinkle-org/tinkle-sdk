@@ -9,6 +9,8 @@ pub(crate) mod display;
 pub mod refund;
 pub mod submission;
 pub(crate) mod validation;
+mod workflow;
+pub use workflow::*;
 
 fn exact(name: &str, bytes: &[u8]) -> Result<(), DecisionError> {
     crate::service_catalog::mutation_response::exact_fields(name, bytes)

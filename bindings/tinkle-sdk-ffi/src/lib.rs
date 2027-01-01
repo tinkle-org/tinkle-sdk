@@ -22,7 +22,9 @@ uniffi::setup_scaffolding!();
 
 mod account;
 mod account_revisions;
+mod analytics;
 pub use account_revisions::*;
+pub use analytics::*;
 mod directory;
 mod identity;
 mod preferences;
@@ -30,6 +32,7 @@ pub use directory::*;
 pub use identity::*;
 pub use preferences::*;
 pub mod billing;
+pub mod call_media;
 mod community;
 pub mod contact_reads;
 mod direct_calls;
@@ -40,6 +43,7 @@ pub use direct_calls::{
     DirectSignalLane,
 };
 mod cloud_config;
+mod help;
 pub use cloud_config::CloudConfigSummary;
 mod actions;
 mod thumbnails;
@@ -62,6 +66,7 @@ pub use photo_replacement::{
     StickerAssetKind, VisualActionCommand, VisualActionSummary,
 };
 pub mod publications;
+mod social;
 pub use publications::PublicationAudience;
 pub mod recent_reactions;
 mod schedules;

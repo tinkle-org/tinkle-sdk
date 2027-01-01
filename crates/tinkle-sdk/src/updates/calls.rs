@@ -10,10 +10,13 @@ use tinkle_sdk_storage::updates::calls::{Fact, Resource, Scope};
 #[path = "calls_validation.rs"]
 mod validation;
 use validation::*;
+#[path = "calls/groups.rs"]
+mod groups;
 #[path = "calls/lists.rs"]
 mod lists;
 #[path = "calls/pages.rs"]
 mod pages;
+pub(in crate::client::cloud) use groups::GroupSweep;
 pub(in crate::client::cloud) use lists::CallListSweep;
 
 fn scope(change: &Change) -> Option<Scope> {
@@ -442,6 +445,9 @@ impl Requests {
         }
         let mut terminal_ids = None;
         if self.history {
+            // Rebuild planning reserves ten reads for history. Only this
+            // final collection may use the additional 21 continuation reads.
+            reader.remaining += 21;
             let request = p::ListCallHistoryRequest {
                 page_size: Some(100),
                 page_token: None,
@@ -478,7 +484,7 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    // At most 32 replies of 16 KiB each. An unfinished collection fails the page.
+    // Each reply is capped independently. An unfinished collection fails the page.
     async fn read<M: Message + Default>(
         &mut self,
         method: &'static str,

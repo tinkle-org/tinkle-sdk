@@ -4,12 +4,12 @@ use super::*;
 use crate::call_updates::Watch;
 
 #[derive(Default)]
-struct Traversal {
+pub(super) struct Traversal {
     tokens: BTreeSet<String>,
 }
 
 impl Traversal {
-    fn complete(&mut self, count: usize, next: &str) -> Result<bool, TinkleError> {
+    pub(super) fn complete(&mut self, count: usize, next: &str) -> Result<bool, TinkleError> {
         if count > 100 || count == 0 && (!next.is_empty() || !self.tokens.is_empty()) {
             return Err(invalid());
         }

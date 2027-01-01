@@ -138,7 +138,20 @@ async fn cached_body_kinds_keep_identity_and_acceptance_order() {
         question: "Question?".into(),
         ..Default::default()
     }));
-    let call = Some(p::CallMessageSummary::default());
+    let call = Some(p::CallMessageSummary {
+        call: Some(p::CallReference {
+            kind: Some(p::call_reference::Kind::GroupCallId(17)),
+        }),
+        media_kind: 2,
+        ended: Some(p::CallEnded {
+            reason: p::CallEndReason::Completed as i32,
+            ended_at: Some(prost_types::Timestamp {
+                seconds: 123,
+                nanos: 0,
+            }),
+            duration_seconds: Some(0),
+        }),
+    });
     // A future length-delimited oneof arm (tag 6) decodes as a present Media with no known arm.
     let future_media = Some(p::Media::decode(&[0x32, 0x00][..]).unwrap());
     let cases = [
@@ -165,6 +178,12 @@ async fn cached_body_kinds_keep_identity_and_acceptance_order() {
             None,
         ),
         (None, call, K::Call, None),
+        (
+            None,
+            Some(p::CallMessageSummary::default()),
+            K::Unknown,
+            None,
+        ),
         (future_media, None, K::Unknown, None),
         (Some(p::Media::default()), call, K::Unknown, None),
         (photo(19), call, K::Unknown, None),
@@ -205,6 +224,16 @@ async fn cached_body_kinds_keep_identity_and_acceptance_order() {
             (ROOM, i64::MAX - index as i64 - 1, 2, Some(7))
         );
         assert_eq!((m.kind, m.file_id), (kind, file));
+        if kind == K::Call {
+            let summary = chat
+                .local_call_summary(m.message_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(summary.group && summary.video);
+            assert_eq!(summary.duration_seconds, Some(0));
+            assert_eq!(summary.ended_at_millis, 123_000);
+        }
         assert_eq!(
             m.sticker_emoji.as_deref(),
             (kind == K::Sticker).then_some("🎈")

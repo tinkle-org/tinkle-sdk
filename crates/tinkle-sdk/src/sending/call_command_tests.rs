@@ -506,7 +506,11 @@ fn configuration() -> Vec<u8> {
         profiles: vec![1],
         media_kinds: vec![1, 2],
         max_signal_bytes: 1024,
-        ..Default::default()
+        max_pending_signals: 256,
+        max_active_calls: 1,
+        signal_ttl_seconds: 120,
+        ringing_timeout_seconds: 60,
+        connecting_timeout_seconds: 60,
     }
     .encode_to_vec()
 }
@@ -674,6 +678,103 @@ async fn snapshot(calls: &mut Calls, work: &mut (impl std::future::Future + Unpi
         p::GetCallResponse { call: Some(call) }.encode_to_vec(),
     )
     .await;
+}
+
+#[tokio::test]
+async fn interrupted_answer_never_accepts_after_drop_or_claims_a_sibling_win() {
+    for phase in 0..4 {
+        let (client, host, mut calls) =
+            connected(Some(Arc::new(crate::Storage::open_in_memory().unwrap()))).await;
+        let cmd = client.direct_commands(42).await.unwrap();
+        let mut work = Box::pin(cmd.answer(17));
+        snapshot(&mut calls, &mut work, ringing()).await;
+        let (_, config) = take(&mut calls, &mut work, c::GET_CALL_CONFIGURATION).await;
+        if phase == 0 {
+            drop(work);
+            let _ = config.send(Outcome::Payload(configuration()));
+            assert_eq!(cmd.selected().await.unwrap(), None);
+            assert!(calls.is_empty());
+            client.close().await;
+            host.close().await;
+            continue;
+        }
+        config.send(Outcome::Payload(configuration())).unwrap();
+        let (_, ack) = take(&mut calls, &mut work, c::ACKNOWLEDGE_INCOMING_CALL).await;
+        if phase == 1 {
+            drop(work);
+            let _ = ack.send(Outcome::Payload(vec![]));
+            assert_eq!(cmd.selected().await.unwrap(), None);
+            assert!(calls.is_empty());
+            client.close().await;
+            host.close().await;
+            continue;
+        }
+        assert_eq!(cmd.selected().await.unwrap(), None);
+        ack.send(Outcome::Payload(vec![])).unwrap();
+        let (_, accept) = take(&mut calls, &mut work, c::ACCEPT_CALL).await;
+        assert_eq!(cmd.selected().await.unwrap(), Some(17));
+        if phase == 2 {
+            accept.send(refusal(crate::ErrorCode::Aborted)).unwrap();
+            snapshot(&mut calls, &mut work, active()).await;
+            assert!(work.await.is_err());
+            assert_eq!(cmd.selected().await.unwrap(), None);
+        } else {
+            accept.send(Outcome::Payload(vec![255])).unwrap();
+            snapshot(&mut calls, &mut work, active()).await;
+            endpoint_read(&mut calls, &mut work, connection(4)).await;
+            work.await.unwrap();
+            assert_eq!(cmd.selected().await.unwrap(), Some(17));
+        }
+        assert!(calls.is_empty());
+        client.close().await;
+        host.close().await;
+    }
+}
+
+#[tokio::test]
+async fn interrupted_decline_survives_socket_and_store_replacement_without_redispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("selection.sqlite");
+    let open = || Arc::new(crate::Storage::open(path.to_str().unwrap()).unwrap());
+    {
+        let (client, host, mut calls) = connected(Some(open())).await;
+        let cmd = client.direct_commands(42).await.unwrap();
+        cmd.select(17).await.unwrap();
+        let mut work = Box::pin(cmd.finish(17, Terminal::Decline, None));
+        snapshot(&mut calls, &mut work, ringing()).await;
+        let (_, held) = take(&mut calls, &mut work, c::DECLINE_CALL).await;
+        host.suspend();
+        drop(work);
+        drop(held);
+        client.close().await;
+        host.close().await;
+    }
+    let (client, host, mut calls) = connected(Some(open())).await;
+    let cmd = client.direct_commands(42).await.unwrap();
+    for row in [
+        ringing(),
+        p::Call {
+            revision: 1,
+            ..ended()
+        },
+        p::Call {
+            caller_id: 74,
+            ..ended()
+        },
+    ] {
+        let mut work = Box::pin(cmd.finish(17, Terminal::Decline, None));
+        snapshot(&mut calls, &mut work, row).await;
+        assert!(tokio::time::timeout(WAIT, work).await.unwrap().is_err());
+        assert!(calls.is_empty());
+        assert_eq!(cmd.selected().await.unwrap(), Some(17));
+    }
+    let mut work = Box::pin(cmd.finish(17, Terminal::Decline, None));
+    snapshot(&mut calls, &mut work, ended()).await;
+    assert_eq!(work.await.unwrap(), ended());
+    assert_eq!(cmd.selected().await.unwrap(), None);
+    assert!(calls.is_empty());
+    client.close().await;
+    host.close().await;
 }
 
 #[tokio::test]
@@ -1068,6 +1169,15 @@ async fn install_lane(
     calls: &mut Calls,
     generation: u64,
 ) -> direct_calls::signals::Lane {
+    install_connection(client, calls, connection(generation)).await
+}
+
+async fn install_connection(
+    client: &Client,
+    calls: &mut Calls,
+    current: p::CallConnection,
+) -> direct_calls::signals::Lane {
+    let generation = current.session.as_ref().unwrap().generation;
     let cmd = client.direct_commands(42).await.unwrap();
     cmd.select(17).await.unwrap();
     let mut work = Box::pin(cmd.prepare_lane(17, Some(session(generation - 1)), true));
@@ -1078,10 +1188,10 @@ async fn install_lane(
         &mut work,
         c::RESTART_CALL_CONNECTION,
         &wire::message(1, session(generation - 1).encode_to_vec()),
-        wire::message(1, connection(generation).encode_to_vec()),
+        wire::message(1, current.encode_to_vec()),
     )
     .await;
-    endpoint_read(calls, &mut work, connection(generation)).await;
+    endpoint_read(calls, &mut work, current).await;
     step(
         calls,
         &mut work,
@@ -1095,6 +1205,171 @@ async fn install_lane(
         .unwrap()
         .unwrap()
         .unwrap()
+}
+
+#[tokio::test]
+async fn native_peer_claim_deadline_and_live_relay_expiry_are_independent() {
+    use crate::call_media::MediaCall;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let call = MediaCall::Direct { id: 17 };
+    for claimed in [false, true] {
+        let (client, host, mut calls) =
+            connected(Some(Arc::new(crate::Storage::open_in_memory().unwrap()))).await;
+        let mut granted = connection(3);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        granted.ice_servers[0].expires_at.as_mut().unwrap().seconds = now.as_secs() as i64 + 120;
+        let lane = install_connection(&client, &mut calls, granted).await;
+        let ticket = lane.media_ticket();
+        tokio::time::pause();
+        if claimed {
+            ticket.claim(&client, 42, call).unwrap();
+        }
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(lane.check().is_ok());
+        assert_eq!(ticket.current(), claimed);
+        assert!(ticket.claim(&client, 42, call).is_err());
+        if claimed {
+            let mut stop = Box::pin(ticket.revoked());
+            assert!(futures_util::poll!(&mut stop).is_pending());
+            tokio::time::advance(Duration::from_secs(60)).await;
+            tokio::time::timeout(WAIT, stop).await.unwrap();
+            assert!(!ticket.current());
+        }
+        tokio::time::resume();
+        assert!(calls.is_empty());
+        client.close().await;
+        host.close().await;
+    }
+}
+
+#[tokio::test]
+async fn endpoint_notices_are_private_coalesced_and_never_replayed() {
+    use crate::call_media::MediaCall;
+    use p::update::Change;
+    let (client, host, mut calls) =
+        connected(Some(Arc::new(crate::Storage::open_in_memory().unwrap()))).await;
+    let direct = MediaCall::Direct { id: 17 };
+    assert!(client.subscribe_call_effects(42, direct).await.is_err());
+    let lane = install_lane(&client, &mut calls, 3).await.attach().unwrap();
+    assert!(client.subscribe_call_effects(43, direct).await.is_err());
+    assert!(client
+        .subscribe_call_effects(42, MediaCall::Group { id: 17 })
+        .await
+        .is_err());
+    let first = client.subscribe_call_effects(42, direct).await.unwrap();
+    let second = client.subscribe_call_effects(42, direct).await.unwrap();
+    let socket = client.session_generation().unwrap();
+    let mgr = client.live_mgr().await.unwrap();
+    let inbox = mgr.calls.as_ref().unwrap();
+    let signal = |call_id, generation| p::Update {
+        change: Some(Change::CallSignalsAvailable(p::CallSignalsAvailable {
+            call_id,
+            generation,
+        })),
+    };
+    let receive =
+        |items: &[p::Update]| inbox.apply(items, client.reconcile_epoch(), socket.source_revision);
+    let mut waiting = Box::pin(first.next());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert!(first.next().await.is_err());
+    socket.call_visibility.observe(&[signal(17, 3)]);
+    receive(&[signal(18, 3), signal(17, 2), signal(17, 9)]);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    receive(&[signal(17, 3), signal(17, 3)]);
+    let change = tokio::time::timeout(WAIT, waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(change.signals && !change.status && !change.roster && !change.presentations);
+    first.stop();
+    assert!(first.next().await.unwrap().is_none());
+    assert!(second.next().await.unwrap().unwrap().signals);
+    let mut more = Box::pin(second.next());
+    assert!(futures_util::poll!(&mut more).is_pending());
+    let refresh = |generation| p::Update {
+        change: Some(Change::CallConnectionRefreshRequired(
+            p::CallConnectionRefreshRequired {
+                call_id: 17,
+                generation,
+            },
+        )),
+    };
+    receive(&[refresh(2), refresh(3)]);
+    assert!(futures_util::poll!(&mut more).is_pending());
+    assert!(lane.check().is_ok());
+    receive(&[refresh(4)]);
+    let change = tokio::time::timeout(WAIT, more)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(change.status && !change.signals && !change.roster && !change.presentations);
+    assert!(lane.check().is_err());
+    let mut more = Box::pin(second.next());
+    lane.close();
+    receive(&[signal(17, 3), refresh(5)]);
+    assert!(futures_util::poll!(&mut more).is_pending());
+    second.stop();
+    assert!(more.await.unwrap().is_none());
+    assert!(calls.is_empty());
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn native_peer_tickets_bind_one_engine_to_the_issuing_client_and_endpoint() {
+    use crate::call_media::MediaCall;
+    let direct = MediaCall::Direct { id: 17 };
+    let (client, host, mut calls) =
+        connected(Some(Arc::new(crate::Storage::open_in_memory().unwrap()))).await;
+    let (other, different, _) =
+        connected(Some(Arc::new(crate::Storage::open_in_memory().unwrap()))).await;
+    let lane = install_lane(&client, &mut calls, 3).await;
+    let ticket = lane.media_ticket();
+    assert!(!ticket.current());
+    assert!(ticket.claim(&other, 42, direct).is_err());
+    assert!(ticket.claim(&client, 43, direct).is_err());
+    assert!(ticket
+        .claim(&client, 42, MediaCall::Group { id: 17 })
+        .is_err());
+    assert!(ticket
+        .claim(&client, 42, MediaCall::Direct { id: 18 })
+        .is_err());
+    let grant = ticket.claim(&client, 42, direct).unwrap();
+    assert_eq!((grant.generation, grant.relays.len()), (3, 1));
+    assert!(ticket.current() && lane.media_ticket().claim(&client, 42, direct).is_err());
+    let mut revoked = Box::pin(ticket.revoked());
+    assert!(futures_util::poll!(&mut revoked).is_pending());
+    let g = client.session_generation().unwrap();
+    g.call_visibility
+        .revoke(p::call_reference::Kind::GroupCallId(17));
+    assert!(ticket.current());
+    client
+        .direct_commands(42)
+        .await
+        .unwrap()
+        .release(17)
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, revoked).await.unwrap();
+    assert!(!ticket.current());
+    let replacement = install_lane(&client, &mut calls, 6).await;
+    let next = replacement.media_ticket();
+    next.claim(&client, 42, direct).unwrap();
+    lane.close();
+    assert!(next.current());
+    g.call_visibility.observe(&[p::Update {
+        change: Some(p::update::Change::CallChanged(p::CallChanged {
+            call: Some(ended()),
+        })),
+    }]);
+    tokio::time::timeout(WAIT, next.revoked()).await.unwrap();
+    assert!(!next.current() && calls.is_empty());
+    client.close().await;
+    host.close().await;
+    other.close().await;
+    different.close().await;
 }
 
 #[tokio::test]
@@ -1295,6 +1570,8 @@ async fn successful_restart_requires_the_issued_endpoint_on_private_readback() {
     wrong_session.session.as_mut().unwrap().session_id = "another endpoint".into();
     for current in [connection(4), wrong_session, connection(7), connection(6)] {
         let cmd = client.direct_commands(42).await.unwrap();
+        // Each readback is an independent restart, not a retry of a prior CAS.
+        cmd.release(17).await.unwrap();
         cmd.select(17).await.unwrap();
         let mut work = Box::pin(cmd.prepare_lane(17, Some(session(3)), true));
         snapshot(&mut calls, &mut work, active()).await;
@@ -1471,7 +1748,125 @@ async fn dropping_a_dispatched_restart_does_not_rearm_the_old_lane() {
     assert!(lane.check().is_err());
     assert!(lane.report_media(1, false, false).await.is_err());
     assert!(lane.report_connection(1, 1).await.is_err());
+    let mut stale = Box::pin(
+        client
+            .direct_commands(42)
+            .await
+            .unwrap()
+            .prepare_lane(17, None, false),
+    );
+    snapshot(&mut calls, &mut stale, active()).await;
+    endpoint_read(&mut calls, &mut stale, connection(3)).await;
+    assert!(tokio::time::timeout(WAIT, stale).await.unwrap().is_err());
     assert!(calls.is_empty());
+    let mut recovery = Box::pin(
+        client
+            .direct_commands(42)
+            .await
+            .unwrap()
+            .prepare_lane(17, None, false),
+    );
+    snapshot(&mut calls, &mut recovery, active()).await;
+    endpoint_read(&mut calls, &mut recovery, connection(6)).await;
+    step(
+        &mut calls,
+        &mut recovery,
+        c::GET_CALL_CONFIGURATION,
+        &[],
+        configuration(),
+    )
+    .await;
+    let winner = recovery.await.unwrap().unwrap();
+    assert_eq!(winner.previous(42, 17).unwrap(), session(6));
+    let visibility = &client.session_generation().unwrap().call_visibility;
+    let refresh = |generation| p::Update {
+        change: Some(p::update::Change::CallConnectionRefreshRequired(
+            p::CallConnectionRefreshRequired {
+                call_id: 17,
+                generation,
+            },
+        )),
+    };
+    visibility.observe(&[refresh(5), refresh(6)]);
+    assert!(winner.check().is_ok());
+    visibility.observe(&[refresh(7)]);
+    assert!(winner.check().is_err());
+    assert!(winner.observe_connection(2).await.is_err());
+    assert!(calls.is_empty());
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn reconnect_pulls_the_new_private_prefix_without_a_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("selection.sqlite");
+    let open = || Arc::new(crate::Storage::open(path.to_str().unwrap()).unwrap());
+    let (client, host, mut calls) = connected(Some(open())).await;
+    let lane = install_lane(&client, &mut calls, 3).await;
+    host.suspend();
+    client.close().await;
+    host.close().await;
+    assert!(lane.next().await.is_err());
+    let (client, host, mut calls) = connected(Some(open())).await;
+    let cmd = client.direct_commands(42).await.unwrap();
+    assert_eq!(cmd.selected().await.unwrap(), Some(17));
+    let mut prepare = Box::pin(cmd.prepare_lane(17, None, false));
+    snapshot(&mut calls, &mut prepare, active()).await;
+    endpoint_read(&mut calls, &mut prepare, connection(3)).await;
+    let (request, receipt, _) = command(c::RESTART_CALL_CONNECTION);
+    step(
+        &mut calls,
+        &mut prepare,
+        c::RESTART_CALL_CONNECTION,
+        &request,
+        receipt,
+    )
+    .await;
+    endpoint_read(&mut calls, &mut prepare, connection(6)).await;
+    step(
+        &mut calls,
+        &mut prepare,
+        c::GET_CALL_CONFIGURATION,
+        &[],
+        configuration(),
+    )
+    .await;
+    let winner = prepare.await.unwrap().unwrap();
+    let mut next = Box::pin(winner.next());
+    let (bytes, reply) = take(&mut calls, &mut next, c::LIST_CALL_SIGNALS).await;
+    assert_eq!(
+        p::ListCallSignalsRequest::decode(bytes.as_slice())
+            .unwrap()
+            .session,
+        Some(session(6))
+    );
+    reply
+        .send(Outcome::Payload(
+            p::ListCallSignalsResponse {
+                acknowledged_through: 0,
+                signals: vec![p::CallSignal {
+                    position: 1,
+                    session: Some(session(6)),
+                    expires_at: Some(prost_types::Timestamp {
+                        seconds: 4_102_444_800,
+                        nanos: 0,
+                    }),
+                    payload: Some(p::CallSignalPayload {
+                        kind: Some(p::call_signal_payload::Kind::Offer("fixture".into())),
+                    }),
+                }],
+            }
+            .encode_to_vec(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        next.await.unwrap(),
+        direct_calls::signals::Effect::Apply { position: 1, .. }
+    ));
+    assert!(calls.is_empty());
+    winner.close();
+    assert!(winner.accepted(1).await.is_err());
     client.close().await;
     host.close().await;
 }

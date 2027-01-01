@@ -5,7 +5,7 @@ use crate::service_catalog::mutation_response::exact_fields;
 use tinkle_sdk_schema::methods::socialservice as rpc;
 use tinkle_sdk_storage::daily_tray::LocalDailyBadge;
 
-fn now() -> Result<i64, TinkleError> {
+pub(super) fn now() -> Result<i64, TinkleError> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| invalid())?
@@ -39,6 +39,7 @@ struct Feed<'a> {
     owner: i64,
     revision: u64,
     remaining: usize,
+    deadlines: std::collections::HashMap<i64, prost_types::Timestamp>,
 }
 
 impl Feed<'_> {
@@ -89,6 +90,8 @@ impl Feed<'_> {
                 if !authors.insert(value.user_id) {
                     return Err(invalid());
                 }
+                self.deadlines
+                    .insert(value.user_id, row.next_expiry_at.ok_or_else(invalid)?);
                 rows.push(value);
             }
             let Some(next) = page.next_page_token else {
@@ -121,6 +124,7 @@ impl Feed<'_> {
                 let value = badge(&current)?;
                 if source.user_id != value.user_id
                     || source.expires_at_millis != value.expires_at_millis
+                    || self.deadlines.get(&source.user_id) != current.next_expiry_at.as_ref()
                 {
                     return Err(invalid());
                 }
@@ -134,6 +138,7 @@ impl Feed<'_> {
 #[derive(Default)]
 pub(in crate::client::cloud) struct DailySweep {
     loaded: bool,
+    unsupported: HashSet<&'static str>,
     expires: Option<i64>,
     retry: Option<Instant>,
 }
@@ -202,10 +207,29 @@ impl DailySweep {
             client,
             owner,
             revision,
+            deadlines: Default::default(),
             remaining: 256 * 1024,
         };
-        let result = timeout(PAGE_TIME, reader.collect()).await;
-        let rows = match result {
+        let result = timeout(
+            PAGE_TIME,
+            Box::pin(async {
+                let rows = reader.collect().await?;
+                let lists = Some(
+                    super::publications::social::refresh(
+                        client,
+                        pass,
+                        revision,
+                        &rows,
+                        &reader.deadlines,
+                        &mut self.unsupported,
+                    )
+                    .await?,
+                );
+                Ok::<_, TinkleError>((rows, lists))
+            }),
+        )
+        .await;
+        let (rows, lists) = match result {
             Ok(Ok(rows)) => rows,
             failure => {
                 self.retry = Some(Instant::now() + RETRY);
@@ -241,10 +265,11 @@ impl DailySweep {
         let (live, _waiter) = tokio::sync::oneshot::channel::<()>();
         client
             .cloud_db(move |db| {
-                scope.commit_and_publish(
+                scope.commit_publications(
                     db,
                     session,
                     &rows,
+                    lists,
                     || {
                         !live.is_closed()
                             && socket.daily_revision.load(Ordering::SeqCst) == revision

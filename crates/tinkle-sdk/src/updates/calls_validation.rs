@@ -406,7 +406,7 @@ pub(super) fn group_shares(
 
 pub(super) fn history(rows: p::ListCallHistoryResponse, owner: i64) -> Result<Fact, TinkleError> {
     if rows.next_page_token.is_some()
-        || rows.entries.len() > 1000
+        || rows.entries.len() > 3100
         || rows.entries.iter().any(|row| {
             row.ended
                 .is_none_or(|end| p::CallEndReason::try_from(end.reason).is_err())

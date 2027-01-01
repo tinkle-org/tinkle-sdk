@@ -7,6 +7,15 @@ use StorageError::IntentConflict;
 #[path = "stickers/clocks.rs"]
 mod clocks;
 pub(super) use clocks::migrate as migrate_clocks;
+#[path = "stickers/collections.rs"]
+mod collections;
+pub use collections::{
+    LocalStickerPackPreview, StickerCollectionRead, StickerPackCollection, StickerPackRows,
+    StickerPackSearch, StickerPackWindow, StickerSearchRows, StickerSearchWindow,
+};
+#[path = "stickers/details.rs"]
+mod details;
+pub use details::{LocalOwnedSticker, StickerPackDetails};
 #[path = "stickers/discovery.rs"]
 mod discovery;
 #[path = "stickers/snapshot.rs"]
@@ -70,6 +79,15 @@ CREATE TRIGGER IF NOT EXISTS sticker_pack_eviction_v1 AFTER DELETE ON sticker_pa
         AND pack_id=OLD.pack_id;
 END;";
 
+/// Upgrade an existing catalog or install one with the first accepted disclosure.
+pub(super) fn install(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(collections::SCHEMA)?;
+    tx.execute_batch(snapshot::MEDIA)?;
+    tx.execute_batch(discovery::SCHEMA)?;
+    clocks::install(tx)
+}
+
 /// A page's typed disclosures. None for a list means no read, not an empty list.
 pub struct StickerRefresh {
     pass: Pass,
@@ -88,6 +106,10 @@ pub struct StickerRefresh {
     pub recent: Option<Vec<p::StickerView>>,
     /// Complete favorites in response order.
     pub favorite: Option<Vec<p::StickerView>>,
+    /// A completed independent traversal or withdrawal, never a partial network page.
+    pub collection: Option<StickerCollectionRead>,
+    /// An exact short-name result can retire a previous mapping, not the old pack itself.
+    pub lookup: Option<(String, Option<i64>)>,
 }
 
 /// One bounded discovery turn. A missing detail is never filled from covers.
@@ -95,6 +117,7 @@ pub enum StickerDiscovery {
     Collections,
     Pack(i64, u64),
     Exact(Vec<p::AssetReference>),
+    Heads(Vec<i64>),
     Complete,
 }
 
@@ -156,6 +179,8 @@ impl Position {
             assets: Vec::new(),
             recent: None,
             favorite: None,
+            collection: None,
+            lookup: None,
         })
     }
 
@@ -232,6 +257,12 @@ impl StickerRefresh {
             )?;
         }
         discovery::forget(&tx, p, &self.deployment)?;
+        if tx.table_exists(None, "sticker_head_recheck_v1")? {
+            tx.execute(
+                "DELETE FROM sticker_head_recheck_v1 WHERE principal=? AND deployment=?",
+                (p, &self.deployment),
+            )?;
+        }
         if !current() {
             return Err(StorageError::CacheScopeChanged);
         }
@@ -254,6 +285,11 @@ impl StickerRefresh {
             .chain(self.assets.iter().filter_map(|x| x.2.as_ref()))
             .chain(members.flat_map(|v| &v.stickers))
             .chain(covers.flat_map(|v| &v.covers))
+            .chain(
+                self.collection
+                    .iter()
+                    .flat_map(StickerCollectionRead::covers),
+            )
     }
 
     pub(super) fn commit(&self, tx: &Transaction<'_>, pos: &Position) -> Result<(), StorageError> {
@@ -273,10 +309,7 @@ impl StickerRefresh {
         {
             return Err(IntentConflict);
         }
-        tx.execute_batch(SCHEMA)?;
-        tx.execute_batch(snapshot::MEDIA)?;
-        tx.execute_batch(discovery::SCHEMA)?;
-        clocks::install(tx)?;
+        install(tx)?;
         if snapshot::serial(tx, p, d, self.account.as_deref())? != self.serial {
             return Err(StorageError::CacheScopeChanged);
         }
@@ -299,7 +332,24 @@ impl StickerRefresh {
             clocks::observe(tx, self, &database, item)?;
             snapshot::merge(tx, p, d, item)?;
         }
+        if let Some((name, result)) = &self.lookup {
+            if !result.is_none_or(|id| {
+                self.packs.iter().any(|(found, detail)| {
+                    id == *found
+                        && detail
+                            .as_ref()
+                            .is_some_and(|pack| pack.short_name.eq_ignore_ascii_case(name))
+                })
+            }) {
+                return Err(IntentConflict);
+            }
+            details::withdraw_alias(tx, p, d, name, *result)?;
+        }
         if let Some(installed) = &self.installed {
+            tx.execute(
+                "DELETE FROM sticker_collections_v1 WHERE principal=? AND deployment=? AND collection='search'",
+                (p,d),
+            )?;
             tx.execute(
                 "UPDATE sticker_packs_v1 SET ordinal=NULL,installed=0 WHERE principal=? AND deployment=?",
                 (p, d),
@@ -312,17 +362,9 @@ impl StickerRefresh {
                 }
                 self.pack(tx, v, Some(ordinal), true, None)?;
             }
-            tx.execute(
-                "DELETE FROM sticker_packs_v1 WHERE principal=? AND deployment=?
-                 AND ordinal IS NULL AND detail=0",
-                (p, d),
-            )?;
-            tx.execute(
-                "DELETE FROM sticker_items_v1 WHERE principal=?1 AND deployment=?2 AND lane='cover'
-                 AND pack_id IN (SELECT pack_id FROM sticker_packs_v1 WHERE principal=?1
-                 AND deployment=?2 AND installed=0)",
-                (p, d),
-            )?;
+        }
+        if let Some(list) = &self.collection {
+            list.replace(tx, self)?;
         }
         for (id, detail) in &self.packs {
             discovery::finish_pack(tx, self, *id, detail.as_ref())?;
@@ -422,8 +464,15 @@ impl StickerRefresh {
             }
             if let Some(version) = version {
                 discovery::finish_asset(tx, self, *id, version)?;
+            } else {
+                tx.execute(
+                    "DELETE FROM sticker_head_recheck_v1 WHERE principal=? AND deployment=?
+                    AND account=? AND database_id=? AND asset_id=?",
+                    params![p, d, self.account, database, id],
+                )?;
             }
         }
+        collections::prune(tx, p, d)?;
         if tx.execute(
             "UPDATE sticker_lists_v1 SET installed=installed OR ?, recent=recent OR ?,
              favorite=favorite OR ? WHERE principal=? AND deployment=?",
@@ -513,11 +562,10 @@ impl StickerRefresh {
         {
             return Err(IntentConflict);
         }
-        if !same || !installed {
+        if !same {
             tx.execute(
-                "DELETE FROM sticker_items_v1 WHERE principal=? AND deployment=? AND pack_id=?
-                 AND (? OR lane='cover')",
-                (p, d, v.id, !same),
+                "DELETE FROM sticker_items_v1 WHERE principal=? AND deployment=? AND pack_id=?",
+                (p, d, v.id),
             )?;
         }
         let (lane, items) = match members {

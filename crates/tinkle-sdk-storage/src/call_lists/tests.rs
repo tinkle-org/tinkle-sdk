@@ -4,6 +4,86 @@ use crate::{cloud::Pass, updates::Transition};
 
 mod highwater;
 
+#[test]
+fn room_directory_upgrade_keeps_other_observations_and_rejects_missing_floors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calls.sqlite");
+    let open = || Storage::open(path.to_str().unwrap());
+    let db = open().unwrap();
+    scope(&db)
+        .commit_observed(&db, Some(&[history(false, 17)]), None, || true)
+        .unwrap();
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER group_directory_revision_v1;
+         DROP TRIGGER group_directory_room_v1;
+         DROP TRIGGER group_directory_cut_v1;
+         DROP TRIGGER group_directory_reset_v1;
+         DROP TABLE group_directory_ids_v1;
+         DROP TABLE group_directory_v1;
+         DROP TABLE group_display_floor_v1;
+         DELETE FROM meta WHERE key='group_directory_v1';
+         UPDATE meta SET value='16' WHERE key='schema_version';",
+        )
+        .unwrap();
+    drop(db);
+    let upgraded = open().unwrap();
+    assert_eq!(read(&upgraded, None).history.unwrap(), [history(false, 17)]);
+    upgraded
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TABLE group_display_floor_v1")
+        .unwrap();
+    drop(upgraded);
+    assert!(open().is_err());
+}
+
+#[test]
+fn private_group_directory_is_fenced_across_expiry_reopen_and_withdrawal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calls.sqlite");
+    let open = || Storage::open(path.to_str().unwrap()).unwrap();
+    let db = open();
+    let read = |db: &Storage| {
+        let revision = db.chat_revision(P, 0, None).unwrap().unwrap();
+        db.local_group_directory(P, D, A, 0, revision).unwrap()
+    };
+    let collection = |revision| groups::Collection {
+        revision,
+        digest: [1; 32],
+        body: vec![1, 2],
+        expires: now().unwrap() + 60_000,
+        facts: vec![],
+    };
+    let first = scope(&db).directory(&db, 0).unwrap();
+    let held = scope(&db).directory(&db, 0).unwrap();
+    assert!(first.replace(&db, Some(collection(1)), || false).is_err());
+    assert!(read(&db).is_none());
+    first
+        .replace(&db, Some(collection(u64::MAX)), || true)
+        .unwrap();
+    assert!(held.replace(&db, Some(collection(1)), || true).is_err());
+    assert_eq!(read(&db), Some(vec![1, 2]));
+    drop(db);
+    let db = open();
+    assert_eq!(read(&db), Some(vec![1, 2]));
+    let fresh = scope(&db).directory(&db, 0).unwrap();
+    assert!(fresh.replace(&db, Some(collection(1)), || true).is_err());
+    db.lock()
+        .unwrap()
+        .execute("UPDATE group_directory_v1 SET expires=1", [])
+        .unwrap();
+    assert!(read(&db).is_none());
+    let ticket = scope(&db).directory(&db, 0).unwrap();
+    let access = crate::updates::calls::LiveAccess::default();
+    access.flush(&db, P, D, 0, || true).unwrap();
+    assert!(ticket
+        .replace(&db, Some(collection(u64::MAX)), || true)
+        .is_err());
+    assert!(read(&db).is_none());
+}
+
 const P: &str = "user:42";
 const D: &str = "deployment";
 const A: &str = "digest";
@@ -88,6 +168,54 @@ impl CallListScope {
             current,
         )
     }
+}
+
+#[test]
+fn legacy_count_upgrade_retains_rows_and_deletion_floors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upgrade");
+    let open = || Storage::open(path.to_str().unwrap()).unwrap();
+    let db = open();
+    let rows = [history(false, 1), history(true, 1)];
+    scope(&db).commit(&db, Some(&rows), None, || true).unwrap();
+    scope(&db).remove(&db, &[(true, 1)], || true).unwrap();
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE call_lists_v1 DROP COLUMN history_extra;
+             UPDATE meta SET value='16' WHERE key='schema_version';",
+        )
+        .unwrap();
+    drop(db);
+    let db = open();
+    assert_eq!(read(&db, None).history.unwrap(), rows[..1]);
+    scope(&db).commit(&db, Some(&rows), None, || true).unwrap();
+    assert_eq!(read(&db, None).history.unwrap(), rows[..1]);
+}
+
+#[test]
+fn overlapping_withdrawal_only_floors_confirmed_ids_across_rebuild() {
+    let db = Storage::open_in_memory().unwrap();
+    let rows: Vec<_> = (1..=1001)
+        .map(|id| history(false, id))
+        .chain([history(true, 1)])
+        .collect();
+    scope(&db).commit(&db, Some(&rows), None, || true).unwrap();
+    let held = scope(&db);
+    assert!(held
+        .partition(&db, &[(false, 1)], &[(false, 1)], || true)
+        .is_err());
+    assert!(held
+        .partition(&db, &[(false, 1)], &[(true, 1)], || false)
+        .is_err());
+    assert_eq!(read(&db, None).history.as_ref(), Some(&rows));
+    held.partition(&db, &[(false, 1)], &[(true, 1)], || true)
+        .unwrap();
+    assert_eq!(read(&db, None).history.unwrap(), rows[1..1001]);
+    assert!(held.commit(&db, Some(&rows), None, || true).is_err());
+    scope(&db).withdraw(&db, true, false, || true).unwrap();
+    scope(&db).commit(&db, Some(&rows), None, || true).unwrap();
+    assert_eq!(read(&db, None).history.unwrap(), rows[1..]);
 }
 
 #[test]
@@ -177,7 +305,7 @@ fn independent_denial_unchanged_and_equal_count_clocks() {
 }
 
 #[test]
-fn periodic_chat_revision_commits_last_expiry_without_a_snapshot_read() {
+fn chat_revision_commits_last_expiry_without_a_snapshot_read() {
     let db = Storage::open_in_memory().unwrap();
     let ringing = LocalActiveCall {
         state: "ringing".into(),
@@ -188,6 +316,10 @@ fn periodic_chat_revision_commits_last_expiry_without_a_snapshot_read() {
         .commit(&db, None, Some((SESSION, &[ringing])), || true)
         .unwrap();
     let before = db.chat_revision(P, 0, None).unwrap().unwrap();
+    assert_eq!(
+        db.chat_observation(P, 0, Some(before)).unwrap(),
+        (None, Some(i64::MAX))
+    );
     let held = scope(&db);
     db.lock()
         .unwrap()
@@ -199,6 +331,10 @@ fn periodic_chat_revision_commits_last_expiry_without_a_snapshot_read() {
         .commit(&db, None, Some((SESSION, &[])), || true)
         .is_err());
     assert_eq!(db.chat_revision(P, 0, Some(after)).unwrap(), None);
+    assert_eq!(
+        db.chat_observation(P, 0, Some(after)).unwrap(),
+        (None, None)
+    );
     assert_eq!(read(&db, Some(SESSION)).active, None);
 }
 
@@ -299,7 +435,7 @@ fn recipient_negatives_and_reset_hide_lists_even_when_a_page_fails() {
 fn malformed_or_oversized_snapshots_do_not_partially_replace_lists() {
     let db = Storage::open_in_memory().unwrap();
     let guard = scope(&db);
-    let history_rows: Vec<_> = (1..=1001).map(|id| history(false, id)).collect();
+    let history_rows: Vec<_> = (1..=3101).map(|id| history(false, id)).collect();
     let active_rows: Vec<_> = (1002..=1102).map(active).collect();
     for rows in [
         active_rows.as_slice(),

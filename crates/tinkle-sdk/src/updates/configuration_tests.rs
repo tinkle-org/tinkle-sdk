@@ -18,12 +18,94 @@ mod call_lists;
 pub(super) mod daily_tray;
 #[path = "configuration_tests/gallery.rs"]
 mod gallery;
+#[path = "configuration_tests/group_calls.rs"]
+mod group_calls;
 #[path = "configuration_tests/ledger.rs"]
 mod ledger;
+#[path = "configuration_tests/pack_lists.rs"]
+mod pack_lists;
 #[path = "configuration_tests/privacy.rs"]
 mod privacy;
 
 pub(crate) fn empty_foreground_reply(method: &str, payload: &[u8]) -> Option<Vec<u8>> {
+    match method {
+        h::GET_UPDATE_INFO => {
+            assert!(!p::GetUpdateInfoRequest::decode(payload)
+                .unwrap()
+                .source
+                .is_empty());
+            return Some(
+                p::GetUpdateInfoResponse {
+                    version: "1.0.0".into(),
+                    url: "https://store.invalid".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            );
+        }
+        h::GET_COUNTRY_LIST => {
+            assert!(p::GetCountryListRequest::decode(payload)
+                .unwrap()
+                .hash
+                .is_none());
+            return Some(
+                p::GetCountryListResponse {
+                    text_direction: "ltr".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            );
+        }
+        h::GET_TIMEZONE_LIST => {
+            assert!(p::GetTimezoneListRequest::decode(payload)
+                .unwrap()
+                .hash
+                .is_none());
+            return Some(
+                p::GetTimezoneListResponse {
+                    text_direction: "ltr".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            );
+        }
+        h::GET_SUPPORT | h::GET_INVITE_TEXT | h::GET_TERMS_OF_SERVICE_UPDATE => {
+            assert!(payload.is_empty());
+            return Some(match method {
+                h::GET_SUPPORT => p::GetSupportResponse {
+                    url: "https://help.invalid".into(),
+                    email: "info@help.invalid".into(),
+                    phone: String::new(),
+                }
+                .encode_to_vec(),
+                h::GET_INVITE_TEXT => p::GetInviteTextResponse {
+                    message: "Join".into(),
+                }
+                .encode_to_vec(),
+                _ => vec![],
+            });
+        }
+        _ => {}
+    }
+    use tinkle_sdk_schema::methods::callsservice;
+    if method == callsservice::LIST_GROUP_CALL_INVITATIONS {
+        return Some(
+            p::ListGroupCallInvitationsResponse {
+                revision: 1,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+    }
+    if method == callsservice::LIST_GROUP_CALLS {
+        return Some(
+            p::ListGroupCallsResponse {
+                revision: 1,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+    }
     if method == tinkle_sdk_schema::methods::botsservice::LIST_OWNED_BOTS {
         assert!(payload.is_empty());
         return Some(p::ListOwnedBotsResponse::default().encode_to_vec());
@@ -102,8 +184,10 @@ struct Plan {
     sessions: bool,
     release_lists: bool,
     installed: bool,
+    pack_lists: bool,
     recent: bool,
     calls: Option<call_lists::Catalog>,
+    group_calls: Option<group_calls::Inbox>,
     tray: Option<daily_tray::Feed>,
     gallery: Option<p::GetProfilePhotosResponse>,
     ledger: Option<ledger::History>,
@@ -127,7 +211,15 @@ impl Plan {
         if self.hold_account == Some(r.method.as_str()) {
             return None;
         }
+        if self.pack_lists {
+            if let Some(reply) = pack_lists::answer(r) {
+                return Some(reply);
+            }
+        }
         if let Some(reply) = self.calls.as_mut().and_then(|catalog| catalog.answer(r)) {
+            return Some(reply);
+        }
+        if let Some(reply) = self.group_calls.as_ref().and_then(|inbox| inbox.answer(r)) {
             return Some(reply);
         }
         if let Some(reply) = self.tray.as_mut().and_then(|feed| feed.answer(r)) {
@@ -1332,6 +1424,8 @@ async fn reconciliation_required_cannot_acknowledge_an_unresolved_action() {
     // Observe another pass; a request must not manufacture another config hint.
     let generation = f.client.session_generation().unwrap();
     let retry = generation.cloud.hints();
+    let config = f.row();
+    let polls = f.plan.lock().unwrap().polls.len();
     let pass = || {
         f.sql
             .query_row("SELECT pass FROM cloud_scan", [], |r| r.get::<_, i64>(0))
@@ -1348,6 +1442,8 @@ async fn reconciliation_required_cannot_acknowledge_an_unresolved_action() {
     .unwrap();
     f.wait(b"next", 2, Status::Failed).await;
     assert!(!retry.has_changed().unwrap());
+    assert_eq!(f.row(), config);
+    assert_eq!(f.plan.lock().unwrap().polls.len(), polls);
     assert_eq!(f.progress(), (b"next".to_vec(), 2, true));
     f.stop().await;
 }

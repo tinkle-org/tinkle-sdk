@@ -490,7 +490,10 @@ impl DirectMessageRecoverySubscription {
         })?;
         let c = &self.scope.client;
         let mut selected = c.incoming.active.subscribe();
+        let mut authorization = c.session_state.authorization_changes();
+        let mut commits = self.scope.cache_wakes()?;
         loop {
+            commits.borrow_and_update();
             let active = selected
                 .borrow_and_update()
                 .clone()
@@ -509,7 +512,11 @@ impl DirectMessageRecoverySubscription {
             if cache != self.cache || self.stop.is_cancelled() {
                 return Err(closed());
             }
-            if selected.has_changed().unwrap_or(true) {
+            if selected.has_changed().unwrap_or(true)
+                || active
+                    .as_ref()
+                    .is_some_and(|r| !crate::enrollment::unexpired(r.expires))
+            {
                 continue;
             }
             let status = active.as_ref().map(|r| r.status(c)).unwrap_or_default();
@@ -520,6 +527,8 @@ impl DirectMessageRecoverySubscription {
             }
             tokio::select! {
                 _ = selected.changed() => {},
+                _ = commits.changed() => {},
+                _ = authorization.changed() => {},
                 _ = async {
                     if let Some(mut wake) = wake {
                         let _ = wake.changed().await;
@@ -527,7 +536,14 @@ impl DirectMessageRecoverySubscription {
                         std::future::pending().await
                     }
                 } => {},
-                _ = sleep(Duration::from_secs(1)) => {},
+                _ = async {
+                    let Some(expiry) = active.as_ref().and_then(|r| r.expires) else {
+                        return std::future::pending::<()>().await;
+                    };
+                    let end = std::time::UNIX_EPOCH
+                        + Duration::new(expiry.seconds as u64, expiry.nanos as u32);
+                    sleep(end.duration_since(std::time::SystemTime::now()).unwrap_or_default()).await;
+                } => {},
             }
         }
     }

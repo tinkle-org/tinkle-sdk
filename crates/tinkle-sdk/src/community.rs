@@ -240,8 +240,47 @@ impl Client {
         revision: u64,
         assignment: p::apply_boosts_request::Assignment,
     ) -> Result<(), E> {
-        let (a, r) = Attempt::prepare_boost(self, owner, revision, assignment).await?;
-        let reply = a.caller.boosts().apply_boosts(r).await?;
+        self.dispatch_boost(owner, revision, assignment, None).await
+    }
+
+    /// Assign or move to a room, or release with `None`. A retry requires an
+    /// exact outstanding change; a new intent requires no outstanding change.
+    pub async fn submit_boost_assignment(
+        &self,
+        owner: i64,
+        owner_revision: u64,
+        destination: Option<crate::chats::BoostRoom>,
+        retry: bool,
+    ) -> Result<(), E> {
+        use crate::chats::BoostRoom;
+        use p::{apply_boosts_request::Assignment, room_query_target::Room};
+        let assignment = match destination {
+            None => Assignment::Release(()),
+            Some(room) => Assignment::Target(p::RoomQueryTarget {
+                room: Some(match room {
+                    BoostRoom::Group(id) => Room::ChatId(id),
+                    BoostRoom::Channel(id) => Room::ChannelId(id),
+                }),
+            }),
+        };
+        self.dispatch_boost(owner, owner_revision, assignment, Some(retry))
+            .await
+    }
+
+    async fn dispatch_boost(
+        &self,
+        owner: i64,
+        revision: u64,
+        assignment: p::apply_boosts_request::Assignment,
+        retry: Option<bool>,
+    ) -> Result<(), E> {
+        let (a, r) = Attempt::prepare_boost(self, owner, revision, assignment, retry).await?;
+        let writer = a.caller.background_clone();
+        let reply = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            writer.boosts().apply_boosts(r).await
+        }))
+        .await
+        .map_err(|_| E::ScopeChanged)??;
         #[cfg(tinkle_boost_rejection)]
         if let Some(rejection) = reply.stale_first_execution {
             if rejection.request_id != a.uuid || rejection.expected_revision != revision {
@@ -314,7 +353,27 @@ impl Client {
         if result <= 0 {
             return Err(E::Conflict);
         }
-        a.finish().await?;
+        crate::chats::engagement::active(&a.caller)?;
+        let scope = a.scope.clone();
+        let caller = a.caller.background_clone();
+        let (live, _waiter) = tokio::sync::oneshot::channel::<()>();
+        a.scope
+            .store(move |db, p, s| {
+                db.finish_saved_daily(
+                    p,
+                    s,
+                    scope.cache_incarnation(),
+                    (daily, result),
+                    (&a.uuid, &a.body),
+                    || {
+                        !live.is_closed()
+                            && scope.check().is_ok()
+                            && caller.check_read_owner(owner).is_ok()
+                    },
+                )
+            })
+            .await?;
+        crate::chats::engagement::active(&a.caller)?;
         Ok(result)
     }
     pub async fn delete_owned_publication(

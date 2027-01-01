@@ -1,6 +1,7 @@
 use super::*;
 use rusqlite::Connection;
 use std::{collections::HashMap, path::Path, time::Duration};
+use tinkle_sdk::chats::{BoostChange, BoostRoom};
 
 struct OtherInstallation;
 
@@ -242,7 +243,7 @@ fn journal(path: &Path, id: &str, intents: i64, repairs: i64) {
 
 async fn attempt(client: &Client) -> Result<(), SendError> {
     client
-        .change_boost_assignment(42, 8, Assignment::Target(CHANNEL))
+        .submit_boost_assignment(42, 8, Some(BoostRoom::Channel(17)), false)
         .await
 }
 
@@ -267,6 +268,8 @@ async fn race(order: Race) {
     )
     .await;
     let mut peer = Peer::new();
+    let initial = a.local_boost_change().await.unwrap();
+    assert!(initial.pending.is_none());
     let source = peer.status(&a, &mut calls, GROUP).await.unwrap();
     let destination = peer.status(&a, &mut calls, CHANNEL).await.unwrap();
     assert_eq!((source.revision, source.active_boost_count), (51, 1));
@@ -303,6 +306,20 @@ async fn race(order: Race) {
 
     let (a, host, mut calls) = connect(&listener, &first).await;
     a.account().get_sessions().await.unwrap();
+    let original = a.local_boost_change().await.unwrap();
+    assert!(original.revision > initial.revision);
+    let change = BoostChange {
+        owner_revision: 8,
+        destination: Some(BoostRoom::Channel(17)),
+    };
+    assert_eq!(original.pending, Some(change));
+    assert!(b.local_boost_change().await.unwrap().pending.is_none());
+    assert!(matches!(attempt(&a).await, Err(SendError::Conflict)));
+    assert!(matches!(
+        a.submit_boost_assignment(42, 8, Some(BoostRoom::Group(17)), true)
+            .await,
+        Err(SendError::Conflict)
+    ));
     assert!(calls.is_empty());
     assert_eq!(
         inventory(&a, &mut calls, peer.current).await,
@@ -362,7 +379,10 @@ async fn race(order: Race) {
     assert!(pending(&first, &sent) == id);
     journal(&first, &id, 1, 0);
 
-    let (retry, ()) = tokio::join!(attempt(&a), async {
+    assert_eq!(a.local_boost_change().await.unwrap().pending, Some(change));
+    let retry_original =
+        || a.submit_boost_assignment(42, change.owner_revision, change.destination, true);
+    let (retry, ()) = tokio::join!(retry_original(), async {
         let (repeat, reply) = calls.recv().await.unwrap();
         assert!(repeat.payload == sent.payload);
         reply.send(peer.apply(&repeat)).unwrap();
@@ -371,6 +391,9 @@ async fn race(order: Race) {
         Decision::Accepted(_) => {
             retry.unwrap();
             journal(&first, &id, 0, 2);
+            let settled = a.local_boost_change().await.unwrap();
+            assert!(settled.pending.is_none() && settled.revision > original.revision);
+            assert!(matches!(retry_original().await, Err(SendError::Conflict)));
         }
         #[cfg(tinkle_boost_rejection)]
         Decision::Stale => {
@@ -380,6 +403,7 @@ async fn race(order: Race) {
         #[cfg(not(tinkle_boost_rejection))]
         Decision::Stale => {
             assert!(matches!(retry, Err(SendError::Rpc(e)) if e.code() == ErrorCode::Aborted));
+            assert_eq!(a.local_boost_change().await.unwrap().pending, Some(change));
             assert!(pending(&first, &sent) == id);
             journal(&first, &id, 1, 0);
         }
@@ -391,6 +415,83 @@ async fn race(order: Race) {
     b.close().await;
     host.close().await;
     other_host.close().await;
+}
+
+#[tokio::test]
+async fn dropping_a_boost_waiter_cannot_start_or_settle_a_move_from_a_late_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cancel.sqlite");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, host, mut calls) = connect(&listener, &path).await;
+    let mut peer = Peer::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut preparing = Box::pin(attempt(&client));
+        let (read, late) = tokio::select! {
+            request = calls.recv() => request.unwrap(),
+            _ = &mut preparing => panic!("preflight completed before reply"),
+        };
+        assert_eq!(read.method, boostsservice::GET_MY_BOOSTS);
+        drop(preparing);
+        let _ = late.send(Outcome::Payload(
+            p::GetMyBoostsResponse { my_boosts: Some(peer.current) }.encode_to_vec(),
+        ));
+        assert!(client.local_boost_change().await.unwrap().pending.is_none());
+        let mut sending = Box::pin(attempt(&client));
+        let (sent, late) = tokio::select! {
+            request = async { peer.before(&mut calls).await; calls.recv().await.unwrap() } => request,
+            _ = &mut sending => panic!("assignment completed before reply"),
+        };
+        let original = pending(&path, &sent);
+        drop(sending);
+        let _ = late.send(peer.apply(&sent));
+        client.account().get_sessions().await.unwrap();
+        assert!(client.local_boost_change().await.unwrap().pending.is_some());
+        journal(&path, &original, 1, 0);
+        assert!(calls.is_empty());
+    }).await.unwrap();
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn explicit_release_and_reassignment_preserve_the_owner_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot.sqlite");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, host, mut calls) = connect(&listener, &path).await;
+    let mut peer = Peer::new();
+    for (revision, destination, expected) in [
+        (8, None, None),
+        (9, Some(BoostRoom::Group(17)), Some(GROUP)),
+    ] {
+        let (result, ()) = tokio::join!(
+            client.submit_boost_assignment(42, revision, destination, false),
+            async {
+                peer.before(&mut calls).await;
+                let (request, reply) = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let pending = client.local_boost_change().await.unwrap();
+                assert_eq!(
+                    pending.pending,
+                    Some(BoostChange {
+                        owner_revision: revision,
+                        destination
+                    })
+                );
+                reply.send(peer.apply(&request)).unwrap();
+            }
+        );
+        result.unwrap();
+        assert_eq!(peer.current.revision, revision + 1);
+        assert_eq!(peer.current.slot.unwrap().target, expected);
+        assert!(client.local_boost_change().await.unwrap().pending.is_none());
+        assert!(calls.is_empty());
+    }
+    assert_eq!(peer.decisions.len(), 2);
+    client.close().await;
+    host.close().await;
 }
 
 #[tokio::test]

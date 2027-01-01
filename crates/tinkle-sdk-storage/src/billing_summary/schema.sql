@@ -51,6 +51,22 @@ CREATE TABLE IF NOT EXISTS billing_payments_v1(
     FOREIGN KEY(principal,deployment) REFERENCES billing_summary_v1 ON DELETE CASCADE
 );
 
+-- Older displays have no receipt. Never synthesize settlement from state.
+-- Keep only comparison digests after withdrawal, not a displayable timestamp.
+CREATE TABLE IF NOT EXISTS billing_occurrences_v1(
+    principal TEXT NOT NULL, deployment TEXT NOT NULL,
+    selector BLOB NOT NULL CHECK(length(selector)=32),
+    digest BLOB NOT NULL CHECK(length(digest)=32),
+    PRIMARY KEY(principal,deployment,selector),
+    FOREIGN KEY(principal,deployment,selector) REFERENCES billing_identity_v1 ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS billing_receipts_v1(
+    principal TEXT NOT NULL, deployment TEXT NOT NULL, payment TEXT NOT NULL,
+    settled INTEGER NOT NULL CHECK(settled>0),
+    PRIMARY KEY(principal,deployment,payment),
+    FOREIGN KEY(principal,deployment,payment) REFERENCES billing_payments_v1(principal,deployment,payment)
+        ON DELETE CASCADE
+);
 -- Current exact refund observations disappear with the displayed payments.
 CREATE TABLE IF NOT EXISTS billing_refunds_v1(
     principal TEXT NOT NULL, deployment TEXT NOT NULL, payment TEXT NOT NULL,

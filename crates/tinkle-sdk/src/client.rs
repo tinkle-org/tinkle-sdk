@@ -715,6 +715,8 @@ pub struct Client {
     /// A push caller may dispatch only with its installed enrollment and proven socket.
     #[cfg(not(target_arch = "wasm32"))]
     push_enrollment: Option<Arc<crate::retirement::RetainedEnrollment>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) push_registration: Arc<tokio::sync::Mutex<()>>,
     /// Host-owned native video decoder; operations snapshot the Arc without holding this lock.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) video_decoder:
@@ -1310,6 +1312,8 @@ impl Client {
             #[cfg(not(target_arch = "wasm32"))]
             push_enrollment: None,
             #[cfg(not(target_arch = "wasm32"))]
+            push_registration: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             video_decoder: Arc::new(std::sync::RwLock::new(None)),
             media_preparer: Arc::new(std::sync::RwLock::new(None)),
             reaction_effects: Default::default(),
@@ -1401,6 +1405,7 @@ impl Client {
             media_pin: None,
             application_fence: None,
             push_enrollment: None,
+            push_registration: Default::default(),
             video_decoder: Arc::new(std::sync::RwLock::new(None)),
             media_preparer: Arc::new(std::sync::RwLock::new(None)),
             reaction_effects: Default::default(),
@@ -2132,6 +2137,7 @@ impl Client {
                             value,
                         ),
                     ) => {
+                        pump_generation.sticker_viewers.send_replace(());
                         emit_hint!(StickerAssetRepresentationChanged, value);
                     }
                     Ok(tinkle_sdk_schema::sync::Notification::MessageChanged(notification)) => {

@@ -12,6 +12,10 @@ mod end;
 
 #[derive(Default)]
 struct Peer {
+    reminder: bool,
+    title: String,
+    settings: p::GroupCallSettings,
+    declined: bool,
     creates: Vec<p::CreateGroupCallRequest>,
     invites: Vec<p::InviteGroupCallParticipantsRequest>,
     cancels: usize,
@@ -118,6 +122,8 @@ impl Peer {
                     None => (State::ScheduledFor(scheduled), 1),
                 };
                 p::GetGroupCallResponse {
+                    start_reminder_enabled: self.reminder,
+                    start_reminder_revision: u64::from(self.reminder),
                     group_call: Some(p::GroupCall {
                         group_call_id: 17,
                         target: Some(p::RoomQueryTarget {
@@ -127,12 +133,15 @@ impl Peer {
                                 p::room_query_target::Room::ChatId(19)
                             }),
                         }),
-                        revision,
+                        revision: revision
+                            + u64::from(!self.title.is_empty())
+                            + u64::from(self.settings.allow_presentation),
+                        title: self.title.clone(),
                         created_at: Some(time(100)),
                         creator_user_id: self.creator.unwrap_or(42),
                         participants_revision: 1,
                         media_kind: 2,
-                        settings: Some(Default::default()),
+                        settings: Some(self.settings),
                         state: Some(state),
                         ..Default::default()
                     }),
@@ -140,10 +149,57 @@ impl Peer {
                 }
                 .encode_to_vec()
             }
+            m::SET_GROUP_CALL_TITLE => {
+                self.title = p::SetGroupCallTitleRequest::decode(body).unwrap().title;
+                vec![]
+            }
+            m::UPDATE_GROUP_CALL_SETTINGS => {
+                let req = p::UpdateGroupCallSettingsRequest::decode(body).unwrap();
+                assert_eq!(req.expected_revision, 2);
+                self.settings = req.settings.unwrap();
+                vec![]
+            }
+            m::SET_GROUP_CALL_START_REMINDER => {
+                self.reminder = p::SetGroupCallStartReminderRequest::decode(body)
+                    .unwrap()
+                    .enabled;
+                vec![]
+            }
+            m::LIST_GROUP_CALL_INVITATIONS => p::ListGroupCallInvitationsResponse {
+                revision: 1,
+                invitations: vec![p::GroupCallInvitation {
+                    group_call_id: 17,
+                    invitation_id: 99,
+                    inviter_user_id: 51,
+                    invitee_user_id: 42,
+                    revision: 1,
+                    state: 1,
+                    created_at: Some(time(100)),
+                    expires_at: Some(time(4_000_000_000)),
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            m::DECLINE_GROUP_CALL_INVITATION => {
+                let req = p::DeclineGroupCallInvitationRequest::decode(body).unwrap();
+                assert_eq!((req.group_call_id, req.invitation_id), (17, 99));
+                self.declined = true;
+                vec![]
+            }
             m::INVITE_GROUP_CALL_PARTICIPANTS => {
                 self.invites
                     .push(p::InviteGroupCallParticipantsRequest::decode(body).unwrap());
-                if self.invites.len() == 1 {
+                if self.invites.last().unwrap().user_ids.len() == 2 {
+                    p::InviteGroupCallParticipantsResponse {
+                        invitation_ids: if self.invites.len() == 1 {
+                            vec![92, 92]
+                        } else {
+                            vec![92, 85]
+                        },
+                        updates: vec![],
+                    }
+                    .encode_to_vec()
+                } else if self.invites.len() == 1 {
                     vec![]
                 } else {
                     p::InviteGroupCallParticipantsResponse {
@@ -248,6 +304,80 @@ async fn scheduled(
     peer: Arc<Mutex<Peer>>,
 ) -> (Client, syntra_net::tcp::HostHandle, tempfile::TempDir) {
     scheduled_with_hold(peer, None).await
+}
+
+#[tokio::test]
+async fn group_manager_rechecks_display_and_private_reminder_and_invitation() {
+    use tinkle_sdk::group_membership::directory::Edit;
+    let peer = Arc::new(Mutex::new(Peer::default()));
+    let (c, _host, _dir) = scheduled(peer.clone()).await;
+    let manager = c.group_membership(42).await.unwrap();
+    let open = || manager.management(19, false, LegacyCheck::RoomSlotEmpty);
+    let slot = |user| LegacyCheck::RoomAndInviteSlotsEmpty { call: 17, user };
+    let sheet = open().await.unwrap();
+    assert!(sheet
+        .invite_batch(17, 1, vec![slot(73), slot(73)])
+        .await
+        .is_err());
+    assert!(sheet
+        .invite_batch(17, 1, vec![slot(73), slot(55)])
+        .await
+        .is_err());
+    let repair = open().await.unwrap();
+    assert!(repair.pending());
+    assert_eq!(repair.recover_invitations().await.unwrap(), [92, 85]);
+    {
+        let peer = peer.lock().unwrap();
+        assert_eq!(peer.invites[0], peer.invites[1]);
+        assert_eq!(peer.invites[0].user_ids, [73, 55]);
+    }
+    assert!(manager
+        .edit_call(
+            17,
+            1,
+            Edit::Reminder {
+                revision: 0,
+                enabled: true
+            }
+        )
+        .await
+        .unwrap());
+    assert!(manager
+        .edit_call(
+            17,
+            1,
+            Edit::Reminder {
+                revision: 0,
+                enabled: false
+            }
+        )
+        .await
+        .is_err());
+    assert!(manager.decline_invitation(17, 98, 1).await.is_err());
+    assert!(!peer.lock().unwrap().declined);
+    manager.decline_invitation(17, 99, 1).await.unwrap();
+    assert!(peer.lock().unwrap().declined);
+    assert!(manager
+        .edit_call(17, 1, Edit::Title("Study".into()))
+        .await
+        .unwrap());
+    assert!(manager
+        .edit_call(17, 1, Edit::Title("Old".into()))
+        .await
+        .is_err());
+    assert!(manager
+        .edit_call(
+            17,
+            2,
+            Edit::Settings {
+                join_as_listener: true,
+                allow_presentation: true
+            }
+        )
+        .await
+        .unwrap());
+    assert!(manager.selected().await.unwrap().is_none());
+    c.close().await;
 }
 
 async fn scheduled_with_hold(

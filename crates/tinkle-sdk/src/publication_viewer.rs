@@ -13,7 +13,7 @@ use tinkle_sdk_storage::updates::publications::Scope;
 use tokio::sync::broadcast;
 
 #[path = "publication_viewer/access.rs"]
-mod access;
+pub(super) mod access;
 pub(crate) use access::PublicationFile;
 
 #[derive(Clone, Copy)]
@@ -49,6 +49,12 @@ pub(super) fn daily_tray_hint(payload: &[u8]) -> bool {
             | "type.googleapis.com/tinkle.v1.DailyRemoved"
             | "type.googleapis.com/tinkle.v1.DailyAvailabilityChanged"
             | "type.googleapis.com/tinkle.v1.DailySeenChanged"
+            | "type.googleapis.com/tinkle.v1.PostChanged"
+            | "type.googleapis.com/tinkle.v1.PostRemoved"
+            | "type.googleapis.com/tinkle.v1.PostLikesChanged"
+            | "type.googleapis.com/tinkle.v1.ContactsChanged"
+            | "type.googleapis.com/tinkle.v1.PrivacyChanged"
+            | "type.googleapis.com/tinkle.v1.PeerBlockChanged"
             | "type.googleapis.com/tinkle.v1.ReconciliationRequired"
     )
 }
@@ -67,6 +73,9 @@ impl crate::liveness::LiveGeneration {
                         | Change::ContactsChanged(_)
                         | Change::PeerBlockChanged(_)
                         | Change::PrivacyChanged(_)
+                        | Change::PostChanged(_)
+                        | Change::PostRemoved(_)
+                        | Change::PostLikesChanged(_)
                 )
             )
         }) {
@@ -87,7 +96,10 @@ fn invalidation(change: &Change) -> Option<Invalidation> {
             .as_ref()
             .map(|d| (Kind::Daily, d.daily_id, d.revision)),
         Change::PostChanged(v) => v.post.as_ref().map(|p| (Kind::Post, p.post_id, p.revision)),
-        Change::ReconciliationRequired(_) => return Some(Invalidation::All),
+        Change::ReconciliationRequired(_)
+        | Change::ContactsChanged(_)
+        | Change::PeerBlockChanged(_)
+        | Change::PrivacyChanged(_) => return Some(Invalidation::All),
         _ => return None,
     };
     Some(match item {
@@ -126,7 +138,10 @@ fn decode(payload: &[u8]) -> Option<Invalidation> {
         "type.googleapis.com/tinkle.v1.PostChanged" => {
             p::PostChanged::decode(bytes).map(Change::PostChanged)
         }
-        "type.googleapis.com/tinkle.v1.ReconciliationRequired" => {
+        "type.googleapis.com/tinkle.v1.ReconciliationRequired"
+        | "type.googleapis.com/tinkle.v1.ContactsChanged"
+        | "type.googleapis.com/tinkle.v1.PeerBlockChanged"
+        | "type.googleapis.com/tinkle.v1.PrivacyChanged" => {
             return Some(Invalidation::All);
         }
         _ => return None,

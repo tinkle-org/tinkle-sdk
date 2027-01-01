@@ -80,12 +80,13 @@ pub(crate) fn action_receipt(
             if tag != updates {
                 receipt.extend_from_slice(&start[..start.len() - wire.len()]);
             } else if tinkle_sdk_schema::methods::is_social_edit(method)
+                || crate::publications::owns(method)
                 || tinkle_sdk_schema::methods::is_billing_operation(method)
                 || tinkle_sdk_schema::methods::is_direct_call_command(method)
                 || tinkle_sdk_schema::methods::is_call_control(method)
             {
-                // These results can consist solely of updates. A scalar in
-                // their place is not an empty success. Still drain siblings.
+                // A scalar in place of updates is neither an empty success
+                // nor an additional receipt ID. Still drain siblings.
                 wrong_envelope = true;
             }
             continue;
@@ -330,9 +331,22 @@ fn split_updates<'a>(
 /// Check conversation evidence on ordinary replies. Only the explicit routes
 /// below additionally opt in to full receipt validation.
 pub(crate) fn validate(method: &str, bytes: &[u8]) -> Result<(), TinkleError> {
-    use tinkle_sdk_schema::methods::{callsservice as calls, filesservice as files};
+    use tinkle_sdk_schema::methods::{
+        analyticsservice as reports, callsservice as calls, filesservice as files,
+    };
     match method {
-        files::BEGIN_UPLOAD
+        calls::SET_CALL_RATING | calls::SUBMIT_CALL_DIAGNOSTICS if !bytes.is_empty() => {
+            return Err(invalid())
+        }
+        reports::GET_ANALYTICS_ACCESS
+        | reports::GET_ANALYTICS_SERIES
+        | reports::GET_GROUP_STATS
+        | reports::GET_CHANNEL_STATS
+        | reports::GET_MESSAGE_STATS
+        | reports::GET_POLL_STATS
+        | reports::GET_DAILY_STATS
+        | reports::GET_POST_STATS
+        | files::BEGIN_UPLOAD
         | files::UPLOAD_PART
         | files::GET_UPLOAD_STATUS
         | files::COMPLETE_UPLOAD
@@ -341,6 +355,7 @@ pub(crate) fn validate(method: &str, bytes: &[u8]) -> Result<(), TinkleError> {
         | files::DOWNLOAD_PART
         | calls::GET_GROUP_CALL
         | calls::GET_GROUP_CALL_CONNECTION
+        | calls::NEGOTIATE_GROUP_CALL_CONNECTION
         | calls::GET_GROUP_CALL_PARTICIPANTS
         | calls::LIST_GROUP_CALL_PARTICIPANTS
         | calls::LIST_GROUP_CALL_INVITATIONS
@@ -647,6 +662,14 @@ fn scalar(
                         e.name.as_deref().unwrap_or_default()
                     ) == name
                 })
+            })
+            .or_else(|| {
+                let (parent, local) = name.rsplit_once('.')?;
+                descriptor(parent)
+                    .ok()?
+                    .enum_type
+                    .iter()
+                    .find(|e| e.name() == local)
             })
             .ok_or_else(invalid)?;
         if !enumeration

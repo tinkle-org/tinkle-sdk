@@ -23,6 +23,10 @@ async fn enrolled() -> Arc<TinkleClient> {
 
 async fn returning(port: u16, trust: tinkle_sdk::ServerTrust) -> Arc<TinkleClient> {
     let client = sqlite_client(port, &trust);
+    admit(client, trust).await
+}
+
+async fn admit(client: Arc<TinkleClient>, trust: tinkle_sdk::ServerTrust) -> Arc<TinkleClient> {
     let mut active = p::DeviceEnrollmentStatus {
         operation_id: ID.into(),
         session_id: "22222222-2222-4222-8222-222222222222".into(),

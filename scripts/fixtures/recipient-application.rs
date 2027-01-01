@@ -392,7 +392,10 @@ mod application {
                     } else if method == messages::GET_DIALOGS && rebuilding {
                         assert!(hold.send(reply).is_ok());
                         rebuilding = false;
-                    } else if state.lock().unwrap().hold_call == Some(method) {
+                    } else if state.lock().unwrap().hold_call == Some(method)
+                        && (method != calls::LIST_GROUP_CALL_INVITATIONS
+                            || saved_call_pair(&rusqlite::Connection::open(&file).unwrap()))
+                    {
                         state.lock().unwrap().hold_call = None;
                         assert!(call_reads::answer(method, &req.payload).is_some());
                         assert!(hold.send(reply).is_ok());
@@ -591,6 +594,20 @@ mod application {
                 |r| r.get::<_, bool>(0)
             )
             .unwrap());
+    }
+
+    // The independent foreground inbox can refresh before the reset's
+    // private call traversal. Only hold a read after both selectors commit.
+    fn saved_call_pair(db: &rusqlite::Connection) -> bool {
+        db.table_exists(None, "recipient_call_chunks_v1").unwrap()
+            && db
+                .query_row(
+                    "SELECT count(*)=2 FROM recipient_call_chunks_v1
+                     WHERE principal='user:42' AND family IN (1,2) AND parent=7 AND kind=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
     }
 
     pub(super) async fn live_call_recovery() {

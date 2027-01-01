@@ -435,6 +435,7 @@ enum StickerCase {
     LostReply,
     SendFailed,
     Saved,
+    SaveInterrupted,
     SaveDenied,
 }
 
@@ -453,6 +454,12 @@ async fn save_recent_sticker_follows_committed_send_once() {
 #[tokio::test]
 async fn save_recent_sticker_denial_preserves_send_success() {
     let state = exercise_sticker(StickerCase::SaveDenied).await;
+    assert_eq!(state, S::ActionSucceeded);
+}
+
+#[tokio::test]
+async fn save_recent_sticker_interruption_preserves_send_and_reads_back_once() {
+    let state = exercise_sticker(StickerCase::SaveInterrupted).await;
     assert_eq!(state, S::ActionSucceeded);
 }
 
@@ -491,6 +498,7 @@ async fn exercise_sticker(case: StickerCase) -> S {
     let reading = Arc::new(tokio::sync::Notify::new());
     let stale = Arc::new(tokio::sync::Notify::new());
     let reads = (reading.clone(), stale.clone());
+    let saved = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let server = tokio::spawn(async move {
         let mut sec = support::server_security();
         sec.mode = Mode::Returning;
@@ -499,6 +507,7 @@ async fn exercise_sticker(case: StickerCase) -> S {
             let wire = wire.clone();
             let gates = gates.clone();
             let reads = reads.clone();
+            let saved = saved.clone();
             if r.method != methods::accountservice::GET_SESSIONS {
                 recorded.lock().unwrap().push(r.method.clone());
             }
@@ -560,11 +569,27 @@ async fn exercise_sticker(case: StickerCase) -> S {
                         }
                     }
                     GET_RECENT_STICKERS => {
-                        assert!(matches!(case, StickerCase::Saved));
                         assert!(r.payload.is_empty());
-                        reads.0.notify_one();
-                        reads.1.notified().await;
-                        Payload(vec![])
+                        if saved.load(std::sync::atomic::Ordering::SeqCst) {
+                            Payload(
+                                p::GetRecentStickersResponse {
+                                    stickers: vec![p::StickerView {
+                                        id: asset,
+                                        asset_version: version,
+                                        owner_id: 42,
+                                        kind: 1,
+                                        file_id: 51,
+                                        ..Default::default()
+                                    }],
+                                }
+                                .encode_to_vec(),
+                            )
+                        } else {
+                            assert!(matches!(case, StickerCase::Saved));
+                            reads.0.notify_one();
+                            reads.1.notified().await;
+                            Payload(vec![])
+                        }
                     }
                     SAVE_RECENT_STICKER => {
                         assert_eq!(
@@ -574,7 +599,16 @@ async fn exercise_sticker(case: StickerCase) -> S {
                                 ..Default::default()
                             }
                         );
-                        if matches!(case, StickerCase::Saved | StickerCase::SaveDenied) {
+                        if matches!(case, StickerCase::SaveInterrupted) {
+                            // The peer has applied the write but the caller has no receipt.
+                            saved.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if matches!(
+                            case,
+                            StickerCase::Saved
+                                | StickerCase::SaveDenied
+                                | StickerCase::SaveInterrupted
+                        ) {
                             gates.0.notify_one();
                             gates.1.notified().await;
                         }
@@ -584,6 +618,7 @@ async fn exercise_sticker(case: StickerCase) -> S {
                                 message: String::new(),
                             })
                         } else {
+                            saved.store(true, std::sync::atomic::Ordering::SeqCst);
                             Payload(
                                 p::SaveRecentStickerResponse {
                                     success: true,
@@ -619,12 +654,13 @@ async fn exercise_sticker(case: StickerCase) -> S {
     let expected = match case {
         StickerCase::LostReply => S::ActionDispatching,
         StickerCase::SendFailed => S::ActionFailed,
-        StickerCase::Saved | StickerCase::SaveDenied => S::ActionSucceeded,
+        StickerCase::Saved | StickerCase::SaveDenied | StickerCase::SaveInterrupted => {
+            S::ActionSucceeded
+        }
     };
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let s = a.sending();
-        let send = s.send_chat_sticker(42, t, asset, version);
-        tokio::pin!(send);
+        let mut send = Box::pin(s.send_chat_sticker(42, t, asset, version));
         if !matches!(case, StickerCase::SendFailed) {
             tokio::select! {
                 _ = arrived.notified() => (),
@@ -651,6 +687,10 @@ async fn exercise_sticker(case: StickerCase) -> S {
                 assert_eq!((&mut send).await.unwrap(), expected);
                 stale.notify_one();
                 assert!(matches!(read.await, Err(tinkle_sdk::TinkleError::Sync(_))));
+            } else if matches!(case, StickerCase::SaveInterrupted) {
+                drop(send);
+                release.notify_one();
+                return;
             } else {
                 release.notify_one();
             }
@@ -669,6 +709,18 @@ async fn exercise_sticker(case: StickerCase) -> S {
     })
     .await
     .unwrap();
+    if matches!(case, StickerCase::Saved | StickerCase::SaveInterrupted) {
+        let recent = a
+            .stickers()
+            .get_recent_stickers(p::GetRecentStickersRequest {})
+            .await
+            .unwrap();
+        assert_eq!(recent.stickers.len(), 1);
+        assert_eq!(
+            (recent.stickers[0].id, recent.stickers[0].asset_version),
+            (asset, version)
+        );
+    }
     a.close().await;
     host.close().await;
     drop(a);
@@ -696,10 +748,16 @@ async fn exercise_sticker(case: StickerCase) -> S {
         "unexpected send bytes or count"
     );
     let mut sequence = vec![GET_STICKER_ASSETS, SEND_MEDIA];
-    if matches!(case, StickerCase::Saved | StickerCase::SaveDenied) {
+    if matches!(
+        case,
+        StickerCase::Saved | StickerCase::SaveDenied | StickerCase::SaveInterrupted
+    ) {
         sequence.push(SAVE_RECENT_STICKER);
     }
     if matches!(case, StickerCase::Saved) {
+        sequence.push(GET_RECENT_STICKERS);
+    }
+    if matches!(case, StickerCase::Saved | StickerCase::SaveInterrupted) {
         sequence.push(GET_RECENT_STICKERS);
     }
     assert_eq!(*calls.lock().unwrap(), sequence);

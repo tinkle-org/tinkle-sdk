@@ -5,6 +5,8 @@ use p::update::Change;
 use sha2::{Digest, Sha256};
 use tinkle_sdk_schema::methods::socialservice as rpc;
 use tinkle_sdk_storage::updates::publications::{Fact, Scope, Snapshot};
+#[path = "social.rs"]
+pub(super) mod social;
 
 #[derive(Default)]
 pub(super) struct Requests {
@@ -64,8 +66,19 @@ fn media(item: &p::SocialMedia) -> bool {
         }
 }
 
+fn caption(value: Option<&p::SocialCaption>) -> bool {
+    value.is_none_or(|c| {
+        c.text.len() < 65536
+            && c.entities
+                .iter()
+                .all(|e| e.r#type != p::EntityType::CustomEmoji as i32)
+            && crate::services::entities(&c.text, &c.entities).is_ok()
+    })
+}
+
 fn post(v: p::Post, viewer: &str, exact: bool) -> Result<Fact, TinkleError> {
     if v.post_id <= 0
+        || !caption(v.caption.as_ref())
         || v.revision == 0
         || !audience(viewer, v.author_id, v.audience.as_ref())
         || !(1..=10).contains(&v.media.len())
@@ -93,6 +106,7 @@ fn daily_snapshot(mut v: p::Daily, viewer: &str, exact: bool) -> Result<Fact, Ti
     let published = timestamp(v.published_at)?;
     let expires = timestamp(v.expires_at)?;
     if v.daily_id <= 0
+        || !caption(v.caption.as_ref())
         || v.revision == 0
         || !audience(viewer, v.author_id, v.audience.as_ref())
         || !v.media.as_ref().is_some_and(media)
@@ -247,7 +261,7 @@ impl Requests {
             let wire = match reply {
                 Err(
                     e @ TinkleError::Syntra(syntra_core::SyntraError::Rpc {
-                        code: crate::ErrorCode::NotFound,
+                        code: crate::ErrorCode::NotFound | crate::ErrorCode::PermissionDenied,
                         ..
                     }),
                 ) if !e.is_unknown_outcome() => {

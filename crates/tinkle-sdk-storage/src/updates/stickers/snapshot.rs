@@ -77,7 +77,90 @@ pub(super) fn serial(
     .ok_or(StorageError::CacheScopeChanged)
 }
 
+type CommandPack = (p::StickerPackPreview, Option<Vec<LocalSticker>>);
+
 impl Storage {
+    /// Command admission never creates a scanner pass or requires a recipient
+    /// checkpoint. Read only catalog disclosures, never message references.
+    pub fn sticker_command_pack(
+        &self,
+        p: &str,
+        d: &str,
+        account: Option<&str>,
+        revision: i64,
+        id: i64,
+    ) -> Result<Option<CommandPack>, StorageError> {
+        self.command_catalog(p, d, account, revision, |tx| {
+            let mut stmt = tx.prepare(
+                "SELECT * FROM sticker_packs_v1 WHERE principal=? AND deployment=? AND pack_id=?",
+            )?;
+            let mut rows = stmt.query((p, d, id))?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let pack = summary(row)?;
+            let pins = if row.get::<_, bool>("detail")? {
+                let pins = display_items(tx, p, d, "member", Some(&pack), 100)?;
+                if pins.len() != pack.sticker_count as usize {
+                    return Err(IntentConflict);
+                }
+                Some(pins)
+            } else {
+                None
+            };
+            Ok(Some((pack, pins)))
+        })
+    }
+
+    /// An add may use a matching immutable disclosure. A delete must
+    /// independently match the current head and have no known membership.
+    pub fn sticker_command_asset(
+        &self,
+        p: &str,
+        d: &str,
+        account: Option<&str>,
+        revision: i64,
+        pin: (i64, u64),
+        deleting: bool,
+    ) -> Result<Option<(i64, i32)>, StorageError> {
+        self.command_catalog(p, d, account, revision, |tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT owner,kind FROM sticker_items_v1
+                 WHERE principal=?1 AND deployment=?2 AND asset_id=?3 AND version=?4
+                 AND (lane='head' OR (NOT ?5 AND lane='exact'))
+                 AND (NOT ?5 OR NOT EXISTS(SELECT 1 FROM sticker_items_v1
+                      WHERE principal=?1 AND deployment=?2 AND asset_id=?3 AND lane='member'))",
+                    params![p, d, pin.0, pin.1.to_be_bytes(), deleting],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
+    fn command_catalog<T>(
+        &self,
+        p: &str,
+        d: &str,
+        account: Option<&str>,
+        revision: i64,
+        read: impl FnOnce(&Transaction<'_>) -> Result<Option<T>, StorageError>,
+    ) -> Result<Option<T>, StorageError> {
+        check_account_principal(p)?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        if crate::chat_queries::observation_revision(&tx, p)? != revision {
+            return Err(StorageError::CacheScopeChanged);
+        }
+        if serial(&tx, p, d, account)? == 0 || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM recipient_updates_v1 WHERE principal=? AND deployment=? AND pending=1)",
+            (p,d), |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
+        read(&tx)
+    }
+
     /// Independent of the running scanner. A single transaction supplies the
     /// ordered lists and every member; no polling position is exposed or created.
     pub fn local_sticker_library(
@@ -156,7 +239,7 @@ impl Storage {
     }
 }
 
-fn display_items(
+pub(super) fn display_items(
     tx: &Transaction<'_>,
     p: &str,
     d: &str,
@@ -464,7 +547,7 @@ impl Position {
     }
 }
 
-fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<p::StickerPackPreview> {
+pub(super) fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<p::StickerPackPreview> {
     Ok(p::StickerPackPreview {
         id: row.get("pack_id")?,
         owner_id: row.get("owner")?,

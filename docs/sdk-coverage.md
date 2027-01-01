@@ -34,14 +34,13 @@ exposure. `open` means the audit lacks evidence for that claim.
 
 ## Native source coverage
 
-`--source-only` checks **139 typed candidates** in the Rust FFI delegates,
-including `openPush`, [chat commands](native-workflows.md#chat-commands-and-repair),
-and [room and bot commands](community.md). With 204 Mobile
-triggers, that leaves 64 compatibility-only (36 focused execution, 24 dispatch-only,
-four open) and one mixed-only (`GetMessages`). Of 14 Mobile encoded examples,
-13 overlap typed rows. These are source mappings, not generated binding or
-runtime checks. A managed trigger can use a Facade or Unary route without
-adding a typed application RPC.
+`--source-only` checks **179 typed candidates** for 179 Mobile triggers in the
+Rust FFI delegates. These include [chat commands](native-workflows.md#chat-commands-and-repair),
+[room and bot commands](community.md), and conditional effects such as `wakePush`.
+All 12 Mobile examples with encoded alternatives have typed paths. A mapping
+identifies a source entry point, not installed support, complete caller migration
+or runtime acceptance. A managed trigger can use a Facade or Unary route without
+adding an application command.
 
 `openMedia` covers `GetDaily` and `GetPost` only for exact, explicit file
 authorization. `Chat.sendSticker` resolves one exact asset version. Those paths
@@ -49,12 +48,18 @@ do not expose a network query for feeds or catalogs.
 
 `Messages/Search` is the Local replacement (`searchLocalMessages`). Its local
 fixture does not qualify the remote RPC. `workers` records Rust retrieval owners for
-35 Managed rows: the [eight room reads and five bot reads](community.md),
-`Boosts/GetBoostConfiguration`, `Boosts/GetMyBoosts`, `Boosts/GetBoostStatus`, `Calls/ListCallHistory`, `Channels/GetChannelMessages`,
+61 of the 90 Managed rows: the [eight room reads and five bot reads](community.md),
+`Account/GetPrivacy`, `Account/GetNotificationSettings`, `Account/GetContentSettings`, `Account/GetSessions`,
+`Contacts/GetContacts`, `Contacts/GetSaved`, `Contacts/GetBlocked`, `Users/GetUsers`, `Users/GetUserComplete`,
+[six Help reference reads](cloud-config.md), `Boosts/GetBoostConfiguration`, `Boosts/GetMyBoosts`, `Boosts/GetBoostStatus`,
+`Calls/ListActiveCalls`, `Calls/ListCallHistory`, `Channels/GetChannelMessages`,
+`Calls/GetGroupCall`, `Calls/ListGroupCalls`, `Calls/ListGroupCallInvitations`,
 `Payments/GetMyEntitlements`, `Payments/ListPayments`,
-`Social/ListDailyFeed`, `Social/BatchGetDailyAvailability`,
-`Stickers/GetInstalledPacks`, `Stickers/GetRecentStickers`, `Stickers/GetFavoriteStickers`
-and `Messages` methods `GetHistory`, `ListThreadMessages`, `GetRecentReactions`, `GetRoomOnlineCount`,
+`Social/ListDailyFeed`, `Social/BatchGetDailyAvailability`, `Social/ListDailies`,
+`Social/ListDailyArchive`, `Social/ListPosts`, `Social/ListPostFeed`,
+`Stickers/GetInstalledPacks`, `Stickers/GetOwnedPacks`, `Stickers/GetArchivedPacks`,
+`Stickers/GetRecentStickers`, `Stickers/GetFavoriteStickers`
+and `Messages` methods `GetDialogs`, `GetHistory`, `ListThreadMessages`, `GetRecentReactions`, `GetRoomOnlineCount`,
 `GetUnreadMentions`, `GetUnreadReactions`, `BatchGetMessageReactions`,
 `ListMessageReactions`, `GetPollVotes` and `GetPollResults`. Thread summary repair
 and collection refresh are independent of `MessageThread.localMessages` and
@@ -74,11 +79,18 @@ have conditional effects:
 - `sendCode` can carry initial connection setup on the first eligible request.
   `connect` starts liveness for Returning sessions. `restoreActiveEnrollment`
   can request disposition for eligible protected records.
-- `discoverDirectCallSummary` uses an exact ID for `GetCall`. Answer acknowledges the
-  invitation. `directSignalLane` can restart on repair. Group restart goes through
+- `resumeDirectCall` uses the retained key or ID for `GetCall`. Answer acknowledges the
+  invitation. The display sweep owns active call lists. `directSignalLane` can restart on repair. Group restart goes through
   the membership endpoint; its raw adapter refuses dispatch.
-- `mediaRefreshRepresentation` checks the channel for a chat photo. Upload status,
-  missing parts and completion belong to `filesUploadPath`. `abortFileUpload`
+- `reservePremium` can create an invoice. `buyPremium` alone can claim a
+  checkout. A native purchase callback can verify an occurrence. `restorePremium`
+  resolves saved verification attempts through `GetPayment`. `reviewRefund`
+  checks a receipt and can look up an existing refund; `confirmRefund` requires
+  the same settlement. None of these operations supplies a consumer provider
+  for form, validation or payment submission.
+- `mediaRefreshRepresentation` checks the channel for a chat photo. Upload resume
+  checks status inside `filesUploadPath`. A separate `checkFileUpload` request
+  reconciles the displayed upload without sending parts. `abortFileUpload`
   reserves an explicit abort; `openMedia` checks one application reference.
   `scheduleLookup` and `scheduleCancel` operate only on retained jobs. `startForegroundSync`
   enables configuration and eligible [self-profile](#self-profile) refresh,
@@ -98,24 +110,24 @@ reviewed handler, not untested workflows. Mobile and Typed paths use source scop
 
 | Service | RPCs | Exec | App | Open | Cache | Blocked | Replies | Reply gaps | Mobile | Typed paths |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Account | 26 | 26 | 24 | 2 | 0 | 0 | 14 | 0 | 26 | 24 |
-| Analytics | 8 | 0 | 0 | 8 | 0 | 0 | 0 | 0 | 8 | 0 |
+| Account | 26 | 26 | 26 | 0 | 0 | 0 | 14 | 0 | 22 | 22 |
+| Analytics | 8 | 8 | 8 | 0 | 0 | 0 | 0 | 0 | 8 | 8 |
 | Auth | 7 | 7 | 7 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |
 | Boosts | 6 | 6 | 6 | 0 | 0 | 0 | 1 | 0 | 3 | 3 |
 | Bots | 16 | 16 | 16 | 0 | 0 | 0 | 9 | 0 | 9 | 9 |
-| Calls | 47 | 32 | 31 | 16 | 0 | 0 | 28 | 0 | 31 | 13 |
+| Calls | 47 | 47 | 47 | 0 | 0 | 0 | 28 | 0 | 26 | 26 |
 | Channels | 30 | 30 | 30 | 0 | 0 | 0 | 22 | 0 | 22 | 22 |
 | Connection | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Contacts | 10 | 10 | 10 | 0 | 0 | 0 | 7 | 0 | 10 | 10 |
-| Files | 7 | 7 | 7 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |
-| Help | 12 | 5 | 5 | 7 | 0 | 0 | 1 | 0 | 6 | 0 |
-| Messages | 52 | 52 | 51 | 1 | 0 | 0 | 31 | 0 | 37 | 36 |
-| Payments | 13 | 10 | 10 | 0 | 0 | 3 | 5 | 0 | 7 | 0 |
-| Social | 17 | 13 | 13 | 4 | 0 | 0 | 9 | 0 | 15 | 11 |
-| Stickers | 28 | 24 | 24 | 4 | 0 | 0 | 18 | 0 | 24 | 5 |
+| Contacts | 10 | 10 | 10 | 0 | 0 | 0 | 7 | 0 | 7 | 7 |
+| Files | 7 | 7 | 7 | 0 | 0 | 0 | 0 | 0 | 4 | 4 |
+| Help | 12 | 11 | 11 | 1 | 0 | 0 | 1 | 0 | 0 | 0 |
+| Messages | 52 | 52 | 51 | 1 | 0 | 0 | 31 | 0 | 36 | 36 |
+| Payments | 13 | 10 | 10 | 0 | 0 | 3 | 5 | 0 | 7 | 7 |
+| Social | 17 | 17 | 17 | 0 | 0 | 0 | 9 | 0 | 11 | 11 |
+| Stickers | 28 | 28 | 28 | 0 | 0 | 0 | 18 | 0 | 22 | 22 |
 | Updates | 2 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |
-| Users | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 2 | 2 |
-| **Total** | 285 | 242 | 238 | 42 | 0 | 5 | 145 | 0 | 204 | 139 |
+| Users | 2 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **Total** | 285 | 279 | 278 | 2 | 0 | 5 | 145 | 0 | 179 | 179 |
 
 ## RPC ownership and execution
 
@@ -138,10 +150,11 @@ type's method, lookup and cancellation bindings. `client::call_initialized` owns
 the two unavailable routes. Three additional named payment methods refuse
 before dispatch without an authorized provider. A refusal is not a successful call.
 
-Execution: **242 focused** (109 distinct primary fixtures), 34 dispatch-only,
-four open, two test-only, and three unavailable. Application: **238 focused** (113 distinct
-primary fixtures), 42 open, and five blocked. Of the open applications, four have
-focused execution, 34 have dispatch only and four lack both. Several rows can
+Execution: **279 focused** (121 distinct primary fixtures), one dispatch-only,
+two test-only, and three unavailable. Application: **278 focused** (127 distinct
+primary fixtures), two open, and five blocked. `Messages/Search` has a remote
+execution fixture but local browsing never consumes that reply. `Help/SaveAppLog`
+has dispatch evidence only and is unavailable to consumers. Several rows can
 share an `execution_test`, and `execution_owner` may be
 a trigger such as `connect` for the heartbeat fixture. Raw denial and dispatch
 tests alone do not qualify a row as focused.
@@ -168,13 +181,19 @@ tests alone do not qualify a row as focused.
 
 ### Storage and restart
 
-[Schema 16 opening](rpc-inventory.md#opening-sqlite-storage) distinguishes
+[Schema 17 opening](rpc-inventory.md#opening-sqlite-storage) distinguishes
 creation from retained reopen. [`Storage::check_database`](../crates/tinkle-sdk-storage/src/lib.rs)
 checks the version, media encoding, identities, and version-specific table
 inventory before migration. Compatible older stores can acquire recovery tables
 in the schema transaction. A partial pair of crash logs or transfer tables is
 not an intact upgrade source.
 
+- Schema 17 requires the Help clock and reference data, Daily and Post
+  disclosures, saved Post identities, terminal call records, group directory
+  floors, billing occurrences, receipts and boost recovery tables. A sticker
+  catalog stays unallocated until first disclosure. An existing catalog must
+  retain its clocks and repair records. [Migration and interruption tests](../crates/tinkle-sdk-storage/src/lifecycle_tests.rs)
+  cover rollback, recovery on reopen and rejection of damaged or unmarked state.
 - Schema 16 requires protected file associations, scoped transfer measurements
   and revisions, publication access floors, and pending schedule changes. The
   [transfer tests](../crates/tinkle-sdk-storage/src/media_transfers.rs) exercise
@@ -307,7 +326,8 @@ Session summaries come from the existing device review. These summaries omit
 identifiers and cannot authorize device actions. The [account fixtures](../crates/tinkle-sdk/tests/support/account_state.rs)
 check committed reads and live repairs, not production recipient recovery.
 For `GetPrivacy` and `GetNotificationSettings`, distinguish foreground retrieval
-from local reads after repair and reopen. These checks alone do not qualify
+from local reads after repair and reopen. Only an explicit [privacy edit](../crates/tinkle-sdk/src/preferences/commands.rs)
+can also trigger the exception-preserving preflight. These checks alone do not qualify
 [preference writes](native-workflows.md#private-preferences-and-gallery).
 
 The [reliability fixtures](../crates/tinkle-sdk/tests/support/account_reliability.rs)
@@ -347,9 +367,9 @@ and application claims.
 
 | RPC | Typed trigger | Current scope and evidence |
 |---|---|---|
-| `Messages/GetDialogs` | `openPush` | Mobile: [push tap](../crates/tinkle-sdk/tests/support/mobile_push.rs) checks membership and consent, returning a route, not a page. `loadDialogs` returns bytes. |
+| `Messages/GetDialogs` | — | Managed: [supervised discovery](../crates/tinkle-sdk/src/cloud.rs). The [push tap](../crates/tinkle-sdk/tests/support/mobile_push.rs) checks committed membership and consent without retrieval. |
 | `Messages/GetHistory` | — | Managed: [cloud_history](../crates/tinkle-sdk/src/cloud.rs) repairs queued history. The [worker fixture](../crates/tinkle-sdk/src/chats/remote/tests.rs) checks withdrawal and local visibility. `loadHistory` is a separate encoded adapter. |
-| `Messages/GetMessages` | — | Mobile: `getMessages` returns bytes. [Batching](../crates/tinkle-sdk/tests/client_integration.rs) covers execution. Only [reaction repair](../crates/tinkle-sdk/src/updates/engagement_repair_tests.rs) links an exact request to `local_reactions`, not media delivery. |
+| `Messages/GetMessages` | `wakePush` | Mobile: [claimed wake](../crates/tinkle-sdk/src/incoming/tests.rs) exact lookup and [reaction repair](../crates/tinkle-sdk/src/updates/engagement_repair_tests.rs) are distinct. The [typed media viewer](../crates/tinkle-sdk/src/files/transfers/tests.rs) rechecks local disclosure, not this RPC. |
 | `Messages/ListThreadMessages` | — | Managed: [unread repair](../crates/tinkle-sdk/src/updates/unread_tests.rs) requests the selected root and commits the inbox marker read by `local_read_state`. |
 
 `Users/GetUsers` links `load_users` to the 104-slot fixture, which checks both
@@ -575,6 +595,10 @@ through `tinkle_response_updates!`. This tests extraction, not domain behavior.
   exercise independent room access. The [managed path](../crates/tinkle-sdk/src/community/boosts.rs)
   captures the prior room on first execution, and [foreground repair](../crates/tinkle-sdk/src/boost_repair.rs)
   reads affected rooms after acceptance. An ambiguous RPC is not a stale-key refusal.
+  The [assignment peer](../crates/tinkle-sdk/tests/support/boost_peer.rs) checks
+  fresh release and reassignment, competing moves after response loss, identical
+  retry bytes and refusal of a second retry after settlement. [Offline expiry](../crates/tinkle-sdk/src/updates/benefits_tests.rs)
+  withdraws the slot without erasing the local retry selection.
   [Lost-reply tests](../crates/tinkle-sdk/tests/support/boost_rejection.rs) distinguish
   published-pin refusal from [offline candidate](../PROTO_PINNING.md#offline-boosts-receipt-checks)
   settlement. Only the latter recognizes an exclusive, matching first-execution rejection.

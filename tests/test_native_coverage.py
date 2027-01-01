@@ -77,29 +77,75 @@ class NativeCoverageTests(unittest.TestCase):
         ledger = audit['SDK']['check']()
         result = audit['source_audit'](ledger)
         paths = result['candidates']
-        self.assertEqual((result['mobile'], result['managed'], result['local'], result['compatibility_only']), (204, 65, 1, 64))
+        self.assertEqual((result['mobile'], result['managed'], result['local'], result['compatibility_only']), (179, 90, 1, 0))
         self.assertEqual(result['local_query'], 'Messages/Search')
         self.assertFalse(result['ledger_joined'])
-        self.assertEqual(result['compatibility_execution'], {'dispatch-only': 24, 'open': 4, 'focused': 36})
+        self.assertEqual(result['compatibility_execution'], {})
         self.assertEqual((result['typed'], result['encoded_alternatives'], result['typed_with_encoded'], result['mixed_only']),
-                          (139, 14, 13, 1))
+                          (179, 12, 12, 0))
         self.assertEqual(result['encoded_reads'], {'Messages/GetDialogs': 'loadDialogs', 'Messages/GetHistory': 'loadHistory',
                                                   'Messages/GetMessages': 'getMessages'})
         self.assertNotIn('checksums', result)
         self.assertNotIn('graph', result)
         base = {f'{s}/{m}': path for s, group in audit['BASE_CANDIDATES'].items() for m, path in group.items()}
-        self.assertEqual((len(base), len(paths), len(audit['MIXED'])), (81, 139, 15))
+        self.assertEqual((len(base), len(paths), len(audit['MIXED'])), (81, 179, 15))
         self.assertTrue(audit['MIXED'].keys() <= base.keys())
         self.assertEqual(base.pop('Messages/GetDialogs'), 'loadChats')
         self.assertEqual(base.pop('Messages/GetHistory'), 'Chat.loadMessages')
         self.assertEqual(base.pop('Messages/GetMessages'), 'Chat.lookupMessages')
         self.assertEqual(base.pop('Messages/GetRecentReactions'), 'loadRecentReactions')
+        self.assertEqual(base.pop('Boosts/ApplyBoosts'), 'changeBoostAssignment')
+        for key in ('Account/GetContentSettings', 'Account/GetSessions', 'Calls/ListActiveCalls',
+                    'Contacts/GetContacts', 'Contacts/GetSaved', 'Contacts/GetBlocked',
+                    'Users/GetUsers', 'Users/GetUserComplete'):
+            self.assertIn(key, result['workers'])
+            self.assertTrue(base.pop(key))
+            self.assertNotIn(key, paths)
         self.assertEqual(paths['Messages/SendAlbum'], 'sendAlbum')
         self.assertEqual(paths['Calls/CreateGroupCall'], 'GroupManagement.confirm:Create')
         self.assertEqual(paths, {**base,
+            'Account/SetContentSetting': 'changeSensitiveContent', 'Account/GetProfilePhotos': 'openMedia:ProfilePhoto',
+            'Account/RegisterPush': 'updateApns', 'Account/UnregisterPush': 'updateApns',
+            'Calls/StartCall': 'dialDirectCall', 'Calls/AcceptCall': 'acceptDirectCall',
+            'Calls/DeclineCall': 'declineDirectCall', 'Calls/CancelCall': 'cancelDirectCall',
+            'Calls/EndCall': 'hangUpDirectCall',
+            'Analytics/GetAnalyticsAccess': 'requestAnalyticsAccess',
+            'Analytics/GetAnalyticsSeries': 'requestAnalyticsSeries',
+            'Analytics/GetGroupStats': 'requestAnalyticsSummary:Group',
+            'Analytics/GetChannelStats': 'requestAnalyticsSummary:Channel',
+            'Analytics/GetMessageStats': 'requestAnalyticsSummary:Message',
+            'Analytics/GetPollStats': 'requestAnalyticsSummary:Poll',
+            'Analytics/GetDailyStats': 'requestAnalyticsSummary:Daily',
+            'Analytics/GetPostStats': 'requestAnalyticsSummary:Post',
+            'Calls/DeleteCallHistory': 'removeCallEntry', 'Calls/SetCallRating': 'rateCall',
+            'Calls/SubmitCallDiagnostics': 'shareCallQuality',
+            'Calls/SetGroupCallStartReminder': 'setRoomCallReminder',
+            'Calls/DeclineGroupCallInvitation': 'declineRoomInvitation',
+            'Calls/SetGroupCallTitle': 'setRoomCallTitle', 'Calls/UpdateGroupCallSettings': 'setRoomCallSettings',
+            'Calls/SetGroupCallMediaState': 'GroupMembershipEndpoint.reportMedia',
+            'Calls/SetGroupCallParticipantRole': 'GroupMembershipEndpoint.changeParticipant:Role',
+            'Calls/SetGroupCallParticipantRestrictions': 'GroupMembershipEndpoint.changeParticipant:Restrictions',
+            'Calls/SetGroupCallHandRaised': 'GroupMembershipEndpoint.changeParticipant:Hand',
+            'Calls/RemoveGroupCallParticipant': 'GroupMembershipEndpoint.changeParticipant:Remove',
+            'Calls/StartCallPresentation': 'GroupMembershipEndpoint.startPresentation',
+            'Calls/StopCallPresentation': 'GroupMembershipEndpoint.stopPresentation',
+            'Payments/GetInvoice': 'lookupInvoice', 'Payments/CreateInvoice': 'reservePremium',
+            'Payments/ClaimStoreCheckout': 'buyPremium', 'Payments/GetPayment': 'restorePremium:Recover',
+            'Payments/GetPaymentReceipt': 'reviewRefund', 'Payments/GetRefund': 'reviewRefund:Lookup',
+            'Payments/CreateRefund': 'confirmRefund',
             'Files/GetFileInfo': 'openMedia', 'Files/DownloadPart': 'openMedia',
+            'Files/GetUploadStatus': 'checkFileUpload', 'Files/AbortUpload': 'abortFileUpload',
             'Social/GetDaily': 'openMedia:Daily', 'Social/GetPost': 'openMedia:Post',
             'Stickers/GetStickerAssets': 'Chat.sendSticker',
+            'Stickers/GetPack': 'requestStickerPack', 'Stickers/GetPackByShortName': 'requestStickerPackByShortName',
+            'Stickers/SearchPacks': 'requestStickerPackSearch',
+            'Stickers/InstallPack': 'installStickerPack', 'Stickers/UninstallPack': 'uninstallStickerPack',
+            'Stickers/ReorderPacks': 'reorderStickerPacks', 'Stickers/ToggleFavoriteSticker': 'setStickerFavorite',
+            'Stickers/ClearRecentStickers': 'clearRecentStickers', 'Stickers/DeleteStickerAsset': 'deleteStickerAsset',
+            'Stickers/CreatePack': 'createStickerPack', 'Stickers/UpdatePack': 'renameStickerPack',
+            'Stickers/DeletePack': 'deleteStickerPack', 'Stickers/AddPackAsset': 'addStickerToPack',
+            'Stickers/RemovePackAsset': 'removeStickerFromPack', 'Stickers/ReorderPackAssets': 'reorderPackStickers',
+            'Stickers/PublishPack': 'publishStickerPack', 'Stickers/UnpublishPack': 'unpublishStickerPack',
             'Account/GetProfilePhotoUpdate': 'ProfilePhotoIntent.check',
             'Account/CancelProfilePhotoUpdate': 'ProfilePhotoIntent.cancel',
             'Channels/GetPhotoUpdate': 'VisualJobIntent.check:Channel',
@@ -110,8 +156,9 @@ class NativeCoverageTests(unittest.TestCase):
             'Messages/CancelChatPhotoUpdate': 'VisualJobIntent.cancel:Room',
             'Messages/GetScheduledMessages': 'scheduleLookup', 'Messages/CancelScheduledMessages': 'scheduleCancel',
             'Boosts/ListBoosts': 'Chat.requestBoostContributors',
+            'Boosts/ApplyBoosts': 'submitBoostAssignment',
             'Boosts/GetUserBoosts': 'Chat.requestBoostLookup',
-            'Messages/GetDialogs': 'openPush',
+            'Messages/GetMessages': 'wakePush',
             'Messages/SetDialogPin': 'ownDialog:Pin', 'Messages/MoveDialogToSpace': 'ownDialog:MoveToSpace',
             'Messages/EditMessage': 'Chat.editMessage', 'Messages/DeleteMessages': 'Chat.deleteMessages',
             'Messages/SetMessagePin': 'Chat.setMessagePin', 'Messages/UnpinAllMessages': 'Chat.clearSharedPins',
@@ -141,6 +188,9 @@ class NativeCoverageTests(unittest.TestCase):
             'Bots/AllowMessagesFrom': 'allowBotMessages',
         })
         self.assertEqual(result['chat_exports'], {
+            'publication': 'submitPublicationDraft',
+            'analytics': ['localAnalytics', 'requestAnalyticsAccess', 'requestAnalyticsSummary',
+                          'requestAnalyticsSeries', 'resumeAnalyticsSeries'],
             'transfers': 'subscribeTransfers', 'media': 'openMedia', 'schedule': 'scheduleInspect',
             'visual_job': 'VisualJobIntent.check', 'authored': 'Chat.localAuthoredSend', 'attachments': 'Chat.localAttachment',
             'direct_messages': ['startDirectMessageRecovery', 'subscribeDirectMessageRecovery', 'acceptDirectMessageGap'],
@@ -152,10 +202,14 @@ class NativeCoverageTests(unittest.TestCase):
             'local_search': 'searchLocalMessages', 'local_thread': 'MessageThread.localMessages', 'recents': 'localRecentReactions',
             'boost_policy': 'localBoostPolicy',
             'sticker_library': 'localStickerLibrary',
+            'sticker_pack_pages': 'localStickerPacks',
             'call_lists': 'localCallLists',
+            'call_page': 'localCallPage', 'call_summary': 'Chat.localCallSummary', 'quality_available': 'hasCallQuality',
+            'room_calls': ['localRoomCalls', 'localCallInvitations', 'localJoinedRoom'],
             'daily_tray': 'localDailyTray',
             'billing_summary': 'localBillingSummary',
             'boost_inventory': 'localBoostInventory',
+            'boost_change': 'localBoostChange',
             'boost_status': 'Chat.localBoostStatus',
             'boost_contributors': 'Chat.localBoostContributors',
             'rooms': ['Chat.localRoomDetails', 'Chat.localRoomMember', 'Chat.localRoomMembers', 'Chat.localJoinRequests'],
@@ -167,7 +221,19 @@ class NativeCoverageTests(unittest.TestCase):
         with patch.dict(ledger['rpcs']['/tinkle.v1.MessagesService/ListMessageChanges'], application='open'):
             with self.assertRaisesRegex(ValueError, 'managed journal trigger'):
                 audit['source_audit'](ledger)
-        self.assertEqual(audit['MIXED'].keys() - paths.keys(), {'Messages/GetHistory', 'Messages/GetMessages'})
+        with patch.dict(audit['CANDIDATES']['Analytics'], GetPollStats='requestAnalyticsSummary:Message'):
+            with self.assertRaisesRegex(ValueError, 'wrong report delegate: GetPollStats'):
+                audit['source_audit'](ledger)
+        with patch.dict(audit['CANDIDATES']['Payments'], ClaimStoreCheckout='restorePremium'):
+            with self.assertRaisesRegex(ValueError, 'wrong billing workflow: Payments/ClaimStoreCheckout'):
+                audit['source_audit'](ledger)
+        self.assertEqual(audit['MIXED'].keys() - paths.keys(),
+                         {'Messages/GetHistory', 'Messages/GetDialogs', 'Calls/ListActiveCalls'})
+        self.assertEqual(result['workers']['Calls/ListActiveCalls'], 'updates/calls/lists::display_lists')
+        for field in ('wake_test', 'local_media_test'):
+            with patch.dict(ledger['rpcs']['/tinkle.v1.MessagesService/GetMessages'], {field: None}):
+                with self.assertRaisesRegex(ValueError, 'independent wake and viewer'):
+                    audit['source_audit'](ledger)
         for key in paths:
             self.assertIn('/tinkle.v1.' + key.replace('/', 'Service/'), ledger['rpcs'])
         for method in ('GetUnreadMentions', 'GetUnreadReactions', 'BatchGetMessageReactions',
@@ -176,6 +242,8 @@ class NativeCoverageTests(unittest.TestCase):
 
         read = Path.read_text
         for file, old in [('own_dialog', 'Command::MoveToSpace { space_id }'),
+                          ('publications', 'audience: input.audience.into()'),
+                          ('publications/tests/connected', 'assert_eq!(call.payload, original.payload)'),
                           ('mobile_push', '.mobile_open(owner, &hint.0, &Platform(platform))'),
                           ('client', '.load_dialogs_network_only(req)'), ('client', '.load_history(req)'),
                           ('client', '.get_messages(target, message_ids)'),
@@ -189,15 +257,37 @@ class NativeCoverageTests(unittest.TestCase):
                           ('chats/channel', 'self.inner.read_channel_through(message_id)'),
                           ('chats/channel', 'delete_channel_messages(message_ids, token(control)?)'),
                           ('chats/channel', 'clear_channel_history(max_id, scope, token(control)?)'),
+                          ('preferences', '.local_privacy_preference(owner, topic.into())'),
+                          ('preferences', '.local_notification_preference(owner, category.into())'),
+                          ('preferences', '.local_sensitive_content(owner)'),
+                          ('preferences', '.local_session_summaries(owner)'),
+                          ('preferences', '.change_sensitive_content(owner, desired)'),
+                          ('account', '.subscribe_session_state()'),
+                          ('directory', '.local_contacts(owner, text, offset, limit)'),
+                          ('directory', '.local_saved_contacts(owner, text, offset, limit)'),
+                          ('directory', '.local_blocked_peers(owner, offset, limit)'),
+                          ('directory', '.local_user_profile(owner, user_id)'),
+                          ('directory', '.local_users(owner, ids)'),
+                          ('chats/local', 'self.inner.local_message(id)'),
                           ('chats/local', 'self.inner.local_messages_by_id(ids)'),
                           ('chats/local', '.search_local_messages(query, cursor, limit)'),
                           ('chats/local', 'self.inner.local_messages(cursor, limit)'),
                           ('chats/engagement', 'self.core_client().local_recent_reactions()'),
                           ('chats/engagement', 'self.core_client().local_sticker_library()'),
+                          ('chats/sticker_commands', '.publish_sticker_pack(pack_id, pack_revision)'),
                           ('chats/engagement', 'self.core_client().local_call_lists()'),
+                          ('chats/call_history', 'self.core_client().local_call_page(page)'),
+                          ('chats/call_history', 'self.core_client().rate_call(owner, call, stars)'),
+                          ('chats/call_history', '.share_call_quality(owner, call, consent)'),
                           ('chats/engagement', 'self.core_client().local_daily_tray()'),
                           ('chats/engagement', 'authors: Option<Vec<LocalDailyBadge>>'),
                           ('chats/engagement', 'self.core_client().local_billing_summary()'),
+                          ('community', 'self.core_client().local_boost_change()'),
+                          ('community', 'BoostSelection::Channel { id } => Some(BoostRoom::Channel(id))'),
+                          ('community', 'owner_revision: change.pending.map(|item| item.owner_revision)'),
+                          ('billing/workflow', 'self.core_client().local_billing_details()'),
+                          ('billing/workflow', '.buy_premium(owner, reserved_invoice_id.as_deref(), &*device)'),
+                          ('billing/workflow', '.confirm_refund('),
                           ('chats/engagement', 'payments: Option<Vec<LocalPayment>>'),
                           ('chats/engagement', 'can_request_checkout: bool'),
                           ('chats/engagement', 'minor_units: Option<i64>'),
@@ -313,7 +403,18 @@ class NativeCoverageTests(unittest.TestCase):
             self.assertEqual(key in mobile, key not in ('Channels/GetChannelMessages', 'Messages/GetRoomOnlineCount'))
             trigger = f'`{paths[key]}`' if key in paths else '—'
             self.assertIn(f'| `{key}` | {trigger} |', document)
-        for service, method, wrong in [('Channels', 'GetChannelMessages', 'Chat.localMessagesById'),
+        for service, method, wrong in [('Boosts', 'ApplyBoosts', 'localBoostChange'),
+                                       ('Channels', 'GetChannelMessages', 'Chat.localMessagesById'),
+                                        ('Account', 'GetPrivacy', 'localPrivacyPreference'),
+                                        ('Account', 'GetNotificationSettings', 'localNotificationPreference'),
+                                        ('Account', 'GetSessions', 'getSessions'),
+                                        ('Contacts', 'GetContacts', 'localContacts'),
+                                        ('Users', 'GetUsers', 'loadUsers'),
+                                        ('Calls', 'ListActiveCalls', 'discoverDirectCallSummary'),
+                                        ('Calls', 'StartCall', 'directIntent:Start'),
+                                        ('Files', 'AbortUpload', 'checkFileUpload'),
+                                        ('Messages', 'GetMessages', 'openMedia:Message'),
+                                        ('Messages', 'Search', 'searchLocalMessages'),
                                         ('Channels', 'GetParticipants', 'Chat.localRoomMembers'),
                                         ('Channels', 'CheckUsername', 'Chat.setChannelAdmin'),
                                         ('Bots', 'ListOwnedBots', 'localOwnedBots'),
@@ -329,11 +430,19 @@ class NativeCoverageTests(unittest.TestCase):
         ledger = audit['SDK']['check']()
         rpcs = ledger['rpcs']
         workers = {'Boosts/GetBoostConfiguration', 'Boosts/GetMyBoosts', 'Boosts/GetBoostStatus', 'Channels/GetChannelMessages'} | {'Messages/' + method for method in (
-            'GetHistory', 'GetRoomOnlineCount', 'GetRecentReactions', 'ListThreadMessages', 'GetPollVotes', 'GetPollResults',
+            'GetDialogs', 'GetHistory', 'GetRoomOnlineCount', 'GetRecentReactions', 'ListThreadMessages', 'GetPollVotes', 'GetPollResults',
             'BatchGetMessageReactions', 'ListMessageReactions', 'GetUnreadMentions', 'GetUnreadReactions')}
         workers.update({'Stickers/GetInstalledPacks', 'Stickers/GetRecentStickers', 'Stickers/GetFavoriteStickers'})
-        workers.add('Calls/ListCallHistory')
+        workers.update({'Stickers/GetOwnedPacks', 'Stickers/GetArchivedPacks'})
+        workers.update({'Account/GetNotificationSettings', 'Account/GetPrivacy', 'Account/GetContentSettings',
+                        'Account/GetSessions', 'Contacts/GetContacts', 'Contacts/GetSaved', 'Contacts/GetBlocked',
+                        'Users/GetUsers', 'Users/GetUserComplete'})
+        workers.update({'Calls/ListCallHistory', 'Calls/ListActiveCalls'})
+        workers.update({'Help/GetUpdateInfo', 'Help/GetSupport', 'Help/GetInviteText', 'Help/GetCountryList',
+                        'Help/GetTimezoneList', 'Help/GetTermsOfServiceUpdate'})
+        workers.update({'Calls/ListGroupCalls', 'Calls/GetGroupCall', 'Calls/ListGroupCallInvitations'})
         workers.update({'Social/ListDailyFeed', 'Social/BatchGetDailyAvailability'})
+        workers.update({'Social/ListDailies', 'Social/ListDailyArchive', 'Social/ListPosts', 'Social/ListPostFeed'})
         workers.update({'Payments/GetMyEntitlements', 'Payments/ListPayments'})
         workers.update({'Messages/GetChats', 'Messages/GetChatDetails', 'Messages/GetRoomMembers',
                         'Channels/GetChannels', 'Channels/GetFullChannel', 'Channels/GetParticipant',
@@ -341,14 +450,19 @@ class NativeCoverageTests(unittest.TestCase):
                         'Bots/GetLaunchTarget', 'Bots/GetBotProfile', 'Bots/ListOwnedBots', 'Bots/CanMessageMe'})
         self.assertEqual(set(audit['WORKERS']), workers)
         self.assertEqual(set(audit['MANAGED']) - set(audit['ARCHIVED_MANAGED']),
-                         workers - {'Channels/GetChannels'} | {'Files/AbortUpload'})
-        self.assertEqual(audit['MANAGED']['Files/AbortUpload'], 'abortFileUpload')
-        self.assertEqual(set(audit['ARCHIVED_MANAGED']) - set(audit['MANAGED']), set())
+                         workers - {'Channels/GetChannels'} | {'Calls/GetGroupCallParticipants',
+                             'Calls/NegotiateGroupCallConnection', 'Calls/ListCallPresentations',
+                             'Payments/VerifyStorePurchase'})
+        self.assertNotIn('Files/AbortUpload', audit['MANAGED'])
+        self.assertEqual(set(audit['ARCHIVED_MANAGED']) - set(audit['MANAGED']), {'Files/GetUploadStatus'})
         self.assertEqual(audit['MANAGED']['Channels/GetChannels'], 'updates/room_state::confirm_route')
         self.assertEqual(audit['ARCHIVED_MANAGED']['Channels/GetChannels'], 'mediaRefreshRepresentation')
 
         def fixture(historical):
-            managed = audit['ARCHIVED_MANAGED' if historical else 'MANAGED'].keys() | audit['HOST_MANAGED'] | audit['ADAPTER_ONLY']
+            hosts = audit['ARCHIVED_HOST_MANAGED' if historical else 'HOST_MANAGED']
+            managed = audit['ARCHIVED_MANAGED' if historical else 'MANAGED'].keys() | hosts
+            if historical:
+                managed |= audit['ADAPTER_ONLY']
             local = 'Messages/ListThreadMessages' if historical else 'Messages/Search'
             lines = ['# Method coverage at BSR `95f17503ad84`']
             remaining = 186
@@ -450,11 +564,11 @@ class NativeCoverageTests(unittest.TestCase):
         self.assertTrue({'messagesstartbot', 'socialsetpostlike', 'callsjoingroupcall', 'boostsapplyboosts'} <= refused)
 
     def test_managed_trigger_inventory_cannot_swap_two_scopes(self):
-        keys = audit['MANAGED'].keys() | audit['HOST_MANAGED'] | audit['ADAPTER_ONLY']
+        keys = audit['MANAGED'].keys() | audit['HOST_MANAGED']
         rows = {'/tinkle.v1.' + key.replace('/', 'Service/'): {'scope': 'Managed'} for key in keys}
         audit['managed_paths'](rows)
-        rows['/tinkle.v1.FilesService/AbortUpload']['scope'] = 'Mobile'
-        rows['/tinkle.v1.MessagesService/GetHistory'] = {'scope': 'Managed'}
+        rows['/tinkle.v1.FilesService/AbortUpload'] = {'scope': 'Managed'}
+        rows['/tinkle.v1.CallsService/ListActiveCalls']['scope'] = 'Mobile'
         with self.assertRaisesRegex(ValueError, 'managed scope'):
             audit['managed_paths'](rows)
 

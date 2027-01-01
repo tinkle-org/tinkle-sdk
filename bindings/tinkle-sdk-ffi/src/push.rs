@@ -185,17 +185,12 @@ impl TinkleClient {
     /// A cleanup error never reverses isSignedOut and never claims durability;
     /// resolve host clearing before permitting restoration on a new Client.
     pub async fn logout(&self) -> Result<bool, FfiError> {
-        self.core_client().logout().await.map_err(FfiError::from)
+        let client = self.core_client().clone();
+        crate::runtime::on_worker(async move { Ok(client.logout().await?) }).await
     }
 
-    /// Foreground open-event hook: navigate to the envelope's target and
-    /// refresh it. Returns the canonical target key when the envelope
-    /// routes, after running a bounded reconcile pass for that
-    /// conversation (`None` when the envelope carries no routing — show
-    /// the conversation list instead).
-    ///
-    /// Refresh requires matching ACTIVE enrollment and Returning proof, but
-    /// not a wake job or SQLite. The key is not proof of access or completion.
+    /// Local membership only, without a network fallback. Native provider
+    /// integrations should use openPush for the additional consent checks.
     pub async fn open_push_notification(
         &self,
         envelope: FfiPushEnvelope,

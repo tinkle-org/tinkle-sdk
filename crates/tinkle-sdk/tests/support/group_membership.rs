@@ -9,6 +9,10 @@ use tokio::sync::Notify;
 
 #[derive(Default)]
 struct Room {
+    remote: bool,
+    share: Option<p::CallPresentation>,
+    share_revision: u64,
+    wrong_mapping: bool,
     methods: Vec<String>,
     joins: Vec<p::JoinGroupCallRequest>,
     participant: i64,
@@ -73,8 +77,11 @@ impl Room {
                     }),
                     creator_user_id: 42,
                     created_at: Some(time(100)),
-                    settings: Some(Default::default()),
-                    participant_count: u32::from(self.joined),
+                    settings: Some(p::GroupCallSettings {
+                        allow_presentation: self.remote,
+                        ..Default::default()
+                    }),
+                    participant_count: u32::from(self.joined) + u32::from(self.remote),
                     participants_revision: self.revision(),
                     media_kind: 2,
                     state: Some(p::group_call::State::StartedAt(time(101))),
@@ -122,6 +129,76 @@ impl Room {
                 }
                 .encode_to_vec()
             }
+            m::GET_GROUP_CALL_PARTICIPANTS => {
+                let request = p::GetGroupCallParticipantsRequest::decode(b).unwrap();
+                let list = self.reply(m::LIST_GROUP_CALL_PARTICIPANTS, &[]);
+                let mut rows =
+                    p::ListGroupCallParticipantsResponse::decode(list.as_slice()).unwrap();
+                rows.participants
+                    .retain(|r| request.participant_ids.contains(&r.participant_id));
+                p::GetGroupCallParticipantsResponse {
+                    participants_revision: rows.participants_revision,
+                    participants: rows.participants,
+                }
+                .encode_to_vec()
+            }
+            m::SET_GROUP_CALL_HAND_RAISED
+            | m::SET_GROUP_CALL_PARTICIPANT_ROLE
+            | m::REMOVE_GROUP_CALL_PARTICIPANT
+            | m::SET_GROUP_CALL_PARTICIPANT_RESTRICTIONS => vec![],
+            m::LIST_CALL_PRESENTATIONS => p::ListCallPresentationsResponse {
+                revision: self.share_revision + 1,
+                presentations: self.share.clone().into_iter().collect(),
+            }
+            .encode_to_vec(),
+            m::START_CALL_PRESENTATION => {
+                let r = p::StartCallPresentationRequest::decode(b).unwrap();
+                self.share_revision += 1;
+                self.share = Some(p::CallPresentation {
+                    call: Some(p::CallReference {
+                        kind: Some(p::call_reference::Kind::GroupCallId(17)),
+                    }),
+                    presentation_id: r.presentation_id,
+                    presenter_user_id: 42,
+                    participant_id: Some(self.participant),
+                    started_at: Some(time(104)),
+                });
+                p::StartCallPresentationResponse {
+                    presentation: self.share.clone(),
+                    updates: vec![],
+                }
+                .encode_to_vec()
+            }
+            m::STOP_CALL_PRESENTATION => {
+                let r = p::StopCallPresentationRequest::decode(b).unwrap();
+                assert_eq!(
+                    self.share.take().unwrap().presentation_id,
+                    r.presentation_id
+                );
+                self.share_revision += 1;
+                vec![]
+            }
+            m::NEGOTIATE_GROUP_CALL_CONNECTION => {
+                let mut req = p::NegotiateGroupCallConnectionRequest::decode(b).unwrap();
+                assert_eq!(req.session, Some(self.session()));
+                if self.wrong_mapping {
+                    req.tracks[0].participant_id += 1
+                }
+                p::NegotiateGroupCallConnectionResponse {
+                    session: req.session,
+                    sequence: req.sequence,
+                    answer_sdp: req.offer_sdp.replace("sendonly", "recvonly"),
+                    tracks: req.tracks,
+                }
+                .encode_to_vec()
+            }
+            m::SET_GROUP_CALL_MEDIA_STATE => {
+                let r = p::SetGroupCallMediaStateRequest::decode(b).unwrap();
+                assert_eq!(r.session, Some(self.session()));
+                assert_eq!(r.sequence, 1);
+                assert_eq!(r.published_mids, ["sound"]);
+                vec![]
+            }
             m::LIST_GROUP_CALL_PARTICIPANTS => p::ListGroupCallParticipantsResponse {
                 participants_revision: self.revision() + u64::from(self.drift),
                 participants: vec![p::GroupCallParticipant {
@@ -133,7 +210,19 @@ impl Room {
                     revision: 1,
                     role: 4,
                     ..Default::default()
-                }],
+                }]
+                .into_iter()
+                .chain(self.remote.then_some(p::GroupCallParticipant {
+                    group_call_id: 17,
+                    participant_id: 55,
+                    user_id: 73,
+                    joined_at: Some(time(103)),
+                    revision: 3,
+                    role: 2,
+                    restrictions: Some(Default::default()),
+                    ..Default::default()
+                }))
+                .collect(),
                 ..Default::default()
             }
             .encode_to_vec(),
@@ -156,6 +245,85 @@ impl Room {
             _ => panic!("unexpected fixture method: {path}"),
         }
     }
+}
+
+#[tokio::test]
+async fn joined_host_checks_exact_rank_private_offer_reports_and_share() {
+    use tinkle_sdk::group_membership::{
+        media::{Stream, Track},
+        ParticipantChange::*,
+    };
+    let h = Harness::default();
+    h.room.lock().unwrap().remote = true;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, _host) = h.connect(&dir).await;
+    let group = client.group_membership(42).await.unwrap();
+    let (endpoint, facts) = group.join(17).await.unwrap();
+    assert_eq!(facts.participants.len(), 2);
+    let display = client.local_joined_room(42, 17, 1).await.unwrap().unwrap();
+    assert_eq!(display.members[1].participant_id, 55);
+    assert!(client.local_joined_room(42, 17, 2).await.unwrap().is_none());
+    assert!(endpoint.change_participant(55, 2, 1, Remove).await.is_err());
+    assert!(endpoint
+        .change_participant(55, 3, 1, Role { role: 4 })
+        .await
+        .is_err());
+    endpoint
+        .change_participant(1, 1, 1, Hand { raised: true })
+        .await
+        .unwrap();
+    for change in [
+        Role { role: 3 },
+        Restrictions {
+            microphone: true,
+            camera: false,
+            presentation: false,
+        },
+        Remove,
+    ] {
+        endpoint.change_participant(55, 3, 1, change).await.unwrap();
+    }
+    let offer="v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:sound\r\na=sendonly\r\na=candidate:1 1 UDP 100 192.0.2.1 10000 typ relay\r\na=end-of-candidates\r\n";
+    let track = Track {
+        mid: "sound".into(),
+        stream: Stream {
+            participant_id: 1,
+            source: 1,
+            presentation_id: String::new(),
+        },
+    };
+    assert_eq!(
+        endpoint.media_plan(true, false, false).await.unwrap().len(),
+        1
+    );
+    assert!(endpoint
+        .negotiate(offer.replace("relay", "host"), vec![track.clone()])
+        .await
+        .is_err());
+    let answer = endpoint
+        .negotiate(offer.into(), vec![track.clone()])
+        .await
+        .unwrap();
+    assert_eq!(answer.accepted.len(), 1);
+    assert!(endpoint.permits_track("sound"));
+    assert!(endpoint.report_media(vec!["mic".into()]).await.is_err());
+    endpoint.report_media(vec!["sound".into()]).await.unwrap();
+    assert!(endpoint.start_presentation(false).await.is_err());
+    let id = endpoint.start_presentation(true).await.unwrap();
+    assert_eq!(endpoint.list_presentations().await.unwrap()[0].id, id);
+    assert!(endpoint.stop_presentation("other".into()).await.is_err());
+    endpoint.stop_presentation(id).await.unwrap();
+    assert!(endpoint.list_presentations().await.unwrap().is_empty());
+    h.room.lock().unwrap().wrong_mapping = true;
+    endpoint.media_plan(true, false, false).await.unwrap();
+    assert!(endpoint
+        .negotiate(offer.into(), vec![track.clone()])
+        .await
+        .is_err());
+    assert!(!endpoint.permits_track("sound"));
+    assert!(endpoint.negotiate(offer.into(), vec![track]).await.is_err());
+    endpoint.leave().await.unwrap();
+    client.close().await;
 }
 
 #[derive(Default)]
@@ -280,6 +448,25 @@ async fn notify(client: &Client, host: &HostHandle, change: p::update::Change) {
             .unwrap(),
         Some(tinkle_sdk::SyncEvent::CallsChanged)
     ));
+}
+
+#[tokio::test]
+async fn group_quality_is_bound_to_one_live_participation() {
+    let h = Harness::default();
+    let dir = tempfile::tempdir().unwrap();
+    let (client, host) = h.connect(&dir).await;
+    let group = client.group_membership(42).await.unwrap();
+    let (endpoint, _) = group.join(17).await.unwrap();
+    let measured = tinkle_sdk::call_history::CallQuality {
+        packet_loss_per_mille: Some(21),
+        ..Default::default()
+    };
+    endpoint.record_quality(measured).unwrap();
+    assert!(endpoint.record_quality(measured).is_err());
+    endpoint.retire();
+    assert!(endpoint.record_quality(measured).is_err());
+    client.close().await;
+    host.close().await;
 }
 
 #[tokio::test]
@@ -451,11 +638,24 @@ async fn held_install_rejects_newer_policy_or_roster_without_retiring_a_publishe
 
 #[tokio::test]
 async fn overlapping_exact_restart_retires_the_installed_endpoint_before_reply() {
+    use tinkle_sdk::call_media::MediaCall;
     let h = Harness::default();
     let dir = tempfile::tempdir().unwrap();
     let (client, host) = h.connect(&dir).await;
     let group = client.group_membership(42).await.unwrap();
     let (endpoint, facts) = group.join(17).await.unwrap();
+    let ticket = endpoint.media_ticket();
+    let scope = MediaCall::Group { id: 17 };
+    assert!(ticket
+        .claim(&client, 42, MediaCall::Direct { id: 17 })
+        .is_err());
+    let grant = ticket.claim(&client, 42, scope).unwrap();
+    assert_eq!(grant.generation, facts.session.generation);
+    assert_eq!(grant.relays.len(), facts.servers.len());
+    assert!(ticket.current());
+    assert!(endpoint.media_ticket().claim(&client, 42, scope).is_err());
+    let mut retired = Box::pin(ticket.revoked());
+    assert!(futures_util::poll!(&mut retired).is_pending());
     h.room.lock().unwrap().hold = Some(m::RESTART_GROUP_CALL_CONNECTION);
     let other = client.clone();
     let command = tokio::spawn(async move {
@@ -468,6 +668,10 @@ async fn overlapping_exact_restart_retires_the_installed_endpoint_before_reply()
     });
     h.wait().await;
     assert!(!endpoint.current());
+    tokio::time::timeout(std::time::Duration::from_secs(2), retired)
+        .await
+        .unwrap();
+    assert!(!ticket.current());
     assert!(endpoint.restart().await.is_err());
     h.release.notify_one();
     command.await.unwrap().unwrap();
@@ -649,6 +853,76 @@ async fn group_roster_drift_and_foreign_last_join_fence_recovery() {
         .iter()
         .any(|s| s == m::RESTART_GROUP_CALL_CONNECTION));
     assert_eq!(h.room.lock().unwrap().joins.len(), 1);
+    client.close().await;
+    host.close().await;
+}
+
+#[tokio::test]
+async fn held_leave_cannot_clear_a_rejoined_incarnation() {
+    let h = Harness::default();
+    let dir = tempfile::tempdir().unwrap();
+    let (first, old_host) = h.connect(&dir).await;
+    let group = first.group_membership(42).await.unwrap();
+    let (endpoint, old) = group.join(17).await.unwrap();
+    h.room.lock().unwrap().hold = Some(m::LEAVE_GROUP_CALL);
+    let leaving = tokio::spawn(async move { endpoint.leave().await });
+    h.wait().await;
+    assert!(group.join(17).await.is_err());
+    let (second, new_host) = h.connect(&dir).await;
+    let current = second.group_membership(42).await.unwrap();
+    assert!(current.recover(17).await.is_err());
+    assert_eq!(current.selected().await.unwrap(), None);
+    let (replacement, new) = current.join(17).await.unwrap();
+    assert_ne!(new.session.participant_id, old.session.participant_id);
+    h.release.notify_one();
+    assert!(tokio::time::timeout(Duration::from_secs(5), leaving)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    assert!(replacement.current());
+    assert_eq!(current.selected().await.unwrap(), Some(17));
+    assert_eq!(h.room.lock().unwrap().leaves, 1);
+    first.close().await;
+    second.close().await;
+    old_host.close().await;
+    new_host.close().await;
+}
+
+#[tokio::test]
+async fn lost_group_answer_requires_a_new_generation_and_does_not_reuse_mids() {
+    use tinkle_sdk::group_membership::media::Track;
+    let h = Harness::default();
+    let dir = tempfile::tempdir().unwrap();
+    let (client, host) = h.connect(&dir).await;
+    let group = client.group_membership(42).await.unwrap();
+    let (endpoint, _) = group.join(17).await.unwrap();
+    let endpoint = Arc::new(endpoint);
+    let stream = endpoint
+        .media_plan(true, false, false)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let offer="v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:sound\r\na=sendonly\r\na=candidate:1 1 UDP 100 192.0.2.1 10000 typ relay\r\na=end-of-candidates\r\n";
+    let track = Track {
+        mid: "sound".to_owned(),
+        stream,
+    };
+    h.room.lock().unwrap().hold = Some(m::NEGOTIATE_GROUP_CALL_CONNECTION);
+    let writer = endpoint.clone();
+    let sent = tokio::spawn(async move { writer.negotiate(offer.into(), vec![track]).await });
+    h.wait().await;
+    assert!(endpoint.media_plan(true, false, false).await.is_err());
+    sent.abort();
+    assert!(sent.await.is_err());
+    h.release.notify_one();
+    assert!(!endpoint.permits_track("sound"));
+    assert!(endpoint.media_plan(true, false, false).await.is_err());
+    let (new, facts) = endpoint.restart().await.unwrap();
+    assert_eq!(facts.session.generation, 2);
+    assert!(!new.permits_track("sound"));
+    assert!(!endpoint.current());
     client.close().await;
     host.close().await;
 }

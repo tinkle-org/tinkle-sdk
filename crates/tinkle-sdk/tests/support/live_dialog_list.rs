@@ -439,8 +439,8 @@ async fn cyclic_page_cannot_supply_push_route_or_draft_basis() {
             .await
             .unwrap()
             .unwrap();
-        let (route, ()) = tokio::join!(c.mobile_open(42, &hint, &Consent), cycle(&mut reads, &[7]));
-        assert!(matches!(route, Err(TinkleError::Codec(_))));
+        assert!(c.mobile_open(42, &hint, &Consent).await.unwrap().is_none());
+        assert!(reads.try_recv().is_err());
         assert!(c.local_dialogs(42, 1).await.unwrap().is_empty());
         let (owner, ()) = tokio::join!(
             c.load_own_dialog(42, room(7).unwrap()),

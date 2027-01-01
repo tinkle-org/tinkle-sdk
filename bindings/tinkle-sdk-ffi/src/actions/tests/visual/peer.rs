@@ -67,8 +67,19 @@ pub(crate) fn failure(code: ErrorCode) -> Outcome {
 
 impl Peer {
     pub(crate) async fn connect() -> (Arc<TinkleClient>, Self) {
+        Self::with_storage(crate::sqlite::SqliteStorage::open_in_memory().unwrap()).await
+    }
+
+    pub(crate) async fn with_storage(
+        storage: Arc<crate::sqlite::SqliteStorage>,
+    ) -> (Arc<TinkleClient>, Self) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = returning(listener.local_addr().unwrap().port(), support::trust()).await;
+        let trust = support::trust();
+        let client = admit(
+            stored_client(listener.local_addr().unwrap().port(), &trust, storage),
+            trust,
+        )
+        .await;
         let mut security = support::server_security();
         security.mode = Mode::Returning;
         security.store = Some(Arc::new(Keys));

@@ -56,6 +56,14 @@ impl Scope {
             .await
     }
 
+    pub(in crate::client) fn cache_wakes(&self) -> Result<watch::Receiver<()>, TinkleError> {
+        Ok(self
+            .client
+            .sqlite_storage()
+            .ok_or_else(closed)?
+            .chat_wakes())
+    }
+
     pub(in crate::client) async fn read<T: Send + 'static>(
         &self,
         read: impl FnOnce(&Storage, &str) -> Result<T, StorageError> + Send + 'static,
@@ -262,12 +270,15 @@ impl SyncStatusSubscription {
             .delivered
             .try_lock()
             .map_err(|_| TinkleError::Subscription("sync status pull already pending".into()))?;
+        let c = &self.scope.client;
+        let mut authorization = c.session_state.authorization_changes();
+        let mut cache = self.scope.cache_wakes()?;
         loop {
-            let c = &self.scope.client;
+            cache.borrow_and_update();
             if self.scope.cache().await? != self.cache {
                 return Err(closed());
             }
-            let admission = c.foreground_sync.subscribe();
+            let mut admission = c.foreground_sync.subscribe();
             let wake = {
                 let Ok(live) = c.live.try_read() else {
                     // Wait out installation before reading the cache proof again.
@@ -286,15 +297,25 @@ impl SyncStatusSubscription {
                 }
                 wake
             };
-            // Socket replacement and wipes on other SQLite connections need not publish.
-            let recheck = Duration::from_secs(1);
-            if let Some(mut wake) = wake {
-                tokio::select! {
-                    _ = timeout(recheck, wake.changed()) => {},
-                    _ = admission::wait_for_withdrawal(admission), if *last == Some(Status::CaughtUp) => {},
-                }
-            } else {
-                sleep(recheck).await;
+            // Socket replacement and a wipe through another database handle
+            // can invalidate the snapshot without touching this scan's mailbox.
+            tokio::select! {
+                _ = cache.changed() => {},
+                _ = authorization.changed() => {},
+                _ = async {
+                    if let Some(mut wake) = wake {
+                        let _ = wake.changed().await;
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {},
+                _ = async {
+                    if *last == Some(Status::CaughtUp) {
+                        admission::wait_for_withdrawal(admission).await;
+                    } else {
+                        let _ = admission.changed().await;
+                    }
+                } => {},
             }
         }
     }

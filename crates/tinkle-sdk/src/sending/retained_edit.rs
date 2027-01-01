@@ -75,7 +75,7 @@ fn retained(
 
 impl Sending<'_> {
     /// Resolve an ordered selection against the current enrollment without reuploading.
-    pub(super) async fn prepared_sources(
+    pub(crate) async fn prepared_sources(
         scope: &std::sync::Arc<Scope>,
         keys: Vec<String>,
     ) -> Result<Vec<p::MediaSource>, super::SendError> {

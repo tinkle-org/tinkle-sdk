@@ -348,6 +348,12 @@ async fn frozen_reconnect_and_reset_omit_without_forgetting_or_rediscovering_a_g
                 Status::CatchingUp
             );
         }
+        for _ in 0..2 {
+            assert_eq!(
+                sweep.turn(&reader, &pass).await.unwrap(),
+                Status::CatchingUp
+            );
+        }
         assert_eq!(
             exact_turn(&mut sweep, &reader, &pass, &mut rx, reset, Some(enriched())).await,
             Status::Failed
@@ -355,6 +361,12 @@ async fn frozen_reconnect_and_reset_omit_without_forgetting_or_rediscovering_a_g
         assert_eq!(count(&sql, "sticker_media_v1 WHERE thumb IS NOT NULL"), 0);
         assert_eq!(count(&sql, "sticker_recheck_v1"), i64::from(reset));
         let mut sweep = StickerSweep::new(true);
+        for _ in 0..2 {
+            assert_eq!(
+                sweep.turn(&reader, &pass).await.unwrap(),
+                Status::CatchingUp
+            );
+        }
         assert_eq!(
             exact_turn(
                 &mut sweep,

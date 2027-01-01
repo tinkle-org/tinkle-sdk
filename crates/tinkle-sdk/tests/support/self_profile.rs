@@ -331,7 +331,7 @@ async fn reconciliation_without_sync_withdraws_profile_across_reopen() {
 }
 
 #[tokio::test]
-async fn pending_observer_recovers_a_missed_wake_from_another_sqlite_handle() {
+async fn pending_observer_keeps_a_cross_handle_commit_during_namespace_validation() {
     let fixture = Fixture::new().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cache.sqlite");
@@ -351,21 +351,20 @@ async fn pending_observer_recovers_a_missed_wake_from_another_sqlite_handle() {
     store.snapshot_gate.store(true, Ordering::SeqCst);
     let waiting = stream.next();
     tokio::pin!(waiting);
-    // The unchanged read validates its namespace before and after reading SQLite.
-    // Hold the following poll's validation: without the fallback timer it never arrives.
-    for validation in 0..3 {
+    // Pause after the unchanged SQLite read, before the observer waits on
+    // the shared signal. No timer or second commit should be needed.
+    for validation in 0..2 {
         timeout(Duration::from_secs(3), async {
             tokio::select! {
                 result = &mut waiting => panic!("unchanged profile unexpectedly delivered: {result:?}"),
                 _ = store.snapshot_entered.notified() => (),
             }
-        }).await.expect("observer never polled again without a local wake");
-        if validation < 2 {
+        }).await.expect("missing namespace validation");
+        if validation == 0 {
             store.snapshot_gate.store(true, Ordering::SeqCst);
             store.snapshot_released.notify_one();
         }
     }
-    // Independent storage commits have no shared notification channel or runtime authority.
     assert!(!reader_wakes.has_changed().unwrap());
     let (deployment, enrollment): (String, String) = rusqlite::Connection::open(&path)
         .unwrap()
@@ -390,9 +389,11 @@ async fn pending_observer_recovers_a_missed_wake_from_another_sqlite_handle() {
         })
         .unwrap();
     foreign.commit_profile(slot, Some(row)).unwrap();
-    assert!(!reader_wakes.has_changed().unwrap());
+    assert!(reader_wakes.has_changed().unwrap());
     store.snapshot_released.notify_one();
-    let latest = revision(waiting).await;
+    let latest = timeout(Duration::from_secs(1), revision(waiting))
+        .await
+        .unwrap();
     assert_eq!(latest, Some(2));
     assert_eq!(committed_revision(&path), latest);
     assert_eq!(

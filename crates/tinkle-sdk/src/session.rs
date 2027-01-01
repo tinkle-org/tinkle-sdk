@@ -329,6 +329,16 @@ impl SessionCoordinator {
         }
     }
 
+    /// Local readers recheck scope after authorization changes. This does not
+    /// occupy the device review mailbox or request a review.
+    pub(crate) fn authorization_changes(&self) -> watch::Receiver<SessionAuthorizationState> {
+        self.owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .authorization
+            .subscribe()
+    }
+
     /// Every producer uses the same bounded MPSC ingress and serialized drain.
     fn submit(&self, transition: Transition) {
         let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());

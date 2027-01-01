@@ -382,6 +382,30 @@ impl Client {
         result
     }
 
+    async fn catalog_turn(
+        &self,
+        pass: &Pass,
+        mut stickers: updates::StickerSweep,
+    ) -> Result<(updates::StickerSweep, Status), TinkleError> {
+        // Yield only the join, never a future queued on checkpoint_save.
+        // Otherwise the next foreground reader could wait behind an unpolled
+        // waiter. Dropping this pass also aborts its one outstanding turn.
+        let caller = self.background_clone();
+        let pass = pass.clone();
+        let mut page = tokio::task::JoinSet::new();
+        page.spawn(async move {
+            let status = stickers.turn(&caller, &pass).await?;
+            if status != Status::CatchingUp {
+                stickers.serve(&caller, &pass).await;
+            }
+            Ok((stickers, status))
+        });
+        match page.join_next().await {
+            Some(Ok(result)) => result,
+            _ => Err(TinkleError::Sync("catalog worker interrupted".into())),
+        }
+    }
+
     async fn run_cloud_pass(
         &self,
         mgr: &Arc<SyncManager>,
@@ -493,15 +517,30 @@ impl Client {
         let mut repair_hint = hint.0;
         let mut repair_after = None;
         let mut updates = Step::Scan;
-        let mut update_due = Instant::now();
-        let mut burst = 0;
         let start = Instant::now();
+        // A completed page with outstanding Help work already owns a
+        // checkpoint-bound proof. Give the local scan its first turn before
+        // a quiet poll can rotate that proof. A blocked scan still polls on
+        // the normal retry deadline; a partial page continues immediately.
+        let recovering_config = recipient_after.as_ref().is_some_and(|(pos, _)| {
+            pos.checkpoint().is_some() && !pos.partial() && pos.demand().config
+        });
+        let mut update_due = if recovering_config {
+            start + RETRY
+        } else {
+            start
+        };
+        let mut burst = 0;
         let now = || start.elapsed().as_millis() as i64;
         let mut discovery = (!incremental).then(DialogScan::default);
         let mut unread_after = Some(0);
         let mut boosts = boost_repair::Sweep::new(self.enrollment_trust().await.outbox_namespace());
-        let mut stickers = updates::StickerSweep::new(incremental);
+        // Keep exactly one page on the pass. Yield the turn, not the request:
+        // restarting a held page here would replay every private continuation.
+        let catalog_turn = |stickers| Box::pin(self.catalog_turn(&pass, stickers));
+        let mut catalog = catalog_turn(updates::StickerSweep::new(incremental));
         let mut call_lists = updates::CallListSweep::default();
+        let mut group_calls = updates::GroupSweep::default();
         let mut dailies = updates::DailySweep::default();
         let mut ledger = updates::LedgerSweep::default();
         let mut rooms = updates::RoomSweep::default();
@@ -580,13 +619,21 @@ impl Client {
             }
             let ran_target = self.message_turn(mgr, &pass, &deployment, now()).await?;
             let boost_status = boosts.turn(self, &pass).await?;
-            let sticker_status = stickers.turn(self, &pass).await?;
+            let sticker_status = match timeout(Duration::from_millis(25), &mut catalog).await {
+                Ok(page) => {
+                    let (next, status) = page?;
+                    catalog = catalog_turn(next);
+                    status
+                }
+                Err(_) => Status::CatchingUp,
+            };
             let call_status = call_lists.turn(self, &pass).await?;
+            let group_status = Box::pin(group_calls.turn(self, &pass)).await?;
             let daily_status = dailies.turn(self, &pass).await?;
             let ledger_status = ledger.turn(self, &pass).await?;
             let room_status = Box::pin(rooms.turn(self, &pass)).await?;
             let bot_status = Box::pin(bots.turn(self, &pass)).await?;
-            let community = [room_status, bot_status];
+            let community = [room_status, bot_status, group_status];
             let q = pass.clone();
             let progress = self.cloud_db(move |db| q.progress(db)).await?;
             let admitting = repair_after.is_some() || recipient_after.is_some();
@@ -682,6 +729,9 @@ impl Client {
             // Room repair affects reported readiness, not independent discovery
             // or completion of a recipient rebuild.
             let reported = match (status, boost_status) {
+                // A bounded history miss cannot hold the entire account at
+                // its initial cut, including independently verified invitations.
+                (Status::CaughtUp, _) if call_lists.truncated => Status::Failed,
                 (_, Status::Failed) => Status::Failed,
                 (Status::CaughtUp, _) if community.contains(&Status::Failed) => Status::Failed,
                 (Status::CaughtUp, _) if community.contains(&Status::CatchingUp) => {
@@ -744,6 +794,7 @@ impl Client {
                 sleep(Duration::from_millis(25)).await;
             } else {
                 tokio::select! {
+                    _ = generation.sticker_requests.ready() => {},
                     _ = admission::wait_for_withdrawal(admission.clone()) => return Ok(()),
                     _ = async { let _ = demand.wait_for(|state| state.requested).await; } => {
                         publish(mgr, Status::CatchingUp, hint);

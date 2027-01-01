@@ -123,15 +123,31 @@ ENCODED_READS = {'Messages/GetDialogs': 'loadDialogs', 'Messages/GetHistory': 'l
                  'Messages/GetMessages': 'getMessages'}
 CURRENT_MESSAGES = {k: v for k, v in BASE_CANDIDATES['Messages'].items()
                     if k != 'GetRecentReactions' and 'Messages/' + k not in ENCODED_READS}
-CANDIDATES = {**BASE_CANDIDATES, 'Messages': {**CURRENT_MESSAGES, **CHAT_COMMANDS, **ROOM_COMMANDS['Messages'], 'GetDialogs': 'openPush'},
-              'Boosts': {**BASE_CANDIDATES['Boosts'], 'ListBoosts': 'Chat.requestBoostContributors',
+CANDIDATES = {**BASE_CANDIDATES, 'Messages': {**CURRENT_MESSAGES, **CHAT_COMMANDS, **ROOM_COMMANDS['Messages'], 'GetMessages': 'wakePush'},
+              'Account': {**BASE_CANDIDATES['Account'], 'SetContentSetting': 'changeSensitiveContent',
+                          'RegisterPush': 'updateApns', 'UnregisterPush': 'updateApns'},
+              'Calls': {**BASE_CANDIDATES['Calls'], 'StartCall': 'dialDirectCall', 'AcceptCall': 'acceptDirectCall',
+                        'DeclineCall': 'declineDirectCall', 'CancelCall': 'cancelDirectCall',
+                        'EndCall': 'hangUpDirectCall', 'DeleteCallHistory': 'removeCallEntry',
+                        'SetCallRating': 'rateCall', 'SubmitCallDiagnostics': 'shareCallQuality'},
+              'Payments': {'GetInvoice': 'lookupInvoice', 'CreateInvoice': 'reservePremium',
+                           'ClaimStoreCheckout': 'buyPremium', 'GetPayment': 'restorePremium:Recover',
+                           'GetPaymentReceipt': 'reviewRefund', 'GetRefund': 'reviewRefund:Lookup',
+                           'CreateRefund': 'confirmRefund'},
+              'Stickers': {**BASE_CANDIDATES['Stickers'], **SDK['STICKER_COMMANDS']},
+              'Analytics': {'GetAnalyticsAccess': 'requestAnalyticsAccess', 'GetAnalyticsSeries': 'requestAnalyticsSeries',
+                            **{f'Get{kind}Stats': f'requestAnalyticsSummary:{kind}'
+                               for kind in ('Group', 'Channel', 'Message', 'Poll', 'Daily', 'Post')}},
+              'Boosts': {'ApplyBoosts': 'submitBoostAssignment', 'ListBoosts': 'Chat.requestBoostContributors',
                          'GetUserBoosts': 'Chat.requestBoostLookup'},
               'Channels': {**BASE_CANDIDATES['Channels'], **CHANNEL_COMMANDS, **ROOM_COMMANDS['Channels']},
               'Bots': ROOM_COMMANDS['Bots'].copy()}
 
 MEDIA_PATHS = {
-    'Files': {'GetFileInfo': 'openMedia', 'DownloadPart': 'openMedia'},
-    'Account': {'GetProfilePhotoUpdate': 'ProfilePhotoIntent.check', 'CancelProfilePhotoUpdate': 'ProfilePhotoIntent.cancel'},
+    'Files': {'GetFileInfo': 'openMedia', 'DownloadPart': 'openMedia',
+              'GetUploadStatus': 'checkFileUpload', 'AbortUpload': 'abortFileUpload'},
+    'Account': {'GetProfilePhotos': 'openMedia:ProfilePhoto', 'GetProfilePhotoUpdate': 'ProfilePhotoIntent.check',
+                'CancelProfilePhotoUpdate': 'ProfilePhotoIntent.cancel'},
     'Channels': {'GetPhotoUpdate': 'VisualJobIntent.check:Channel', 'CancelPhotoUpdate': 'VisualJobIntent.cancel:Channel'},
     'Social': {'GetDaily': 'openMedia:Daily', 'GetPost': 'openMedia:Post'},
     'Stickers': {'GetAssetChange': 'VisualJobIntent.check:UpdateSticker', 'CancelAssetChange': 'VisualJobIntent.cancel:UpdateSticker',
@@ -141,6 +157,21 @@ MEDIA_PATHS = {
 }
 for service, paths in MEDIA_PATHS.items():
     CANDIDATES[service] = CANDIDATES.get(service, {}) | paths
+STICKER_DISCOVERY = {'GetPack': 'requestStickerPack', 'GetPackByShortName': 'requestStickerPackByShortName',
+                     'SearchPacks': 'requestStickerPackSearch'}
+CANDIDATES['Stickers'].update(STICKER_DISCOVERY)
+
+CANDIDATES['Calls'] = CANDIDATES['Calls'] | {
+    'SetGroupCallStartReminder': 'setRoomCallReminder', 'DeclineGroupCallInvitation': 'declineRoomInvitation',
+    'SetGroupCallTitle': 'setRoomCallTitle', 'UpdateGroupCallSettings': 'setRoomCallSettings',
+    'SetGroupCallMediaState': 'GroupMembershipEndpoint.reportMedia',
+    'SetGroupCallParticipantRole': 'GroupMembershipEndpoint.changeParticipant:Role',
+    'SetGroupCallParticipantRestrictions': 'GroupMembershipEndpoint.changeParticipant:Restrictions',
+    'SetGroupCallHandRaised': 'GroupMembershipEndpoint.changeParticipant:Hand',
+    'RemoveGroupCallParticipant': 'GroupMembershipEndpoint.changeParticipant:Remove',
+    'StartCallPresentation': 'GroupMembershipEndpoint.startPresentation',
+    'StopCallPresentation': 'GroupMembershipEndpoint.stopPresentation',
+}
 
 # Only the pair pinned in REVIEW uses these names. Match the entire operation,
 # not a prefix, and pass the original case selectors to the graph unchanged.
@@ -201,13 +232,26 @@ ARCHIVED_MANAGED = {
     'Messages/ListMessageChanges': 'reconcileNow',
     'Stickers/SaveRecentSticker': 'sendSticker',
 }
-HOST_MANAGED = {'Calls/NegotiateGroupCallConnection', 'Calls/ListCallPresentations',
-                'Payments/VerifyStorePurchase'}
+ARCHIVED_HOST_MANAGED = {'Calls/NegotiateGroupCallConnection', 'Calls/ListCallPresentations',
+                         'Payments/VerifyStorePurchase'}
+HOST_MANAGED = set()
 ADAPTER_ONLY = {'Files/AbortUpload'}
 ARCHIVED_LOCAL = 'Messages/ListThreadMessages'
 LOCAL = 'Messages/Search'
 # Rust owners, not generated operations. A supervisor has no per-query FFI trigger.
 WORKERS = {
+    **{'Help/' + name: 'cloud_config/reference::refresh_help' for name in (
+        'GetUpdateInfo', 'GetSupport', 'GetInviteText', 'GetCountryList', 'GetTimezoneList', 'GetTermsOfServiceUpdate')},
+    'Messages/GetDialogs': 'cloud::repair_dialogs',
+    'Account/GetNotificationSettings': 'preferences::refresh',
+    'Account/GetPrivacy': 'preferences::refresh',
+    'Account/GetContentSettings': 'preferences::refresh',
+    'Account/GetSessions': 'session::review_loop',
+    'Contacts/GetContacts': 'directory/refresh::turn',
+    'Contacts/GetSaved': 'directory/refresh::turn',
+    'Contacts/GetBlocked': 'directory/refresh::scan_blocks',
+    'Users/GetUsers': 'directory/refresh::refresh_basic',
+    'Users/GetUserComplete': 'directory/refresh::refresh_extended',
     'Bots/ListOwnedBots': 'updates/bots::owned',
     'Bots/GetCommands': 'updates/bots::commands',
     'Bots/GetLaunchTarget': 'updates/bots::launch',
@@ -217,6 +261,10 @@ WORKERS = {
     'Boosts/GetMyBoosts': 'boost_inventory::refresh_inventory',
     'Boosts/GetBoostStatus': 'chats/boost_status::refresh_boost_status',
     'Calls/ListCallHistory': 'updates/calls/lists::display_lists',
+    'Calls/ListActiveCalls': 'updates/calls/lists::display_lists',
+    'Calls/ListGroupCalls': 'updates/calls/groups::room_directory',
+    'Calls/ListGroupCallInvitations': 'updates/calls/groups::private_inbox',
+    'Calls/GetGroupCall': 'updates/calls/groups::exact_group',
     'Channels/GetChannelMessages': 'updates/channel::refresh_channel',
     'Channels/GetChannels': 'updates/room_state::confirm_route',
     'Channels/GetFullChannel': 'updates/room_state::details',
@@ -239,12 +287,27 @@ WORKERS = {
     'Payments/GetMyEntitlements': 'boost_inventory::refresh_inventory',
     'Payments/ListPayments': 'updates/ledger::collect',
     'Social/ListDailyFeed': 'updates/daily_tray::collect',
+    'Social/ListDailies': 'updates/social::collect',
+    'Social/ListDailyArchive': 'updates/social::collect',
+    'Social/ListPosts': 'updates/social::collect',
+    'Social/ListPostFeed': 'updates/social::collect',
     'Social/BatchGetDailyAvailability': 'updates/daily_tray::collect',
     'Stickers/GetInstalledPacks': 'updates/stickers::read',
+    'Stickers/GetOwnedPacks': 'updates/stickers/lists::page',
+    'Stickers/GetArchivedPacks': 'updates/stickers/lists::page',
     'Stickers/GetRecentStickers': 'updates/stickers::read',
     'Stickers/GetFavoriteStickers': 'updates/stickers::read',
 }
-MANAGED = ARCHIVED_MANAGED | WORKERS | {'Files/AbortUpload': 'abortFileUpload'}
+# A callable FFI reader alone does not establish an independent mobile trigger.
+CANDIDATES = {service: {name: path for name, path in entries.items() if f'{service}/{name}' not in WORKERS}
+              for service, entries in CANDIDATES.items()}
+MANAGED = {key: path for key, path in ARCHIVED_MANAGED.items() if key != 'Files/GetUploadStatus'} | WORKERS | {
+    'Calls/GetCallConfiguration': 'dialDirectCall', 'Calls/AcknowledgeIncomingCall': 'acceptDirectCall',
+    'Calls/GetCall': 'resumeDirectCall',
+    'Payments/VerifyStorePurchase': 'buyPremium:Purchased',
+    'Calls/NegotiateGroupCallConnection': 'GroupMembershipEndpoint.negotiate',
+    'Calls/ListCallPresentations': 'GroupMembershipEndpoint.listPresentations',
+    'Calls/GetGroupCallParticipants': 'GroupMembershipEndpoint.changeParticipant'}
 
 PROTECTED = {
     'Auth/SignInBot': ('Managed', 'Bot host'), 'Bots/GetBotSessions': ('Managed', 'Bot host'),
@@ -285,7 +348,7 @@ def mobile_rows(rpcs, document, *, historical=False):
         require(not rn or scope in ('Mobile', 'Managed', 'Local'), f'restricted RN route: {path}')
         rows[path] = dict(rpcs[path], scope=scope, trigger=trigger, mobile_refs=refs, catalog=bool(rn))
     require(rows.keys() == rpcs.keys(), 'missing mobile paths')
-    mobile, managed = (238, 31) if historical else (204, 65)
+    mobile, managed = (238, 31) if historical else (179, 90)
     require(Counter(r['scope'] for r in rows.values()) == {
         'Mobile': mobile, 'Local': 1, 'Managed': managed, 'Desktop': 2, 'Bot host': 3, 'Gap': 8, 'Sync': 2,
     } and sum(r['catalog'] for r in rows.values()) == 186, 'review mobile scope')
@@ -366,11 +429,12 @@ def check_diagnostics(graph):
 
 def managed_paths(rows, *, historical=False):
     managed = ARCHIVED_MANAGED if historical else MANAGED
+    hosts = ARCHIVED_HOST_MANAGED if historical else HOST_MANAGED
     adapters = ADAPTER_ONLY if historical else set()
     keys = {p.removeprefix('/tinkle.v1.').replace('Service/', '/')
             for p, row in rows.items() if row['scope'] == 'Managed'}
-    require(keys == managed.keys() | HOST_MANAGED | adapters and
-            len(keys) == len(managed) + len(HOST_MANAGED) + len(adapters), 'managed scope drift')
+    require(keys == managed.keys() | hosts | adapters and
+            len(keys) == len(managed) + len(hosts) + len(adapters), 'managed scope drift')
 
 
 CHAT_READS = {
@@ -516,7 +580,25 @@ def chat_exports(ffi, ledger):
              '->Result<u32,FfiError>{Ok(self.inner.delete_channel_messages(message_ids,token(control)?).await?)}',
              'pub async fn clear_channel_history(&self,max_id:i64,scope:ChannelHistoryScope,control:Option<Arc<MessageMutationControl>>,)'
              '->Result<bool,FfiError>{Ok(self.inner.clear_channel_history(max_id,scope,token(control)?).await?)}')
-    exported(source('chats/local'), 'Chat', 'pub async fn local_messages_by_id(&self,ids:Vec<i64>,)'
+    for kind, key in [('notification', 'category'), ('privacy', 'topic')]:
+        name = f'local_{kind}_preference'
+        exported(source('preferences'), 'TinkleClient', f'pub async fn {name}(',
+                 f'.core_client().account().{name}(owner,{key}.into()).await?.map(|r|Local{kind.title()}Preference'
+                 '{fresh:r.fresh,value:r.value.into(),})')
+    exported(source('preferences'), 'TinkleClient',
+             '.core_client().account().local_sensitive_content(owner).await?',
+             '.core_client().account().local_session_summaries(owner).await?',
+             '.core_client().account().change_sensitive_content(owner,desired).await?')
+    SDK['check_function'](source('account'), 'subscribe_session_state',
+                          'self.core_client().subscribe_session_state().await')
+    directory = source('directory')
+    for name, args in [('local_contacts', 'text,offset,limit'), ('local_saved_contacts', 'text,offset,limit'),
+                       ('local_blocked_peers', 'offset,limit'), ('local_users', 'ids'), ('local_user_profile', 'user_id')]:
+        exported(directory, 'TinkleClient', f'pub async fn {name}(')
+        SDK['check_function'](directory, name, f'.core_client().{name}(owner,{args}).await?')
+    exported(source('chats/local'), 'Chat',
+             'pub async fn local_message(&self,id:i64)->Result<LocalMessageLookup,FfiError>{Ok(self.inner.local_message(id).await?)}',
+             'pub async fn local_messages_by_id(&self,ids:Vec<i64>,)'
              '->Result<LocalMessageLookup,FfiError>{Ok(self.inner.local_messages_by_id(ids).await?)}')
     exported(source('chats/local'), 'TinkleClient', 'pub async fn search_local_messages(&self,query:LocalMessageSearch,'
              'cursor:Option<String>,limit:u32,)->Result<LocalMessagePage,FfiError>'
@@ -527,12 +609,52 @@ def chat_exports(ffi, ledger):
              '->Result<LocalRecentReactions,FfiError>{let recent=self.core_client().local_recent_reactions().await?;')
     exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_sticker_library(&self)'
              '->Result<LocalStickerLibrary,FfiError>{Ok(self.core_client().local_sticker_library().await?)}')
+    exported(source('chats/sticker_packs'), 'TinkleClient',
+             'pub async fn local_sticker_packs(&self,collection:StickerPackCollection,filter:StickerPackFilter,'
+             'cursor:Option<String>,limit:u32,)->Result<LocalStickerPackPage,FfiError>'
+             '{Ok(self.core_client().local_sticker_packs(collection,filter,cursor,limit).await?)}')
+    pack_source = source('chats/sticker_packs')
+    require('pubmodsticker_packs;' in chats, 'missing sticker pack exports')
+    for operation in [*STICKER_DISCOVERY.values(), 'localStickerPack', 'searchLocalStickerPacks',
+                      'localOwnedSticker', 'requestOwnedSticker']:
+        name = SDK['snake'](operation)
+        exported(pack_source, 'TinkleClient', f'pub async fn {name}(')
+        SDK['check_function'](pack_source, name, f'self.core_client().{name}(', '.await?', forbidden=('Vec<u8>',))
+    for key in STICKER_DISCOVERY:
+        require(ledger['rpcs'][f'/tinkle.v1.StickersService/{key}']['application'] == 'focused',
+                f'missing sticker discovery workflow: {key}')
     exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_call_lists(&self)'
              '->Result<LocalCallLists,FfiError>{Ok(self.core_client().local_call_lists().await?)}')
+    require('pubmodcall_history;' in chats, 'missing call feedback module')
+    exported(source('chats/call_history'), 'TinkleClient',
+             'Ok(self.core_client().local_call_page(page).await?)',
+             'Ok(self.core_client().remove_call_entry(owner,call).await?)',
+             'Ok(self.core_client().rate_call(owner,call,stars).await?)',
+             'Ok(self.core_client().has_call_quality(call).await?)',
+             'Ok(self.core_client().share_call_quality(owner,call,consent).await?)')
+    exported(source('chats/call_history'), 'Chat', 'Ok(self.inner.local_call_summary(message_id).await?)')
     exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_daily_tray(&self)'
              '->Result<LocalDailyTray,FfiError>{Ok(self.core_client().local_daily_tray().await?)}')
+    for name in ('local_dailies', 'local_daily_archive', 'local_posts', 'local_post_feed'):
+        scoped = name in ('local_dailies', 'local_posts')
+        args = 'author:i64,' if scoped else ''
+        call = 'author,' if scoped else ''
+        exported(source('social'), 'TinkleClient', f'pub async fn {name}(&self,{args}cursor:Option<String>,limit:u32,)'
+                 f'->Result<LocalPublications,FfiError>{{Ok(self.core_client().{name}({call}cursor,limit).await?)}}')
     exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_billing_summary(&self)'
              '->Result<LocalBillingSummary,FfiError>{Ok(self.core_client().local_billing_summary().await?)}')
+    billing = re.sub(r'}\s*,\s*\)', '})', source('billing/workflow'))
+    exported(billing, 'TinkleClient',
+             'pub async fn local_billing_details(&self)->Result<LocalBillingDetails,FfiError>{Ok(self.core_client().local_billing_details().await?)}',
+             'letclient=self.core_client().clone();controlled(control,asyncmove{client.lookup_invoice(owner,invoice_id).await}).await',
+             'pub fn install_lab_billing(', 'pub fn retire_lab_billing(',
+             'letdevice=self.billing_device(owner)?;controlled(None,asyncmove{client.redeliver_purchase(owner,&*device,evidence).await}).await')
+    for method in ('reserve_premium', 'buy_premium', 'restore_premium', 'review_refund', 'confirm_refund'):
+        args = ('payment_id,revision,' if method.endswith('_refund') else
+                'reserved_invoice_id.as_deref(),' if method == 'buy_premium' else '')
+        exported(billing, 'TinkleClient',
+                 'letclient=self.core_client().clone();letdevice=self.billing_device(owner)?;'
+                 f'controlled(control,asyncmove{{client.{method}(owner,{args}&*device).await}}).await')
     for record, fields in [
         ('LocalBillingSummary', 'revision:i64,coverage:Option<LocalPremiumCoverage>,payments:Option<Vec<LocalPayment>>'),
         ('LocalPremiumCoverage', 'revision:u64,premium_until:Option<i64>,checkout_unresolved:bool,reserved_store:Option<i32>,'
@@ -563,6 +685,20 @@ def chat_exports(ffi, ledger):
             in compact(source('chats/engagement')), 'review local boost policy')
     exported(source('chats/engagement'), 'TinkleClient', 'pub async fn local_boost_inventory(&self)'
              '->Result<LocalBoostInventory,FfiError>{Ok(self.core_client().local_boost_inventory().await?.into())}')
+    require(CANDIDATES['Boosts'] == {'ApplyBoosts': 'submitBoostAssignment',
+                                     'ListBoosts': 'Chat.requestBoostContributors',
+                                     'GetUserBoosts': 'Chat.requestBoostLookup'}, 'boost command mapping drift')
+    exported(source('community'), 'TinkleClient',
+             'pub async fn local_boost_change(&self)->Result<LocalBoostChange,crate::FfiError>',
+             'let change=self.core_client().local_boost_change().await?;',
+             'Some(BoostRoom::Group(id))=>(Some(id),None)', 'Some(BoostRoom::Channel(id))=>(None,Some(id))',
+             'owner_revision:change.pending.map(|item|item.owner_revision)',
+             'pub async fn submit_boost_assignment(&self,owner:i64,owner_revision:u64,selection:BoostSelection,retry:bool,)'
+             '->Result<(),FfiSendError>', 'BoostSelection::Release=>None',
+             'BoostSelection::Group{id}=>Some(BoostRoom::Group(id))', 'BoostSelection::Channel{id}=>Some(BoostRoom::Channel(id))',
+             'self.core_client().submit_boost_assignment(owner,owner_revision,destination,retry).await?')
+    require('#[derive(uniffi::Record)]pubstructLocalBoostChange{pubrevision:i64,pubowner_revision:Option<u64>,'
+            'pubgroup_id:Option<i64>,pubchannel_id:Option<i64>,}' in compact(source('community')), 'review boost change')
     exported(source('chats/engagement'), 'Chat', 'pub async fn local_boost_status(&self,channel:bool)'
              '->Result<LocalBoostStatus,FfiError>{Ok(self.inner.local_boost_status(channel).await?)}')
     exported(source('chats/engagement'), 'Chat',
@@ -620,9 +756,12 @@ def chat_exports(ffi, ledger):
                 direct_messages=['startDirectMessageRecovery', 'subscribeDirectMessageRecovery', 'acceptDirectMessageGap'],
                 delivery_checks=['ChatActivitySubscription.isCurrent', 'ChatOnlineCountSubscription.isCurrent'],
                 local_search='searchLocalMessages', local_thread='MessageThread.localMessages', recents='localRecentReactions',
-                sticker_library='localStickerLibrary', call_lists='localCallLists', daily_tray='localDailyTray',
+                sticker_library='localStickerLibrary', call_lists='localCallLists', call_page='localCallPage',
+                call_summary='Chat.localCallSummary', quality_available='hasCallQuality', daily_tray='localDailyTray',
+                sticker_pack_pages='localStickerPacks',
                 billing_summary='localBillingSummary',
                 boost_policy='localBoostPolicy', boost_inventory='localBoostInventory',
+                boost_change='localBoostChange',
                 boost_status='Chat.localBoostStatus',
                 boost_contributors='Chat.localBoostContributors',
                 local_lookup='Chat.localMessagesById', observers=['Chat.observeActivity', 'MessageThread.observeActivity',
@@ -631,7 +770,7 @@ def chat_exports(ffi, ledger):
 
 def check_commands(ffi, ledger, service, commands):
     require(not commands.keys() & BASE_CANDIDATES[service].keys(), 'duplicate chat candidate')
-    base = {**CURRENT_MESSAGES, 'GetDialogs': 'openPush'} if service == 'Messages' else BASE_CANDIDATES[service]
+    base = {**CURRENT_MESSAGES, 'GetMessages': 'wakePush'} if service == 'Messages' else BASE_CANDIDATES[service]
     require(CANDIDATES[service] == {**base, **commands, **ROOM_COMMANDS[service], **MEDIA_PATHS[service]},
             f'candidate drift: {service}')
     for method, path in commands.items():
@@ -719,7 +858,7 @@ def mobile_keys(rpcs):
     # Derive the Mobile complement from the same fixed exclusions as mobile_rows/managed_paths.
     excluded = MANAGED.keys() | HOST_MANAGED | PROTECTED.keys() | GAPS | {LOCAL}
     mobile = rpcs.keys() - excluded
-    require(excluded <= rpcs.keys() and len(mobile) == 204, 'review SDK scope inventory')
+    require(excluded <= rpcs.keys() and len(mobile) == 179, 'review SDK scope inventory')
     return mobile
 
 
@@ -751,6 +890,14 @@ def media_exports(ffi, ledger):
             'adopt_visual_job': '.restore_visual_job(record,Some(progress))',
             'reopen_visual_job': '.restore_visual_job(record,None)'}),
         ('attachments', 'TinkleClient', {'admit_attachment_writer': '.admit_attachment_writer('}),
+        ('publications', 'TinkleClient', {
+            'stage_prepared_publication': '.stage_prepared_publication(owner,kind.into(),prepared_sources(items,1..=10)?)',
+            'submit_prepared_publication': '.submit_prepared_publication(owner,kind.into(),prepared_sources(items,1..=10)?',
+            'local_publication_draft': '.local_publication_draft(owner,kind.into())',
+            'stage_publication_selection': 'DraftChange::Stage{handles,preparations,}',
+            'remove_publication_item': 'DraftChange::Remove{handle}',
+            'submit_publication_draft': 'DraftChange::Submit{order:input.order,caption:input.caption,audience:input.audience.into()',
+            'retry_publication_draft': '.change_publication_draft(owner,kind.into(),basis,DraftChange::Retry)'}),
         ('chats/attachments', 'Chat', {'local_attachment': '.local_attachment(lane(sticker))',
             'send_attachments': '.send_attachments(handles)', 'send_sticker': '.send_sticker(asset_id,version)',
             **{f'{name}_attachment': f'.attachment_action(lane(sticker),operation_id,revision,Command::{action})'
@@ -783,23 +930,137 @@ def media_exports(ffi, ledger):
         for name, cases in zip(names, ['Commit,Case::CancelPending,Case::DropWaiter',
                                        'Denied,Case::Unavailable,Case::Malformed']):
             SDK['check_function'](tests, name, f'forcasein[Case::{cases}]', f'bounded(exchange({parameters})).await')
-    return dict(transfers='subscribeTransfers', media='openMedia', schedule='scheduleInspect', attachments='Chat.localAttachment',
+    require('mod connected;' in SDK['flow_source']((ffi / 'publications/tests.rs').read_text()),
+            'missing prepared publication peer')
+    tests = (ffi / 'publications/tests/connected.rs').read_text()
+    SDK['check_function'](tests, 'initial', 'client.stage_prepared_publication(', 'client.submit_prepared_publication(',
+                          'peer.hold(&mutattempt)', 'rpc::PUBLISH_DAILY', 'rpc::PUBLISH_POST',
+                          'assert_eq!(receipt.request_id,key)', 'assert_eq!(receipt.daily_id,(!post).then_some(20))',
+                          'assert_eq!(receipt.post_id,(dual||post).then_some(21))')
+    SDK['check_function'](tests, 'first_prepared_daily_dual_and_ordered_posts_commit_exact_ids',
+                          '(false,false,1),(false,true,1),(true,false,1),(true,false,10)', 'bounded(initial(post,dual,count))')
+    SDK['check_function'](tests, 'displayed_draft_retries_only_the_frozen_request', 'client.submit_publication_draft(',
+                          'drop(attempt)', 'client.retry_publication_draft(', 'assert_eq!(call.payload,original.payload)')
+    return dict(publication='submitPublicationDraft', transfers='subscribeTransfers', media='openMedia', schedule='scheduleInspect', attachments='Chat.localAttachment',
                 visual_job='VisualJobIntent.check', authored='Chat.localAuthoredSend')
+
+
+def group_call_exports(ffi):
+    for module, receiver, checks in [
+        ('group_membership/directory', 'TinkleClient', {
+            'local_room_calls': '.local_room_calls(room_id,channel)',
+            'local_call_invitations': '.local_call_invitations()',
+            'local_joined_room': '.local_joined_room(owner,call_id,participant_id)',
+            'decline_room_invitation': '.decline_invitation(call_id,invitation_id,invite_revision)',
+            'set_room_call_title': 'Edit::Title(title)',
+            'set_room_call_reminder': 'Edit::Reminder{revision:reminder_revision,enabled,}',
+            'set_room_call_settings': 'Edit::Settings{join_as_listener,allow_presentation,}',
+        }),
+        ('group_membership/media', 'GroupMembershipEndpoint', {
+            'change_participant': '.change_participant(target,revision,actor_revision,change)',
+            'media_plan': '.media_plan(microphone,camera,screen)', 'negotiate': '.negotiate(offer,tracks)',
+            'report_media': '.report_media(mids)', 'list_presentations': '.list_presentations()',
+            'start_presentation': '.start_presentation(consent)', 'stop_presentation': '.stop_presentation(id)',
+        }),
+        ('direct_calls', 'DirectSignalLane', {
+            'list_presentations': '.list_presentations()', 'start_presentation': '.start_presentation(consent)',
+            'stop_presentation': '.stop_presentation(id)',
+        }),
+    ]:
+        source = SDK['flow_source']((ffi / (module + '.rs')).read_text())
+        block = source.partition(f'#[uniffi::export(async_runtime = "tokio")]\nimpl {receiver} {{')[2].partition('\n}')[0]
+        for name, call in checks.items():
+            SDK['check_function'](block, name, 'pubasyncfn' + name, call, forbidden=('call_raw(', 'Vec<u8>'))
+    return dict(room_calls=['localRoomCalls', 'localCallInvitations', 'localJoinedRoom'])
 
 
 def source_audit(ledger, document=None) -> dict:
     """Check new RPC entry points against the SDK and exported Rust, without a generated graph."""
     ffi = ROOT / 'bindings/tinkle-sdk-ffi/src'
     exports = chat_exports(ffi, ledger)
+    help_source = SDK['flow_source']((ffi / 'help.rs').read_text())
+    SDK['check_function'](help_source, 'local_help', 'self.core_client().local_help(owner,&language).await?')
+    SDK['check_function'](help_source, 'subscribe_help_revisions', '.subscribe_help_revisions(owner).await?')
+    SDK['check_function'](help_source, 'next', 'self.inner.next().await?')
+    SDK['check_function'](help_source, 'stop', 'self.inner.stop()', sync=True)
+    exports.update(group_call_exports(ffi))
     check_encoded_reads()
     require(refused() == ARCHIVED_REFUSALS | {key.replace('/', '').lower() for key in GAPS},
             'review current refusal inventory')
     check_commands(ffi, ledger, 'Channels', CHANNEL_COMMANDS)
     check_commands(ffi, ledger, 'Messages', CHAT_COMMANDS)
+    stickers = SDK['flow_source']((ffi / 'chats/sticker_commands.rs').read_text())
+    SDK['test_anchor'](ffi.parent, 'src/chats/sticker_commands.rs::sticker_command_values_round_trip_in_display_order',
+                       calls=('<StickerPackKind as Lift<Tag>>::try_lift(wire)',
+                              '<CreatedStickerPack as Lift<Tag>>::try_lift(wire)',
+                              '<Vec<StickerPin> as Lift<Tag>>::try_lift(wire)'))
+    block = stickers.partition('#[uniffi::export(async_runtime = "tokio")]\nimpl TinkleClient {')[2].partition('\n}')[0]
+    require(CANDIDATES['Stickers'] == BASE_CANDIDATES['Stickers'] | SDK['STICKER_COMMANDS']
+            | MEDIA_PATHS['Stickers'] | STICKER_DISCOVERY,
+            'sticker command mapping drift')
+    for method, name in SDK['STICKER_COMMANDS'].items():
+        row = ledger['rpcs']['/tinkle.v1.StickersService/' + method]
+        require(row['application_scope'] == 'sticker-withdrawal' and row['execution'] == 'focused', name)
+        op = SDK['snake'](name)
+        SDK['check_function'](block, op, 'pubasyncfn' + op, 'self.core_client().' + op + '(', '.await?')
     exports.update(community_exports(ffi, ledger))
+    reports = SDK['flow_source']((ffi / 'analytics.rs').read_text())
+    require('mod analytics;' in SDK['flow_source']((ffi / 'lib.rs').read_text()), 'missing analytics module')
+    block = reports.partition('#[uniffi::export(async_runtime = "tokio")]\nimpl TinkleClient {')[2].partition('\n}')[0]
+    exports['analytics'] = ['localAnalytics', 'requestAnalyticsAccess', 'requestAnalyticsSummary',
+                            'requestAnalyticsSeries', 'resumeAnalyticsSeries']
+    SDK['check_function'](block, 'analytics_current', 'self.core_client().analytics_current(owner,revision)', sync=True)
+    SDK['test_anchor'](ffi.parent, 'src/analytics.rs::analytics_control_cancels_before_dispatch_and_during_wait',
+                       calls=('control.cancel()', 'cancel.cancel()', 'Err(FfiError::Cancelled)'))
+    for name in exports['analytics']:
+        operation = SDK['snake'](name)
+        SDK['check_function'](block, operation, 'letclient=self.core_client().clone();', 'controlled(control,asyncmove{',
+                              f'client.{operation}(owner,query', '.await',
+                              forbidden=('Vec<u8>', 'pending_token'))
+    for method in ('GetAnalyticsAccess', 'GetAnalyticsSeries', 'GetChannelStats', 'GetGroupStats',
+                   'GetMessageStats', 'GetPollStats', 'GetDailyStats', 'GetPostStats'):
+        row = ledger['rpcs'][f'/tinkle.v1.AnalyticsService/{method}']
+        expected = {'GetAnalyticsAccess': 'requestAnalyticsAccess', 'GetAnalyticsSeries': 'requestAnalyticsSeries'}.get(
+            method, 'requestAnalyticsSummary:' + method.removeprefix('Get').removesuffix('Stats'))
+        require(CANDIDATES['Analytics'][method] == expected, f'wrong report delegate: {method}')
+        require(row['application'] == row['execution'] == 'focused' and
+                row['execution_owner'].startswith('chats/analytics'), f'missing report evidence: {method}')
     exports.update(media_exports(ffi, ledger))
     paths = {f'{s}/{m}': path for s, group in CANDIDATES.items() for m, path in group.items()}
     rpcs = {p.removeprefix('/tinkle.v1.').replace('Service/', '/'): row for p, row in ledger['rpcs'].items()}
+    # Verification follows the provider callback. Only an original lookup can run
+    # during recovery; it neither requests another quote nor grants a checkout.
+    for path, entry in (
+        ('GetInvoice', 'lookupInvoice'), ('CreateInvoice', 'reservePremium'),
+        ('ClaimStoreCheckout', 'buyPremium'), ('GetPayment', 'restorePremium:Recover'),
+        ('GetPaymentReceipt', 'reviewRefund'), ('GetRefund', 'reviewRefund:Lookup'),
+        ('CreateRefund', 'confirmRefund'), ('VerifyStorePurchase', 'buyPremium:Purchased'),
+    ):
+        key = 'Payments/' + path
+        row = rpcs[key]
+        require((MANAGED if path == 'VerifyStorePurchase' else paths).get(key) == entry
+                and row['application'] == row['execution'] == 'focused'
+                and row['application_scope'] == 'private-ledger-result', f'wrong billing workflow: {key}')
+    direct = SDK['flow_source']((ffi / 'direct_calls.rs').read_text())
+    controls = direct.partition('#[uniffi::export(async_runtime = "tokio")]\nimpl TinkleClient {')[2].partition('\n}')[0]
+    for method, name, operation in [('StartCall', 'dial', 'dial_summary(peer,video)'),
+                                    ('AcceptCall', 'accept', 'answer_summary(call)'),
+                                    ('CancelCall', 'cancel', 'finish(call,Terminal::Cancel,None)'),
+                                    ('DeclineCall', 'decline', 'finish(call,Terminal::Decline,None)'),
+                                    ('EndCall', 'hang_up', 'hang_up(call)'), ('GetCall', 'resume', 'resume_selected()')]:
+        key = 'Calls/' + method
+        require(SDK['snake']((MANAGED if method == 'GetCall' else paths).get(key, '')) == name + '_direct_call',
+                f'wrong direct control: {key}')
+        invocation = 'cmd.' + operation + '.await?' if name == 'accept' else 'cmd.while_active(cmd.' + operation + ')'
+        SDK['check_function'](controls, name + '_direct_call', 'self.core_client().direct_commands(owner).await?',
+                              invocation, 'DirectCallResult::project(owner,')
+    SDK['owner_operation'](ROOT / 'crates/tinkle-sdk', 'direct_calls/control::answer_summary',
+                           'self.answer(id).await?', 'self.while_active(self.exact(id)).await?', 'self.check_active()?')
+    for name in ('GetCallConfiguration GetCall ListActiveCalls StartCall AcknowledgeIncomingCall AcceptCall '
+                 'CancelCall DeclineCall EndCall GetCallConnection RestartCallConnection SendCallSignal '
+                 'ListCallSignals AcknowledgeCallSignals ReportCallConnectionState SetCallMediaState').split():
+        row = rpcs['Calls/' + name]
+        require(row['execution'] == row['application'] == 'focused', f'missing direct call evidence: {name}')
     journal = rpcs['Messages/ListMessageChanges']
     require(MANAGED.get('Messages/ListMessageChanges') == 'reconcileNow' and journal['application'] == 'focused'
             and journal.get('application_owner') == 'client::reconcile_target_inner'
@@ -809,13 +1070,19 @@ def source_audit(ledger, document=None) -> dict:
     SDK['check_function'](block, 'reconcile_now', 'pubasyncfnreconcile_now(&self)->Result<(),FfiError>',
                           'self.inner.reconcile_now().await.map_err(FfiError::from)')
     dialogs = rpcs['Messages/GetDialogs']
-    require(dialogs.get('push_owner') == 'mobile_push::mobile_open' and dialogs.get('push_test') == SDK['TOKEN'],
-            'missing push route evidence')
+    require(dialogs.get('local_push_owner') == 'mobile_push::mobile_open' and dialogs.get('local_push_test') == SDK['TOKEN']
+            and 'Messages/GetDialogs' not in paths, 'missing local-only push route evidence')
+    lookup = rpcs['Messages/GetMessages']
+    require(lookup.get('wake_owner') == 'mobile_push::mobile_wake' and lookup.get('wake_test')
+            and lookup.get('local_media_owner') == 'chats/messages::media_message' and lookup.get('local_media_test')
+            and paths.get('Messages/GetMessages') == 'wakePush', 'missing independent wake and viewer evidence')
     push = SDK['flow_source']((ffi / 'mobile_push.rs').read_text())
     block = push.partition('#[uniffi::export(async_runtime = "tokio")]\nimpl TinkleClient {')[2].partition('\n}')[0]
     SDK['check_function'](block, 'open_push', 'pubasyncfnopen_push(&self,owner:i64,hint:Arc<PushHint>,platform:Arc<dynPushPlatform>,)',
                           'Result<Option<PushRoute>,FfiError>', '.mobile_open(owner,&hint.0,&Platform(platform)).await?',
                           '.map(|r|PushRoute{id:r.id,kind:r.kind,title:r.title,})')
+    SDK['check_function'](block, 'wake_push', '.mobile_wake(owner,&hint.0,&Platform(platform),Duration::from_millis(budget_ms),)')
+    SDK['check_function'](block, 'update_apns', '.mobile_apns(owner,device,language,&Platform(platform))')
     mobile = mobile_keys(rpcs)
     if document is not None:
         joined = mobile_rows(ledger['rpcs'], document)
@@ -825,9 +1092,9 @@ def source_audit(ledger, document=None) -> dict:
         row = rpcs[key]
         require(row.get('repair_owner', row.get('execution_owner')) == worker and row['execution'] == 'focused',
                 f'missing supervised source: {key}')
-    mixed = MIXED.keys() - {'Messages/GetHistory'}
+    mixed = MIXED.keys() - WORKERS.keys()
     require((paths.keys() | mixed) <= mobile, 'wrong SDK candidate scope')
-    require(mixed - paths.keys() == {'Messages/GetMessages'} and
+    require(not mixed - paths.keys() and
             all(MIXED[k] == v for k, v in ENCODED_READS.items()), 'review encoded-only reads')
     require(not paths.keys() & {'Channels/GetChannelMessages', 'Messages/GetRoomOnlineCount'}, 'supervised RPC as command')
     remaining = mobile - paths.keys() - mixed
@@ -878,7 +1145,7 @@ def audit(document, directory) -> dict:
                 require(entry not in wire.values(), f'raw adapter as coordinator: {key}')
             else:
                 require(adapter and not row['refused'], f'missing managed adapter: {key}')
-                owner, entry = ('host' if key in HOST_MANAGED else 'adapter-only'), adapter
+                owner, entry = ('host' if key in ARCHIVED_HOST_MANAGED else 'adapter-only'), adapter
             row.update(managed_owner=owner, managed_entry=entry, surface=review_path(graph, entry))
             if key.startswith('Auth/') or entry == 'sendCode':
                 row['native_scope'] = 'protected-host'

@@ -102,7 +102,9 @@ impl MessageMutationControl {
     }
 }
 
-fn token(control: Option<Arc<MessageMutationControl>>) -> Result<Option<CancelToken>, FfiError> {
+pub(crate) fn token(
+    control: Option<Arc<MessageMutationControl>>,
+) -> Result<Option<CancelToken>, FfiError> {
     let Some(control) = control else {
         return Ok(None);
     };
